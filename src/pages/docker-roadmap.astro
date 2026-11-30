@@ -3,6 +3,10 @@ import { getCollection } from "astro:content";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import { getPostUrlBySlug } from "@utils/url-utils";
 
+function getStageNumber(slug: string): number {
+	return Number.parseInt(slug.match(/docker-roadmap-(\d+)/)?.[1] ?? "0", 10);
+}
+
 // 获取所有 Docker 学习路线文章
 const allPosts = await getCollection("posts", ({ data }) => {
 	return (
@@ -12,21 +16,20 @@ const allPosts = await getCollection("posts", ({ data }) => {
 });
 
 // 按 slug 中的阶段编号排序
-const sortedPosts = allPosts.sort((a, b) => {
-	const numA = Number.parseInt(
-		a.slug.match(/docker-roadmap-(\d+)/)?.[1] ?? "0",
-		10,
-	);
-	const numB = Number.parseInt(
-		b.slug.match(/docker-roadmap-(\d+)/)?.[1] ?? "0",
-		10,
-	);
-	return numA - numB;
-});
+const sortedPosts = allPosts.sort(
+	(a, b) => getStageNumber(a.slug) - getStageNumber(b.slug),
+);
 
 // 分离总览和阶段文章
 const overviewPost = sortedPosts.find((p) => p.slug.includes("00-overview"));
 const stagePosts = sortedPosts.filter((p) => !p.slug.includes("00-overview"));
+const extensionStage = 11;
+const extensionCount = stagePosts.filter((post) => getStageNumber(post.slug) >= extensionStage).length;
+const tracks = [
+	{ stage: 1, label: "初次学习 Docker", detail: "01–04 · 镜像、容器、数据卷、Compose" },
+	{ stage: 5, label: "部署自己的项目", detail: "05–06 · 镜像交付、HTTPS、回滚" },
+	{ stage: 7, label: "排障和运维", detail: "07–10 · 排障、安全、NoteLab 实战" },
+];
 ---
 
 <MainGridLayout title="Docker 学习路线合集">
@@ -34,7 +37,28 @@ const stagePosts = sortedPosts.filter((p) => !p.slug.includes("00-overview"));
 		<!-- 页面标题 -->
 		<div class="mb-8">
 			<h1 class="text-3xl font-bold text-90 mb-2">Docker 与容器化部署</h1>
-			<p class="text-75 text-lg">把「在我机器上能跑」变成「在哪都能跑」 · 共 {sortedPosts.length} 篇</p>
+			<p class="text-75 text-lg">{stagePosts.length - extensionCount} 个主线章节 · {extensionCount} 篇扩展</p>
+		</div>
+
+		<div class="card-base card-shadow p-5 mb-6">
+			<div class="flex flex-wrap items-center justify-between gap-3">
+				<h2 class="text-xl font-bold text-90">按目标开始</h2>
+				<a class="text-sm font-medium text-[var(--primary)] underline underline-offset-4"
+				   href={`${import.meta.env.BASE_URL.replace(/\/$/, "")}/docker-roadmap/lab.tar.gz`}
+				   download>下载配套实验</a>
+			</div>
+			<div class="grid gap-2 mt-4 sm:grid-cols-3">
+				{tracks.map((track) => {
+					const start = stagePosts.find((post) => getStageNumber(post.slug) === track.stage);
+					return start && (
+						<a href={getPostUrlBySlug(start.slug)}
+						   class="rounded-xl bg-[var(--btn-regular-bg)] px-3 py-3 hover:bg-[var(--btn-regular-bg-hover)]">
+							<span class="block font-medium text-90">{track.label}</span>
+							<span class="block text-xs text-75 mt-1">{track.detail}</span>
+						</a>
+					);
+				})}
+			</div>
 		</div>
 
 		<!-- 总览卡片 -->
@@ -69,13 +93,17 @@ const stagePosts = sortedPosts.filter((p) => !p.slug.includes("00-overview"));
 
 		<!-- 阶段文章列表 -->
 		<div class="space-y-4">
-			{stagePosts.map((post, index) => (
+			{stagePosts.map((post) => (
+				<>
+				{getStageNumber(post.slug) === extensionStage && (
+					<h2 class="text-xl font-bold text-90 pt-3">扩展阅读</h2>
+				)}
 				<a href={getPostUrlBySlug(post.slug)} 
 				   class="block card-base card-shadow p-5 hover:shadow-lg transition-all group">
 					<div class="flex items-start gap-4">
 						<!-- 阶段编号 -->
 						<div class="flex-shrink-0 w-12 h-12 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-lg group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
-							{index + 1}
+							{getStageNumber(post.slug)}
 						</div>
 						
 						<!-- 文章内容 -->
@@ -110,13 +138,8 @@ const stagePosts = sortedPosts.filter((p) => !p.slug.includes("00-overview"));
 						</div>
 					</div>
 				</a>
+				</>
 			))}
-		</div>
-
-		<!-- 底部说明 -->
-		<div class="mt-8 p-4 rounded-lg bg-[var(--btn-regular-bg)] text-75 text-sm">
-			<p class="font-medium mb-1">💡 学习建议</p>
-			<p>01–06 覆盖「把项目部署上线」，07–10 处理生产上的排障、安全与规模问题，11 补构建与供应链（BuildKit 缓存、buildx 多架构、SBOM/签名/扫描、按 digest 部署）。每章都配了能直接跑的 Dockerfile / Compose 片段，建议围绕自己的真实项目走一遍。</p>
 		</div>
 	</div>
 </MainGridLayout>

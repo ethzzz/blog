@@ -1,7 +1,8 @@
 ---
 title: '01 · 第一个容器：镜像、容器与生命周期'
 published: 2026-10-20T10:00:00+08:00
-description: '从 Desktop 与 WSL2 安装讲起，拆开 hello-world 背后的调用链，讲清镜像、容器、仓库的关系与生命周期，并解决端口占用、socket 权限、拉取超时三个坑。'
+updated: 2026-11-30
+description: '用 Docker Desktop 和 CLI 启动第一个容器，实测同一镜像的多个实例、Ports 为空、端口冲突和容器生命周期。'
 tags: [Docker, 容器, 命令行]
 category: Docker学习路线
 draft: false
@@ -86,7 +87,26 @@ curl -I http://127.0.0.1:8080          # 200，nginx 默认页
 docker run --rm -it alpine:3.20 sh     # 一次性交互容器，退出即删
 ```
 
-## 4. 看现场：ps / logs / exec / inspect / stop / rm
+### Docker Desktop 实验：容器显示 Running，为什么网页打不开？
+
+1. 用下面的命令创建第一个 nginx 实例。打开浏览器访问 `http://127.0.0.1:18081/`，在 Desktop 的 **Containers** 中找到 `docker-lab-web`，确认 **Ports** 显示宿主机到容器的端口映射。
+2. 在 **Images** 找到刚拉取的 nginx，点 **Run**。展开 **Optional settings**，将容器命名为 `docker-lab-no-port`，端口留空。回到 **Containers**，可以看到同一镜像的两个实例。
+3. 停掉 `docker-lab-web`。即使 `docker-lab-no-port` 还在运行，原来的网页入口也会断开。对照 `docker port docker-lab-no-port`，确认它没有发布宿主机端口。
+4. 在 **Containers** 对原来的 `docker-lab-web` 点 **Start**，刷新页面。其 ID 和端口配置都沿用原值。
+
+```bash
+docker run -d --name docker-lab-web -p 127.0.0.1:18081:80 nginx:1.27-alpine
+docker port docker-lab-web
+docker port docker-lab-no-port
+docker stop docker-lab-web
+docker start docker-lab-web
+```
+
+这也是 `model-gateway` 容器只剩一个在运行时，`http://127.0.0.1:4178/` 可能打不开的原因。原 Compose 容器有 `4178:4178` 映射，Images 中新建的容器有自己独立的端口、环境变量和挂载配置。看到 **Ports** 为空，先用 `docker port 容器名` 检查。配置正确的原实例可以直接启动，要调整运行配置就按原配置重建，或交给 [第 04 章的 Compose](/blog/posts/docker-roadmap-04-compose/)。
+
+做完可执行 `docker stop docker-lab-web docker-lab-no-port` 和 `docker rm docker-lab-web docker-lab-no-port`，只清理这两个练习容器。下一步进入 [第 02 章](/blog/posts/docker-roadmap-02-dockerfile-and-layers/)，用[配套实验项目](/blog/docker-roadmap/lab.tar.gz)构建自己的镜像。
+
+## 4. 看现场：ps / logs / exec / inspect / stop / start / rm
 
 ```bash
 docker ps                    # 只看 running，是最容易误判的一条命令
@@ -95,6 +115,7 @@ docker logs -f --tail 100 web
 docker exec -it web sh       # -i 保持 stdin，-t 分配 tty；退出它不影响主进程
 docker inspect web --format '{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}'
 docker stop web              # 先 SIGTERM，10 秒后才 SIGKILL
+docker start web             # 启动已有实例，复用原配置
 docker rm web                # 只能删已停止的；-f 强删（会丢可写层）
 ```
 
@@ -184,6 +205,6 @@ sudo systemctl restart docker && docker info | grep -A2 "Registry Mirrors"
 ## 练习
 
 1. 跑 `docker run hello-world`，用 `docker ps -a` 找到它的退出码；再跑一次带 `--rm` 的，对比 `ps -a` 里的数量差异。
-2. 起一个 nginx 容器映射到 `127.0.0.1:8080`，用 `docker logs` 看访问日志，再 `exec -it` 进去 `ps aux`，解释为什么只有一个进程。
+2. 起一个 nginx 容器映射到 `127.0.0.1:8080`，用浏览器访问，或在 PowerShell 用 `curl.exe -I http://127.0.0.1:8080`。再用 `docker logs` 找到访问记录，用 `docker top` 区分主进程和 worker。
 3. 故意用 `-p 8080:80` 起第二个 nginx，把 `port is already allocated` 的报错抄下来，然后用 `ss -ltnp` 找到占用者并解决。
 4. 用 `docker run -m 64m node:22-alpine node -e "const a=[];while(1)a.push(Buffer.alloc(1e6))"` 观察退出码是不是 137。

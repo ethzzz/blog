@@ -1,7 +1,8 @@
 ---
-title: '06 · 生产部署：nginx、HTTPS 与零停机'
+title: '06 · 生产部署：nginx、HTTPS 与回滚'
 published: 2026-10-20T15:00:00+08:00
-description: '从单机 compose 上线、nginx 反代容器、HTTPS 与证书续期，讲到日志轮转、备份、部署脚本与回滚，以及单机零停机的现实做法。'
+updated: 2026-11-30
+description: '用 Compose、nginx 和 HTTPS 部署服务，结合容器内探活、数据库恢复演练、固定镜像回滚和双实例切流。'
 tags: [Docker, 部署, nginx, 运维]
 category: Docker学习路线
 draft: false
@@ -14,14 +15,14 @@ draft: false
 
 ## 1. 单机部署流程
 
-流程固定为 `git pull` → `build` 或 `pull` → `up -d`。我不在服务器上现场 `docker build`——构建那几分钟里服务是半死不活的，而且服务器上还得装齐所有构建依赖：
+镜像在 CI 构建并推送。服务器拉取已验证的镜像，更新服务并等待容器就绪。下面是首次准备已有健康检查的 Compose 服务时的命令：
 
 ```bash
 cd /srv/app
 git pull --ff-only                 # 只有 compose.yaml / nginx.conf 变更时才需要
-docker compose pull                # 拉 CI 已经构建好的镜像
-docker compose up -d               # 只重建镜像变了的容器
-docker compose ps                  # 状态应为 running + healthy
+docker compose --env-file release.env pull
+docker compose --env-file release.env up --wait --wait-timeout 120
+docker compose --env-file release.env ps
 ```
 
 镜像构建交给 CI（[05 · 镜像仓库与 CI 构建](/blog/posts/docker-roadmap-05-registry-and-ci/)），服务器只做「拉取 + 起容器」。这样服务器不需要 Node、不需要构建缓存，也就不会有「服务器上编译不过」这类事故。
@@ -96,70 +97,87 @@ location /api/stream {
 ```yaml
 services:
   web:
-    image: ghcr.io/your-name/notelab-c:1.4.2
+    image: ${APP_IMAGE:?Set the web image in release.env}
+    ports: ["127.0.0.1:3010:3000"]
     restart: unless-stopped
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/"]
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))
       interval: 30s
       start_period: 20s
+      timeout: 3s
 ```
 
-`restart: unless-stopped` 是我唯一想要的：机器重启后自动起来，我手动 `stop` 的容器不会自己复活（`always` 会让它复活）。`json-file` 不轮转会吃满磁盘，`max-size` + `max-file` 是不装额外组件的方案；注意**日志驱动参数不能热改**，改完要重建容器。healthcheck 的坑则在于：**容器 healthy 只说明那条命令在容器内成功了**，不等于服务可用。我踩过的三种：健康检查配成 `CMD true`（永远 healthy）；探活 `/` 但真正挂的是数据库连接池；`start_period` 太短，启动中被判死然后被反复重启：
+`restart: unless-stopped` 适合随 Docker 启动的服务，并尊重手动停止。日志轮转用 `max-size` 和 `max-file`，改参数要重建容器。这个探针在 Node 镜像内访问根页面。实际部署时，可以改用专门的就绪端点验证数据库等关键依赖。
 
-```text
-NAME                STATUS
-app-web-1           Restarting (1) 4 seconds ago
-```
-
-看到这个状态先看 `logs`，别急着改 healthcheck——它只是在如实报告「服务没起来」。判据是：探活要打**真依赖下游的端点**（比如 `/healthz` 里查一次 DB），`restart` 只当「进程退出」的兜底，别把它当可用性监控。
+健康检查连续失败会把运行中的容器标记为 `unhealthy`，可用 `docker inspect` 查看探针输出。看到 `Restarting` 时，先用 `docker compose logs web` 查主进程为何退出。Docker 的容器重启策略处理进程退出，Compose 的 `--wait` 可以把就绪失败反馈给部署脚本。
 
 ## 6. 数据卷备份
 
 ```bash
-# 命名卷整体打包（不停服务也能做，但一致性由数据库自己保证）
-docker run --rm -v notelab_mysql:/data:ro -v /srv/backup:/backup alpine \
-  tar czf /backup/mysql-$(date +%F).tar.gz -C /data .
-# 数据库优先用逻辑备份，别只靠卷快照
-docker compose exec -T db sh -c 'mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" app' \
+# 在 Bash 中运行，mysqldump 失败时整条管道应报错
+set -o pipefail
+docker compose --env-file release.env exec -T mysql sh -c \
+  'mysqldump --single-transaction -uroot -p"$MYSQL_ROOT_PASSWORD" app' \
   | gzip > /srv/backup/app-$(date +%F).sql.gz
-find /srv/backup -name '*.gz' -mtime +14 -delete
 ```
 
-卷快照是文件级的，热备时可能拷到写了一半的 InnoDB 文件；`mysqldump` 能在事务里拿到一致视图。**两种都做**：文件卷每周存档一次，逻辑备份每天一次，保留 14 天。另外每季度真跑一次恢复——没演练过的备份不算备份，`compose.yaml` 和 nginx 配置也要一起进 git，它们是部署的一部分。
+把 `mysql` 和 `app` 换成实际服务名与库名。MySQL 的 `--single-transaction` 对 InnoDB 表提供一致视图，备份期间应避免变更表结构。上传目录可单独归档，在线物理备份需要数据库支持的一致性机制。安排一次恢复到独立数据库的演练，验证核心表的行数并抽查业务数据。部署配置和 nginx 配置也应纳入版本管理。
 
 ## 7. 部署脚本与回滚
+
+将本节的 `web.image` 接到 `release.env` 的 `APP_IMAGE`。第一次部署时，写入已知可用的 `仓库@sha256:摘要`，用 `docker compose --env-file release.env up --wait` 启动。后续脚本接收新的完整镜像引用，在正在运行的容器上读取实际的旧镜像引用。
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-TAG="${1:?usage: deploy.sh <tag>}"        # 固定 tag，禁止 latest
 cd /srv/app
+next_image="${1:?usage: deploy.sh repository@sha256:digest}"
+[[ "$next_image" =~ @sha256:[0-9a-f]{64}$ ]] || exit 2
+exec 9>release.lock
+flock -n 9 || { echo "Another release is running" >&2; exit 1; }
 
-sed -i "s|^\( *image: .*notelab-c:\).*|\1${TAG}|" compose.yaml
-docker compose pull web
-docker compose up -d --no-deps web        # 只换 web，不动 db/redis
-sleep 5
-if ! curl -fsS http://127.0.0.1:3010/ > /dev/null; then
-  echo "health check failed, rolling back"
-  git checkout -- compose.yaml            # 切回旧 tag
-  docker compose up -d --no-deps web
-  exit 1
+compose=(docker compose --env-file release.env)
+running_id=$("${compose[@]}" ps -q web)
+[[ -n "$running_id" ]] || { echo "No running web container" >&2; exit 1; }
+previous_image=$(docker inspect -f '{{.Config.Image}}' "$running_id")
+[[ "$previous_image" =~ @sha256:[0-9a-f]{64}$ ]] || {
+  echo "Running image is not pinned by digest" >&2; exit 1;
+}
+
+docker pull "$next_image"
+pending=$(mktemp .release.env.XXXXXX)
+trap 'rm -f -- "$pending"' EXIT
+printf 'APP_IMAGE=%s\n' "$next_image" > "$pending"
+
+if APP_IMAGE="$next_image" "${compose[@]}" up --no-deps --wait --wait-timeout 120 web &&
+   mv -f -- "$pending" release.env; then
+  echo "Deployed $next_image"
+  exit 0
 fi
-echo "deployed ${TAG}"
+
+echo "Release failed; restoring $previous_image" >&2
+APP_IMAGE="$previous_image" "${compose[@]}" up --no-deps --pull never --wait --wait-timeout 120 web ||
+  echo "Rollback failed; inspect web logs" >&2
+exit 1
 ```
 
-三个要点：`set -euo pipefail` 让任何一步失败立即停；tag 是必传参数；失败时**不先删旧容器**，直接切回旧 image 再起——`up -d` 之前旧容器一直活着，这是最便宜的兜底。回滚就是重跑脚本、传上一个 tag。**数据库迁移是唯一的例外**：如果新版本的迁移删了列或改了类型，回滚镜像也救不回数据，所以规则只能是「迁移向后兼容一个版本」——先加列不删列、字段双写、废弃字段延迟两版再删。做不到就只能从备份恢复，那是分钟级停机。
+先拉取新镜像，拉取失败时旧容器继续对外服务。`up` 可能就地重建容器，因此探活失败时脚本按旧摘要重新启动并等待就绪。成功后才更新 `release.env`。这套写法假定单个 `web` 实例和保留的旧镜像。数据库迁移要与上一版本兼容，镜像回滚无法撤销删列或修改字段类型。
 
-## 8. 单机零停机：现实做法与顺序
+## 8. 用两个实例切流，缩短中断
 
-单机做不到真正无缝，但能做到「nginx 切一下，丢几百毫秒」：
+需要在验证新版本时保留旧版本，可以用两个服务名或两个 Compose 项目并行运行。用 nginx 切流时，先在旧版本仍对外服务的情况下验收新版本：
 
 1. 新版本起在**另一个端口**（3010 → 3011），`up -d` 只加不删，旧容器继续服务；
 2. 探活新端口，通过就把 nginx upstream 改指向 3011，`nginx -t && nginx -s reload`；
-3. 观察几分钟，没问题再停旧容器；有问题就把 upstream 改回去，零成本回滚。
+3. 观察错误率和关键请求。需要回滚时把 upstream 改回旧端口再 reload，确认新请求已回到旧版本。如果验证通过，等旧连接结束后再下线旧容器。
 
 `reload` 时已有连接不丢（worker 平滑替换），但**在途请求仍可能失败**，而且新老版本同时连着同一个数据库——所以**数据库迁移必须先于新版本启动**，且必须兼容老版本。顺序永远是：迁移 → 起新版本 → 探活 → 切流量 → 停旧版本。
 
@@ -175,7 +193,7 @@ echo "deployed ${TAG}"
 - 证书用 bind mount 挂进容器，续期钩子里 reload nginx，不要把证书 COPY 进镜像。
 - 四个代理头全套上，`client_max_body_size` 放大到业务需要，流式接口必须 `proxy_buffering off`。
 - `restart: unless-stopped` + json-file 轮转 + 真正打下游的 healthcheck，缺一都会在半夜出事。
-- 回滚靠固定 tag 重跑脚本；数据库迁移必须向后兼容一个版本，否则只能恢复备份。
+- 就地更新失败时按实际运行过的镜像摘要回滚。需要保留旧版本时，用两个实例探活后切流。
 
 ---
 

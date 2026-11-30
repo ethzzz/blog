@@ -1,7 +1,8 @@
 ---
 title: '03 · 数据卷与容器网络'
 published: 2026-10-20T12:00:00+08:00
-description: '容器删了数据就没了、服务之间解析不到名字——volume 与 bind mount 怎么选、uid 权限坑、卷的备份恢复、自定义网络 DNS、端口发布与健康检查，一篇讲完。'
+updated: 2026-11-30
+description: '给配套笔记应用加命名卷和自定义网桥，验证重建后数据仍在、容器可按名称互访，并掌握挂载权限与健康检查。'
 tags: [Docker, 数据卷, 网络]
 category: Docker学习路线
 draft: false
@@ -11,6 +12,25 @@ draft: false
 > 第一次把服务上容器，我在两件事上连栽了两次：数据库容器的数据在 `docker run` 重跑后凭空消失；app 容器里连 `mysql:3306` 报 `Could not resolve host`。前者是卷的问题，后者是网络的问题——这篇把这两类事故一次讲透。
 
 ---
+
+## 0. 跟做：重建笔记容器，保留数据
+
+沿用 [第 02 章](/blog/posts/docker-roadmap-02-dockerfile-and-layers/)构建的 `docker-roadmap-notes:local`。先停止上一章容器，释放 18080 端口。
+
+```bash
+docker network create docker-lab-net
+docker run -d --rm --name docker-lab-notes --network docker-lab-net -p 127.0.0.1:18080:3000 -v docker-lab-notes-data:/app/data docker-roadmap-notes:local
+```
+
+1. 打开 `http://127.0.0.1:18080/`，保存一条能辨认的笔记。页面显示存储为「文件」。
+2. 用下面的命令从同一网桥发出请求。成功接到 `{"status":"ok"}`，就证明另一个容器能按名称访问它的内部端口 3000。
+3. 执行 `docker stop docker-lab-notes`。因为带了 `--rm`，容器退出会被删除。重新执行上面的 `docker run`，刷新页面，检查原笔记是否仍在。
+
+```bash
+docker run --rm --network docker-lab-net docker-roadmap-notes:local node -e "fetch('http://docker-lab-notes:3000/health').then(r => { if (!r.ok) process.exit(1); return r.text(); }).then(console.log).catch(() => process.exit(1))"
+```
+
+浏览器连的是宿主机 18080，邻居容器连的是 `docker-lab-notes:3000`。笔记能读回来，是因为新容器挂载了同一个 `docker-lab-notes-data` 命名卷。做完用 `docker stop docker-lab-notes` 和 `docker network rm docker-lab-net` 清理练习容器和网桥，卷可保留。[第 04 章](/blog/posts/docker-roadmap-04-compose/)会把同一个应用接上 MySQL 和 Redis。
 
 ## 1. volume / bind mount / tmpfs 怎么选
 
@@ -22,7 +42,7 @@ draft: false
 | bind mount | `-v "$PWD/src:/app/src"` | 你自己指定的宿主机路径 | 配置文件、开发时的源码热更新 |
 | tmpfs | `--tmpfs /tmp` | 内存，容器停止即消失 | 临时缓存、不该落盘的敏感文件 |
 
-我的判断顺序是**先问这份数据要不要活过容器**：要活过且只有容器读写 → 命名卷；要活过且宿主机上也得能看见、能编辑 → bind mount；不要活过 → tmpfs，顺便避免它在磁盘上留痕。命名卷比 bind mount 快（在 Docker 自己的数据目录里，不用跨挂载点），也更安全——不会因为手抖 `-v /:/host` 就把宿主机根目录交出去。
+先问这份数据要不要活过容器。应用、数据库在容器中读写的数据优先用命名卷。宿主机要直接查看和编辑的源码或配置适合 bind mount。临时数据可考虑 tmpfs。Docker Desktop 上跨文件系统的 bind mount 可能有额外开销，性能随平台和挂载路径变化。
 
 ## 2. 命名卷的创建、查看、删除
 
@@ -51,7 +71,7 @@ Error: EACCES: permission denied, open '/app/data/cache.json'
 1. **换成命名卷**。命名卷首次挂载会把镜像里该目录的属主带过来，所以 `RUN mkdir -p /data && chown node:node /data` 之后挂命名卷，权限就是对的。我最常用这个。
 2. **对齐 uid**：`docker run --user "$(id -u):$(id -g)" ...`，容器进程用宿主机的 uid 跑，bind mount 的属主自然对上。代价是镜像里 `USER` 那行白写。
 
-补一句平台差异：Docker Desktop（macOS/Windows）的 bind mount 走文件共享层，权限基本被忽略，**这类 bug 只在 Linux 上暴露**。所以「我 Mac 上好好的」不构成证据。
+Docker Desktop 的文件共享、WSL 文件路径和 Linux 原生 bind mount 会有不同的权限表现。遇到写入失败时，在目标环境用 `docker exec` 查看运行用户和容器内挂载目录的权限。
 
 ## 4. 卷的备份与恢复：一条 tar
 

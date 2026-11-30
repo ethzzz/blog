@@ -1,0 +1,13 @@
+{
+  "name": "docker-roadmap-lab",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node -e \"require('node:fs').cpSync('src', 'dist', { recursive: true })\""
+  },
+  "dependencies": {
+    "mysql2": "3.24.6",
+    "redis": "5.8.3"
+  }
+}

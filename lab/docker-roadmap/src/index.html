@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Docker 实验笔记</title>
+<style>
+  body { max-width: 36rem; margin: 4rem auto; padding: 0 1.25rem; font: 1rem/1.6 system-ui, sans-serif; }
+  textarea { display: block; box-sizing: border-box; width: 100%; min-height: 9rem; margin: .5rem 0 1rem; padding: .75rem; font: inherit; }
+  button { padding: .45rem 1rem; font: inherit; }
+</style>
+<h1>Docker 实验笔记</h1>
+<p id="storage">正在读取笔记…</p>
+<form id="note-form">
+  <label for="note">笔记</label>
+  <textarea id="note" maxlength="1300" disabled></textarea>
+  <button disabled>保存</button>
+</form>
+<p id="status" role="status"></p>
+<script>
+  const form = document.querySelector("#note-form");
+  const note = document.querySelector("#note");
+  const save = form.querySelector("button");
+  const storage = document.querySelector("#storage");
+  const status = document.querySelector("#status");
+
+  async function loadNote() {
+    try {
+      const response = await fetch("/api/note");
+      if (!response.ok) throw new Error(response.status);
+      const data = await response.json();
+      note.value = data.note;
+      storage.textContent = data.visits === null
+        ? `存储位置：${data.storage}`
+        : `存储位置：${data.storage} · Redis 读取次数：${data.visits}`;
+      note.disabled = false;
+      save.disabled = false;
+    } catch {
+      storage.textContent = "读取失败，请检查服务状态后刷新。";
+    }
+  }
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    try {
+      const response = await fetch("/api/note", { method: "POST", body: note.value });
+      if (!response.ok) throw new Error(response.status);
+      status.textContent = "已保存";
+    } catch {
+      status.textContent = "保存失败，请检查服务状态后重试。";
+    } finally {
+      save.disabled = false;
+    }
+  });
+
+  loadNote();
+</script>

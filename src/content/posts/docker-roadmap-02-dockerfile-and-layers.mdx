@@ -1,7 +1,8 @@
 ---
 title: '02 · Dockerfile 与镜像分层'
 published: 2026-10-20T11:00:00+08:00
-description: '从 FROM 到 HEALTHCHECK 讲清指令取舍，用层缓存、.dockerignore 压缩构建时间，给出 pnpm + Node 多阶段 Dockerfile 与镜像选型。'
+updated: 2026-11-30
+description: '构建配套 Node 笔记应用的镜像，从 FROM 到 HEALTHCHECK，学习层缓存、多阶段构建、非 root 运行和镜像选型。'
 tags: [Docker, Dockerfile, 镜像, 构建]
 category: Docker学习路线
 draft: false
@@ -64,47 +65,54 @@ Dockerfile
 
 `.env` 一定要排除，哪怕当前没写 `COPY . .`，也别给以后留后门。验证方式是看构建输出里那行 `transferring context: 1.2MB`，排除前通常是几十上百 MB。
 
-## 4. 多阶段 Dockerfile：pnpm + Node 服务
+## 4. 多阶段 Dockerfile：构建笔记应用
+
+[下载配套实验项目](/blog/docker-roadmap/lab.tar.gz)，解压后进入包含 `Dockerfile` 的目录。实验用 `npm ci` 按锁文件装依赖，`npm run build` 将运行文件从 `src` 放进 `dist`。项目采用 pnpm 时，同一个分层思路可以换成 `pnpm install --frozen-lockfile` 和 `pnpm-lock.yaml`。
 
 ```dockerfile
-# syntax=docker/dockerfile:1.7
 FROM node:22-bookworm-slim AS base
-ENV PNPM_HOME=/pnpm PATH=$PNPM_HOME:$PATH
-RUN corepack enable
 WORKDIR /app
+COPY package.json package-lock.json ./
+EXPOSE 3000
+HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=5 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
 
-# 构建层：先拷清单装依赖（这一层吃缓存），再拷源码编译
-FROM base AS builder
-COPY package.json pnpm-lock.yaml ./
-RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
-    pnpm install --frozen-lockfile
-COPY . .
-RUN pnpm build
+FROM base AS deps
+RUN npm ci
 
-# 生产依赖：devDependencies 不进最终镜像
+FROM deps AS dev
+COPY --chown=node:node src ./src
+USER node
+CMD ["node", "src/server.mjs"]
+
+FROM deps AS builder
+COPY src ./src
+RUN npm run build
+
 FROM base AS prod-deps
-COPY package.json pnpm-lock.yaml ./
-RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
-    pnpm install --frozen-lockfile --prod
+RUN npm ci --omit=dev
 
-# 运行层：只有产物、生产依赖和清单
-FROM node:22-bookworm-slim AS runner
+FROM base AS runtime
 ENV NODE_ENV=production
-WORKDIR /app
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/package.json ./
+RUN install -d -o node -g node /app/data
 USER node
-EXPOSE 3000
-HEALTHCHECK --interval=30s --timeout=3s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-CMD ["node", "dist/server.js"]
+CMD ["node", "dist/server.mjs"]
 ```
 
-- **`corepack enable` 配合 `package.json` 的 `packageManager` 字段**：pnpm 版本跟仓库走，不在 Dockerfile 里硬编码。
-- **`--prod` 单独装一次**：`node_modules` 里混着 `typescript`、`eslint` 时凭空多几百 MB；多跑一次的代价在缓存命中后只有几秒。
-- **`USER node`**：`node` 镜像自带 uid 1000 用户，复制进去的文件全局可读够用了；真要写目录，用 `COPY --chown=node:node`。
-- **`CMD ["node", ...]` 而不是 `npm start`**：npm 会多套一层进程，PID 1 变成 npm，`docker stop` 的 SIGTERM 发给它、不保证转发，10 秒后 SIGKILL（退出码 137），优雅关停全废。而且 Node 默认不处理 SIGTERM，想让关连接、跑迁移真的生效，代码里加 `process.on('SIGTERM')`，或给容器加 `--init`。
+- `dev` 从源码目录启动，供第 04 章的 Compose Watch 使用。默认最后一个构建目标是 `runtime`，应用从 `dist` 启动。
+- 清单和锁文件先于源码复制。修改笔记页时，依赖安装层仍可命中缓存。`npm ci --omit=dev` 给运行镜像准备生产依赖。
+- `USER node` 让应用以非 root 用户运行，`install -d -o node -g node` 为第 03 章的持久化准备可写目录。
+- `CMD` 直接执行 Node，应用能收到停止信号并在 `SIGTERM` 时关闭 HTTP 服务。健康检查使用镜像已经具备的 Node `fetch`。
+
+```bash
+docker build -t docker-roadmap-notes:local .
+docker run -d --rm --name docker-lab-image -p 127.0.0.1:18080:3000 docker-roadmap-notes:local
+curl -fsS http://127.0.0.1:18080/health
+```
+
+在 PowerShell 可用 `curl.exe -fsS`。预期得到 `{"status":"ok"}`，并能在浏览器打开 `http://127.0.0.1:18080/`。用 `docker stop docker-lab-image` 结束这一步，进入 [第 03 章](/blog/posts/docker-roadmap-03-data-and-network/)加上命名卷和网络。
 
 ## 5. CMD vs ENTRYPOINT：exec form 与 shell form
 
@@ -175,7 +183,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 ## 小结
 
 - 顺序是缓存的朋友：`COPY` 清单 → 装依赖 → `COPY` 源码；`.dockerignore` 必须排除 `node_modules` 和 `.env`，顺手看一眼 `transferring context`。
-- 多阶段分 builder / runner，运行层只留产物和生产依赖，非 root、`NODE_ENV=production`、`CMD` 直接调 `node`。
+- 多阶段分 builder / runtime，运行层只留产物和生产依赖，非 root、`NODE_ENV=production`、`CMD` 直接调 `node`。
 - exec form 让应用成为 PID 1；shell form 多一层 `/bin/sh`，`docker stop` 的信号到不了应用。
 - `ARG` 在 `RUN` 里展开的命令会留在镜像历史，密钥走 BuildKit secret；alpine 省体积但坑原生依赖，slim 是稳妥默认。
 

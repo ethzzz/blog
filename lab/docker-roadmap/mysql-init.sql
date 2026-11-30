@@ -1,0 +1,4 @@
+CREATE TABLE IF NOT EXISTS notes (
+  id INT PRIMARY KEY,
+  body TEXT NOT NULL
+);

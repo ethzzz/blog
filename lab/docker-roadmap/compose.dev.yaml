@@ -1,0 +1,11 @@
+services:
+  app:
+    build:
+      target: dev
+    develop:
+      watch:
+        - action: sync+restart
+          path: ./src
+          target: /app/src
+        - action: rebuild
+          path: ./package-lock.json

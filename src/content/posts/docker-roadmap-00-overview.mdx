@@ -1,7 +1,8 @@
 ---
 title: 'Docker 学习路线总览：把项目装进容器'
 published: 2026-10-20T09:00:00+08:00
-description: 'Docker 学习路线总览：从镜像、容器、网络、Compose 到镜像仓库、生产部署、排障与安全，10 个阶段把「在我机器上能跑」变成「在哪都能跑」。'
+updated: 2026-11-30
+description: '10 个主线章节与 1 篇扩展。从用 Docker Desktop 跑第一个容器开始，用配套笔记项目走通镜像、数据卷、网络和 Compose，再学习发布、排障与回滚。'
 tags: [Docker, 容器化, 学习路线, 运维]
 category: Docker学习路线
 draft: false
@@ -33,7 +34,7 @@ Docker 的验收标准不是"会写 Dockerfile"，是**能把一个项目装进�
 2. 能用 Compose **一条命令**起"应用 + 数据库 + 反代"，且数据在重启后不丢。
 3. 容器起不来时，**10 分钟内**用 `logs` / `inspect` / `exec` 定位到是镜像、配置、网络还是权限问题。
 4. 能说清一个容器需要**哪些环境变量、挂哪些卷、暴露哪个端口、依赖哪个服务**。
-5. 能部署一套带 HTTPS 与零停机的服务，并且**能回滚到上一个镜像**。
+5. 能部署一套带 HTTPS 的服务，能回滚到上一镜像，并能演示新旧两套服务之间的切流。
 
 第 3 条最像"工作"：容器化 80% 的时间花在排障上，而不是写 Dockerfile。
 
@@ -49,15 +50,24 @@ Docker 的验收标准不是"会写 Dockerfile"，是**能把一个项目装进�
 
 - **A. 没碰过容器**：01 → 02 → 03 → 04，先跑通再谈优化。
 - **B. 会 `docker run`，不会 Compose**：直接 04，然后 05（构建与仓库）。
-- **C. 要上生产**：06（部署与零停机）→ 07（排障）→ 08（安全与瘦身）→ 09（判断是否真需要 K8s）。
+- **C. 要上生产**：06（部署与回滚）→ 07（排障）→ 08（安全与瘦身）→ 09（判断是否需要 K8s）。
 - **D. 只在救火**（容器反复重启、磁盘满、网络不通）：07 → 03 → 08。
 - **E. 要交付给别人/多架构**：05 → 11（BuildKit 缓存、buildx、SBOM/签名/扫描）。
 
----
+## 0.2 配套实验
+
+[下载 Docker 路线实验](/blog/docker-roadmap/lab.tar.gz)。解压后可在 Windows PowerShell、macOS 或 Linux 按 `README.md` 跟做。第 01 章用 nginx 观察容器生命周期，第 02–04 章持续改进同一个笔记应用。
+
+| 学到哪里 | 检查结果 |
+| :-- | :-- |
+| 01 · 镜像与容器 | 停止并恢复原容器，浏览器重新打开同一个宿主机端口 |
+| 02 · Dockerfile | 构建笔记镜像，`/health` 返回 `200` |
+| 03 · 卷与网络 | 同一网络的容器能按名称访问应用，重建后本地笔记仍在 |
+| 04 · Compose | 三个服务健康，重建后 MySQL 笔记和 Redis 读取次数保留 |
 
 ## 2. 这条路线的知识地图
 
-整条路线拆成 **11 个阶段**，分四段：先把容器跑起来（01–03），再把它交付出去（04–06），接着处理生产上的麻烦（07–10），最后补构建与供应链（11）。
+路线包含 **10 个主线章节和 1 篇扩展**。01–03 练习容器基础，04–05 学编排和镜像交付，06–10 学部署与运维。第 11 篇介绍多架构和供应链。
 
 | 阶段 | 主题 | 关键技能 | 预计投入 |
 | :--: | :-- | :-- | :--: |
@@ -66,30 +76,29 @@ Docker 的验收标准不是"会写 Dockerfile"，是**能把一个项目装进�
 | 三 | 数据卷与容器网络 | volume / bind mount、自定义网络、健康检查、资源限制 | 2 天 |
 | 四 | Compose 编排 | 多服务编排、依赖顺序、profiles、开发态热更新 | 2 天 |
 | 五 | 镜像仓库与 CI | tag 策略、push/pull、GitHub Actions 多架构构建、扫描 | 2 天 |
-| 六 | 生产部署 | nginx 反代、HTTPS、日志、备份、回滚、零停机 | 3 天 |
+| 六 | 生产部署 | nginx 反代、HTTPS、日志、备份、回滚、双实例切流 | 3 天 |
 | 七 | 排障 | 日志/状态/网络/磁盘的排查顺序、退出码语义 | 2 天 |
 | 八 | 安全与瘦身 | 非 root、只读文件系统、secrets、镜像扫描 | 2 天 |
 | 九 | 上 K8s 的边界 | 判据、概念映射、最小清单、探针、滚动发布 | 2 天 |
 | 十 | NoteLab 实战 | 三仓 + 中间件的完整编排、从 pm2 迁移与回滚 | 3 天 |
-| 十一 | BuildKit 与供应链 | 缓存/构建密钥、buildx 多架构、SBOM/签名/扫描、按 digest 部署 | 2 天 |
+| 11（扩展） | BuildKit 与供应链 | 缓存/构建密钥、buildx 多架构、SBOM/签名/扫描、按 digest 部署 | 2 天 |
 
 按每天 2 小时算，完整走一遍大约 **三周**；只求能部署自己的项目，走完 01–06 就够（约一周）。
 
 ## 3. 阶段索引
-
-链接是站内绝对路径，跟着 base `/blog` 走：
 
 1. [阶段一：第一个容器——镜像、容器与生命周期](/blog/posts/docker-roadmap-01-first-container/)
 2. [阶段二：Dockerfile 与镜像分层](/blog/posts/docker-roadmap-02-dockerfile-and-layers/)
 3. [阶段三：数据卷与容器网络](/blog/posts/docker-roadmap-03-data-and-network/)
 4. [阶段四：Compose——把多服务编排起来](/blog/posts/docker-roadmap-04-compose/)
 5. [阶段五：镜像仓库与 CI 构建](/blog/posts/docker-roadmap-05-registry-and-ci/)
-6. [阶段六：生产部署——nginx、HTTPS 与零停机](/blog/posts/docker-roadmap-06-production-deploy/)
+6. [阶段六：生产部署——nginx、HTTPS 与回滚](/blog/posts/docker-roadmap-06-production-deploy/)
 7. [阶段七：排障——容器里到底发生了什么](/blog/posts/docker-roadmap-07-troubleshooting/)
 8. [阶段八：容器安全与镜像瘦身](/blog/posts/docker-roadmap-08-security/)
 9. [阶段九：什么时候该上 Kubernetes](/blog/posts/docker-roadmap-09-k8s-boundary/)
 10. [阶段十：实战——把 NoteLab 三仓装进 Compose](/blog/posts/docker-roadmap-10-notelab-practice/)
-11. [阶段十一：BuildKit、多架构镜像与供应链安全](/blog/posts/docker-roadmap-11-multiarch-supply-chain/)
+
+扩展阅读：[11 · BuildKit、多架构镜像与供应链安全](/blog/posts/docker-roadmap-11-multiarch-supply-chain/)。
 
 ## 4. 先建立四个心智模型
 
@@ -175,7 +184,7 @@ Docker 的验收标准不是"会写 Dockerfile"，是**能把一个项目装进�
 - 容器是**被 namespace + cgroup 限制的进程**，共享宿主机内核，不是小虚拟机。
 - 镜像只读、容器可写、仓库存镜像；容器删了，可写层和数据一起没。
 - Dockerfile 管构建，Compose 管编排，K8s 是更大规模的编排——三者不在一个维度上。
-- 这条路线 10 个阶段，01–06 能覆盖「把项目部署上线」，07–10 处理生产上的排障、安全与规模问题。
+- 01–10 是主线。先完成第 01–04 章的配套实验，再按项目需要进入发布和运维。第 11 篇用于多架构交付与供应链安全。
 - 单机优先 Compose；上 K8s 要有明确判据，不要为了技术而技术。
 
 ---
