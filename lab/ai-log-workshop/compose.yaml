@@ -1,0 +1,36 @@
+name: ai-log-workbench
+services:
+  workbench:
+    build: .
+    ports:
+      - "127.0.0.1:${WORKBENCH_PORT:-8794}:8080"
+    environment:
+      JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=60 -XX:ActiveProcessorCount=2"
+      LOG_SOURCE: "${LOG_SOURCE:-demo}"
+      LOG_ENVIRONMENT: "${LOG_ENVIRONMENT:-}"
+      LOG_SERVICES: "${LOG_SERVICES:-}"
+      LOG_DIRECTORY: "/logs"
+      LOKI_URL: "${LOKI_URL:-}"
+      LOKI_TOKEN: "${LOKI_TOKEN:-}"
+      LOKI_TENANT: "${LOKI_TENANT:-}"
+      LOKI_ENV_LABEL: "${LOKI_ENV_LABEL:-environment}"
+      LOKI_SERVICE_LABEL: "${LOKI_SERVICE_LABEL:-service_name}"
+      MODEL_BASE_URL: "${MODEL_BASE_URL:-}"
+      MODEL_API_KEY: "${MODEL_API_KEY:-}"
+      MODEL_NAME: "${MODEL_NAME:-}"
+      WORKBENCH_TOKEN: "${WORKBENCH_TOKEN:-}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 384m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s

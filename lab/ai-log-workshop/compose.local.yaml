@@ -1,0 +1,7 @@
+services:
+  workbench:
+    volumes:
+      - type: bind
+        source: "${LOG_HOST_DIRECTORY:?Set LOG_HOST_DIRECTORY to a dedicated JSONL directory}"
+        target: /logs
+        read_only: true

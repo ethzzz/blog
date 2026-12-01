@@ -1,0 +1,9 @@
+{"timestamp":"2026-12-01T02:06:11Z","service":"orders","level":"INFO","code":"ORDER_CREATED","traceId":"demo-success","requestId":"req-0601","message":"POST /api/orders returned 201 in 104ms"}
+{"timestamp":"2026-12-01T02:17:39Z","service":"orders","level":"INFO","code":"ORDER_CREATE","traceId":"demo-order-502","requestId":"req-5021","message":"POST /api/orders started; requesting stock reservation"}
+{"timestamp":"2026-12-01T02:17:40Z","service":"inventory","level":"WARN","code":"INVENTORY_QUEUE_WAIT","traceId":"demo-order-502","requestId":"req-5021","message":"Reservation request queued; worker start was delayed"}
+{"timestamp":"2026-12-01T02:17:42Z","service":"orders","level":"ERROR","code":"INVENTORY_TIMEOUT","traceId":"demo-order-502","requestId":"req-5021","message":"inventory reserve timed out after 3000ms"}
+{"timestamp":"2026-12-01T02:17:43Z","service":"gateway","level":"ERROR","code":"HTTP_502","traceId":"demo-order-502","requestId":"req-5021","message":"POST /api/orders returned 502 after the order service reported a timeout"}
+{"timestamp":"2026-12-01T02:17:44Z","service":"inventory","level":"ERROR","code":"CACHE_TIMEOUT","traceId":"demo-unrelated","requestId":"req-1042","message":"Cache warmup timed out for another request"}
+{"timestamp":"2026-12-01T02:22:16Z","service":"orders","level":"ERROR","code":"ORDER_VALIDATION","traceId":"demo-order-400","requestId":"req-4001","message":"POST /api/orders rejected: shipping address missing"}
+{"timestamp":"2026-12-01T02:22:17Z","service":"gateway","level":"WARN","code":"HTTP_400","traceId":"demo-order-400","requestId":"req-4001","message":"POST /api/orders returned 400"}
+{"timestamp":"2026-12-01T02:26:55Z","service":"gateway","level":"ERROR","code":"HTTP_504","traceId":"demo-incomplete","requestId":"req-5041","message":"GET /api/orders/42 returned 504. Upstream logs were not collected for this request."}

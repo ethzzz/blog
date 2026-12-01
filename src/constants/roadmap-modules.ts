@@ -199,6 +199,15 @@ export const PROJECT_GROUP: RoadmapGroup = {
 			chips: ["MySQL", "运营后台", "结构化输出"],
 		},
 		{
+			title: "AI 日志排障实战",
+			abbr: "日志",
+			desc: "用 React、TypeScript 和 Java 实现自然语言查日志、跨服务请求追查和证据报告，支持 Docker 启动。",
+			url: "/ai-log-workshop/",
+			category: "AI日志排障实战",
+			slugPrefix: "ai-log-workshop-",
+			chips: ["React", "Java", "Docker"],
+		},
+		{
 			title: "全栈进阶 12 周",
 			abbr: "12W",
 			desc: "按周练习全栈开发，每周完成一项可验收的交付物。",
