@@ -7,6 +7,12 @@ category: Java学习路线
 draft: false
 ---
 
+> **本章任务 · 用执行计划追一条慢查询**
+>
+> 启动独立实验库，用同一批数据比较两条列表 SQL 的扫描量、排序与索引。
+>
+> **过关** · 能解释哪个代价发生变化，并用第二个会话观察一次锁等待。 [继续 16 确认谁能看任务](/blog/posts/java-roadmap-16-auth-and-security/)
+
 > [!NOTE]
 > 阶段十二的列表接口是 `LIMIT ? OFFSET ?`，那时候表里只有几十行，怎么写都快。这一篇把同一张 `task` 表灌到十万行，用两条 SQL 的 EXPLAIN 回答一个具体问题：**为什么加了索引还是慢**。
 >
@@ -567,7 +573,7 @@ UPDATE task SET priority = 2 WHERE id = 2;
 UPDATE task SET priority = 2 WHERE id = 1;
 ```
 
-输出：其中一个会话立刻收到 `ERROR 1213 (40001): Deadlock found when trying to get lock; try restarting transaction`。InnoDB 有死锁检测，会主动回滚「代价较小」的那一个，不会真的死等。查看现场：
+先让 A、B 各执行第一条 UPDATE。再发出 A 的第二条，让它等锁。此时切到 B 执行第二条，其中一个会话会收到 `ERROR 1213 (40001)`。验证后在两个会话都执行 `ROLLBACK;`，释放获胜一方仍持有的锁。排查时查看最近一次死锁：
 
 ```sql
 SHOW ENGINE INNODB STATUS\G
@@ -580,44 +586,62 @@ SHOW ENGINE INNODB STATUS\G
 1. **固定加锁顺序**。批量更新前先按主键排序，保证所有事务以同样顺序碰行。这一条能消掉绝大多数业务死锁。
 2. **缩小事务**。事务里只放数据库操作，别放 HTTP 调用、别睡眠、别等用户输入。锁的持有时间越短，撞上的概率越低。
 3. **让 WHERE 走索引**。加锁范围从「全表」缩到「几行」，冲突面自然小。
-4. **把 1213 和 1205 当可重试错误**。它们不代表业务失败，重试一次通常就过了——但重试必须发生在新事务里：
+4. **为可重试写入设置次数上限**。1213 会回滚整笔事务。1205 默认回滚等待超时的那条语句，之前的修改和锁可能仍在事务中。应用让这次尝试完整回滚，再新开事务重跑整段写入。 [MySQL 错误处理](https://dev.mysql.com/doc/refman/8.4/en/innodb-error-handling.html)
 
 ```java
+import java.sql.SQLException;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+
 @Service
 public class TaskWriteService {
 
-    private final TaskMapper mapper;
+    private final JdbcTemplate jdbc;
+    private final TransactionTemplate attemptTransaction;
 
-    public TaskWriteService(TaskMapper mapper) {
-        this.mapper = mapper;
+    public TaskWriteService(JdbcTemplate jdbc, PlatformTransactionManager transactionManager) {
+        this.jdbc = jdbc;
+        this.attemptTransaction = new TransactionTemplate(transactionManager);
+        this.attemptTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
-    /**
-     * 死锁（1213）与锁等待超时（1205）是可重试的临时错误。
-     * 注意：重试要包在事务外层，事务已被标记 rollback-only 时重试没有意义。
-     */
-    public void movePriority(long id, int priority, int maxAttempts) {
+    public void movePriority(long id, int priority) {
         for (int attempt = 1; ; attempt++) {
             try {
-                mapper.movePriority(id, priority);   // 内部是独立事务
+                attemptTransaction.executeWithoutResult(status ->
+                        jdbc.update("UPDATE task SET priority = ? WHERE id = ?", priority, id));
                 return;
-            } catch (DeadlockLoserDataAccessException | CannotAcquireLockException e) {
-                if (attempt >= maxAttempts) {
+            } catch (DataAccessException e) {
+                if (attempt >= 3 || !isRetryableLockError(e)) {
                     throw e;
                 }
                 try {
-                    Thread.sleep(20L * attempt);      // 线性退避，别原地狂重试
-                } catch (InterruptedException ie) {
+                    Thread.sleep(20L * attempt);
+                } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
+                    e.addSuppressed(interrupted);
                     throw e;
                 }
             }
         }
     }
+
+    private boolean isRetryableLockError(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SQLException sql && (sql.getErrorCode() == 1213 || sql.getErrorCode() == 1205)) {
+                return true;
+            }
+        }
+        return false;
+    }
 }
 ```
 
-`DeadlockLoserDataAccessException` 和 `CannotAcquireLockException` 是 Spring 把 MySQL 的 1213 / 1205 翻译成的异常类型，不用自己解析错误码。但如果你用的是 `@Transactional` 方法内部捕获，事务已经被标记为只能回滚，重试会直接抛 `UnexpectedRollbackException`——所以重试循环必须在事务边界之外，这也是上面注释里强调的那句。
+`TransactionTemplate` 在把异常抛给外层之前结束当前事务，所以退避等待时不会持有这次尝试的数据库锁。把需要一起重跑的数据库操作放在同一个回调里，外部通知交给提交后的持久化任务。示例按 MySQL 错误码判断，兼容 Spring 不同的异常翻译结果。 [Spring 编程式事务](https://docs.spring.io/spring-framework/docs/6.2.x/javadoc-api/org/springframework/transaction/support/TransactionTemplate.html)
 
 ## 这条链路在真实项目里的位置
 
@@ -705,17 +729,17 @@ Mapper 换成游标，`TaskMapper.xml` 里用动态 SQL 拼游标条件（阶段
 
 - [ ] 容器起来后 `SELECT VERSION(), @@innodb_page_size` 返回 8.0.x 与 16384，且 `@@transaction_isolation` 是 `REPEATABLE-READ`。
 - [ ] `SELECT COUNT(*) FROM task` 为 100000，`SUM(done = 0)` 为 66667，说明造数脚本真的跑完了。
-- [ ] 建索引前，列表首屏 EXPLAIN 是 `type = ALL` 且 `Extra` 含 `Using filesort`；建索引后是 `type = ref`、`key = idx_task_list`、`key_len = 1`，且不再有 `Using filesort`。
-- [ ] 深页那条 SQL 在索引生效后 `key` 也是 `idx_task_list`，但你能说清「慢在 3 万次回表」而不是「没走索引」；延迟关联的派生表 `Extra` 含 `Using index`。
-- [ ] 能逐条解释五个最左前缀实验的 `key_len` 为什么是 1、5、没有、1、5，特别是「范围后面的列不能定位」那一条。
+- [ ] 保存建索引前后的执行计划，指出采用的访问路径、实际排序与扫描行数。优化器计划和文中示例不同时，检查统计信息、筛选比例与数据库版本。
+- [ ] 原始深分页和延迟关联返回同一页，能从实际行数与覆盖列解释减少了哪些整行读取。
+- [ ] 为最左前缀实验区分定位索引范围的条件、在索引条目上过滤的条件，以及读表后过滤的条件。
 - [ ] 两个会话复现了「快照读读到旧值、`FOR UPDATE` 读到新值、之后快照读又回到旧值」。
 - [ ] `WHERE id > 100000 FOR UPDATE` 能挡住插入并报 1205；交换顺序更新的两个会话能报 1213，且 `SHOW ENGINE INNODB STATUS` 里能看到那段死锁记录。
 - [ ] 能指出 `task-center` 里这一篇要改的三个文件，并说明为什么「先加索引、再发代码」。
 
 ## 练习
 
-1. **给排序换方向。** 把列表查询改成 `ORDER BY priority DESC, id DESC`。自检：仍走 `idx_task_list` 且没有 `Using filesort`（因为整体方向反转时 InnoDB 可以反向扫索引）；再改成 `ORDER BY priority DESC, id ASC`，如果没有显式声明 `DESC` 列，`Extra` 应该出现 `Using filesort`，并解释为什么「整体反转可以、混向不行」。
-2. **把覆盖索引用起来。** 让列表接口只返回 `id`、`done`、`priority` 三列。自检：`Extra` 出现 `Using index`；再加回 `title` 后消失。然后用一条 `EXPLAIN` 验证 `SELECT *`：`Extra` 里一定没有 `Using index`。
+1. **给排序换方向。** 比较 `ORDER BY priority DESC, id DESC` 与 `ORDER BY priority DESC, id ASC`。对照索引声明和执行计划，判断反向扫描能否满足排序，记录混合方向的实际计划。
+2. **把覆盖索引用起来。** 让列表只返回 `id`、`done`、`priority` 三列，然后加回 `title`。核对计划使用的索引覆盖了哪些列，解释两次查询需要读取的数据有何不同。
 3. **量化延迟关联。** 用 `EXPLAIN ANALYZE`（8.0.18 及以上）分别跑「原始 offset 版」和「延迟关联版」，记录 `actual rows`。自检：原始版的 actual rows 与 offset 同量级，延迟关联版的派生表行数是 30020 而外层是 20；两者返回的 20 行必须完全一致。
 4. **制造一次死锁并修掉。** 用两个会话按相反顺序更新 id 1 和 2，确认报 1213；然后把更新改成先按 id 升序批量执行，自检：不再报错，`SHOW ENGINE INNODB STATUS` 的 `LATEST DETECTED DEADLOCK` 时间戳不再更新。
 5. **验证字符集那条。** 把 `task_archive` 改成 `utf8mb4` 后重跑那条 JOIN 的 EXPLAIN。自检：`a` 的 `type` 从 `ALL` 变成 `ref` 或 `eq_ref`，`key` 变成 `idx_archive_title`；改回 `utf8mb3` 又变回 `ALL`。
@@ -724,9 +748,9 @@ Mapper 换成游标，`TaskMapper.xml` 里用动态 SQL 拼游标条件（阶段
 
 - 一次随机读 = 一个页，B+ 树的价值是把树高压到 2 到 3 层；主键越短越有序，扇出越大。
 - 二级索引叶子存「索引列 + 主键」，回表就是拿主键再查一次聚簇索引；覆盖索引是唯一免票通道。
-- 联合索引按列序排序，最左前缀不可跳；范围列之后的列只能靠 ICP 过滤，不能缩小扫描区间。
-- 函数、隐式类型转换、前导模糊、字符集不一致会直接废掉索引；`OR` 与 `!=` 是成本问题，判断依据永远是 EXPLAIN 的 `key`、`key_len`、`rows`。
+- 联合索引按键的列序排序。先用等值条件和范围描述可定位的区间，再从执行计划确认后续列是用于定位、过滤还是排序。
+- 函数、隐式转换与前导模糊可能使现有索引难以定位范围。比较改写前后的计划与实际扫描量，检查是否需要相应的表达式索引或不同的查询方式。
 - 深分页慢在 offset 的「读出来再丢掉」和逐行回表，改法是延迟关联或游标。
 - RR 靠 undo log 版本链 + 一次 ReadView 实现可重复读；快照读与当前读看到不同版本是设计使然。
-- 锁加在索引上：条件没索引就是全表加锁，范围更新锁住整个索引区间，死锁靠固定加锁顺序和可重试错误兜底。
+- InnoDB 按实际访问路径加锁。范围、不匹配行的锁定行为还受隔离级别影响，排查时记录索引、会话隔离级别和实际锁等待。使用固定加锁顺序并为可重试冲突设计重试边界。
 - 本步在 `task-center` 留下的是：`V3__task_page_index.sql` 里的联合索引、`TaskMapper.xml` 的游标查询、`TaskController` 的游标契约。下一步 [认证、授权与接口安全](/blog/posts/java-roadmap-16-auth-and-security/) 会给 `task` 加归属列，届时索引要跟着变成「归属在前」的联合索引——列序会随查询形状变，这点要有心理准备。

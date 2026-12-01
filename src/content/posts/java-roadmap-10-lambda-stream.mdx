@@ -7,6 +7,12 @@ category: Java学习路线
 draft: false
 ---
 
+> **本章任务 · 从快照生成任务周报**
+>
+> 用循环和 Stream 分别统计各优先级的未完成任务数。两次读取同一份任务快照。
+>
+> **过关** · 两版统计相同，输入内容没有变化，空集合得到空统计。 [继续 11 验证并发完成](/blog/posts/java-roadmap-11-thread-basics/)
+
 前端工程师学 Java 最开心的一章来了。JDK 8 引入的 Lambda 和 Stream API 让 Java 有了跟 JS 数组方法几乎一一对应的能力：`map`、`filter`、`reduce`、`forEach` 全都有。这一篇把函数式编程在 Java 里的完整玩法过一遍。
 
 ## 从匿名内部类到 Lambda
@@ -565,7 +571,7 @@ long count = hugeList.parallelStream().filter(this::expensiveCheck).count();
 4. **数据源要易分割**：`ArrayList`、数组好；`LinkedList`、`Iterator` 差
 5. **不要在并行流里做阻塞 IO**：会占满公共池影响其他任务
 
-**判断该不该用并行流**：数据量大（>10000）+ 单元素处理耗时（>计算成本）+ 数据源易分割 → 可以试试。
+把顺序流作为基线。计算量足够、任务易拆分、操作无共享副作用时，再用同一份输入比较并行版本。先核对输出相同，再用基准测试判断拆分、调度和合并的成本。并行流的收益随工作负载变化。
 
 ## 综合小例子：订单数据分析
 

@@ -7,28 +7,40 @@ category: Java学习路线
 draft: false
 ---
 
+> **本章任务 · 比较三种身份的返回值**
+>
+> 在本地任务服务准备两个普通账号，使用匿名、任务归属人和另一个账号查询同一任务。
+>
+> **过关** · 三次结果分别为 401、200、403，列表也只返回调用者可见的任务。 [继续 17 把行为锁进测试](/blog/posts/java-roadmap-17-testing-junit-mockito/)
+
 > [!NOTE]
 > [阶段十四](/blog/posts/java-roadmap-14-spring-mvc-contract/) 让接口做到「参数可信、错误可读」，但每个登录用户都能读写所有人的任务；[阶段十七](/blog/posts/java-roadmap-17-testing-junit-mockito/) 的测试已按本篇契约写好——40101、40301、`JwtService` 的 `issue` 与 `userId`、`Task.ownerId`。本篇把它们落地。环境 JDK 21、Spring Boot 3.5.x、Spring Security 6.5.x、JJWT 0.12，包名 `com.demo.taskcenter`。
 
 ## 一、先跑起来
 
-目标：alice 用自己的令牌读 `GET /api/tasks/9` 得 200，不带令牌得 401，bob 用自己的令牌读同一个 id 得 403。
+目标：alice 创建并按实际 ID 查回自己的任务。同一条记录在无令牌时返回 401，bob 登录后访问返回 403。
 
 ### 1. 依赖与 owner_id
 
-pom 加 `spring-boot-starter-security` 与 JJWT 三个坐标（api、impl、jackson），版本必须一致。归属列先允许 NULL，回填后再收紧：
+在 POM 中加入 `spring-boot-starter-security` 与同版本的 JJWT 三个坐标 `jjwt-api`、`jjwt-impl`、`jjwt-jackson`，后两项设为运行时依赖。把下方新增列的语句和第五节的身份表放入 `V4__auth_and_owner.sql`。归属列先允许为空，应用创建任务时就写入当前用户 ID。
 
 ```sql
 ALTER TABLE task
   ADD COLUMN owner_id BIGINT UNSIGNED NULL COMMENT '归属用户' AFTER id,
   ADD KEY idx_task_owner (owner_id, id);
-
-UPDATE task SET owner_id = 1 WHERE owner_id IS NULL;
-
-ALTER TABLE task MODIFY owner_id BIGINT UNSIGNED NOT NULL;
 ```
 
 `idx_task_owner` 服务「我的列表」；阶段十五的 `idx_task_list` 留着，两个入口的查询形状不同。
+
+空开发库跑一遍创建接口，就能得到带归属的任务。要继续使用旧的练习数据，等 `dev` 初始化账号后，再把本地无主任务归给 alice。正式数据按真实所有者回填，核对无主记录数为 0 后，用后续独立迁移加 `NOT NULL`。
+
+```sql
+-- 只在本地实验库执行。先确认 Alice 已存在。
+UPDATE task
+SET owner_id = (SELECT id FROM app_user WHERE username = 'alice')
+WHERE owner_id IS NULL;
+SELECT COUNT(*) FROM task WHERE owner_id IS NULL;
+```
 
 ### 2. 两个错误码
 
@@ -83,6 +95,14 @@ public class JwtService {
 
 `issue` 只放 id 与用户名：角色会变，令牌不会。HS256 要求密钥至少 32 字节，短了抛 `WeakKeyException`；密钥从环境变量注入，不写默认值。
 
+在 `application.yml` 增加以下映射，启动前在本地执行 `export JWT_SECRET=$(openssl rand -base64 48)`。需要跨重启保留登录时，由运行环境提供同一个密钥。
+
+```yaml
+app:
+  jwt:
+    secret: ${JWT_SECRET}
+```
+
 ### 4. JwtAuthFilter：只做翻译，不做判断
 
 ```java title="security/JwtAuthFilter.java（节选）"
@@ -93,9 +113,14 @@ protected void doFilterInternal(HttpServletRequest request, HttpServletResponse 
     if (header != null && header.startsWith("Bearer ")) {
         try {
             long userId = jwtService.userId(header.substring(7));
-            var auth = new UsernamePasswordAuthenticationToken(
-                    userId, null, List.of(new SimpleGrantedAuthority("ROLE_USER")));
-            SecurityContextHolder.getContext().setAuthentication(auth);
+            var roles = accountRoleMapper.findRoles(userId);
+            if (!roles.isEmpty()) {
+                var authorities = roles.stream()
+                        .map(role -> new SimpleGrantedAuthority("ROLE_" + role))
+                        .toList();
+                var auth = UsernamePasswordAuthenticationToken.authenticated(userId, null, authorities);
+                SecurityContextHolder.getContext().setAuthentication(auth);
+            }
         } catch (JwtException | IllegalArgumentException e) {
             SecurityContextHolder.clearContext();
         }
@@ -104,7 +129,27 @@ protected void doFilterInternal(HttpServletRequest request, HttpServletResponse 
 }
 ```
 
-类上是 `@Component` 加 `extends OncePerRequestFilter`。解析失败要清空上下文而不能往外抛，否则绕过 `ExceptionTranslationFilter`、异常落到 `/error`，响应体变成 Whitelabel 页面。没令牌时什么也不做，这一层不查库。
+让 `JwtAuthFilter` 继承 `OncePerRequestFilter`，通过构造器注入 `JwtService` 与 `AccountRoleMapper`。把它加入 Security 过滤链。解析失败清空上下文，交给安全链返回 401。角色从数据库读取，只有签名有效并查到角色的账号才会建立认证。开发库给 alice 和 bob 分配 `USER`，给 admin 分配 `ADMIN`，工单篇再分配 `REPORTER` 和 `AGENT`。
+
+```java title="security/AccountRoleMapper.java"
+package com.demo.taskcenter.security;
+
+import java.util.List;
+import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
+
+@Mapper
+public interface AccountRoleMapper {
+    @Select("""
+            SELECT r.code FROM user_role ur
+            JOIN app_user u ON u.id = ur.user_id
+            JOIN role r ON r.code = ur.role_code
+            WHERE u.id = #{userId}
+            """)
+    List<String> findRoles(@Param("userId") long userId);
+}
+```
 
 ### 5. SecurityFilterChain：规则自上而下
 
@@ -112,6 +157,7 @@ protected void doFilterInternal(HttpServletRequest request, HttpServletResponse 
 @Bean
 public SecurityFilterChain apiChain(HttpSecurity http) throws Exception {
     http.csrf(csrf -> csrf.disable())
+            .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(auth -> auth
                     .requestMatchers("/api/auth/login", "/api/auth/refresh").permitAll()
                     .requestMatchers("/api/admin/**").hasRole("ADMIN")
@@ -124,7 +170,7 @@ public SecurityFilterChain apiChain(HttpSecurity http) throws Exception {
 }
 ```
 
-类上还有 `@EnableMethodSecurity` 与返回 `BCryptPasswordEncoder(12)` 的 `@Bean`，`write` 写统一响应体，会话策略设 `STATELESS`。读法：URL 规则（第一条命中即止）、失败出口、插过滤器。`hasRole("ADMIN")` 自动补 `ROLE_`，与手写的 `ROLE_USER` 必须同一套写法。
+类上还有 `@EnableMethodSecurity` 与返回 `BCryptPasswordEncoder(12)` 的 `@Bean`，`write` 写统一响应体。URL 规则第一条命中即止，`hasRole("ADMIN")` 自动加 `ROLE_`。准备部署探活时，只给阶段十九约定的健康检查路由单独放行。
 
 ### 6. 登录
 
@@ -143,19 +189,29 @@ public TokenResp login(LoginReq req) {
 
 用户不存在与密码错合并成同一提示，避免枚举用户名。
 
-### 7. 三条请求
+### 7. 登录、建单与三种结果
+
+按第五节准备开发账号并启动应用。用实际创建的 ID 测试，空库和跑过多轮实验的库可以用相同命令。
 
 ```bash
-ALICE=$(curl -s -X POST http://127.0.0.1:8081/api/auth/login -H 'Content-Type: application/json' \
-  -d '{"username":"alice","password":"s3cret-pass"}' | jq -r .data.accessToken)
-BOB=$(curl -s -X POST http://127.0.0.1:8081/api/auth/login -H 'Content-Type: application/json' \
-  -d '{"username":"bob","password":"s3cret-pass"}' | jq -r .data.accessToken)
+BASE=http://127.0.0.1:8081
+login() {
+  curl -fsS -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' \
+    -d "{\"username\":\"$1\",\"password\":\"s3cret-pass\"}" |
+    jq -er '.data.accessToken | select(type == "string" and length > 0)'
+}
+
+ALICE=$(login alice)
+BOB=$(login bob)
+TASK_ID=$(curl -fsS -X POST "$BASE/api/tasks" -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $ALICE" -d '{"title":"核对任务归属","priority":2}' |
+  jq -er '.data.id')
 ```
 
 ```bash
-curl -s -w '\n' http://127.0.0.1:8081/api/tasks/9 -H "Authorization: Bearer $ALICE"
-curl -s -w '\n' http://127.0.0.1:8081/api/tasks/9
-curl -s -w '\n' http://127.0.0.1:8081/api/tasks/9 -H "Authorization: Bearer $BOB"
+curl -sS -w '\n%{http_code}\n' "$BASE/api/tasks/$TASK_ID" -H "Authorization: Bearer $ALICE"
+curl -sS -w '\n%{http_code}\n' "$BASE/api/tasks/$TASK_ID"
+curl -sS -w '\n%{http_code}\n' "$BASE/api/tasks/$TASK_ID" -H "Authorization: Bearer $BOB"
 ```
 
 ```http
@@ -228,6 +284,26 @@ CREATE TABLE permission (
 
 四张表回答「你能调这个接口吗」，`task.owner_id` 回答「这条记录是不是你的」。只做 RBAC，任何有 `task:read` 的人都能读 `/api/tasks/9` 与 `/api/tasks/10`，这是水平越权；只做归属，删库、导出全量没有统一开关，这是垂直越权。
 
+在配置类中加入开发用的初始化方法，导入 Spring 的 `ApplicationRunner`、`Profile`、`Bean`、`JdbcTemplate`、`PasswordEncoder` 与 Java 的 `Map`。用 `SPRING_PROFILES_ACTIVE=dev` 启动时才创建示例账号。空库中使用示例密码，已有同名账号会保留原密码。
+
+```java
+@Bean
+@Profile("dev")
+ApplicationRunner seedDemoAccounts(JdbcTemplate jdbc, PasswordEncoder encoder) {
+    return args -> {
+        for (var account : Map.of("alice", "USER", "bob", "USER", "admin", "ADMIN").entrySet()) {
+            jdbc.update("INSERT IGNORE INTO role (code) VALUES (?)", account.getValue());
+            jdbc.update("INSERT IGNORE INTO app_user (username, password_hash) VALUES (?, ?)",
+                    account.getKey(), encoder.encode("s3cret-pass"));
+            jdbc.update("""
+                    INSERT IGNORE INTO user_role (user_id, role_code)
+                    SELECT id, ? FROM app_user WHERE username = ?
+                    """, account.getValue(), account.getKey());
+        }
+    };
+}
+```
+
 ```java title="task/TaskService.java（节选）"
 @Transactional(readOnly = true)
 public Task getForUser(long id, long userId) {
@@ -260,7 +336,9 @@ public Task create(TaskSaveReq req, long ownerId) {
 }
 ```
 
-先判 404 再判 403：顺序反了会把「这个 id 存不存在」泄露给任何登录用户。用 `Long.valueOf(userId).equals(...)` 而不是 `!=`，因为历史行的 `ownerId` 可能为 null，前者安全返回 false 走 403，后者拆箱抛 NPE。分页的 `TaskQuery` 也要带上当前用户，`count` 与 `page` 两条 SQL 都加 `owner_id`，否则 `total` 还是全库数。
+这一版用 404 表达资源不存在、403 表达资源属于其他人。选择区分两种响应时，调用者能判断资源是否存在。需要隐藏存在性时，把无权访问与不存在统一成 404。比较归属用 `Long.valueOf(userId).equals(...)`，旧数据的空归属会得到 false。
+
+把 `Task.ownerId` 与 getter/setter 补齐，Mapper 的 `INSERT INTO task` 列表加 `owner_id`，对应值加 `#{ownerId}`。查询显式列清单时也要追加 `owner_id`，确认 MyBatis 能映射到属性。列表 `count` 与 `page` 都从认证主体取得 `owner_id` 谓词，分页参数里的用户 ID 不能决定数据归属。修改和完成任务时，在同一事务中读取锁定行、检查归属并更新，防止只保护读取路径。对配好的管理员账号单独验证管理操作。
 
 ```java title="task/TaskController.java（节选）"
 @GetMapping("/{id}")
@@ -362,7 +440,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8081/api/auth/
 | `security/RefreshService.java` | 新增：轮换、复用检测、注销 |
 | `task/TaskService.java` | 改：`create(req, ownerId)` 与 `getForUser` |
 | `task/TaskController.java` | 改：`@AuthenticationPrincipal` 与注解 |
-| `db/migration/V4__auth_and_owner.sql` | 新增：归属列、索引、RBAC 与 refresh 表 |
+| `db/migration/V4__auth_and_owner.sql` | 新增：可空归属列、索引、RBAC 与 refresh 表 |
 
 ## 常见坑
 

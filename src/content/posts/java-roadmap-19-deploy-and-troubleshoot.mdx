@@ -7,6 +7,12 @@ category: Java学习路线
 draft: false
 ---
 
+> **本章任务 · 验证一次发布和回退**
+>
+> 记录一个已验证的镜像与迁移版本，再发布另一版并实际切回。
+>
+> **过关** · 回退后 readiness 和业务查询都恢复，日志能按请求 ID 串联。 [继续 20 交付工单项目](/blog/posts/java-roadmap-20-graduation-workorder/)
+
 > [!NOTE]
 > 阶段十八让缓存和异步导出跑起来了，但它们只活在一个 `mvn spring-boot:run` 的终端里。这一篇把同一个 jar 推进容器：本机打包、多阶段 Dockerfile 做镜像、compose 拉起 MySQL/Redis/应用/Nginx，再回答三个上线才会问的问题——**怎么知道它活着、出事看什么、发坏了怎么退**。
 >
@@ -96,8 +102,10 @@ services:
       SPRING_DATASOURCE_USERNAME: taskcenter
       SPRING_DATASOURCE_PASSWORD: ${MYSQL_PASSWORD:?}
       SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: 6379
       SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD:?}
-    ports: ["8081:8081"]
+      JWT_SECRET: ${JWT_SECRET:?}
+    ports: ["127.0.0.1:8081:8081"]
     depends_on:
       mysql: {condition: service_healthy}
       redis: {condition: service_healthy}
@@ -120,15 +128,13 @@ volumes:
 
 ```bash
 docker build -t task-center:0.1.0 .
-docker compose up -d && docker compose ps
-curl -s http://127.0.0.1:8081/actuator/health
-TOKEN=$(curl -s -X POST http://127.0.0.1:8081/api/auth/login \
-  -H 'Content-Type: application/json' -d '{"username":"alice","password":"Lab@12345"}' \
-  | jq -r '.data.accessToken')
-curl -s http://127.0.0.1:8081/api/tasks -H "Authorization: Bearer $TOKEN"
+docker compose up -d --wait --wait-timeout 120 && docker compose ps
+curl -fsS http://127.0.0.1:8081/actuator/health
+# TOKEN 来自当前环境中已初始化账号的登录响应。
+curl -fsS http://127.0.0.1:8081/api/tasks -H "Authorization: Bearer $TOKEN"
 ```
 
-预期输出：mysql、redis、app 都是 `healthy`，nginx 是 `running`；健康检查返回 `{"status":"UP","groups":["liveness","readiness"]}`；最后一条是业务 JSON。
+预期 mysql、redis、app 都为 `healthy`，随后能读取健康状态和任务数据。先在本地执行身份表迁移并按阶段十六创建练习账号，使用该账号登录取得令牌。反代在第五节加入。
 
 ## 二、机制
 
@@ -391,7 +397,7 @@ ALTER TABLE task
 
 ```bash
 grep APP_TAG .env
-APP_TAG=1.4.0 docker compose up -d app
+APP_TAG=1.4.0 docker compose up -d --no-build --no-deps --wait --wait-timeout 120 app
 curl -fsS http://127.0.0.1:8081/actuator/health/readiness
 docker compose logs --since 5m app | grep -c ' ERROR '
 ```

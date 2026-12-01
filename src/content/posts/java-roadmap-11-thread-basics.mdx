@@ -7,6 +7,12 @@ category: Java学习路线
 draft: false
 ---
 
+> **本章任务 · 让两次完成请求同时起跑**
+>
+> 用 CountDownLatch 放行两条线程，再把判定与更新收进一次原子操作。
+>
+> **过关** · 设置等待超时并收集两条结果，同一任务只产生一次状态变化。 [继续 11A 导入任务文件](/blog/posts/java-roadmap-11a-maven-io-lab/)
+
 前端的世界是**单线程 + 事件循环**，异步靠 `Promise` 和 `async/await`。Java 是**真·多线程**，多个线程同时读写同一份数据，稍不留神就会遇到竞态条件、死锁、内存可见性问题。这一篇是入门级导览，把心智模型和最基本的工具建起来。
 
 > [!IMPORTANT]
@@ -185,6 +191,61 @@ try {
 
 ## 竞态条件与线程安全
 
+### 两个人同时完成一条任务
+
+把阶段八的「先读取，再替换」缩成一次状态变化。下面用两个闩锁使错误写法可重复：两个线程先读，等它们都读到旧状态后再一起写。第二轮把检查和更新放进同一次 `compareAndSet`。
+
+```java title="CompleteRace.java"
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public class CompleteRace {
+    public static void main(String[] args) throws Exception {
+        runRound(false, 2);
+        runRound(true, 1);
+    }
+
+    private static void runRound(boolean atomic, int expected) throws Exception {
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+        var done = new AtomicBoolean(false);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = pool.submit(() -> complete(done, ready, start, atomic));
+            var second = pool.submit(() -> complete(done, ready, start, atomic));
+            if (!ready.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("工作线程未就绪");
+            start.countDown();
+            int successes = 0;
+            if (first.get(5, TimeUnit.SECONDS)) successes++;
+            if (second.get(5, TimeUnit.SECONDS)) successes++;
+            if (successes != expected || !done.get()) {
+                throw new AssertionError("期望成功次数 " + expected + "，实际为 " + successes);
+            }
+            System.out.println((atomic ? "原子更新" : "分开读写") + " → 成功次数 " + successes);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static boolean complete(AtomicBoolean done, CountDownLatch ready,
+                                    CountDownLatch start, boolean atomic) throws InterruptedException {
+        boolean previous = done.get();
+        ready.countDown();
+        if (!start.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("等待放行超时");
+        if (atomic) return done.compareAndSet(false, true);
+        if (previous) return false;
+        done.set(true);
+        return true;
+    }
+}
+```
+
+将文件保存后运行 `java CompleteRace.java`，预期先输出「分开读写 → 成功次数 2」，再输出「原子更新 → 成功次数 1」。两轮最终都是已完成，只看最后状态会漏掉重复完成的业务问题。阶段二十把同一思路写成条件 UPDATE，用受影响行数决定哪次请求能追加审计和通知。
+
+
 **经典反例**：两个线程同时对一个变量做 `count++`：
 
 ```java
@@ -354,7 +415,7 @@ public class Deadlock {
 
 ## 线程池 ExecutorService
 
-**永远不要在生产代码里 `new Thread()`**，线程的创建和销毁开销大，且不受控。用**线程池**复用线程：
+请求或批处理产生大量平台线程时，用受控的执行器管理并发量和停机。少量生命周期明确的后台线程可以单独管理。下面先看平台线程池。
 
 ```java
 import java.util.concurrent.*;
@@ -674,15 +735,15 @@ try {
 JDK 21 正式引入**虚拟线程**（Virtual Threads，Project Loom），是 Java 并发的重大革新：
 
 ```java
-// 传统平台线程：受 OS 限制，最多几千个
+// 平台线程数量受操作系统资源与进程配置限制
 Thread t = new Thread(() -> work());
 
-// 虚拟线程：轻量级，可以创建百万个
+// 单任务虚拟线程也可以直接创建
 Thread vt = Thread.ofVirtual().start(() -> work());
 
 // 用 ExecutorService 更方便
 try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
-    for (int i = 0; i < 1_000_000; i++) {
+    for (int i = 0; i < 100; i++) {
         executor.submit(() -> {
             Thread.sleep(1000);
             return "done";
@@ -691,7 +752,7 @@ try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
 }
 ```
 
-**虚拟线程的意义**：写"同步阻塞"的代码，享受"异步非阻塞"的性能，简化高并发编程。**IO 密集型应用的未来方向**。
+虚拟线程适合大量等待 I/O 的任务，能用直白的阻塞写法保持并发。单个任务的 CPU 计算速度不会因此变快。数据库连接、上游 HTTP 配额和内存仍有限，可用连接池或 Semaphore 限制访问资源的并发。 [Java 21 虚拟线程文档](https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html)
 
 ## 综合小例子：并发下载器
 
@@ -866,7 +927,7 @@ Executors.newVirtualThreadPerTaskExecutor();
 
 **记忆要点**：
 
-- 生产代码永远用**线程池**，不要 `new Thread()`
+- 高并发任务要明确排队容量、拒绝策略和停机方式。虚拟线程按任务创建，在有限资源入口限流。
 - 线程安全三选一：`synchronized`（简单）/ `volatile`（状态位）/ 原子类（低竞争计数）
 - `volatile` 只保证**可见性**，不保证原子性；`count++` 用原子类或锁
 - 处理 `InterruptedException` **不要吞**，要么抛出要么 `Thread.currentThread().interrupt()`

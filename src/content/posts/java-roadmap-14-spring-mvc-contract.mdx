@@ -7,6 +7,12 @@ category: Java学习路线
 draft: false
 ---
 
+> **本章任务 · 把接口契约写给调用方**
+>
+> 列出创建成功、标题为空和请求体无法解析的预期，再按本文调整 DTO。
+>
+> **过关** · 成功得到 201，错误返回 400，traceId 能关联同一次请求。 [继续 15 读一份执行计划](/blog/posts/java-roadmap-15-mysql-index-transaction/)
+
 > [!NOTE]
 > [阶段十二](/blog/posts/java-roadmap-12-springboot-mybatis/) 把 task-center 跑到了能增删改查，阶段十三解释了容器、代理与事务边界。这一篇只做一件事：把「能调用」推进到「有契约」。同样是 `POST /api/tasks`，这次从 DTO、参数校验、Service 到统一错误响应，每一步都给出完整文件、启动命令和 curl 输出；然后再拆开 DispatcherServlet，看这些注解究竟在哪一层生效。
 >
@@ -919,7 +925,7 @@ Tomcat 工作线程
 
 **第三层：HandlerAdapter 决定「怎么调用」。** `RequestMappingHandlerAdapter` 持有一组 `HandlerMethodArgumentResolver`，按顺序询问谁能处理这个参数。`@RequestBody` 交给 `RequestResponseBodyMethodProcessor`，它用 `HttpMessageConverter` 把字节流读成对象；`@PathVariable` 交给 `PathVariableMethodArgumentResolver`；没有注解的复杂类型默认落到 `@ModelAttribute` 那条路。
 
-**第四层：校验发生在方法体之前。** 参数解析完、反射调用前，框架会检查参数上的注解名是否以 `Valid` 开头，是就调用校验器。所以 Controller 方法体第一行永远可以假设「`req.title()` 不为空白」——这个假设由框架保证，不靠人记得写 `if`。
+**第四层：按根对象与校验分组执行约束。** MVC 读取请求体后，`@Valid` 触发默认组，`@Validated(Create.class)` 触发创建组。`title` 的约束属于当前分组时，校验失败会在调用 Controller 前进入错误处理。级联校验还要在嵌套字段上声明 `@Valid`，直接调用 Java 方法不会经过 MVC 参数解析。
 
 **第五层：返回值也要过一遍转换器。** `@RestController` 等价于 `@ResponseBody`，返回值交给 `RequestResponseBodyMethodProcessor`，再由 Jackson 写出去。`ResponseEntity` 让你额外控制状态码和响应头，这也是创建接口返回 201 的方式。
 

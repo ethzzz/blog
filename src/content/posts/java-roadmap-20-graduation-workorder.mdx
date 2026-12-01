@@ -7,12 +7,16 @@ category: Java学习路线
 draft: false
 ---
 
-> [!NOTE]
-> 收官篇。`task-center` 从一个 Task 的增删改查长成一套工单流转：六张表、五个状态、三种角色、审计与通知。前置是 [十二](/blog/posts/java-roadmap-12-springboot-mybatis/) 的分层与事务、[十四](/blog/posts/java-roadmap-14-spring-mvc-contract/) 的响应外壳、[十六](/blog/posts/java-roadmap-16-auth-and-security/) 的 JWT 与 RBAC、[十七](/blog/posts/java-roadmap-17-testing-junit-mockito/) 的三层测试、[十八](/blog/posts/java-roadmap-18-redis-cache-async/) 的线程池、[十九](/blog/posts/java-roadmap-19-deploy-and-troubleshoot/) 的容器与探活，地图在 [00](/blog/posts/java-roadmap-00-overview/)。
-> 环境 JDK 21、Spring Boot 3.5.x、Maven 3.9、MySQL 8.0、Redis 7.2，包名 `com.demo.taskcenter`，端口 8081。
-> 写这篇的机器没有 Docker、JDK 21 与 MySQL，命令和测试按契约写好但没在本机跑过；25 条验收因此都写成可判定的结果。
+> **本章任务 · 用工单验证业务边界**
+>
+> 先画状态与角色表，自检本章的状态机，再实现新库里的建单与受理。
+>
+> **过关** · 一个工单走完后，重复受理和无关账号访问都有明确结果。 [继续 22 独立项目挑战](/blog/posts/java-roadmap-22-independent-project/)
 
-## 一、先跑起来
+> [!NOTE]
+> 以阶段十二的 Maven 工程为起点，沿用已验证过的 HTTP 错误响应、JWT 与测试分层。正文给出关键部件、实现顺序和验收方法。应用入口、Mapper 接口与文件装配由你完成。参考环境是 JDK 21、Spring Boot 3.5.x、Maven 3.9、MySQL 8.0、Redis 7.2。 [路线总览](/blog/posts/java-roadmap-00-overview/)
+
+## 一、按四轮完成工单
 
 目标是让 alice 建单，bob 受理，carol 查单得到 403，bob 重复受理得到 409。第一次读到这里，先按下表完成实现，再从空开发库运行本节命令。保留 12–19 的任务接口实验库，单独验证工单迁移和初始数据。
 
@@ -20,14 +24,17 @@ draft: false
 | :-- | :-- | :-- |
 | 建单与查询 | Flyway 建表、开发环境账号、创建和查询接口 | 新库能启动，alice 建单后能读到 `PENDING` |
 | 流转与授权 | 状态机、角色、数据归属、并发更新 | bob 受理为 `IN_PROGRESS`，carol 得到 403，重复受理得到 409 |
-| 审计与通知 | 成功流转的审计、通知落表、失败和重试 | 查询结果能核对操作者和状态变化，重试后没有重复业务记录 |
+| 审计与通知 | 流转、审计、站内通知同一事务 | 成功提交后能读到审计与通知，写通知失败会回滚整次流转 |
 | 测试与交付 | 三层测试、镜像、健康检查、回滚 | 保存测试报告和 25 条验收记录，旧镜像在兼容的数据结构上跑通核心接口 |
 
 ```bash
-docker run -d --name wo-mysql -p 127.0.0.1:3306:3306 -e MYSQL_DATABASE=taskcenter \
+docker run -d --name wo-mysql -p 127.0.0.1:3308:3306 -e MYSQL_DATABASE=workorder \
   -e MYSQL_USER=demo -e MYSQL_PASSWORD=demo -e MYSQL_RANDOM_ROOT_PASSWORD=yes mysql:8.0
-docker run -d --name wo-redis -p 127.0.0.1:6379:6379 redis:7.2
 export DB_PASSWORD=demo JWT_SECRET=$(openssl rand -base64 48)
+export SPRING_DATA_REDIS_PASSWORD=$(openssl rand -hex 24)
+docker run -d --name wo-redis -p 127.0.0.1:6380:6379 redis:7.2 \
+  redis-server --requirepass "$SPRING_DATA_REDIS_PASSWORD"
+export DB_URL=jdbc:mysql://127.0.0.1:3308/workorder SPRING_DATA_REDIS_PORT=6380
 # 等 MySQL 可以执行 SELECT 1 后再启动应用
 cd task-center && SPRING_PROFILES_ACTIVE=dev mvn -q spring-boot:run
 ```
@@ -40,13 +47,14 @@ tok() { curl -s -X POST $BASE/api/auth/login -H 'Content-Type: application/json'
   -d "{\"username\":\"$1\",\"password\":\"s3cret-pass\"}" | jq -r .data.accessToken; }
 ALICE=$(tok alice); BOB=$(tok bob); CAROL=$(tok carol); H='Content-Type: application/json'
 
-curl -s -X POST $BASE/api/work-orders -H "Authorization: Bearer $ALICE" -H "$H" \
-  -d '{"title":"三楼打印机卡纸","description":"A3 纸盒进纸即卡","priority":2}' | jq -c .data
+CREATED=$(curl -fsS -X POST "$BASE/api/work-orders" -H "Authorization: Bearer $ALICE" -H "$H" \
+  -d '{"title":"三楼打印机卡纸","description":"A3 纸盒进纸即卡","priority":2}')
+jq -c .data <<< "$CREATED"
 # 预期 status=PENDING、assigneeId=null、version=0
-ORDER_ID=1001 # 换成上一步返回的 data.id
+ORDER_ID=$(jq -er '.data.id' <<< "$CREATED")
 
 curl -s -X POST "$BASE/api/work-orders/$ORDER_ID/transitions" -H "Authorization: Bearer $BOB" \
-  -H "$H" -d '{"action":"ACCEPT"}' | jq -c .data
+  -H "$H" -d '{"action":"ACCEPT"}' | jq -c .data.workOrder
 # 预期 status=IN_PROGRESS、assigneeId 为受理人、version=1
 
 curl -s -o /dev/null -w '%{http_code}\n' "$BASE/api/work-orders/$ORDER_ID" -H "Authorization: Bearer $CAROL"
@@ -65,12 +73,14 @@ curl -s -X POST "$BASE/api/work-orders/$ORDER_ID/transitions" -H "Authorization:
 
 | 步骤 | 判定 | 失败码 | 为什么排在这里 |
 | :-- | :-- | :-- | :-- |
-| 1 | 工单是否存在 | 40402 | 不把存在性告诉无关的人 |
-| 2 | 可见性与角色 | 40301 至 40303 | 越权者不该知道单子走到哪一步 |
+| 1 | 工单是否存在 | 40402 | 查不到资源就终止 |
+| 2 | 可见性与角色 | 40301 至 40303 | 在状态判定前拒绝无权动作 |
 | 3 | 状态机是否允许 | 40911 | 此时已确认有权操作 |
-| 4 | 版本是否仍是读到的那版 | 40912 | 状态没变、数据变了 |
+| 4 | 版本是否仍是读到的那版 | 40912 | 读到的状态或版本在写入前被其他请求改变 |
 
-一次流转写三样：工单一行、审计一行、一个事件。前两个同事务；事件在提交后消费，通知失败不该拖垮流转。
+按本项目契约，403 和 404 有区别，因此调用方能知道编号是否存在。需要隐藏存在性的项目可以统一对无权读与不存在返回 404，再同步修改接口契约与测试。待领取池只提供摘要，受理动作单独授权。
+
+一次流转在同一事务内更新工单、追加审计并保存需要的站内通知。外部邮件或消息在后续挑战中再通过持久化事件异步处理。
 
 两人同时受理时，先查再改会让第二条 UPDATE 覆盖第一条。把判定下沉进 WHERE，行锁保证只有一条影响行数为 1——这是唯一可信的胜负信号，内存里的 if 不是。
 
@@ -110,9 +120,9 @@ CREATE TABLE work_order (
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   closed_at DATETIME NULL,
   PRIMARY KEY (id),
-  KEY idx_wo_reporter (reporter_id, status, id),
+  KEY idx_wo_reporter (reporter_id, updated_at, id),
   KEY idx_wo_assignee (assignee_id, status, id),
-  KEY idx_wo_status (status, updated_at, id)
+  KEY idx_wo_status (status, id)
 );
 CREATE TABLE audit_log (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -139,7 +149,13 @@ CREATE TABLE notification (
 );
 ```
 
-取舍：`status` 存字符串，五个值不值得维护翻译表；`version` 管并发、`updated_at` 管游标；联合索引按「过滤列、状态列、排序列」拼；审计只存 from/to 与摘要，不复制 `description`。V2 用 `INSERT IGNORE` 写入三个角色。
+在 `pom.xml` 加入 `org.flywaydb:flyway-core` 与 `org.flywaydb:flyway-mysql`。建表脚本保存到 `src/main/resources/db/migration/V1__schema.sql`，关闭十二篇的 `spring.sql.init.mode: always`。将下列角色数据保存为 `V2__seed_roles.sql`。开发账号由 `dev` 配置的初始化器创建，并按用户名查回各自生成的 ID。
+
+```sql
+INSERT INTO role (code) VALUES ('REPORTER'), ('AGENT'), ('ADMIN');
+```
+
+`version` 用于条件更新，`updated_at` 和 `id` 构成列表游标。索引列的顺序按本章两条列表 SQL 选择，后续增加筛选方式时用执行计划复核。
 
 ## 四、状态机
 
@@ -182,47 +198,97 @@ public enum WorkOrderStatus {
     }
 
     private static WorkOrderStatus illegal() {
-        throw new BusinessException(ErrorCode.INVALID_TRANSITION);
+        throw new InvalidTransition();
+    }
+
+    public static final class InvalidTransition extends IllegalStateException {}
+}
+```
+
+将枚举保存为 `WorkOrderStatus.java`。下列检查覆盖全部 25 种状态与动作组合。刻意改坏一条合法边再运行，可观察失败后恢复实现。
+
+```java title="WorkOrderStatusCheck.java"
+import java.util.Map;
+
+public class WorkOrderStatusCheck {
+    record Edge(WorkOrderStatus from, WorkOrderStatus.Action action) {}
+
+    public static void main(String[] args) {
+        var pending = WorkOrderStatus.PENDING;
+        var active = WorkOrderStatus.IN_PROGRESS;
+        var waiting = WorkOrderStatus.WAITING_CONFIRM;
+        var legal = Map.of(
+                new Edge(pending, WorkOrderStatus.Action.ACCEPT), active,
+                new Edge(pending, WorkOrderStatus.Action.CANCEL), WorkOrderStatus.CANCELLED,
+                new Edge(active, WorkOrderStatus.Action.CANCEL), WorkOrderStatus.CANCELLED,
+                new Edge(active, WorkOrderStatus.Action.SUBMIT), waiting,
+                new Edge(waiting, WorkOrderStatus.Action.REJECT), active,
+                new Edge(waiting, WorkOrderStatus.Action.CONFIRM), WorkOrderStatus.DONE);
+        int rejected = 0;
+        for (var status : WorkOrderStatus.values()) {
+            for (var action : WorkOrderStatus.Action.values()) {
+                var edge = new Edge(status, action);
+                var expected = legal.get(edge);
+                try {
+                    if (WorkOrderStatus.next(status, action) != expected) {
+                        throw new AssertionError(edge);
+                    }
+                } catch (WorkOrderStatus.InvalidTransition error) {
+                    if (expected != null) throw new AssertionError(edge.toString(), error);
+                    rejected++;
+                }
+            }
+        }
+        System.out.printf("%d 条合法边，%d 种非法组合%n", legal.size(), rejected);
     }
 }
 ```
 
-迁移写成穷举的 switch，而不是散落的 if：加动作必须改分支，漏掉就编译不过；非法边只有一个出口，异常直接绑定 40911。
+```bash
+javac -encoding UTF-8 WorkOrderStatus.java WorkOrderStatusCheck.java
+java WorkOrderStatusCheck
+```
+
+预期输出 `6 条合法边，19 种非法组合`。外层 `switch` 穷举状态，新增状态时编译器会提示补分支。动作分支使用 `default` 拒绝未知路径，加动作时要更新状态表和测试。把枚举移入业务工程时，在服务中将 `InvalidTransition` 映射为 40911。
 
 ```sql
 UPDATE work_order
 SET status = #{to},
-    assignee_id = IF(#{to} = 'IN_PROGRESS', COALESCE(assignee_id, #{actorId}), assignee_id),
+    assignee_id = CASE WHEN #{action} = 'ACCEPT' THEN #{assigneeId} ELSE assignee_id END,
     version = version + 1,
     closed_at = CASE WHEN #{to} IN ('DONE', 'CANCELLED') THEN NOW() ELSE closed_at END
 WHERE id = #{id} AND status = #{from} AND version = #{version};
 ```
 
-一条 UPDATE 同时守状态与版本；`assignee_id` 只在进入 IN_PROGRESS 时才落值，取消不会把提交人写成处理人；`closed_at` 由目标状态决定。
+一条 UPDATE 同时检查状态与版本。只有 ACCEPT 写 `assignee_id`，由服务先算出目标，普通处理人写自己的 ID，管理员可明确指派有效处理人。REJECT 保留原处理人。加入 Mapper 时为各个命名参数标注 `@Param`，未使用的目标处理人可绑定 NULL。
 
 ```java
 @Transactional(rollbackFor = Exception.class)
-public TransitionResult transition(long id, Action action, long userId, String comment) {
+public TransitionResult transition(long id, Action action, long userId, Long requestedAssignee, String comment) {
     WorkOrder wo = mapper.findById(id);
     if (wo == null) throw new BusinessException(ErrorCode.WORK_ORDER_NOT_FOUND);
     Actor actor = actors.load(userId);
-    policy.checkVisible(wo, actor);
-    policy.checkActor(wo, action, actor);
     WorkOrderStatus from = wo.getStatus();
-    WorkOrderStatus to = WorkOrderStatus.next(from, action);
+    policy.checkAction(wo, action, actor);
+    WorkOrderStatus to;
+    try {
+        to = WorkOrderStatus.next(from, action);
+    } catch (WorkOrderStatus.InvalidTransition e) {
+        throw new BusinessException(ErrorCode.INVALID_TRANSITION);
+    }
+    Long assigneeId = action == Action.ACCEPT ? policy.resolveAssignee(actor, requestedAssignee) : null;
 
-    if (mapper.move(id, from, to, wo.getVersion(), userId, comment) == 0) {
-        WorkOrder fresh = mapper.findById(id);
-        throw new BusinessException(fresh != null && !fresh.getStatus().equals(from)
-                ? ErrorCode.INVALID_TRANSITION : ErrorCode.VERSION_CONFLICT);
+    if (mapper.move(id, from, to, wo.getVersion(), action, assigneeId) == 0) {
+        throw new BusinessException(ErrorCode.VERSION_CONFLICT);
     }
     audit.transition(userId, id, from, to, comment);
-    events.publishEvent(new WorkOrderChanged(id, action, from, to, userId));
-    return new TransitionResult(mapper.viewById(id), from, to, comment);
+    WorkOrder updated = mapper.findById(id);
+    notifications.onTransition(updated, action, userId);
+    return new TransitionResult(mapper.toView(updated), from, to, comment);
 }
 ```
 
-`changed` 为 0 时回查一次：状态变了是 40911（别人先动了），状态没变是 40912（其他字段被改）。审计与事件都排在成功之后，否则失败的请求也会留痕。
+已知当前状态不允许动作时返回 40911。两次操作都读到合法起点，却只有一次条件更新成功时，另一条返回 40912。客户端收到 409 后刷新再决定下一步。MySQL 默认可重复读下，同一事务内普通 SELECT 可能仍读到旧快照，没必要为选择错误码而回查。 [MySQL 一致性读](https://dev.mysql.com/doc/refman/8.0/en/innodb-consistent-read.html)
 
 ## 五、接口契约
 
@@ -232,7 +298,6 @@ public TransitionResult transition(long id, Action action, long userId, String c
 | POST | `/api/work-orders` | REPORTER 或 ADMIN | 201 |
 | GET | `/api/work-orders/:id` | 可见者 | 200 |
 | PATCH | `/api/work-orders/:id` | reporter，且状态为 PENDING | 200 |
-| DELETE | `/api/work-orders/:id` | 仅 ADMIN，软删 | 200 |
 | GET | `/api/work-orders` | 按 scope 过滤 | 200 |
 | POST | `/api/work-orders/:id/transitions` | 按动作判定 | 200 |
 | GET | `/api/work-orders/:id/audit` | 可见者 | 200 |
@@ -273,13 +338,13 @@ public enum ErrorCode {
 
 三个 403 分别表示「单子跟你无关」「归别人了」「角色不够」，前端对应回列表、提示刷新、隐藏按钮；两个 409 是「刷新看状态」与「重试一次」。
 
-Controller 只做收参、调用、定状态码，`POST` 返回 201；`@PreAuthorize` 只管能不能进门，归属判断仍在 Service。`PATCH` 必须带 `version`，不匹配返回 40912；`DELETE` 是软删，把状态改成 CANCELLED 并写审计，不物理删行。`scope` 与 `status` 用枚举接收，让 Jackson 拒绝未知值——先收 `String` 再 `valueOf` 会变 500。
+Controller 负责接收参数、调用服务和设置状态码。创建工单返回 201，`data` 是工单。流转返回 200，更新后的工单在 `data.workOrder`，前后状态在 `data.from` 和 `data.to`。`PATCH` 必须带 `version`，用条件更新保护待领取工单，不匹配返回 40912。取消统一走 `CANCEL` 动作，保留原工单与审计记录。查询参数 `scope`、`status` 可用枚举绑定，未知值由 MVC 错误处理返回 400。通知列表返回 `data.items` 与 `data.unreadCount`，条目包含关联工单 `refId` 与通知 `id`。
 
 ## 六、权限与分页查询
 
-可见性三行规则：提交人看自己、处理人看名下、管理员看全部，读与流转共用 `checkVisible`。比较用 `Long.valueOf(...).equals`，`assignee_id` 为 NULL 时拆箱会 NPE。
+详情与审计共用可见性规则。提交人看自己提交的单，处理人看分给自己的单，管理员看全量。比较可能为空的 `assignee_id` 时用 `Objects.equals`。
 
-ACCEPT 先判归属再判状态，所以 carol 对已被接的单得 40302 而不是 40911。待接单池只回摘要，不含 `description`。
+`checkAction` 逐项应用角色表。ACCEPT 是待领取池的单独入口，对 AGENT 允许从未分配的单里自领，其他处理人名下的单返回 40302。当前处理人重复受理时走状态机，返回 40911。其余动作先检查可见性，再按表检查责任人和角色。CANCEL 对提交人仅开放 PENDING，管理员可按状态表取消。待领取池只返回摘要，受理前仍不能读取全文。
 
 ```sql
 -- A. 我的工单：游标是上一页末条的 (updated_at, id)
@@ -295,7 +360,7 @@ FROM (SELECT id FROM work_order WHERE status = #{status} ORDER BY id DESC
 JOIN work_order AS w ON w.id = t.id ORDER BY w.id DESC;
 ```
 
-带状态过滤时游标退化成 `id`，走 `idx_wo_reporter` 的第三列。延迟关联把扫描限制在索引上，只对最终 `size` 行回表；`total` 只在第一页算，`size` 上限 50。
+首页省略游标条件，后续页从上一页最后一项取 `updatedAt` 和 `id`。同一查询始终使用同一排序与游标，状态筛选只额外加过滤条件。管理端的延迟关联先取 `size` 个 ID，再读完整行。`total` 只在第一页查，`size` 上限 50。测试分页时先固定数据，真实列表若在翻页期间发生更新，会出现跨页位置漂移。
 
 ## 七、审计与通知
 
@@ -306,39 +371,39 @@ INSERT INTO audit_log (actor_id, action, target_id, from_status, to_status, summ
 VALUES (#{actorId}, #{action}, #{targetId}, #{from}, #{to}, #{summary});
 ```
 
-不用 AOP 的原因：切面默认在事务切面之外，`proceed()` 返回时事务已提交，审计会独立落库，业务回滚也删不掉。所以显式写在 Service 里，也就是第四节那行 `audit.transition(...)`。
+审计从 Service 显式写入业务事务。这样可以在测试里让审计写入失败，直接检查工单的状态和版本是否回滚。切面和事务拦截器的相对顺序取决于配置，阶段十三的代理实验可用于观察这种差别。
 
-通知走事件：`@TransactionalEventListener` 的 `AFTER_COMMIT` 加 `@Async`。线程池核心 2、最大 4、队列 200、`CallerRunsPolicy`、停机等待 20 秒；允许丢就换 `AbortPolicy` 并打点。`TaskDecorator` 带上 traceId；`actorId` 放进事件，因为 SecurityContext 不跟线程走。
+站内通知只是同一个 MySQL 库里的数据库行，随工单一同提交。用更新后的工单选收件人，ACCEPT 与 SUBMIT 通知提交人，CONFIRM 与 REJECT 通知处理人。取消由发起者以外的另一方收到通知。若要接外部邮件服务，在事务里持久化事件，交给阶段十八的 Outbox 处理器重试。Spring 的提交后事件适合安排提交后的工作，进程崩溃时要依靠持久化记录恢复。 [Spring 事务事件](https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html) · [Outbox 实验](/blog/posts/java-roadmap-18-redis-cache-async/)
 
 ```java
 @Component
 public class WorkOrderNotifier {
 
-    private final WorkOrderMapper orders;
     private final NotificationMapper notifications;
 
-    @Async("notificationExecutor")
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-    public void onChanged(WorkOrderChanged event) {
-        WorkOrder wo = orders.findById(event.orderId());
-        Long to = switch (event.action()) {
+    public WorkOrderNotifier(NotificationMapper notifications) {
+        this.notifications = notifications;
+    }
+
+    public void onTransition(WorkOrder wo, WorkOrderStatus.Action action, long actorId) {
+        Long recipient = switch (action) {
             case ACCEPT, SUBMIT -> wo.getReporterId();
             case CONFIRM, REJECT -> wo.getAssigneeId();
-            case CANCEL -> event.actorId() == wo.getReporterId()
+            case CANCEL -> Long.valueOf(actorId).equals(wo.getReporterId())
                     ? wo.getAssigneeId() : wo.getReporterId();
         };
-        if (to == null || to == event.actorId()) return;
-        notifications.insert(to, "WORK_ORDER_" + event.to(),
-                "工单 #" + wo.getId() + " 进入 " + event.to(), wo.getId());
+        if (recipient == null || recipient.equals(actorId)) return;
+        notifications.insert(recipient, "WORK_ORDER_" + wo.getStatus(),
+                "工单 #" + wo.getId() + " 进入 " + wo.getStatus(), wo.getId());
     }
 }
 ```
 
-已读用一条条件更新：`UPDATE notification SET read_at = NOW() WHERE id = ? AND user_id = ? AND read_at IS NULL`。影响行数为 0 说明已读或不是你的，都回 404 不区分——区分了就能拿它探测别人的通知 id。
+标为已读先按 `id` 与 `user_id` 查询自己名下的通知。找不到统一返回 404。找到后在事务内执行 `UPDATE notification SET read_at = COALESCE(read_at, NOW()) WHERE id = ? AND user_id = ?`，再读回结果返回 200。重复调用保留第一次时间，即使受驱动的更新计数设置影响，也不用影响行数判断通知是否存在。
 
 ## 八、三层测试
 
-单测证状态机与版本冲突，切片证错误码与过滤器链，集成证 SQL、事务与异步通知。
+单测验证状态机与版本冲突，切片验证错误码与过滤器链，集成测试验证真实 SQL 与三项同事务写入。
 
 ```java
 @ExtendWith(MockitoExtension.class)
@@ -348,22 +413,22 @@ class WorkOrderServiceTest {
     @Mock WorkOrderPolicy policy;
     @Mock AuditRecorder audit;
     @Mock ActorService actors;
-    @Mock ApplicationEventPublisher events;
+    @Mock WorkOrderNotifier notifications;
     WorkOrderService service;
 
     @BeforeEach
-    void setUp() { service = new WorkOrderService(mapper, policy, audit, actors, events); }
+    void setUp() { service = new WorkOrderService(mapper, policy, audit, actors, notifications); }
 
     @Test
     void staleVersionIsConflictAndWritesNoAudit() {
-        assertThrows(BusinessException.class, () -> WorkOrderStatus.next(DONE, CONFIRM));
         when(actors.load(2L)).thenReturn(Actor.agent(2L));
-        when(mapper.findById(9L)).thenReturn(order(PENDING, 0)).thenReturn(order(PENDING, 1));
-        when(mapper.move(9L, PENDING, IN_PROGRESS, 0, 2L, null)).thenReturn(0);
+        when(mapper.findById(9L)).thenReturn(order(PENDING, 0));
+        when(policy.resolveAssignee(Actor.agent(2L), null)).thenReturn(2L);
+        when(mapper.move(9L, PENDING, IN_PROGRESS, 0, ACCEPT, 2L)).thenReturn(0);
         var e = assertThrows(BusinessException.class,
-                () -> service.transition(9L, ACCEPT, 2L, null));
+                () -> service.transition(9L, ACCEPT, 2L, null, null));
         assertEquals(ErrorCode.VERSION_CONFLICT, e.getErrorCode());
-        verifyNoInteractions(audit, events);
+        verifyNoInteractions(audit, notifications);
     }
 }
 ```
@@ -385,22 +450,25 @@ class WorkOrderFlowIT {
 
     @Test
     void fullFlowWritesAuditAndNotifications() {
-        long id = service.create(new CreateReq("集成-卡纸", "A3 进纸即卡", 2), 1L);
-        service.transition(id, ACCEPT, 2L, null);
-        service.transition(id, SUBMIT, 2L, null);
-        service.transition(id, CONFIRM, 1L, null);
+        long alice = jdbc.queryForObject("SELECT id FROM app_user WHERE username = 'alice'", Long.class);
+        long bob = jdbc.queryForObject("SELECT id FROM app_user WHERE username = 'bob'", Long.class);
+        long id = service.create(new CreateReq("集成-卡纸", "A3 进纸即卡", 2), alice);
+        service.transition(id, ACCEPT, bob, null, null);
+        service.transition(id, SUBMIT, bob, null, null);
+        service.transition(id, CONFIRM, alice, null, null);
         assertEquals(4, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM audit_log WHERE target_id = ?", Integer.class, id));
-        await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> assertEquals(2,
-                jdbc.queryForObject("SELECT COUNT(*) FROM notification WHERE ref_id = ?",
-                        Integer.class, id)));
+        assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM notification WHERE ref_id = ?",
+                Integer.class, id));
     }
 }
 ```
 
+集成测试启用 `dev` 配置或在测试启动时写入同等的账号与角色 fixture。让两个事务竞争同一个 PENDING 工单时，最终版本只增加一次，审计只有一次 ACCEPT，通知只有一条。再注入一次通知写入失败，断言工单版本、审计和通知都回到请求前。
+
 ## 九、容器化与回滚
 
-多阶段构建把 Maven 留在 builder，运行时只带 JRE；镜像按 sha 打标签，回滚才有东西可回。readiness 含 db 与 redis，liveness 只看进程。readiness 组要显式声明：`management.endpoint.health.group.readiness.include=readinessState,db,redis`，否则第 3 条验收拿不到这两个组件。
+多阶段构建把 Maven 留在 builder，运行时只带 JRE。镜像用提交 SHA 标记。启用探活组 `management.endpoint.health.probes.enabled=true` 并设置 `management.endpoint.health.group.readiness.include=readinessState,db,redis`。在安全链的 `anyRequest().authenticated()` 之前允许容器无令牌访问 `/actuator/health` 和 `/actuator/health/readiness`，否则应用启动后探活仍会收到 401。本地验收时用 `management.endpoint.health.show-components=always` 核对组件，部署前按环境设定健康端点可见范围。
 
 ```dockerfile
 FROM maven:3.9-eclipse-temurin-21 AS builder
@@ -426,46 +494,60 @@ services:
     environment:
       MYSQL_DATABASE: taskcenter
       MYSQL_USER: demo
-      MYSQL_PASSWORD: ${DB_PASSWORD}
-      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?}
+    volumes: ["workorder-mysql:/var/lib/mysql"]
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-uroot", "-p${DB_ROOT_PASSWORD}"]
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -u demo -p\"$$MYSQL_PASSWORD\" taskcenter -e 'SELECT 1'"]
       interval: 10s
       retries: 12
   redis:
     image: redis:7.2
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?}"]
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
   app:
     image: ${APP_IMAGE:-task-center:local}
     build: .
-    ports: ["8081:8081"]
+    ports: ["127.0.0.1:8081:8081"]
     environment:
-      DB_PASSWORD: ${DB_PASSWORD}
-      JWT_SECRET: ${JWT_SECRET}
+      DB_PASSWORD: ${DB_PASSWORD:?}
+      JWT_SECRET: ${JWT_SECRET:?}
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-}
       SERVER_ADDRESS: 0.0.0.0
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/taskcenter
       SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: 6379
+      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD:?}
     depends_on:
       mysql: { condition: service_healthy }
       redis: { condition: service_healthy }
     restart: unless-stopped
+
+volumes:
+  workorder-mysql:
 ```
+
+执行前为 Compose 提供 `DB_PASSWORD`、`DB_ROOT_PASSWORD`、`REDIS_PASSWORD` 与 `JWT_SECRET`。在本机执行文末验收时，额外设置 `SPRING_PROFILES_ACTIVE=dev` 来初始化演示账号。部署环境使用正常的账号初始化流程。首次部署记录通过验收的 `APP_IMAGE`，之后在相同环境里发布下一镜像。下面的命令要求 `PREVIOUS_IMAGE` 是已验证且仍保留的镜像名。
 
 ```bash
+set -eu
 TAG=$(git rev-parse --short HEAD)
-docker build -t task-center:$TAG .
-APP_IMAGE=task-center:$TAG docker compose up -d --no-deps app
-
-code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/actuator/health/readiness)
-if [ "$code" != "200" ]; then
-  PREV=$(docker images --format '{{.Repository}}:{{.Tag}}' task-center | grep -v "$TAG" | head -1)
-  APP_IMAGE=$PREV docker compose up -d --no-deps app
-  echo "已回滚到 $PREV"
+NEW_IMAGE="task-center:$TAG"
+PREVIOUS_IMAGE=${PREVIOUS_IMAGE:?请填入上一版已验收镜像}
+docker image inspect "$PREVIOUS_IMAGE" > /dev/null
+docker build -t "$NEW_IMAGE" .
+if ! APP_IMAGE="$NEW_IMAGE" docker compose up -d --no-build --wait --wait-timeout 120; then
+  APP_IMAGE="$PREVIOUS_IMAGE" docker compose up -d --no-build --no-deps --wait --wait-timeout 120 app
+  curl -fsS http://127.0.0.1:8081/actuator/health/readiness
+  exit 1
 fi
+curl -fsS http://127.0.0.1:8081/actuator/health/readiness
 ```
 
-回滚只回应用：Flyway 不做 down，旧镜像遇到新版本会拒绝启动，所以迁移要向后兼容——先加列、双写、再删列。真退库只能恢复快照，快照会丢窗口内的新数据。
+`--wait` 等待健康检查，避免服务尚在启动就触发回退。发布前用升级后的库启动一次旧镜像并验证业务接口。验证包含 Flyway 的兼容性配置、旧程序读写方式和应用登录后的核心操作。应用回退会保留现有迁移与数据库卷，破坏性变更需另行制定数据恢复方案。 [Compose 等待启动](https://docs.docker.com/reference/cli/docker/compose/up/) · [Flyway 迁移验证规则](https://documentation.red-gate.com/fd/flyway-ignore-migration-patterns-setting-277579002.html)
 
 ## 这条链路在真实项目里的位置
 
@@ -486,7 +568,7 @@ fi
 | :-- | :-- | :-- |
 | 状态变了、审计没写 | 审计在 AOP 或异步里，落在事务外 | Service 内同事务显式写 |
 | 两人同时受理，后者覆盖前者 | 先 SELECT 再 UPDATE | 条件 UPDATE 加 `version`，看影响行数 |
-| 通知比工单先到 | 提交前就发通知 | 事件加 `AFTER_COMMIT` |
+| 工单写入成功却查不到站内通知 | 通知写入被移到独立事务 | 核对三个 Mapper 是否处于同一数据源事务 |
 | 处理人看不到待接单 | 归属条件写死 `assignee_id` | 单开只有摘要字段的池查询 |
 | 深翻页越翻越慢 | 大 OFFSET 扫过大量行再回表 | 延迟关联或 id 游标 |
 | 回滚后应用起不来 | 新迁移不兼容旧代码 | 先加列、双写、再删列 |
@@ -521,7 +603,7 @@ fi
 
 **查询与分页**
 
-15. `EXPLAIN` 第 A 条 SQL，`key` 为 `idx_wo_reporter`，`Extra` 不含 `Using filesort`。
+15. 对代表性数据执行 `EXPLAIN`，解释是否选择 `idx_wo_reporter`、扫描行数与排序。小表允许走全表扫描。
 16. `size=51` 返回 400 与 40000。
 17. 连续两页 id 无交集，第二页首条 `updatedAt` 不高于第一页末条。
 
@@ -529,14 +611,14 @@ fi
 
 18. 完成一单后 `audit_log` 里该单为 4 行。
 19. 审计 `summary` 里搜不到 `description` 原文。
-20. 通知列表的未读数与 `items` 长度一致。
+20. 未读数按当前用户的所有未读通知统计，分页时可以大于 `items` 的长度。
 21. 标记已读后 `readAt` 非空、未读数减 1；重复调用仍 200。
 
 **测试**
 
 22. `mvn -Dtest=WorkOrderServiceTest test` 全绿，无 `UnnecessaryStubbing`。
 23. `mvn -Dtest=WorkOrderControllerTest test` 覆盖 40101、40301、40911 三个码。
-24. `mvn verify` 时集成测试真跑；无 Docker 时显示 `skipped`。
+24. 为 `*IT` 配置 Failsafe 的 `integration-test` 与 `verify` 目标，再执行 `mvn verify`。测试报告必须包含实际执行结果，无 Docker 的跳过结果单独记录。 [第 17 篇的集成测试装配](/blog/posts/java-roadmap-17-testing-junit-mockito/)
 
 **部署与回滚**
 
@@ -545,10 +627,11 @@ fi
 ```bash
 #!/usr/bin/env bash
 set -uo pipefail
-BASE=${BASE:-http://127.0.0.1:8081}; B=$(mktemp); FAIL=0
+BASE=${BASE:-http://127.0.0.1:8081}; B=$(mktemp) || exit 1; FAIL=0
+trap 'rm -f "$B"' EXIT
 tok() { curl -s -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' \
-  -d "{\"username\":\"$1\",\"password\":\"s3cret-pass\"}" | jq -r .data.accessToken; }
-A=$(tok alice); BOB=$(tok bob); CAROL=$(tok carol)
+  -d "{\"username\":\"$1\",\"password\":\"s3cret-pass\"}" | jq -er '.data.accessToken | select(type == "string" and length > 0)'; }
+A=$(tok alice) && BOB=$(tok bob) && CAROL=$(tok carol) || exit 1
 req() { local m=$1 p=$2 t=$3 d=${4:-}; local a=(-s -o "$B" -w '%{http_code}' -X "$m" "$BASE$p")
   [ -n "$t" ] && a+=(-H "Authorization: Bearer $t")
   [ -n "$d" ] && a+=(-H 'Content-Type: application/json' -d "$d"); curl "${a[@]}"; }
@@ -558,35 +641,43 @@ chk() { local ac; ac=$(jq -r '.code // -1' "$B")
 
 chk "无令牌读单" 401 40101 "$(req GET /api/work-orders/1 "" "")"
 chk "alice 建单" 201 0 "$(req POST /api/work-orders "$A" '{"title":"验收-卡纸","description":"A3 进纸即卡","priority":2}')"
-ID=$(jq -r .data.id "$B")
+ID=$(jq -er '.data.id // empty' "$B") || exit 1
 chk "carol 越权读" 403 40301 "$(req GET "/api/work-orders/$ID" "$CAROL" "")"
 chk "bob 受理" 200 0 "$(req POST "/api/work-orders/$ID/transitions" "$BOB" '{"action":"ACCEPT"}')"
 chk "重复受理" 409 40911 "$(req POST "/api/work-orders/$ID/transitions" "$BOB" '{"action":"ACCEPT"}')"
 chk "bob 提交" 200 0 "$(req POST "/api/work-orders/$ID/transitions" "$BOB" '{"action":"SUBMIT"}')"
 chk "alice 确认" 200 0 "$(req POST "/api/work-orders/$ID/transitions" "$A" '{"action":"CONFIRM"}')"
 chk "审计查询" 200 0 "$(req GET "/api/work-orders/$ID/audit" "$A" "")"
+AUDIT_COUNT=$(jq -er '.data | length' "$B") || exit 1
+[ "$AUDIT_COUNT" -eq 4 ] || FAIL=$((FAIL+1))
 req GET '/api/notifications?unread=true' "$A" "" >/dev/null
-chk "通知已读" 200 0 "$(req POST "/api/notifications/$(jq -r '.data.items[0].id' "$B")/read" "$A" "")"
-echo "审计条数: $(jq '.data | length' "$B") 失败项: $FAIL"; rm -f "$B"; [ "$FAIL" -eq 0 ]
+NOTICE=$(jq -er --arg id "$ID" 'first(.data.items[] | select((.refId | tostring) == $id) | .id)' "$B") || exit 1
+[ -n "$NOTICE" ] || exit 1
+chk "通知已读" 200 0 "$(req POST "/api/notifications/$NOTICE/read" "$A" "")"
+chk "重复已读" 200 0 "$(req POST "/api/notifications/$NOTICE/read" "$A" "")"
+echo "审计条数: $AUDIT_COUNT 失败项: $FAIL"
+[ "$FAIL" -eq 0 ]
 ```
 
 第一行故意不用 `set -e`：断言失败要计数而不是中途退出；最后一行把结果交给 `FAIL`，可以直接进 CI。
 
 ## 练习
 
-1. 加 `REOPEN`：DONE 的单在 7 天内可由提交人重开为 PENDING，并写审计。
+1. 加 `REOPEN`：DONE 的单在 7 天内可由提交人重开为 PENDING，并写审计。用注入的 `Clock` 测边界。
    **自检：** 第 8 天调用返回 409 与 40911；重开后 `assignee_id` 为 NULL，审计 from 为 DONE、to 为 PENDING。
-2. 把「我的工单」改成游标分页，同时保留 `page` 参数一个版本周期。
-   **自检：** 传 `page` 时响应带 `Deprecation` 头；只传 `cursor` 时 `EXPLAIN` 不再出现 `Using filesort`。
-3. 允许管理员在 ACCEPT 时指定 `assigneeId`。
-   **自检：** 普通 AGENT 传了也指派给自己；admin 指定 carol 后，bob 再 SUBMIT 得 40302。
-4. 让审计查询也只能看与自己有关的单，并改成游标分页。
+2. 给管理端列表增加游标分页，同时保留 `page` 一个版本周期。
+   **自检：** 对固定数据，游标翻页没有重复项，用执行计划比较扫描范围，并为旧客户端保留回归测试。
+3. 为管理员指派增加角色校验回归测试。
+   **自检：** 正常指派到 carol，指派给不存在的账号或非处理人时保持原状态与版本。
+4. 为审计查询补游标分页和越权回归测试。
    **自检：** carol 查 alice 单的审计得 403 与 40301；两页 id 无交集。
 
 ## 小结
 
 - 复杂度在「谁在什么状态能做什么」，拆成状态机与授权两条正交的轴，判定顺序是存在、权限、状态、版本。
 - 判定要落进 SQL 的 WHERE，影响行数是唯一可信的并发胜负信号。
-- 审计与业务同事务，通知在提交后异步，两者失败语义完全不同。
+- 工单、审计和站内通知一起提交，外部通知可用 Outbox 独立重试。
 - 四个错误码各管一段：401 身份、403 权限、404 存在、409 状态与版本。
 - 测试分三层，集成跑真 MySQL；部署按 sha 打标签，回滚只回应用，迁移必须向后兼容。
+
+完成以后，尝试只通过需求、测试和阶段记录搭建另一种服务。 [开始独立项目挑战](/blog/posts/java-roadmap-22-independent-project/)

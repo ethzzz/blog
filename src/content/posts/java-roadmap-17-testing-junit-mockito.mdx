@@ -7,10 +7,16 @@ category: Java学习路线
 draft: false
 ---
 
+> **本章任务 · 让一条需求先失败再通过**
+>
+> 选择空标题或任务归属规则，先观察断言失败，再恢复正确实现。分别检查服务、接口与真实 SQL。
+>
+> **过关** · 能指出红灯对应哪条规则，并记录真实执行或跳过的测试。 [继续 18 处理缓存与异步](/blog/posts/java-roadmap-18-redis-cache-async/)
+
 > [!NOTE]
 > [阶段十六](/blog/posts/java-roadmap-16-auth-and-security/) 给 task-center 接上了 `SecurityFilterChain`、JWT 过滤器、401/403 与 `owner_id`；[阶段十四](/blog/posts/java-roadmap-14-spring-mvc-contract/) 定下了 `ApiResponse`、`ErrorCode` 和校验分组。这一篇不新增业务，只回答一个问题：**怎么证明这些行为改完没坏**。顺序是先写一条会失败的 Service 单测，再补实现让它变绿；然后用 `@WebMvcTest` 一条一条断言 400、401、403；最后用 Testcontainers 起一个真的 MySQL 8.0，把「创建、读回、越权」跑在真实 SQL 上。
 >
-> 环境固定为 JDK 21、Spring Boot 3.5.x、JUnit 5、Maven 3.9，包名 `com.demo.taskcenter`。**如实说明**：写这篇时本机只有 JDK 17 且没有 Docker，文中的测试没有在本机实跑；命令输出里的期望摘要按测试方法数推算，以你机器上的实际输出为准。
+> 使用 JDK 21、Spring Boot 3.5.x、JUnit 5、Maven 3.9，包名 `com.demo.taskcenter`。命令后的摘要用于说明预期断言。实际执行数、失败数和跳过数，在本机的 Surefire 或 Failsafe 报告核对。毕业项目的测试装配已在 Docker 上验证，可用来对照配置。 [工单三层测试](/blog/posts/java-roadmap-20-graduation-workorder/#八三层测试)
 
 ## 一、先跑起来
 
@@ -60,7 +66,26 @@ draft: false
 </dependencies>
 ```
 
-`spring-boot-starter-test` 是聚合包，把 JUnit Jupiter、Mockito、AssertJ、JsonPath、Hamcrest 一起带进来，不必逐个声明版本。需要自己写版本的只有 `mybatis-spring-boot-starter-test`，它不在 Boot 的 BOM 里；Testcontainers 的版本 Boot 3.4 的 BOM 已经管了，所以这里不写。Surefire 由 Boot 父 POM 配置，JDK 21 下直接 `mvn test` 就能跑 JUnit 5，不需要额外的 `junit-platform-launcher`。
+`spring-boot-starter-test` 带来 JUnit Jupiter、Mockito、AssertJ、JsonPath 和 Hamcrest。Testcontainers 由本路线的 Spring Boot 3.5.x BOM 管理，`mybatis-spring-boot-starter-test` 则显式使用与主工程一致的 3.0.4。Boot 父 POM 配好 Surefire 后，`mvn test` 就能运行 JUnit 5。
+
+本篇的 `TaskApiIntegrationTest` 由 Surefire 执行。毕业项目的类名 `WorkOrderFlowIT` 交给 Failsafe，在 `build.plugins` 里添加下列配置后用 `mvn verify` 执行。需要 `@ServiceConnection` 时，把 `spring-boot-testcontainers` 作为 test 依赖加入 POM。
+
+```xml
+<plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-failsafe-plugin</artifactId>
+    <executions>
+        <execution>
+            <goals>
+                <goal>integration-test</goal>
+                <goal>verify</goal>
+            </goals>
+        </execution>
+    </executions>
+</plugin>
+```
+
+如果 Docker 已启动，报告却显示 skipped，并记录 Docker 客户端返回 400，先用 `docker version` 查看服务端支持的 API 范围。Docker Engine 29.9.3 与 Testcontainers 1.21.3 组合已实测可通过项目级设置恢复。在 `src/test/resources/docker-java.properties` 写入 `api.version=1.44`，再运行 `mvn verify`，确认集成测试报告的 Skipped 为 0。 [Testcontainers 兼容问题](https://github.com/testcontainers/testcontainers-java/issues/11210)
 
 ### 2. 第一条测试：先让它红
 
@@ -294,6 +319,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.demo.taskcenter.common.BusinessException;
 import com.demo.taskcenter.common.ErrorCode;
+import com.demo.taskcenter.security.AccountRoleMapper;
 import com.demo.taskcenter.security.JwtService;
 import com.demo.taskcenter.security.SecurityConfig;
 import org.junit.jupiter.api.DisplayName;
@@ -319,10 +345,14 @@ class TaskControllerTest {
     @MockitoBean
     private JwtService jwtService;
 
+    @MockitoBean
+    private AccountRoleMapper accountRoleMapper;
+
     @Test
     @DisplayName("空标题：400 + 40000，且不调用 Service")
     void blankTitle() throws Exception {
         when(jwtService.userId("ok-token")).thenReturn(7L);
+        when(accountRoleMapper.findRoles(7L)).thenReturn(java.util.List.of("USER"));
 
         mvc.perform(post("/api/tasks")
                         .header("Authorization", "Bearer ok-token")
@@ -351,6 +381,7 @@ class TaskControllerTest {
     @DisplayName("别人的任务：403 + 40301")
     void notOwner() throws Exception {
         when(jwtService.userId("ok-token")).thenReturn(7L);
+        when(accountRoleMapper.findRoles(7L)).thenReturn(java.util.List.of("USER"));
         when(service.getForUser(9L, 7L))
                 .thenThrow(new BusinessException(ErrorCode.ACCESS_DENIED));
 
@@ -382,7 +413,7 @@ mvn -Dtest=TaskControllerTest test
 
 ### 5. 集成：真的 MySQL 8.0
 
-集成测试要跑三件事：Flyway 能不能在干净库上建表、MyBatis 的 SQL 在 MySQL 方言下能不能执行、Jackson 的时间格式有没有按 `JacksonConfig` 输出。前提是阶段十六的 `JwtService` 提供 `issue(long userId, String username)` 与 `userId(String token)` 两个方法。
+集成测试要跑三件事：Flyway 能不能在干净库上建表、MyBatis 的 SQL 能不能执行、Jackson 的时间格式有没有按 `JacksonConfig` 输出。用测试专用迁移或 `@Sql` 夹具创建 `alice`（7）、`bob`（42）两条用户记录，给两人都分配 `USER` 角色，保持下面的测试 ID 与夹具一致。测试直接使用 `JwtService.issue`，登录密码验证在单独的登录测试中覆盖。
 
 ```java title="task-center/src/test/java/com/demo/taskcenter/task/TaskApiIntegrationTest.java"
 package com.demo.taskcenter.task;
@@ -433,6 +464,8 @@ class TaskApiIntegrationTest {
         registry.add("spring.datasource.url", MYSQL::getJdbcUrl);
         registry.add("spring.datasource.username", MYSQL::getUsername);
         registry.add("spring.datasource.password", MYSQL::getPassword);
+        // 仅用于容器测试签发令牌，部署密钥仍由运行环境提供。
+        registry.add("app.jwt.secret", () -> "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=");
     }
 
     @Autowired

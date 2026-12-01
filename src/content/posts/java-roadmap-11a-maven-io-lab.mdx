@@ -7,6 +7,12 @@ category: Java学习路线
 draft: false
 ---
 
+> **本章任务 · 把任务从文本导入**
+>
+> 保存三个实验文件并运行测试，再增加一个日期解析失败用例。
+>
+> **过关** · 成功样例保留中文标题，失败样例能定位物理行号。 [继续 12 接入 HTTP 与 MySQL](/blog/posts/java-roadmap-12-springboot-mybatis/)
+
 [回到路线总览](/blog/posts/java-roadmap-00-overview/) · [上一节：多线程入门](/blog/posts/java-roadmap-11-thread-basics/) · [下一节：Spring Boot + MyBatis](/blog/posts/java-roadmap-12-springboot-mybatis/)
 
 接到一份待导入的任务清单后，先在本地检查格式。每行包含优先级、截止日期和标题，用 `|` 分隔，文件编码为 UTF-8。第一处错误要带行号，方便修改原文件。全部读完且通过校验才返回任务列表。
@@ -14,6 +20,8 @@ draft: false
 ## 一、建立独立的 Maven 实验
 
 在自己的 `task-center/labs/` 内创建 `task-import` 并保存下面三个文件。Maven 3.9 和 JDK 21 已准备好时，直接在 `task-import` 目录执行 `mvn test`。首次构建需要能访问所配置的 Maven 仓库。
+
+想先看测试结果，可以解压源码包并直接进入 `java-roadmap-labs/task-import`，再回来看导入规则如何对应每条断言。 [下载 Maven 实验](/blog/java-roadmap/labs.tar.gz)
 
 ```text
 task-import/

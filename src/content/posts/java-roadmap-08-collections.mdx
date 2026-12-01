@@ -7,7 +7,98 @@ category: Java学习路线
 draft: false
 ---
 
-日常业务代码里 80% 的时间都在跟集合打交道。Java 的集合框架比 JS 的 `Array` + `Object` + `Map` + `Set` 要复杂得多，但也更有条理。这一篇把整个框架的骨架讲清楚，配上常用操作的速查表。
+> **本章任务 · 运行内存任务板**
+>
+> 保存本章的 TaskBoardLab.java，运行创建、完成、查找和重复编号检查。再用自己定义的存储接口重写。
+>
+> **过关** · 内置检查通过，尝试修改返回的列表失败，列表里的历史快照保持一致。 [继续 09 区分失败原因](/blog/posts/java-roadmap-09-exception-generics/)
+
+## 先运行一块内存任务板
+
+用 `LinkedHashMap` 同时获得唯一编号、按编号查找和插入顺序。重复 ID 的判断交给一次 `putIfAbsent`。任务值由 `record` 保存，每次完成都替换一条记录，旧列表仍代表之前的状态。
+
+保存为 `task-center/labs/08-board/TaskBoardLab.java`。
+
+```java title="TaskBoardLab.java"
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Optional;
+
+public class TaskBoardLab {
+    record Task(long id, String title, boolean done) {
+        Task {
+            if (id <= 0 || title == null || title.isBlank()) {
+                throw new IllegalArgumentException("任务需要正编号和非空标题");
+            }
+            title = title.strip();
+        }
+
+        Task completed() {
+            return done ? this : new Task(id, title, true);
+        }
+    }
+
+    static final class TaskBoard {
+        private final Map<Long, Task> tasks = new LinkedHashMap<>();
+
+        void add(Task task) {
+            if (tasks.putIfAbsent(task.id(), task) != null) {
+                throw new IllegalArgumentException("重复任务编号 " + task.id());
+            }
+        }
+
+        Optional<Task> find(long id) {
+            return Optional.ofNullable(tasks.get(id));
+        }
+
+        void complete(long id) {
+            Task task = find(id).orElseThrow(() -> new NoSuchElementException("任务 " + id));
+            tasks.put(id, task.completed());
+        }
+
+        List<Task> snapshot() {
+            return List.copyOf(tasks.values());
+        }
+    }
+
+    public static void main(String[] args) {
+        TaskBoard board = new TaskBoard();
+        board.add(new Task(12, "整理工单", false));
+        board.add(new Task(3, "写回归测试", false));
+        List<Task> before = board.snapshot();
+        check(before.get(0).id() == 12 && before.get(1).id() == 3, "列表按插入顺序");
+
+        try {
+            board.add(new Task(12, "覆盖旧标题", false));
+            throw new AssertionError("允许了重复编号");
+        } catch (IllegalArgumentException expected) {
+            check(board.find(12).orElseThrow().title().equals("整理工单"), "原任务仍在");
+        }
+
+        board.complete(12);
+        check(board.find(12).orElseThrow().done() && !before.get(0).done(), "快照保留原状态");
+        try {
+            before.clear();
+            throw new AssertionError("快照可以被修改");
+        } catch (UnsupportedOperationException expected) {
+            check(board.snapshot().size() == 2, "任务总数仍为 2");
+        }
+        System.out.println("通过：顺序、重复编号、状态快照和只读列表");
+    }
+
+    private static void check(boolean result, String message) {
+        if (!result) throw new AssertionError(message);
+    }
+}
+```
+
+```bash
+java TaskBoardLab.java
+```
+
+把 `putIfAbsent` 临时改成 `put` 再跑，重复编号的检查会因为原任务被覆盖而失败。恢复后把 `snapshot()` 临时改成 `new java.util.ArrayList<>(tasks.values())`，能观察到结构可修改与原集合保留数据是两条不同的性质。阶段九会细分这里的输入错误与编号冲突，阶段十一会把完成任务扩成并发实验。这个示例的 `LinkedHashMap` 只供单线程使用。
 
 ## 集合框架全景
 

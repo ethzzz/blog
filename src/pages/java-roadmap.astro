@@ -44,9 +44,14 @@ const groups = [
 		chapters: chapters.filter(({ stage }) => stage === 20),
 	},
 	{
+		title: "独立项目挑战",
+		description: "从一份需求出发，自行设计、实现并交付设备借还服务。",
+		chapters: chapters.filter(({ stage }) => stage === 22),
+	},
+	{
 		title: "独立速成教程",
 		description: "按主题复习 Java 和 Spring Boot，数据库示例使用 Spring Data JPA。",
-		chapters: chapters.filter(({ stage }) => stage >= 21 || Number.isNaN(stage)),
+		chapters: chapters.filter(({ stage }) => stage === 21 || stage > 22 || Number.isNaN(stage)),
 	},
 ].filter(({ chapters }) => chapters.length > 0);
 ---

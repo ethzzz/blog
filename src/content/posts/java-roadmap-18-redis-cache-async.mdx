@@ -7,6 +7,12 @@ category: Java学习路线
 draft: false
 ---
 
+> **本章任务 · 让后台工作有可查的进度**
+>
+> 先观察任务详情的缓存命中，再发起导出并在本地模拟一次处理失败。
+>
+> **过关** · 能区分缓存与数据库的状态，失败记录可查，重试可用业务键识别重复。 [继续 19 演练发布与回退](/blog/posts/java-roadmap-19-deploy-and-troubleshoot/)
+
 > [!NOTE]
 > 阶段十七把 task-center 的回归测试补齐了，其中一条用例断言「查询不存在返回 404」。这一篇把同一个查询放进缓存，于是测试要回答的问题变了：**命中缓存的时候，这条用例还能证明什么**。
 >
@@ -334,11 +340,12 @@ public class TaskCacheService {
 }
 ```
 
-Controller 加一个详情端点，404 仍然走阶段十四的错误码，不新造一套：
+替换阶段十六已有的详情方法，保留请求身份与归属检查。先在 `TaskMapper` 增加返回 `Long` 的 `findOwnerId`，SQL 为 `SELECT owner_id FROM task WHERE id = #{id}`。这个实验中归属写入后固定，主键不会复用。若后端支持任务转交，缓存键还要纳入归属或版本，更新时作废旧缓存。
 
-```java title="task-center/src/main/java/com/demo/taskcenter/task/TaskController.java（新增方法）"
+```java title="TaskController.java（替换详情方法）"
     @GetMapping("/{id}")
-    public ApiResponse<Task> detail(@PathVariable long id) {
+    public ApiResponse<Task> get(@PathVariable long id, @AuthenticationPrincipal Long userId) {
+        service.requireOwned(id, userId);
         Task task = cacheService.findById(id);
         if (task == null) {
             throw new BusinessException(ErrorCode.TASK_NOT_FOUND);
@@ -347,7 +354,15 @@ Controller 加一个详情端点，404 仍然走阶段十四的错误码，不�
     }
 ```
 
-构造器同时多一个 `TaskCacheService` 依赖；`ApiResponse`、`BusinessException`、`ErrorCode`、`@GetMapping`、`@PathVariable` 在阶段十四就已经 import 过，不需要新增。
+```java title="TaskService.java（增加归属检查）"
+    public void requireOwned(long id, long userId) {
+        Long ownerId = mapper.findOwnerId(id);
+        if (ownerId == null) throw new BusinessException(ErrorCode.TASK_NOT_FOUND);
+        if (!ownerId.equals(userId)) throw new BusinessException(ErrorCode.ACCESS_DENIED);
+    }
+```
+
+构造器增加 `TaskCacheService` 依赖。缓存命中只省掉详情查询，主键上的归属查询每次都走数据库。启动后的验收同时比较 alice 和 bob 的结果。缓存服务的空值命中可在单测中验证，详情请求不存在时会在归属查询处提前结束。
 
 配置动三处：Redis 连接（含超时必须显式给）、两个实验开关、日志格式。`spring.data.redis.timeout` 默认值偏长，Redis 卡住时会把 Tomcat 线程一起拖住；这里给 300 毫秒，配合上一节的「失败降级查库」，缓存挂了接口还能用，只是慢。
 
@@ -381,32 +396,35 @@ logging:
 
 `soft-ttl-ms` 在学习环境设成 20 秒，是为了不用等五分钟就能看到逻辑过期；生产上是分钟级。`page-delay-ms` 只服务于本节的并发实验，导出时每页之间停 200 毫秒，让线程池有机会被填满，上线前必须设成 0。`spring.cache.type` 显式写 `none` 是一句声明：本项目不使用 Spring Cache 抽象，理由在第六节。
 
-启动并造一条任务，然后连续查两次：
+启动应用后，沿用阶段十六的登录步骤取得 alice 和 bob 的令牌。在下面的命令中用实际创建响应取得 ID。
 
 ```bash
 cd task-center && mvn -q spring-boot:run
 ```
 
 ```bash
-curl -s -X POST http://127.0.0.1:8081/api/tasks \
+BASE=http://127.0.0.1:8081
+ID=$(curl -fsS -X POST "$BASE/api/tasks" \
+  -H "Authorization: Bearer $ALICE" \
   -H 'Content-Type: application/json' \
-  -d '{"title":"缓存实验","priority":2,"dueAt":"2026-12-01T18:00:00","meta":{}}'
+  -d '{"title":"缓存实验","priority":2,"dueAt":"2099-01-01T18:00:00","meta":{}}' | jq -er '.data.id')
 
-curl -s http://127.0.0.1:8081/api/tasks/1
-curl -s http://127.0.0.1:8081/api/tasks/1
+curl -fsS "$BASE/api/tasks/$ID" -H "Authorization: Bearer $ALICE"
+curl -fsS "$BASE/api/tasks/$ID" -H "Authorization: Bearer $ALICE"
+curl -s -o /dev/null -w '%{http_code}\n' "$BASE/api/tasks/$ID" -H "Authorization: Bearer $BOB"
 
 docker compose -f docker-compose.redis.yml exec redis-lab \
   redis-cli -a lab123456 --no-auth-warning --scan --pattern 'task:v1:*'
 ```
 
-输出：两次 GET 的 body 完全一致，形如 `{"code":0,"message":"ok","data":{"id":"1","title":"缓存实验",...}}`；第二次之后日志里多出 `cache filled id=1 found=true physicalTtlMs=...` 与 `cache hit id=1 remainMs=...` 两行。`--scan` 只列出一个 key `task:v1:detail:1`。注意第二次请求的 `remainMs` 比第一次小，这是逻辑过期在倒数，不是 Redis 的 TTL 在倒数——`PTTL task:v1:detail:1` 给出的数是 25 分钟上下，因为物理 TTL 是「逻辑过期加上 `HARD_EXTRA_MS` 那段余量」。
+预期 alice 的两次 GET 返回相同的 `data`，响应各有自己的 `traceId`。日志先出现 `cache filled` 再出现 `cache hit`。bob 得到 403。用实际 ID 查 `task:v1:detail:<id>` 的 Redis TTL，与日志里的 `remainMs` 对比，后者是应用层的逻辑过期时间。
 
 等过 20 秒再并发查两次，看逻辑过期分支：
 
 ```bash
 sleep 21
-curl -s http://127.0.0.1:8081/api/tasks/1 > /dev/null &
-curl -s http://127.0.0.1:8081/api/tasks/1 > /dev/null &
+curl -fsS "$BASE/api/tasks/$ID" -H "Authorization: Bearer $ALICE" > /dev/null &
+curl -fsS "$BASE/api/tasks/$ID" -H "Authorization: Bearer $ALICE" > /dev/null &
 wait
 ```
 
@@ -414,10 +432,10 @@ wait
 
 ### 3. 异步导出：先落表，再排队
 
-导出不是一个 tick 能做完的事，所以先给它一张表。状态机的四个状态不是为了好看，是为了让「谁在执行」「失败了几次」「能不能重试」都能用一条 SQL 查出来。
+先给导出一张表，让状态和尝试次数都能查询。主线里第 16 篇已经使用 `V4`，这里使用 `V5`。如果你的项目已给其他迁移用了 `V5`，给新脚本分配下一个可用版本。已经执行的迁移保留原文件。
 
 ```sql
--- task-center/src/main/resources/db/migration/V4__export_task.sql
+-- task-center/src/main/resources/db/migration/V5__export_task.sql
 CREATE TABLE export_task (
   id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   status      VARCHAR(16)     NOT NULL DEFAULT 'PENDING',
@@ -535,7 +553,7 @@ public interface ExportTaskMapper {
     int markRunning(@Param("id") long id);
 
     @Update("""
-        UPDATE export_task SET status = 'SUCCEEDED', file_path = #{filePath}
+        UPDATE export_task SET status = 'SUCCEEDED', file_path = #{filePath}, last_error = NULL
         WHERE id = #{id}
         """)
     int markSucceeded(@Param("id") long id, @Param("filePath") String filePath);
@@ -677,7 +695,7 @@ public class ExportService {
         }
     }
 
-    /** 进程重启、队列丢失、失败重试都靠这张表捞回来；认领那一步保证重复投递不会重复执行 */
+    /** 恢复仍为 PENDING 的请求与明确标为 FAILED 的任务。 */
     @Scheduled(fixedDelay = 5_000L)
     public void sweep() {
         List<Long> due = mapper.findRetryable(MAX_ATTEMPTS, 5);
@@ -727,6 +745,7 @@ public class ExportService {
 package com.demo.taskcenter.export;
 
 import com.demo.taskcenter.common.ApiResponse;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -735,6 +754,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/exports")
+@PreAuthorize("hasRole('ADMIN')")
 public class ExportController {
 
     private final ExportService service;
@@ -757,11 +777,12 @@ public class ExportController {
 }
 ```
 
-现在把它打满。核心 2、队列 8、最大 4，能同时容纳 12 个任务（4 个线程加 8 个排队），第 13 个开始走拒绝策略：
+这里导出全量任务，因此提交和查进度都限定管理员。先用阶段十六的角色装配获得 `ADMIN_TOKEN`，再用一个普通账号确认提交返回 403。核心 2、队列 8、最大 4，同时可容纳 4 个运行和 8 个排队任务。队列饱和后可以从日志观察调用者执行策略。
 
 ```bash
 for i in $(seq 1 18); do
-  curl -s -o /dev/null -w '%{http_code} ' -X POST http://127.0.0.1:8081/api/exports &
+  curl -s -o /dev/null -w '%{http_code} ' -X POST "$BASE/api/exports" \
+    -H "Authorization: Bearer $ADMIN_TOKEN" &
 done
 wait
 ```
@@ -781,10 +802,12 @@ wait
 查询状态能看出状态机在动：
 
 ```bash
-curl -s http://127.0.0.1:8081/api/exports/3
+EXPORT_ID=$(curl -fsS -X POST "$BASE/api/exports" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" | jq -er '.data')
+curl -fsS "$BASE/api/exports/$EXPORT_ID" -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-输出形如 `{"code":0,"message":"ok","data":{"id":3,"status":"SUCCEEDED","attempts":1,"filePath":"task-export-3.csv",...}}`。`attempts` 是 1 而不是 0，因为 `markRunning` 在认领时做了 `attempts = attempts + 1`。如果在导出进行中查，会看到 `RUNNING`；把 `data/exports` 目录设成只读再提交，就会看到 `FAILED` 加一条 `last_error`，五秒后 `sweep` 会把它捞起来重试，`attempts` 变成 2。
+输出中的 `status` 为 `SUCCEEDED`，`filePath` 为生成的 CSV 文件名。`markRunning` 每次成功认领会加一次 `attempts`，正常完成只记 1 次。把 `data/exports` 目录设成只读再提交，可以看到 `FAILED` 和 `lastError`。恢复目录写权限后等 `sweep` 重试，状态变成 `SUCCEEDED`，`attempts` 保留累计次数，`lastError` 清空。
 
 ## 二、机制
 
@@ -1095,7 +1118,7 @@ key 的命名是低成本的纪律，写错了要等到排查时才痛：
 
 选它的前提是「丢任务比变慢更糟」。反过来，如果导出可以丢（比如可以由用户重试），`AbortPolicy` 加一个明确的 429 或 503 反而更诚实；如果希望「排队等一会儿」，`DiscardOldestPolicy` 要先想清楚丢掉的最老任务由谁负责。
 
-**优雅停机。** `setWaitForTasksToCompleteOnShutdown(true)` 加 `setAwaitTerminationSeconds(30)` 让容器关闭时先做完手上的任务。没有这两行，发布时正在跑的导出会被直接杀掉，数据库里留下 `RUNNING` 状态的行。所以要有一个兜底：`updated_at` 超过一定时间还是 `RUNNING` 的，视为失败并回收。
+**优雅停机。** `setWaitForTasksToCompleteOnShutdown(true)` 和 `setAwaitTerminationSeconds(30)` 给任务一个收尾窗口，容器停止超时也要覆盖这个窗口。当前示例只恢复 PENDING 与 FAILED。进程突然退出可能留下 RUNNING，学习时先确认该执行器已经停止，再在本地核对状态和已有文件。自动回收要为认领加入租约和执行令牌，过期后才能重新认领，写成功状态时再次匹配令牌，防止旧执行器覆盖新结果。
 
 **异常去哪了。** `@Async` 方法返回 `void` 时，抛出的异常不会传播给调用方，默认只打一条日志。要拿到异常，要么返回 `CompletableFuture`，要么实现 `AsyncUncaughtExceptionHandler`。本文的 `dispatch` 把异常全部就地捕获并落成 `FAILED` 状态，就是因为「异步方法的异常没人接」这件事在排障时极其费时。
 
@@ -1151,7 +1174,7 @@ Outbox 是同一套思路的延伸：导出的可靠性靠 `export_task`，跨�
 | 契约 | 详情接口响应不变；导出从同步改异步后返回什么 | `GET /api/tasks/{id}` 不变；`POST /api/exports` 返回任务 id，`GET /api/exports/{id}` 查状态 |
 | 实现 | 三条读路径、锁、线程池、状态机 | `TaskCacheService`、`RedisLock`、`AsyncConfig`、`ExportTask` + `ExportTaskMapper` + `ExportService` |
 | 验证 | 怎么证明缓存真的生效、拒绝策略真的触发 | 两次 GET 的日志、`redis-cli` 查 key、18 个并发 curl 看 `caller thread` |
-| 上线 | 缓存挂了怎么办、发布时正在跑的任务怎么办 | 300 毫秒超时 + 降级查库；`awaitTerminationSeconds` + `RUNNING` 超时回收 |
+| 上线 | 缓存挂了怎么办、发布时正在跑的任务怎么办 | 300 毫秒超时与降级查库；停机等待，自动恢复扩展采用认领租约 |
 
 本步动到的文件：
 
@@ -1170,7 +1193,7 @@ Outbox 是同一套思路的延伸：导出的可靠性靠 `export_task`，跨�
 | `task/TaskService.java` | 改 | 更新后 `evictAfterCommit`，而不是立即删 |
 | `pom.xml` | 改 | 加 `spring-boot-starter-data-redis` 与 `commons-pool2`，版本交给 BOM |
 | `application.yml` | 改 | Redis 连接与超时、`soft-ttl-ms`、日志加 `%thread` |
-| `db/migration/V4__export_task.sql` | 新增 | `export_task` 与索引 |
+| `db/migration/V5__export_task.sql` | 新增 | `export_task` 与索引 |
 
 **这一步不做什么，同样要写清楚。** 不做多级缓存（本地 Caffeine 留给真实的高并发场景）；不做 binlog 订阅（Outbox 的投递器先用手写轮询，需要时再换）；不做分布式事务（只承诺最终一致）；不调 Tomcat 线程数（那是阶段十九的事）。
 
@@ -1245,7 +1268,7 @@ class TaskCacheServiceTest {
 | 业务跑过 TTL，两个实例同时写 | 锁过期而业务未结束 | 看门狗续期 + 数据层幂等（唯一索引、条件更新），锁不能当保证 |
 | 线程数莫名上涨 | 用了默认 `SimpleAsyncTaskExecutor` | 自定义 `ThreadPoolTaskExecutor`，给四个参数和线程名前缀 |
 | 池满了接口变慢但没报错 | `CallerRunsPolicy` 把任务退回 Tomcat 线程 | 接受背压，或换 `AbortPolicy` 返回 503；监控 `caller thread` 日志 |
-| 发布后导出任务卡在 `RUNNING` | 停机没等待任务，或线程被杀 | `awaitTerminationSeconds` + 按 `updated_at` 回收超时的 `RUNNING` |
+| 发布后导出任务卡在 `RUNNING` | 停机超过等待时间，或进程提前退出 | 检查执行器与输出文件，再加带执行令牌的超时回收 |
 | 失败任务无限重试 | 没有 `attempts` 上限和退避 | 上限 + `next_retry_at` + 失败原因分类 |
 | 消息发了但数据回滚 | 在事务里做远程调用 | Outbox：同事务落一行，投递器重试 |
 | Redis 挂掉导致接口 500 | 缓存操作没有降级 | 短超时 + 捕获异常当未命中；限流保护数据库 |
@@ -1258,7 +1281,7 @@ class TaskCacheServiceTest {
 - [ ] `redis-cli DEL task:v1:detail:1` 后并发查两次，日志里只有一次 `cache filled`，另一次是 `fallback to db` 或直接命中。
 - [ ] 更新一条任务后 `GET` 能读到新值，紧接着 `EXISTS task:v1:detail:1` 为 0，下一次 `GET` 才把它重建（删除发生在提交之后）。
 - [ ] 18 个并发 `POST /api/exports` 全部返回 200，日志里至少有一行 `export pool saturated`，且该行之后的 `export done` 的 `thread` 是 `http-nio-...`。
-- [ ] `GET /api/exports/{id}` 的 `attempts` 为 1、`status` 为 `SUCCEEDED`；把导出目录改成不可写后重新提交，能看到 `FAILED` 与 `last_error`，五秒后 `attempts` 变成 2。
+- [ ] 正常导出时，`GET /api/exports/{id}` 返回 `SUCCEEDED`、`attempts=1` 和 CSV 文件名。制造一次写入失败后恢复目录可写，等待调度重试。核对最终状态为 `SUCCEEDED`，累计次数增加，`lastError` 为空。
 - [ ] 停掉 Redis 后 `GET /api/tasks/1` 仍返回 200（降级查库），日志里有 `cache read failed`，接口耗时变长但没有 500。
 
 ## 练习

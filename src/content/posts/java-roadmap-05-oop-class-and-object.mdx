@@ -7,7 +7,13 @@ category: Java学习路线
 draft: false
 ---
 
-JS 从 ES6 起也有了 `class`，但底层仍然是原型链。Java 的类是**真正的类**：字段类型固定、方法必须声明返回类型、实例化必须 `new`。这个阶段把 Java OOP 的地基一次搭起来。
+> **本章任务 · 让对象守住任务规则**
+>
+> 把上一章的标题与优先级放进 Task 的构造入口，再加入 complete()。
+>
+> **过关** · 空白标题和越界优先级在创建时被拒，外部通过方法完成任务。 [继续 06 拆出规则策略](/blog/posts/java-roadmap-06-oop-inheritance-polymorphism/)
+
+先决定任务有哪些字段，以及哪些规则必须由任务对象自己维护。下面用 Java 与 JS 的用户类认识构造器和访问范围，再用图书示例练习把状态变化收进方法。
 
 ## 从 JS 的 class 到 Java 的 class
 
@@ -423,7 +429,7 @@ public class User implements java.io.Serializable {
 
 写业务代码时 getter/setter 一般由 **IDE 自动生成**（IDEA：`Alt+Insert`；VS Code：右键 → Source Action），或者用 **Lombok** 库的 `@Data` 注解一键生成。
 
-## record：不可变数据类（JDK 14+）
+## record：固定组件的值对象（JDK 16 起正式支持）
 
 如果只是要一个"纯数据容器"，用 `record` 一行搞定，编译器自动生成 getter、`equals`、`hashCode`、`toString`、构造器：
 
@@ -442,7 +448,7 @@ new Point(1, 2).equals(new Point(1, 2));   // true
 
 `record` 的限制：
 
-- 字段隐式 `private final`，**不能修改**
+- 组件字段隐式 `private final`。字段引用固定，但它指向的可变对象仍可被修改。组件为集合时，可在构造器中用 `List.copyOf` 复制并限制结构修改，元素本身仍需按业务规则处理。 [Java 21 Record 文档](https://docs.oracle.com/en/java/javase/21/language/records.html)
 - 不能继承其他类（隐式继承 `java.lang.Record`）
 - 可以实现接口
 - 可以加静态字段、静态方法、实例方法
@@ -603,7 +609,7 @@ User u = new User("Tom");
 u.greet();
 User.getCount();          // 静态方法通过类名调用
 
-// record（JDK 14+）
+// record（JDK 16 起正式支持）
 public record Point(int x, int y) {}
 Point p = new Point(1, 2);
 p.x();
@@ -619,6 +625,6 @@ p.x();
 - 包名反向域名，全小写；`java.lang` 自动导入
 - 方法重载：同名不同参；不能只靠返回类型区分
 - JavaBean 约定：无参构造 + private 字段 + getter/setter
-- 纯数据类用 `record`，一行搞定不可变数据
+- DTO 与快照适合用 `record`。有可变组件时，在边界上明确复制策略。
 
 下一阶段进入继承与多态——Java OOP 真正有意思的部分。

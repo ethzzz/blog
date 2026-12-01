@@ -7,8 +7,16 @@ category: Java学习路线
 draft: false
 ---
 
+> **本章任务 · 从一条 POST 追到数据库**
+>
+> 启动最小工程，建一条任务并按 ID 查回。把构造校验经验带进请求 DTO。
+>
+> **过关** · 看见生成的 ID，空标题得到 400，回滚后任务仍未完成。 [继续 13 找到事务边界](/blog/posts/java-roadmap-13-spring-core-ioc-aop/)
+
 > [!NOTE]
 > 从空目录建立 `task-center`，通过 HTTP 创建、读取、修改和删除任务。保留 [11A 工程预备实验](/blog/posts/java-roadmap-11a-maven-io-lab/) 的 Maven 目录和测试经验，本篇加入 Spring 容器、HTTP 请求和真实的 MySQL 连接。
+
+可以解压源码包，进入 `java-roadmap-labs/task-center`。按本篇「启动和验证」启动 MySQL 后执行 `mvn test`，对照请求、事务和数据库结果阅读正文。 [下载 Maven 实验](/blog/java-roadmap/labs.tar.gz)
 
 ## 知识地图
 
