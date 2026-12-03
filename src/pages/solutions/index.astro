@@ -10,6 +10,11 @@ export const prerender = false;
 
 import { getCollection } from "astro:content";
 import ViewCount from "@components/ViewCount.astro";
+import {
+	countPracticeExercises,
+	PRACTICE_GROUPS,
+	PRACTICE_TRACKS,
+} from "@constants/practice-tracks";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import { Icon } from "astro-icon/components";
 import { fetchSolutions, type PublicSolution } from "../../utils/practice-api";
@@ -48,6 +53,10 @@ const grouped = [...groups.entries()]
 	.sort((a, b) => a.postTitle.localeCompare(b.postTitle, "zh-Hans-CN"));
 
 const total = solutions.length;
+const exerciseCount = PRACTICE_TRACKS.reduce(
+	(sum, track) => sum + countPracticeExercises(track),
+	0,
+);
 
 // 显式声明成 Record：接口返回的 difficulty 是 string，不加索引签名 TS 会报 7053
 const difficultyStyle: Record<string, string> = {
@@ -56,61 +65,91 @@ const difficultyStyle: Record<string, string> = {
 	困难: "bg-[var(--btn-regular-bg)] text-[var(--btn-content)]",
 };
 ---
-<MainGridLayout title="练习实践" description="学习路线里每道练习题的参考解答，按原文分组">
+<MainGridLayout title="练习实践" description="按方向练习 JavaScript、TypeScript、Java、Node.js 和算法，或查阅学习路线的已发布解答。">
     <div class="flex w-full rounded-[var(--radius-large)] overflow-hidden relative mb-4">
         <div class="card-base z-10 px-6 md:px-9 pt-6 pb-4 relative w-full text-black/90 dark:text-white/90">
             <div class="onload-animation">
-                <div class="transition w-full block font-bold mb-3 text-3xl md:text-[2.25rem]/[2.75rem] text-black/90 dark:text-white/90">
+                <h1 class="transition w-full block font-bold mb-3 text-3xl md:text-[2.25rem]/[2.75rem] text-black/90 dark:text-white/90">
                     练习实践
-                </div>
-                <div class="text-black/60 dark:text-white/60 mb-5" data-pagefind-body>
-                    学习路线里每道练习题的参考答案，共 {total} 题，按所属文章分组。
-                    建议先自己动手做一遍，再回来看解答——卡住的时候翻答案，收获是最小的。
-                </div>
-                <div class="border-[var(--line-divider)] border-dashed border-b-[1px] mb-5"></div>
+                </h1>
+                <p class="text-75 mb-3" data-pagefind-body>
+                    按方向选择练习。先独立完成，再用自测条件和参考思路复盘。
+                </p>
+                <a href="#published-solutions" class="text-sm font-semibold text-[var(--primary)] hover:underline">
+                    查看学习路线解答
+                </a>
             </div>
 
-            {apiError && (
-                <div class="mb-4 px-4 py-3 rounded-lg bg-[var(--btn-regular-bg)] text-sm text-black/60 dark:text-white/60">
-                    解答列表暂时拉不到：{apiError}
-                </div>
-            )}
-
-            {total === 0 && !apiError && (
-                <div class="py-10 text-center text-sm text-black/40 dark:text-white/40">还没有已发布的解答</div>
-            )}
-
-            <div class="flex flex-col gap-6 onload-animation">
-                {grouped.map((g) => (
-                    <div class="card-base !bg-transparent p-4">
-                        <div class="flex flex-row items-center gap-2 mb-3">
-                            <Icon name="material-symbols:menu-book-outline-rounded" class="text-[1.25rem] text-[var(--primary)]" />
-                            {g.postUrl ? (
-                                <a href={g.postUrl} class="font-bold text-lg transition hover:text-[var(--primary)] active:scale-95">
-                                    {g.postTitle}
-                                </a>
-                            ) : (
-                                <span class="font-bold text-lg">{g.postTitle}</span>
-                            )}
-                            <span class="text-sm text-black/40 dark:text-white/40">({g.list.length} 题)</span>
-                        </div>
-                        <div class="flex flex-col gap-1">
-                            {g.list.map((s) => (
-                                <a href={url(`/solutions/${s.slug}/`)}
-                                   class="flex flex-row items-center gap-3 px-3 py-2 rounded-lg transition hover:bg-[var(--btn-regular-bg)] active:scale-95">
-                                    <span class="text-sm text-black/30 dark:text-white/30 w-6 shrink-0 text-right">{s.order || "-"}</span>
-                                    <span class="flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{s.title}</span>
-                                    {/* 列表只展示、不上报（primary 只在详情页传），整页合并成一次批量请求 */}
-                                    <ViewCount slug={s.slug} class="shrink-0" />
-                                    <span class:list={["text-xs px-2 py-0.5 rounded-md shrink-0", difficultyStyle[s.difficulty] ?? difficultyStyle["中等"]]}>
-                                        {s.difficulty}
-                                    </span>
-                                </a>
+            <section class="mt-7 mb-8 onload-animation" aria-labelledby="practice-tracks-title">
+                <h2 id="practice-tracks-title" class="text-xl font-bold text-90 mb-3">
+                    专项练习 <span class="ml-2 text-sm font-normal text-75">{exerciseCount} 题</span>
+                </h2>
+                {PRACTICE_GROUPS.map((group) => (
+                    <div class="mb-4 last:mb-0">
+                        <h3 class="mb-2 text-sm font-bold text-75">{group.name}</h3>
+                        <ul class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            {group.tracks.map((track) => (
+                                <li>
+                                    <a href={url(`/solutions/tracks/${track.id}/`)}
+                                       class="block h-full rounded-xl border border-[var(--line-divider)] px-4 py-3 transition hover:bg-[var(--btn-regular-bg)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--primary)]">
+                                        <span class="flex items-start justify-between gap-2">
+                                            <span class="font-bold text-90">{track.name}</span>
+                                            <span class="shrink-0 text-xs text-75">{countPracticeExercises(track)} 题</span>
+                                        </span>
+                                        <span class="block mt-1 text-sm text-75">{track.description}</span>
+                                    </a>
+                                </li>
                             ))}
-                        </div>
+                        </ul>
                     </div>
                 ))}
-            </div>
+            </section>
+
+            <section id="published-solutions" class="scroll-mt-24 border-t border-dashed border-[var(--line-divider)] pt-5" aria-labelledby="published-solutions-title">
+                <h2 id="published-solutions-title" class="text-xl font-bold text-90 mb-2">学习路线解答</h2>
+                <p class="text-sm text-75 mb-4">已发布 {total} 道解答，按所属文章分组。</p>
+                {apiError && (
+                    <div class="mb-4 px-4 py-3 rounded-lg bg-[var(--btn-regular-bg)] text-sm text-black/60 dark:text-white/60">
+                        解答列表暂时拉不到：{apiError}
+                    </div>
+                )}
+
+                {total === 0 && !apiError && (
+                    <div class="py-10 text-center text-sm text-black/40 dark:text-white/40">还没有已发布的解答</div>
+                )}
+
+                <div class="flex flex-col gap-6 onload-animation">
+                    {grouped.map((g) => (
+                        <div class="card-base !bg-transparent p-4">
+                            <div class="flex flex-row items-center gap-2 mb-3">
+                                <Icon name="material-symbols:menu-book-outline-rounded" class="text-[1.25rem] text-[var(--primary)]" />
+                                {g.postUrl ? (
+                                    <a href={g.postUrl} class="font-bold text-lg transition hover:text-[var(--primary)] active:scale-95">
+                                        {g.postTitle}
+                                    </a>
+                                ) : (
+                                    <span class="font-bold text-lg">{g.postTitle}</span>
+                                )}
+                                <span class="text-sm text-black/40 dark:text-white/40">({g.list.length} 题)</span>
+                            </div>
+                            <div class="flex flex-col gap-1">
+                                {g.list.map((s) => (
+                                    <a href={url(`/solutions/${s.slug}/`)}
+                                       class="flex flex-row items-center gap-3 px-3 py-2 rounded-lg transition hover:bg-[var(--btn-regular-bg)] active:scale-95">
+                                        <span class="text-sm text-black/30 dark:text-white/30 w-6 shrink-0 text-right">{s.order || "-"}</span>
+                                        <span class="flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{s.title}</span>
+                                        {/* 列表只展示、不上报（primary 只在详情页传），整页合并成一次批量请求 */}
+                                        <ViewCount slug={s.slug} class="shrink-0" />
+                                        <span class:list={["text-xs px-2 py-0.5 rounded-md shrink-0", difficultyStyle[s.difficulty] ?? difficultyStyle["中等"]]}>
+                                            {s.difficulty}
+                                        </span>
+                                    </a>
+                                ))}
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            </section>
         </div>
     </div>
 </MainGridLayout>

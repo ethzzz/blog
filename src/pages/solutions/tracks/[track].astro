@@ -1,0 +1,57 @@
+---
+import type { GetStaticPaths, InferGetStaticPropsType } from "astro";
+import { countPracticeExercises, PRACTICE_TRACKS } from "@constants/practice-tracks";
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { url } from "@utils/url-utils";
+
+export const getStaticPaths = (() =>
+	PRACTICE_TRACKS.map((track) => ({
+		params: { track: track.id },
+		props: { track },
+	}))) satisfies GetStaticPaths;
+
+type Props = InferGetStaticPropsType<typeof getStaticPaths>;
+const { track } = Astro.props;
+const title = `${track.name}练习`;
+const trackPath = `/solutions/tracks/${track.id}/`;
+---
+
+<MainGridLayout title={title} description={track.description}>
+    <div class="card-base onload-animation px-6 py-6 md:px-9 text-90" data-pagefind-body>
+        <a href={url("/solutions/")} class="inline-block mb-4 text-sm font-semibold text-[var(--primary)] hover:underline">
+            返回练习实践
+        </a>
+        <h1 class="mb-2 text-3xl font-bold">{title}</h1>
+        <p class="mb-2 text-75">{track.description}</p>
+        <p class="mb-5 text-sm text-75">{track.topics.length} 个主题 · {countPracticeExercises(track)} 题</p>
+
+        <nav aria-label="练习主题" class="mb-7">
+            <ul class="flex flex-wrap gap-2">
+                {track.topics.map((topic) => (
+                    <li>
+                        <a href={`#topic-${topic.id}`} class="btn-regular inline-block rounded-lg px-3 py-1.5 text-sm font-semibold">
+                            {topic.title}
+                        </a>
+                    </li>
+                ))}
+            </ul>
+        </nav>
+
+        {track.topics.map((topic) => (
+            <section id={`topic-${topic.id}`} class="scroll-mt-24 border-t border-dashed border-[var(--line-divider)] py-5 last:pb-0">
+                <h2 class="mb-2 text-lg font-bold">{topic.title}</h2>
+                <ol class="space-y-1.5">
+                    {topic.exercises.map((exercise) => (
+                        <li id={exercise.id} class="scroll-mt-24">
+                            <a href={url(`${trackPath}${exercise.id}/`)}
+                               class="flex items-center justify-between gap-3 rounded-lg px-3 py-2 text-sm font-semibold transition hover:bg-[var(--btn-regular-bg)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--primary)]">
+                                <span>{exercise.title}</span>
+                                <span class="shrink-0 rounded-md px-2 py-0.5 text-xs font-normal bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">{exercise.difficulty}</span>
+                            </a>
+                        </li>
+                    ))}
+                </ol>
+            </section>
+        ))}
+    </div>
+</MainGridLayout>

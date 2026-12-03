@@ -1,0 +1,66 @@
+---
+import type { GetStaticPaths, InferGetStaticPropsType } from "astro";
+import { PRACTICE_TRACKS } from "@constants/practice-tracks";
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { getPostUrlBySlug, url } from "@utils/url-utils";
+
+export const getStaticPaths = (() =>
+	PRACTICE_TRACKS.flatMap(({ id, name, topics }) =>
+		topics.flatMap((topic) =>
+			topic.exercises.map((exercise, index) => ({
+				params: { track: id, exercise: exercise.id },
+				props: {
+					trackId: id,
+					trackName: name,
+					topicTitle: topic.title,
+					exercise,
+					previous: topic.exercises[index - 1],
+					next: topic.exercises[index + 1],
+				},
+			})),
+		),
+	)) satisfies GetStaticPaths;
+
+type Props = InferGetStaticPropsType<typeof getStaticPaths>;
+const { exercise, trackId, trackName, topicTitle, previous, next } = Astro.props;
+const trackPath = `/solutions/tracks/${trackId}/`;
+---
+
+<MainGridLayout title={exercise.title} description={exercise.task}>
+    <article class="card-base onload-animation px-6 py-6 md:px-9 text-90" data-pagefind-body>
+        <a href={url(`${trackPath}#${exercise.id}`)} class="inline-block mb-4 text-sm font-semibold text-[var(--primary)] hover:underline">
+            返回{trackName}练习目录
+        </a>
+        <p class="mb-2 flex flex-wrap items-center gap-2 text-sm text-75">
+            <span>{trackName} · {topicTitle}</span>
+            <span class="rounded-md px-2 py-0.5 text-xs bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">{exercise.difficulty}</span>
+        </p>
+        <h1 class="mb-4 text-2xl md:text-3xl font-bold">{exercise.title}</h1>
+        <p class="leading-relaxed">{exercise.task}</p>
+
+        <div class="mt-5 rounded-lg bg-[var(--btn-regular-bg)] px-4 py-3">
+            <h2 class="mb-1 text-sm font-bold">示例</h2>
+            <p class="break-words text-sm leading-relaxed text-75">{exercise.example}</p>
+        </div>
+
+        <h2 class="mt-5 mb-2 text-sm font-bold">自测条件</h2>
+        <ul class="list-disc space-y-1 pl-5 text-sm leading-relaxed text-75">
+            {exercise.checks.map((check) => <li>{check}</li>)}
+        </ul>
+
+        <details class="mt-5 rounded-lg border border-[var(--line-divider)] px-4 py-3 text-sm">
+            <summary class="cursor-pointer font-semibold text-[var(--primary)]">参考思路</summary>
+            <p class="mt-2 leading-relaxed text-75">{exercise.hint}</p>
+            <a href={getPostUrlBySlug(exercise.reviewPost)} class="mt-2 inline-block font-semibold text-[var(--primary)] hover:underline">
+                复习相关知识
+            </a>
+        </details>
+
+        {(previous || next) && (
+            <nav aria-label="本主题相邻练习" class="mt-6 flex flex-wrap gap-3 border-t border-dashed border-[var(--line-divider)] pt-4 text-sm">
+                {previous && <a href={url(`${trackPath}${previous.id}/`)} class="btn-regular rounded-lg px-3 py-2">上一题 · {previous.title}</a>}
+                {next && <a href={url(`${trackPath}${next.id}/`)} class="btn-regular rounded-lg px-3 py-2">下一题 · {next.title}</a>}
+            </nav>
+        )}
+    </article>
+</MainGridLayout>
