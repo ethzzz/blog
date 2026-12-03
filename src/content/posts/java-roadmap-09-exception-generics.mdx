@@ -733,12 +733,12 @@ String name = nameResult.orElse("Anonymous");
 
 ## 练习
 
-1. 写一个受检异常 `InsufficientBalanceException`，在 `withdraw` 方法中抛出；调用方分别用 `try/catch` 和 `throws` 两种方式处理。
-2. 实现一个 `AutoCloseable` 资源，在 `close()` 里也抛异常；用 try-with-resources 打开两个资源，打印关闭顺序并读取 `getSuppressed()`。
-3. 写一个在 `finally` 里 `return` 的方法，调用后观察返回值被覆盖；再写一个在 `finally` 里吞掉异常的方法，说明为什么这是反模式。
-4. 实现泛型方法 `static <T extends Comparable<T>> T max(List<T> list)`，分别传 `List<Integer>` 和 `List<String>` 验证。
-5. 验证类型擦除：`new ArrayList<String>().getClass() == new ArrayList<Integer>().getClass()`；再尝试 `new T[]`，记录编译错误。
-6. 用 PECS 写两个方法：一个只读的 `sum(List<? extends Number>)`，一个只写的 `fill(List<? super Integer>)`，各制造一次非法调用。
+1. **区分可处理的业务失败。** 用受检异常 `InsufficientBalanceException` 表示余额不足，调用者分别用 `catch` 转成业务提示、用 `throws` 交给上层。**自检**时，余额 100、取 101 时余额仍为 100。取 100 得到 0。非法金额与余额不足可由调用者区分。
+2. **检查资源关闭与异常保留。** 在 try-with-resources 中创建两个可记录关闭顺序的资源，让方法体和两个 `close()` 都抛异常。**自检**时，后创建的先关闭，方法体异常为主异常，两个关闭异常可用 `getSuppressed()` 查到。
+3. **保护返回值和原异常。** 对比含 `finally return` 的小方法与只在 `finally` 清理的方法。**自检**时，分别测正常返回和主动抛错，能展示前者覆盖返回值或屏蔽原异常。改写后清理仍执行且保留原结果。
+4. **定义泛型查找的空输入契约。** 实现 `max(List<T>)`，让 `T` 可比较。空列表返回 `Optional.empty()`。**自检**时，整数 `[2, 9, 1]` 得到 9，字符串 `["a", "z"]` 得到 z，空列表不抛异常。不支持比较的类型编译失败。
+5. **验证泛型的运行时信息。** 比较 `new ArrayList<String>().getClass()` 与 `new ArrayList<Integer>().getClass()`，再在泛型方法中编译 `new T[2]`。**自检**时，用 `equals` 或统一到 `Class<?>` 后能比较运行时类。它们是同一个类，分配 `T[]` 则不能编译。
+6. **用 PECS 检查输入输出方向。** 写 `sum(List<? extends Number>)` 累加数值，以及 `fill(List<? super Integer>)` 向可变列表追加指定整数。**自检**时，和可从 `List<Integer>`、`List<Double>` 计算。填充可接 `List<Integer>` 与 `List<Number>`，无法接 `List<Long>`。不能把 `fill` 读出的元素直接当成整数。
 
 ## 复习卡片
 

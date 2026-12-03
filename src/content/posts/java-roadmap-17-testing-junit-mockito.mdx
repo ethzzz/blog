@@ -1038,20 +1038,11 @@ WHERE title LIKE '集成-%'
 
 ## 练习
 
-1. 给 `page` 接口补两条切片测试：`size=101` 返回 400，`sort=created_at` 返回 400。
-   **自检：** 两条都断言 `code=40000` 且 `message` 含字段名；把 `TaskQuery` 上的 `@Max(100)` 改成 `@Max(200)`，第一条必须红；把 `@Pattern` 的正则放宽，第二条必须红。
-
-2. 用 `@ParameterizedTest` + `@MethodSource` 遍历 `ErrorCode`，断言「业务码前三位等于 HTTP 状态码」这条约定（例如 40401 对应 404）。
-   **自检：** 故意把 `ACCESS_DENIED` 的状态改成 400，测试失败并指出是哪个枚举；把约定写进断言消息，失败时能直接看到违反的枚举名。
-
-3. 把 `TaskApiIntegrationTest` 改成 `webEnvironment = RANDOM_PORT` + `TestRestTemplate`，并在测试方法上加 `@Transactional`。
-   **自检：** 请求仍然成功，但测试结束后数据留在库里；在日志里确认请求线程与测试线程不是同一个，并用这个现象解释「为什么容器线程不加入测试事务」。
-
-4. 给 `TaskServiceTest` 增加一条「两个不同 owner 可以使用同一个标题」的用例，先写测试再改实现。
-   **自检：** 测试起初因为 `countByTitle` 是全局计数而失败（40901）；把 Service 的预检查改成按 owner 计数后变绿，唯一索引本来就是 `(owner_id, title)`；再补一条 Mapper 用例，两个 owner 插入同名任务都不抛异常。
-
-5. 用 `@Sql` 的 `ISOLATED` 模式清理 `跨事务-` 前缀的数据，并让 `TransactionTrapTest` 在结束时不留行。
-   **自检：** 连续跑三次 `mvn test`，`SELECT COUNT(*) FROM task WHERE title LIKE '跨事务-%'` 始终为 0；把 `ISOLATED` 去掉后计数开始累加，说明清理脚本也被回滚了。
+1. **让查询校验可回归。** 用切片测试覆盖 `size=101` 和 `sort=created_at`，分别准备合法的 `size=100`、`sort=createdAt` 作对照。**自检**时，两类坏请求返回 400 和 40000，且对应字段可定位。校验失败时业务查询没有执行。
+2. **锁定错误码与 HTTP 状态的约定。** 用 `@ParameterizedTest` + `@MethodSource` 遍历错误枚举，验证五位错误码整除 100 等于对应 HTTP 状态，成功码另行验证。**自检**时，例如 40401 对应 404。临时改错映射时断言消息能定位违反约定的枚举名。
+3. **看清测试事务的范围。** 在隔离库中新建 `RANDOM_PORT` 测试，用 `TestRestTemplate` 从真实端口发出创建请求。比较测试内直接写库与经 HTTP 写库。**自检**时，测试方法的回滚只撤销自身事务里的写入。真实 HTTP 写入能由独立查询读到，最后按本例生成的 ID 清理。
+4. **用先红后绿约束同名任务。** 写测试覆盖两个 owner 可用同一标题，同一 owner 重复时返回 40901。如当前代码用全局 `countByTitle`，再将预检查收窄到 owner。**自检**时，服务测试通过，并用真实 MySQL 检查联合唯一约束能防住同一 owner 的重复写入。
+5. **验证隔离清理在测试后提交。** 给 `TransactionTrapTest` 配独立的测试数据标记和 `@Sql` 的 `ISOLATED` 清理，让清理脚本只删除该测试的数据。**自检**时，单独连续执行三次目标测试，测试完成后的独立查询都为 0。能解释为什么在会被回滚的事务内清理无法保护下一轮。
 
 ## 小结
 

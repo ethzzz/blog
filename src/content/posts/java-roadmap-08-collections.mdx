@@ -677,12 +677,12 @@ public class LibraryService {
 
 ## 练习
 
-1. 用 `merge(key, 1, Integer::sum)` 统计词频，再按次数降序、单词字典序输出；分别用 `HashMap` 和 `TreeMap` 各写一版。
-2. 在 `ArrayList` 和 `LinkedList` 的头部各插入 10 万个元素并计时，解释结果与直觉可能不一致的原因。
-3. 把一个没有重写 `equals/hashCode` 的自定义对象放进 `HashSet`，再放入两个「内容相同」的实例，观察 `size()`。
-4. 复现 `ConcurrentModificationException`：遍历 `ArrayList` 时直接 `remove`；再用 `Iterator.remove`、`removeIf`、先收集后删除三种方式修复。
-5. 用可变对象（如 `List<String>`）作为 `HashMap` 的 key，放入后修改它，再尝试 `get`，解释为什么查不到。
-6. 对比 `List.of("a", null)` 与 `Collections.unmodifiableList` 对 null 和修改操作的行为差异。
+1. **从 Map 生成可重复的报表。** 用 `merge` 分别在 `HashMap` 和 `TreeMap` 上统计词频。**自检**时，输入 `[java, web, java, api]`，两版经显式排序都输出 `java=2、api=1、web=1`。Map 本身的迭代顺序不决定词频排名。
+2. **按访问方式选集合。** 用相同数据执行尾部追加、头部插入、按下标批量读取，分别尝试 `ArrayList` 和 `LinkedList`。**自检**时，两版操作结果一致。解释数组搬移和链表逐节点查找发生在哪些操作。有性能对照时用相同规模、预热与多轮采样。
+3. **为任务选择去重依据。** 让两个标题不同但编号相同的任务各尝试加入任务板，再测试标题相同但编号不同的任务。**自检**时，前一组拒绝第二条，后一组都能加入。编号查找命中原记录，列表顺序与首次插入一致。
+4. **安全地删除遍历中的元素。** 用新建列表 `[1, 2, 3, 4]` 对照增强 `for` 内直接删除与 `Iterator.remove`、`removeIf`、先收集再删除。**自检**时，三种修复各得到 `[2, 4]`。记录直接删除的异常或异常遍历结果，解释为什么迭代期间应通过约定的方式修改集合。
+5. **验证 Map 键需要稳定。** 在隔离示例中以可变 `List<String>` 为键，插入后追加一个元素，比较查找与遍历结果。**自检**时，记录键的哈希变化，解释为什么此时不能保证查找。改用 `List.copyOf` 创建键快照后，通过内容等价的键仍能查回原值。
+6. **区分只读视图和快照。** 对可变列表同时创建 `Collections.unmodifiableList` 视图与 `List.copyOf` 快照，再编辑源列表。**自检**时，两者都拒绝外部修改。取视图能看到源改动，取快照看到旧值。另测源包含 `null` 时，视图保留而 `List.copyOf` 会拒绝。
 
 ## 复习卡片
 
