@@ -38,7 +38,7 @@ export const INTERVIEW_GROUPS: InterviewGroup[] = [
 	{ name: "后端知识", color: "#8b5cf6", nums: [9, 10, 11, 19] },
 	{ name: "进阶必修", color: "#ec4899", nums: [12, 13, 14, 17] },
 	{ name: "综合面试", color: "#64748b", nums: [18] },
-	{ name: "深水区实战", color: "#0ea5e9", nums: [20, 21] },
+	{ name: "深水区实战", color: "#0ea5e9", nums: [20, 21, 23] },
 	{ name: "AI 工程", color: "#a855f7", nums: [22] },
 ];
 

@@ -1,0 +1,36 @@
+---
+import { getCollection } from "astro:content";
+import { ROADMAP_GROUPS } from "@constants/roadmap-modules";
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { getPostUrlBySlug } from "@utils/url-utils";
+
+const module = ROADMAP_GROUPS.flatMap((group) => group.modules).find(
+	(entry) => entry.url === "/threejs-roadmap/",
+);
+if (!module) throw new Error("Three.js roadmap is missing from the registry");
+
+const chapters = await getCollection(
+	"posts",
+	({ data }) => data.category === module.category &&
+		(import.meta.env.DEV || data.draft !== true),
+);
+chapters.sort((a, b) => a.slug.localeCompare(b.slug));
+---
+
+<MainGridLayout title={module.title} description={module.desc}>
+	<div class="onload-animation">
+		<h1 class="mb-2 text-3xl font-bold text-90">{module.title}</h1>
+		<p class="mb-6 text-75">{module.desc}</p>
+		<ol class="space-y-3">
+			{chapters.map((post) => (
+				<li>
+					<a href={getPostUrlBySlug(post.slug)}
+						class="card-base card-shadow block rounded-xl px-5 py-4 transition hover:bg-[var(--btn-regular-bg)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--primary)]">
+						<h2 class="mb-1 text-lg font-bold text-90">{post.data.title}</h2>
+						<p class="text-sm text-75">{post.data.description}</p>
+					</a>
+				</li>
+			))}
+		</ol>
+	</div>
+</MainGridLayout>

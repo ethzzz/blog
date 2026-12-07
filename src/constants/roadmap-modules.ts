@@ -105,6 +105,14 @@ export const ROADMAP_GROUPS: RoadmapGroup[] = [
 				category: "算法与手写题",
 				chips: ["LeetCode", "手写题", "面试"],
 			},
+			{
+				title: "Three.js 交互式 3D 学习路线",
+				abbr: "3D",
+				desc: "从场景与相机入门，逐步做出可选中部件、播放动画并稳定切换模型的 3D 查看器。",
+				url: "/threejs-roadmap/",
+				category: "Three.js学习路线",
+				chips: ["WebGL", "glTF", "交互与性能"],
+			},
 		],
 	},
 	{
