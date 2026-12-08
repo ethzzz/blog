@@ -9,6 +9,8 @@ draft: false
 
 本章交付两个入口：点击画布中的设备面板，或用键盘操作部件按钮。两个入口都写同一份 `selectedPartId`，详情区域也从这份状态派生。
 
+**从哪改** · 新建 `src/picking.js`，在 `src/main.js` 顶部导入 `pickPart`。先在 `mount()` 的 `onModel` 保存根节点，用一次点击在控制台确认 ID。然后在 `index.html` 加部件列表和详情区域，在 `mount()` 内用同一个选择函数连接两个入口。参考工程的 05 可对照结果。
+
 ## 从指针位置换算到相机射线
 
 `clientX/Y` 与 `getBoundingClientRect()` 都是视口 CSS 像素。先减画布左上角，再除以画布宽高，映射到归一化设备坐标。Y 轴需要反向。画布绘图缓冲区的尺寸和 DPR 都不参与这步计算。
@@ -61,5 +63,7 @@ export function pickPart(event, canvas, camera, modelRoot) {
 1. 将画布放到有侧栏的页面，再滚动页面。点击两块面板应获得正确的 `partId`。分别在 DPR 1 和 DPR 2 下测试。
 2. 先拖动相机再释放，原选择保持。随后轻点盖板会更新详情和按钮状态。
 3. 用 Tab 与 Enter 完成一次选择，关闭 3D 预览后仍能从列表查看部件说明。
+
+**带到下一章** · 保持模型加载、画布拾取和键盘选择都可用，再用第 06 篇的测量场景试优化，避免把功能变更和性能数据混在一起。
 
 [下一篇 · 性能与资源生命周期](/blog/posts/threejs-roadmap-06-performance/)

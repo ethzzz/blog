@@ -2,7 +2,7 @@
 import { getCollection } from "astro:content";
 import { ROADMAP_GROUPS } from "@constants/roadmap-modules";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
-import { getPostUrlBySlug } from "@utils/url-utils";
+import { getPostUrlBySlug, url } from "@utils/url-utils";
 
 const module = ROADMAP_GROUPS.flatMap((group) => group.modules).find(
 	(entry) => entry.url === "/threejs-roadmap/",
@@ -15,12 +15,21 @@ const chapters = await getCollection(
 		(import.meta.env.DEV || data.draft !== true),
 );
 chapters.sort((a, b) => a.slug.localeCompare(b.slug));
+const start = chapters.find(({ slug }) => slug.startsWith("threejs-roadmap-01-"));
 ---
 
 <MainGridLayout title={module.title} description={module.desc}>
 	<div class="onload-animation">
 		<h1 class="mb-2 text-3xl font-bold text-90">{module.title}</h1>
 		<p class="mb-6 text-75">{module.desc}</p>
+		<div class="card-base card-shadow mb-5 rounded-xl px-5 py-4">
+			<h2 class="mb-1 text-lg font-bold text-90">从会转动的立方体开始</h2>
+			<p class="mb-3 text-sm text-75">下载后用 Node.js 24 运行。按文章逐步改代码，卡住时切到同编号的示例，先看预期结果。</p>
+			<div class="flex flex-wrap gap-3 text-sm">
+				<a href={url("/threejs-roadmap/lab.tar.gz")} download class="btn-regular rounded-lg px-3 py-2 font-semibold">下载跟做工程</a>
+				{start && <a href={getPostUrlBySlug(start.slug)} class="btn-regular rounded-lg px-3 py-2 font-semibold">开始第 01 篇</a>}
+			</div>
+		</div>
 		<ol class="space-y-3">
 			{chapters.map((post) => (
 				<li>

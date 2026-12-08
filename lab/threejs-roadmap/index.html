@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>设备面板查看器 · Three.js 跟做工程</title>
+  </head>
+  <body>
+    <main>
+      <h1>设备面板查看器</h1>
+      <label for="stage">章节</label>
+      <select id="stage"></select>
+      <p id="task"></p>
+      <div id="viewport"><canvas id="canvas" aria-label="设备面板三维预览"></canvas></div>
+      <p id="status" role="status"></p>
+      <div id="actions" aria-label="查看器操作"></div>
+      <section id="parts" aria-label="设备部件"></section>
+      <p id="selection"></p>
+      <p id="metrics"></p>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

@@ -9,6 +9,8 @@ draft: false
 
 把第 01 篇的立方体当作设备部件。将它挂到一个用来搬动整台设备的父组，再为对象大小不同的资产提供聚焦功能。
 
+**从哪改** · 打开上一章的 `src/main.js`。先用父组替换 `scene.add(cube)`，观察两种坐标。再加控制器，最后添加取景函数。每完成一步就刷新一次，参考工程切到 02 可以对照拖动和复位。
+
 ## 从局部坐标算到世界坐标
 
 在场景中加入父组，并用控制台验证下面的实验。`cube.position` 是相对父组的坐标。父组平移和旋转后，子部件局部坐标仍为 `(1, 0, 0)`，世界坐标则需要经过整条父子链变换。
@@ -28,7 +30,7 @@ console.log(cube.getWorldPosition(new THREE.Vector3()).toArray())
 
 ## 让相机绕设备转动
 
-在 `src/main.js` 导入 `OrbitControls`。将目标设为设备中心，调用 `update()`，并在现有动画回调内调用 `controls.update()`。销毁时调用 `controls.dispose()`。
+把 `OrbitControls` 的导入放在 `src/main.js` 顶部，将创建控制器的代码放在 `mount()` 的父组实验后面。将目标设为设备中心，在现有动画回调内加入 `controls.update()`。在原来的销毁函数里加上 `controls.dispose()`。
 
 ```js
 import { OrbitControls } from "three/addons/controls/OrbitControls.js"
@@ -43,7 +45,7 @@ controls.update()
 
 ## 用包围球做保守取景
 
-在 `src/main.js` 新增下列函数。用 `Box3.setFromObject` 得到世界空间包围盒，从中取包围球，再按水平和垂直视角里更窄的一边估算距离。创建控制器后调用 `frameObject(assembly, camera, controls)`，切换或缩窄容器后可重新聚焦。相机裁剪范围也按这一资产的尺度调整。
+把下列 `frameObject` 放在 `mount()` 外面。在 `mount()` 里的首次 `resize()` 后调用它，此时相机已有正确的宽高比。它通过世界空间包围球和较窄的一侧视角估算距离。切换或缩窄容器后可以重新聚焦。
 
 ```js
 function frameObject(root, camera, controls) {
@@ -73,5 +75,7 @@ function frameObject(root, camera, controls) {
 1. 把子几何体换成宽 8、高 1 的矩形，再把视口改成竖屏比例。重新取景后能看到完整外轮廓。
 2. 让设备偏离原点，再旋转相机。交互中心应跟随设备。按钮触发 `controls.reset()` 时回到上次保存的取景。
 3. 试着只改父组的旋转，验证子部件的局部坐标保持原值，世界坐标可预测。
+
+**带到下一章** · 保留组、控制器和 `frameObject`，把实验里故意拉宽的立方体尺寸恢复。
 
 [下一篇 · 材质、灯光和色彩](/blog/posts/threejs-roadmap-03-materials-light/) · [Object3D](https://threejs.org/docs/pages/Object3D.html) · [OrbitControls](https://threejs.org/docs/pages/OrbitControls.html)
