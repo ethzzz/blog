@@ -325,28 +325,29 @@ async function* openAiStream(message: string, signal: AbortSignal) {
   const decoder = new TextDecoder();
   let buffer = '';
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop() ?? '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error('模型响应在结束标记前断开');
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
 
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('data:')) continue;
-      const payload = trimmed.slice(5).trim();
-      if (payload === '[DONE]') return;
-      try {
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const payload = trimmed.slice(5).trim();
+        if (payload === '[DONE]') return;
         const data = JSON.parse(payload) as {
           choices?: Array<{ delta?: { content?: string } }>;
         };
         const token = data.choices?.[0]?.delta?.content;
         if (token) yield token;
-      } catch {
-        // 忽略不完整的 SSE 行
       }
     }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }
 
@@ -372,18 +373,26 @@ aiRouter.post('/chat', requireAuth, asyncHandler(async (req, res) => {
 
   // 浏览器点“停止”或断开连接时，中断上游生成，释放连接
   const controller = new AbortController();
-  req.on('close', () => controller.abort());
+  const abortOnClose = () => {
+    if (!res.writableFinished) controller.abort();
+  };
+  res.once('close', abortOnClose);
 
   try {
     for await (const token of streamChat(message, controller.signal)) {
-      if (controller.signal.aborted) break;
+      if (controller.signal.aborted || res.destroyed) return;
       res.write(`data: ${JSON.stringify({ token })}\n\n`);
     }
-    res.write('event: done\ndata: [DONE]\n\n');
+    if (!controller.signal.aborted && !res.destroyed) {
+      res.write('event: done\ndata: [DONE]\n\n');
+    }
   } catch {
-    res.write(`event: error\ndata: ${JSON.stringify({ message: 'AI unavailable' })}\n\n`);
+    if (!controller.signal.aborted && !res.destroyed) {
+      res.write(`event: error\ndata: ${JSON.stringify({ message: 'AI unavailable' })}\n\n`);
+    }
   } finally {
-    res.end();
+    res.off('close', abortOnClose);
+    if (!res.destroyed && !res.writableEnded) res.end();
   }
 }));
 ```
@@ -398,7 +407,7 @@ import { aiRouter } from './modules/ai/ai.routes.ts';
 app.use('/api/v1/ai', aiRouter);
 ```
 
-前端 BFF `apps/web/src/app/api/ai/chat/route.ts` 只做透传：把上游的 `ReadableStream` 原样返回，并带上同一组 SSE 响应头。页面里的解析器按 `data:` 行取 JSON 的 `token` 字段，而不是直接拼原始文本——协议一旦变化，只改一处。
+前端 BFF `apps/web/src/app/api/ai/chat/route.ts` 透传上游的 `ReadableStream` 和 SSE 响应头，并把请求的 `signal` 传给上游 fetch。验证两条路径：POST 请求体正常读完后，SSE 还会继续输出。浏览器真正停止接收时，响应的 `close` 触发 AbortController。[Node.js 响应生命周期](https://nodejs.org/api/http.html#class-httpserverresponse)
 
 - 检索：用帖子标题/正文做关键词召回（Day 20 前半）；
 - 流式：SSE 返回 `{ token }`；客户端 abort 时后端停止生成；

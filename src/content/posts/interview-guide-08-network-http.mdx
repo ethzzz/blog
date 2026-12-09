@@ -262,29 +262,14 @@ Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
 
 **保活与重连（线上真正的难点）：**
 
-```javascript
-// 心跳：应用层定时 ping，超时未收到 pong 判定死连接
-// （协议层 ping/pong 帧浏览器 JS 不可控，所以要应用层自己做）
-const HEARTBEAT = 30_000;
-let timer = setInterval(() => {
-  if (ws.readyState !== WebSocket.OPEN) return;
-  ws.send(JSON.stringify({ type: 'ping' }));
-  // 若 10s 内没收到 pong → ws.close() 触发重连
-}, HEARTBEAT);
-
-// 重连：指数退避 + 抖动，防止服务端重启时万客户端同时冲击
-let attempt = 0;
-function reconnect() {
-  const delay = Math.min(30_000, 1000 * 2 ** attempt) + Math.random() * 1000;
-  setTimeout(() => { attempt++; connect(); }, delay);
-}
-// 连接成功后 attempt 归零；重连后要用 Last-Event-ID/序号补拉离线期间消息
-```
+1. 连接打开后定时发送带 `id` 的应用层 `ping`。**从每次发送时开始计时**，例如每 30 秒发一次，给每次应答 10 秒。服务端返回相同 `id` 的 `pong` 后，客户端取消这一轮的计时器。
+2. 超时后结束当前连接，使用有上限的指数退避与随机抖动。每次只安排一个重连任务，主动关闭时清理心跳和已排队的重连。
+3. 重连后重新鉴权、订阅，并发送业务序号补拉缺失消息。`Last-Event-ID` 是 SSE 自动重连使用的请求头，WebSocket 的补发游标由业务消息携带。[可运行的心跳重连示例](/blog/posts/interview-guide-16-realtime/)
 
 **追问链：**
 
 - **「为什么需要心跳？TCP 不是有 keepalive 吗？」**
-  答：TCP keepalive 默认 2 小时才探测，且只能证明「对端内核活着」，证明不了应用进程还能处理消息（进程假死、Nginx 静默断连都探不出来）。中间代理（Nginx `proxy_read_timeout` 默认 60s）还会主动掐掉长时间无数据的连接——心跳同时承担「保活」和「探活」两个职责。
+  答：TCP keepalive 检查传输层。应用层 `ping/pong` 还可以确认对端应用是否能处理消息。配置心跳间隔时，要给链路上最短的空闲超时留余量。Nginx 默认在 60 秒内没有读到上游数据时关闭连接，因此客户端发出的 `ping` 需要上游有响应。[Nginx WebSocket 代理](https://nginx.org/en/docs/http/websocket.html)
 - **「WebSocket 和长轮询、SSE 怎么选？」**
   答：长轮询（请求挂起等数据，返回后立刻再发）实现最土但兼容性最好；SSE 单向推送、自带重连，HTTP/2 下无连接数问题；WebSocket 双向高频。详细取舍见本篇深水区「SSE vs WebSocket」一问。
 - **「wss 和 ws 的关系？」**

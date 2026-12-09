@@ -740,25 +740,31 @@ notificationsRouter.get('/stream', requireAuth, async (req, res) => {
   res.flushHeaders();
 
   const subscriber = redis.duplicate();
-  await subscriber.subscribe(`notify:${userId}`);
-
-  let closed = false;
-  subscriber.on('message', (_channel, message) => {
-    if (!closed) res.write(`event: notification\ndata: ${message}\n\n`);
-  });
-
-  // 心跳防止代理把长时间没有数据的 SSE 连接断掉
-  const heartbeat = setInterval(() => {
-    if (!closed) res.write(': ping\n\n');
-  }, 15000);
-
-  // 客户端断开必须清理订阅，否则 Redis 连接会泄漏
-  req.on('close', () => {
-    closed = true;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  // 先注册清理，再等待订阅。客户端可能在 Redis 返回前离开。
+  res.once('close', () => {
     clearInterval(heartbeat);
-    void subscriber.unsubscribe(`notify:${userId}`);
     subscriber.disconnect();
   });
+
+  subscriber.on('message', (_channel, message) => {
+    if (!res.destroyed && !res.writableEnded) {
+      res.write(`event: notification\ndata: ${message}\n\n`);
+    }
+  });
+
+  try {
+    await subscriber.subscribe(`notify:${userId}`);
+    if (res.destroyed || res.writableEnded) return;
+    // 心跳防止代理把长时间没有数据的 SSE 连接断掉。
+    heartbeat = setInterval(() => {
+      if (!res.writableNeedDrain) res.write(': ping\n\n');
+    }, 15_000);
+  } catch (error) {
+    if (res.destroyed) return;
+    console.error('SSE 订阅失败', error);
+    res.end();
+  }
 });
 ```
 
@@ -788,9 +794,9 @@ event: notification
 data: {"id":"...","type":"like",...}
 ```
 
-断开客户端后服务端不报错；重新连接能拉到未读列表。
+断开客户端后检查 Redis 订阅和心跳都已清理。再测一次「订阅还没建立就退出」，确保异步订阅结束时不会补建心跳。重新连接后可请求未读列表。
 
-**常见错误**：SSE 被 Nginx 缓冲；`req.on('close')` 没清理订阅；订阅 channel 和发布 channel 不一致。
+**常见错误** · Nginx 缓冲了 SSE 数据，发布与订阅使用了不同频道，或者响应关闭后仍保留订阅。Node.js 的 `req.close` 也会在请求体读完时触发，这里用 `res.once('close', ...)` 跟踪响应生命周期。[Node.js 响应生命周期](https://nodejs.org/api/http.html#class-httpserverresponse)
 
 **产出**：commit `feat: add sse notifications`。
 

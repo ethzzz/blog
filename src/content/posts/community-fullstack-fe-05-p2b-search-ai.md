@@ -140,7 +140,7 @@ export default function SearchPage() {
 ```tsx
 'use client';
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Avatar } from '@/components/avatar';
 import { SparkIcon } from '@/components/icons';
 
@@ -155,6 +155,8 @@ export function AiChat() {
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState('');
   const controllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => controllerRef.current?.abort(), []);
 
   async function send(question?: string) {
     const message = (question ?? input).trim();
@@ -172,6 +174,7 @@ export function AiChat() {
     // 保存 controller，停止按钮才能真正中断请求
     const controller = new AbortController();
     controllerRef.current = controller;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
     try {
       // 走 BFF：浏览器不直接访问后端，Cookie 由 Next Route Handler 转发
@@ -183,12 +186,13 @@ export function AiChat() {
       });
       if (!response.ok || !response.body) throw new Error('AI 暂时不可用');
 
-      const reader = response.body.getReader();
+      reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
       let answer = '';
+      let completed = false;
 
-      while (true) {
+      while (!completed) {
         const { done, value } = await reader.read();
         if (done) break;
 
@@ -199,7 +203,11 @@ export function AiChat() {
         for (const line of lines) {
           if (!line.startsWith('data:')) continue;
           const payload = line.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
+          if (payload === '[DONE]') {
+            completed = true;
+            break;
+          }
+          if (!payload) continue;
 
           try {
             // 后端发的是 data: {"token":"..."}，不是裸文本
@@ -216,6 +224,7 @@ export function AiChat() {
           }
         }
       }
+      if (!completed) throw new Error('AI 响应在结束标记前断开');
     } catch (chatError) {
       if ((chatError as Error).name !== 'AbortError') {
         setError('AI 暂时不可用，请稍后再试。');
@@ -229,6 +238,10 @@ export function AiChat() {
         });
       }
     } finally {
+      if (reader) {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
       setStreaming(false);
       controllerRef.current = null;
     }
@@ -339,6 +352,7 @@ export async function POST(request: Request) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body,
+    signal: request.signal,
   });
 
   if (!upstream.ok || !upstream.body) {
@@ -361,7 +375,7 @@ export async function POST(request: Request) {
 }
 ```
 
-- 停止按钮 abort 请求；后端监听 `req.on('close')` 中断上游生成。
+- 停止按钮会取消浏览器请求。BFF 将请求的 `signal` 传给上游 fetch，后端在 SSE 响应的 `close` 事件中取消模型请求。验收时观察模型请求是否结束，也检查流是否完整收到 `[DONE]`。
 - 前端解析 `data: {"token":...}`，协议变化只改这一处。
 - 无 Key 时后端返回 mock 流；失败显示 fallback，不让页面崩。
 

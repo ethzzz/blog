@@ -225,43 +225,48 @@ function assertGrounded(answer: Answer, ctx: Chunk[]) {
 - **背压**：前端渲染慢时不要无限堆积，按帧合并（rAF）；
 - **心跳**：长连接定期注释帧，防中间层超时。
 
-面试里能把这段骨架写出来就赢了一半——注意三个点：取消要真的 abort、重连要带游标、rAF 合并而不是每个 token 触发渲染。
+发起方先创建 `AbortController`，停止时用它取消当前请求。重连时为同一业务任务创建新的 controller，并复用已经处理成功的事件游标。下面的示例约定服务端使用 LF 换行、单行 `data`，并用 `event: done` 或 `[DONE]` 表示完成。[通用 SSE 解析示例](/blog/posts/ai-app-roadmap-04-streaming-sse/)
 
 ```ts
-async function streamChat(req: ChatReq, onDelta: (t: string) => void) {
-	const ctrl = new AbortController();
-	let lastId: string | null = null;
-
-	const parse = (buf: string) => {
-		const frames = buf.split("\n\n");
-		const rest = frames.pop() ?? "";            // 残帧留在 buffer，别丢
-		for (const f of frames) {
-			const id = /(?:^|\n)id: (.+)/.exec(f)?.[1];
-			if (id) lastId = id;
-			if (/^event: error$/m.test(f)) throw new StreamError(f);
-			const data = f.match(/^data: (.*)$/m)?.[1];
-			if (data) onDelta(data);
-		}
-		return rest;
-	};
-
+async function streamChat(
+	req: ChatReq,
+	onDelta: (text: string) => void,
+	signal: AbortSignal,
+	cursor: { lastId: string | null },
+) {
 	const res = await fetch("/api/chat/stream", {
 		method: "POST",
-		body: JSON.stringify({ ...req, lastEventId: lastId }),
-		signal: ctrl.signal,
-		headers: { "X-Accel-Buffering": "no" },
+		body: JSON.stringify({ ...req, lastEventId: cursor.lastId }),
+		signal,
+		headers: { "Content-Type": "application/json" },
 	});
-	if (!res.body) throw new Error("no body");
+	if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
 
 	let buf = "";
-	const sink = res.body.getReader();
+	const reader = res.body.getReader();
 	const decoder = new TextDecoder();
-	for (;;) {
-		const { value, done } = await sink.read();
-		if (done) break;
-		buf = parse(buf + decoder.decode(value, { stream: true }));
+	try {
+		for (;;) {
+			const { value, done } = await reader.read();
+			signal.throwIfAborted();
+			if (done) throw new Error("流在结束标记前断开");
+			const frames = (buf + decoder.decode(value, { stream: true })).split("\n\n");
+			buf = frames.pop() ?? "";
+			for (const frame of frames) {
+				const type = frame.match(/^event: ?(.*)$/m)?.[1];
+				const data = frame.match(/^data: ?(.*)$/m)?.[1];
+				if (type === "error") throw new Error(data || "流式请求失败");
+				if (type === "done" || data === "[DONE]") return;
+				if (data === undefined) continue;
+				onDelta(data);
+				const id = frame.match(/^id: ?(.*)$/m)?.[1];
+				if (id !== undefined) cursor.lastId = id || null;
+			}
+		}
+	} finally {
+		await reader.cancel().catch(() => {});
+		reader.releaseLock();
 	}
-	return ctrl; // 调用方持有，用户点「停止」时 abort —— 同时要把请求 id 上报服务端
 }
 ```
 

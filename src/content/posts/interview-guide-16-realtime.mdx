@@ -141,18 +141,18 @@ const ws = new WebSocket('wss://example.com/chat');
 // 4 个核心事件
 ws.onopen = () => {
   console.log('连接建立');
-  ws.send(JSON.stringify({ type: 'login', token }));
+  ws.send(JSON.stringify({ type: 'login', token })); // 假设 token 已取得
+  // 已经 OPEN，此时也可以发送文本、ArrayBuffer 或 Blob。
 };
 ws.onmessage = (e) => {
-  const msg = JSON.parse(e.data);
-  handleMessage(msg);
+  console.log('收到消息', e.data);
 };
 ws.onerror = (e) => console.error('错误', e);
 ws.onclose = (e) => {
   console.log('关闭', e.code, e.reason);
   // 常见 close code：
   // 1000 正常关闭 / 1001 端点离开 / 1006 异常断开（无 close 帧）
-  // 1011 服务端错误 / 1015 TLS 握手失败
+  // 1011 服务端错误。TLS 握手失败在浏览器中可能表现为 1006。
 };
 
 // readyState 四个状态
@@ -161,111 +161,135 @@ WebSocket.OPEN        // 1
 WebSocket.CLOSING     // 2
 WebSocket.CLOSED      // 3
 
-// 发送多种数据
-ws.send('hello');                    // 文本
-ws.send(JSON.stringify({ a: 1 }));   // JSON 序列化
-ws.send(arrayBuffer);                // 二进制
-ws.send(blob);                       // Blob
-
-// 主动关闭
-ws.close(1000, 'user logout');
+// 在用户退出或组件卸载时调用
+const disconnect = () => ws.close(1000, 'user logout');
 ```
 
 ### Q4: 心跳机制与断线重连怎么实现？⭐⭐⭐ 🔥
 
-```javascript
-// 为什么需要心跳？
-// 1. NAT/防火墙会关闭长时间空闲连接（通常 60s-5min）
-// 2. 网络切换（WiFi → 4G）后 TCP 连接失效但客户端不知道
-// 3. 服务端异常断开，浏览器不一定触发 onclose
+连接切网或遇到中间设备回收时，断开事件可能晚于实际故障。浏览器应用可以定时发送 JSON `ping`，服务端用相同 `id` 回复 `pong`。**每次发 `ping` 都从发送时刻开始计时，收到匹配的 `pong` 才结束这一轮。** 握手成功只说明能开始通信，收到有效心跳后再清零重连次数，可以限制握手成功后马上断开的反复重试。[WHATWG WebSocket 心跳帧](https://websockets.spec.whatwg.org/#ping-and-pong-frames)
 
+```javascript
 class ReconnectingWebSocket {
-  constructor(url, options = {}) {
+  constructor(url, {
+    heartbeatInterval = 30_000,
+    pongTimeout = 10_000,
+    reconnectInterval = 3_000,
+    maxReconnectTimes = 10,
+  } = {}) {
     this.url = url;
-    this.heartbeatInterval = options.heartbeatInterval || 30000;
-    this.reconnectInterval = options.reconnectInterval || 3000;
-    this.maxReconnectTimes = options.maxReconnectTimes || 10;
+    this.heartbeatInterval = heartbeatInterval;
+    this.pongTimeout = pongTimeout;
+    this.reconnectInterval = reconnectInterval;
+    this.maxReconnectTimes = maxReconnectTimes;
     this.reconnectTimes = 0;
-    this.handlers = new Map();       // 事件监听
-    this.manualClose = false;        // 是否主动关闭
+    this.nextPingId = 0;
+    this.pendingPing = null;
+    this.reconnectTimer = null;
+    this.ws = null;
+    this.handlers = new Map();
+    this.manualClose = false;
     this.connect();
   }
 
   connect() {
-    this.ws = new WebSocket(this.url);
-    this.ws.onopen = () => {
-      this.reconnectTimes = 0;       // 重置重连计数
-      this.startHeartbeat();
+    if (this.manualClose || this.ws) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+
+    const socket = new WebSocket(this.url);
+    this.ws = socket;
+    socket.onopen = () => {
+      if (this.ws !== socket || this.manualClose) return;
+      this.startHeartbeat(socket);
       this.emit('open');
     };
-    this.ws.onmessage = e => this.emit('message', e);
-    this.ws.onclose = e => {
-      this.stopHeartbeat();
-      this.emit('close', e);
-      if (!this.manualClose) this.reconnect();
+    socket.onmessage = (event) => {
+      if (this.ws !== socket || this.manualClose) return;
+      let message;
+      if (typeof event.data === 'string') {
+        try { message = JSON.parse(event.data); } catch { /* 普通文本交给业务层 */ }
+      }
+      if (message?.type === 'pong') {
+        if (this.pendingPing !== null && message.id === this.pendingPing) {
+          clearTimeout(this.pongTimer);
+          this.pendingPing = null;
+          this.reconnectTimes = 0;
+        }
+        return;
+      }
+      this.emit('message', event);
     };
-    this.ws.onerror = e => this.emit('error', e);
+    socket.onclose = (event) => this.finishConnection(socket, event);
+    socket.onerror = (event) => {
+      if (this.ws === socket && !this.manualClose) this.emit('error', event);
+    };
   }
 
-  startHeartbeat() {
+  startHeartbeat(socket) {
     this.heartbeatTimer = setInterval(() => {
-      if (this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
-      }
+      if (this.ws !== socket || socket.readyState !== WebSocket.OPEN || this.pendingPing !== null) return;
+
+      const id = ++this.nextPingId;
+      this.pendingPing = id;
+      socket.send(JSON.stringify({ type: 'ping', id }));
+      this.pongTimer = setTimeout(() => {
+        if (this.ws !== socket || this.pendingPing !== id) return;
+        socket.close(4000, 'heartbeat timeout');
+        // 按既定退避安排重连，旧连接的 close 回调到达时会被忽略。
+        this.finishConnection(socket, { code: 4000, reason: 'heartbeat timeout', wasClean: false });
+      }, this.pongTimeout);
     }, this.heartbeatInterval);
-
-    // 超时未收到 pong，认为连接死了，主动关闭触发重连
-    this.pongTimeout = setTimeout(() => {
-      this.ws.close();
-    }, this.heartbeatInterval * 1.5);
-
-    this.ws.addEventListener('message', e => {
-      if (JSON.parse(e.data).type === 'pong') {
-        clearTimeout(this.pongTimeout);
-      }
-    });
   }
 
   stopHeartbeat() {
     clearInterval(this.heartbeatTimer);
-    clearTimeout(this.pongTimeout);
+    clearTimeout(this.pongTimer);
+    this.pendingPing = null;
+  }
+
+  finishConnection(socket, event) {
+    if (this.ws !== socket) return;
+    this.ws = null;
+    this.stopHeartbeat();
+    this.reconnect();
+    this.emit('close', event);
   }
 
   reconnect() {
+    if (this.manualClose || this.ws || this.reconnectTimer !== null) return;
     if (this.reconnectTimes >= this.maxReconnectTimes) {
       this.emit('reconnect-failed');
       return;
     }
-    // 指数退避：3s → 6s → 12s → 24s（最大 30s）
-    const delay = Math.min(
-      this.reconnectInterval * Math.pow(2, this.reconnectTimes),
-      30000
-    );
-    setTimeout(() => {
+    const maxDelay = Math.min(30_000, this.reconnectInterval * 2 ** this.reconnectTimes);
+    const delay = maxDelay * (0.8 + Math.random() * 0.2);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
       this.reconnectTimes++;
       this.connect();
     }, delay);
   }
 
   send(data) {
-    if (this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(data);
-    } else {
-      // 离线消息队列（可选）
-      this.pendingQueue = this.pendingQueue || [];
-      this.pendingQueue.push(data);
-    }
+    if (this.manualClose || this.ws?.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(data);
+    return true;
   }
 
   close() {
     this.manualClose = true;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     this.stopHeartbeat();
-    this.ws.close(1000, 'client close');
+    this.ws?.close(1000, 'client close');
   }
 
   on(event, fn) {
     if (!this.handlers.has(event)) this.handlers.set(event, new Set());
-    this.handlers.get(event).add(fn);
+    const listeners = this.handlers.get(event);
+    listeners.add(fn);
+    return () => listeners.delete(fn);
   }
   emit(event, ...args) {
     this.handlers.get(event)?.forEach(fn => fn(...args));
@@ -275,13 +299,12 @@ class ReconnectingWebSocket {
 // 使用
 const ws = new ReconnectingWebSocket('wss://example.com/chat');
 ws.on('message', e => console.log(e.data));
-
-// 补充优化：
-// - 监听 online/offline 事件，网络恢复立即重连
-// - 页面隐藏时（visibilitychange）降低心跳频率
-// - 登录 token 过期时不重连，跳登录页
-window.addEventListener('online', () => ws.reconnect());
+ws.on('reconnect-failed', () => console.log('已达到重连上限'));
+// 在用户退出或组件卸载时调用 ws.close()。
 ```
+
+- **服务端约定** · 收到 `{ "type": "ping", "id": 1 }` 时，在同一条连接返回 `{ "type": "pong", "id": 1 }`。测试先连回两次 `pong`，第三次停止回应，应在第三轮超时后重连。再测旧 `pong`、旧连接迟到的 `close` 和退避期间主动关闭。
+- **网络与业务恢复** · `online` 只是重新尝试的信号，先检查是否已连接或已排队。重连建立后重新鉴权和订阅，按业务序号补消息。`send()` 的返回值表示本地是否入队，可靠投递仍靠服务端 ACK。[MDN online 事件](https://developer.mozilla.org/en-US/docs/Web/API/Window/online_event)
 
 ### Q5: WebSocket 消息格式怎么设计？⭐⭐
 
@@ -478,10 +501,10 @@ SSE vs WebSocket：
 | 方向 | 单向（服务器推） | 双向 |
 | 协议 | HTTP | 独立协议（Upgrade from HTTP）|
 | 自动重连 | 浏览器内置 | 需自己实现 |
-| 消息 ID/断点续传 | 内置（Last-Event-ID） | 需自己实现 |
+| 消息 ID/断点续传 | 自动重连带 Last-Event-ID，服务端负责补发 | 需自己实现 |
 | 二进制数据 | 不支持（Base64 转） | 支持 |
 | 代理/防火墙穿透 | 好（就是 HTTP） | 可能被拦截 |
-| 连接数限制 | HTTP/1.1 每域 6 个 | 无限制 |
+| 连接数限制 | HTTP/1.1 常见同源约 6 条，HTTP/2 受并发流限制 | 受客户端、代理与服务端资源限制 |
 | 浏览器支持 | 除 IE 全支持 | 全支持 |
 
 适用场景：
@@ -490,29 +513,23 @@ SSE vs WebSocket：
 ```
 
 ```javascript
-// 前端使用
-const es = new EventSource('/api/stream');
+function subscribe() {
+  const es = new EventSource('/api/stream');
 
-es.onopen = () => console.log('连接打开');
-es.onmessage = (e) => {
-  console.log('收到消息', e.data);
-  // e.lastEventId 可用于断点续传
-};
-es.onerror = (e) => {
-  // 浏览器会自动重连，一般不用手动处理
-  console.log('错误', es.readyState);
-};
+  es.onopen = () => console.log('连接打开');
+  es.onmessage = (e) => console.log('收到消息', e.data, e.lastEventId);
+  es.addEventListener('user-message', (e) => console.log('自定义事件', e.data));
+  es.onerror = () => {
+    // CONNECTING 表示浏览器正在尝试恢复，CLOSED 表示已停止。
+    console.log('连接状态', es.readyState);
+  };
+  return () => es.close(); // 在用户停止订阅或组件卸载时调用
+}
+```
 
-// 监听自定义事件
-es.addEventListener('user-message', (e) => {
-  console.log(JSON.parse(e.data));
-});
-
-// 主动关闭
-es.close();
-
+```javascript
 // 服务端响应格式（Node.js Express 示例）
-app.get('/api/stream', (req, res) => {
+app.get('/api/stream', (_req, res) => {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
@@ -525,67 +542,62 @@ app.get('/api/stream', (req, res) => {
 
   // 定时推送
   const timer = setInterval(() => {
+    if (res.writableNeedDrain) return; // 本示例的时钟快照允许跳过
     res.write(`id: ${Date.now()}\n`);
     res.write(`data: ${JSON.stringify({ time: Date.now() })}\n\n`);
   }, 1000);
 
-  req.on('close', () => clearInterval(timer));
+  res.once('close', () => clearInterval(timer));
 });
 
 // 局限：
-// 1. 单域名 6 个连接（HTTP/1.1）→ HTTP/2 无此限制
+// 1. HTTP/1.1 常见同源约 6 条连接，HTTP/2 多路复用仍有并发流上限
 // 2. 不支持自定义 header（认证要用 URL 参数或 Cookie）
 // 3. 不支持二进制
 // 4. IE 不支持
 ```
 
+SSE 推送随响应流结束而清理。Node.js 的请求对象 `close` 也会在请求体读完时触发。需要主动阻止 `EventSource` 继续重连时，服务端可以在下一次请求返回 HTTP 204。[Node.js 响应生命周期](https://nodejs.org/api/http.html#class-httpserverresponse) · [HTML SSE 标准](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+
 ### Q9: ChatGPT 打字机效果怎么实现？⭐⭐ 🔥
 
 ```javascript
-// 方案 A：SSE（推荐，最简单）
-const es = new EventSource('/api/chat/stream?prompt=xxx');
-es.onmessage = (e) => {
-  if (e.data === '[DONE]') { es.close(); return; }
-  const chunk = JSON.parse(e.data);
-  output.value += chunk.content;   // 逐字追加
-};
+// 方案 A：通过 EventSource 订阅已创建的任务，jobId 由创建任务的 POST 返回。
+function subscribeChat(jobId, onChunk) {
+  const params = new URLSearchParams({ jobId });
+  const es = new EventSource(`/api/chat/stream?${params}`);
+  es.onmessage = (event) => {
+    if (event.data === '[DONE]') {
+      es.close();
+      return;
+    }
+    onChunk(JSON.parse(event.data).content);
+  };
+  return () => es.close();
+}
 
-// 方案 B：fetch + ReadableStream（更灵活，可带 header）
-async function streamChat(prompt, onChunk) {
+// 方案 B：通过 fetch 发 POST，并使用《流式输出》一文里的 readSse 读取响应。
+async function streamChat(prompt, token, onChunk, signal) {
   const res = await fetch('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     body: JSON.stringify({ prompt, stream: true }),
+    signal,
   });
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    // 按 SSE 协议解析（每条消息以 \n\n 分隔）
-    const lines = buffer.split('\n\n');
-    buffer = lines.pop();          // 保留不完整的最后一段
-
-    for (const line of lines) {
-      const data = line.match(/^data: (.*)$/m)?.[1];
-      if (!data || data === '[DONE]') continue;
-      const chunk = JSON.parse(data);
-      onChunk(chunk.content);
+  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+  let completed = false;
+  await readSse(res.body, (data) => {
+    if (data === '[DONE]') {
+      completed = true;
+      return false;
     }
-  }
+    onChunk(JSON.parse(data).content);
+  });
+  if (!completed) throw new Error('流在结束标记前断开');
 }
-
-// 使用
-streamChat('讲个笑话', (text) => { output.value += text; });
-
-// OpenAI 官方 SDK 就是这么做的：
-// 用 fetch + stream，兼容自定义 header 和 POST 请求体
 ```
+
+调用方在发请求前创建 `AbortController`，把 `signal` 传给 `streamChat()`。点击停止或卸载时调用 `abort()`。`readSse` 负责跨分块解析及清理 reader。[流式输出的完整解析示例](/blog/posts/ai-app-roadmap-04-streaming-sse/)
 
 ---
 
@@ -820,7 +832,7 @@ IM 系统三大难题：不丢、不重、有序
 | 页面开几个 SSE 后普通请求全排队 | HTTP/1.1 同域 6 连接被长连接占满 | 上 HTTP/2，或收敛为单条 WebSocket |
 | 服务端内存暴涨、推送延迟越来越大 | 慢消费者缓冲堆积，没有背压 | 监控 bufferedAmount/writableLength，按业务选丢帧/聚合/踢重连 |
 | 恶意网站能连上你的 ws 并以用户身份发消息 | WebSocket 不受同源策略保护，Cookie 自动携带 | 服务端校验 Origin 白名单（CSWSH 防御） |
-| 手机切 WiFi→4G 后长时间收不到消息 | TCP 半开连接，客户端不知道已断 | 心跳 pong 超时主动 close 触发重连 + online 事件立即重连 |
+| 手机切 WiFi→4G 后长时间收不到消息 | 连接已失效，断开事件尚未到达 | 每轮心跳检测超时，按单个退避任务重连，`online` 只用于提示可以再试 |
 
 ## 深水区追问（2026 补充）
 
@@ -830,7 +842,7 @@ A：成本不在代码量，在四个地方：① 认证要维护两条链路—
 
 **Q：心跳应该由哪一端发起？为什么不靠 TCP keepalive？**
 
-A：TCP keepalive 解决不了这个问题：默认空闲 2 小时才探测（Linux `net.ipv4.tcp_keepalive_time`），远大于 Nginx `proxy_read_timeout` 的 60s 和手机 NAT 的 5 分钟回收；而且它只能发现"链路断了"，发现不了"进程还在但事件循环卡死"——后者 socket 依旧开着，对端看不出异常。应用层心跳要满足一个不等式：**心跳间隔 小于 链路上最小的空闲超时**（反向代理、负载均衡、NAT、移动网络各算一遍），所以生产值常见 25-30s 而不是 60s。发起方看"谁有能力判定超时"：浏览器读不到 TCP 状态，所以常见做法是客户端定时 ping、服务端回 pong 并在两个周期内没收到就清连接；反过来由服务端 ping 的好处是连接表在服务端、可以统一清扫死连接，客户端收到后回一个应用层 pong 即可（浏览器 JS 发不了原生 ping 帧）。两端都做也不浪费：服务端 ping 负责清死连接，客户端 ping 负责让中间设备别回收。
+A：TCP keepalive 探测传输层，应用层心跳还能验证对端应用是否处理了消息。心跳间隔要比链路上最短的空闲超时小，并给抖动留余量。Nginx `proxy_read_timeout` 默认按上游两次读取之间的间隔计时，浏览器上行 `ping` 如果没有上游 `pong`，无法刷新这个读超时。服务端可以发送协议层 Ping，由浏览器自动回 Pong，以清理失效连接。若浏览器页面需要自行判断业务链路是否可用，可以使用 JSON 心跳，让业务服务原样回传 `id`，由发送方判断每轮是否超时。[Nginx WebSocket 代理](https://nginx.org/en/docs/http/websocket.html) · [WHATWG WebSocket 心跳帧](https://websockets.spec.whatwg.org/#ping-and-pong-frames)
 
 **Q：用户连在实例 A，另一个用户连在实例 B，消息怎么送达？**
 
@@ -875,7 +887,7 @@ SSE 一侧同理：`res.write()` 返回 `false` 说明内核缓冲满了，要�
 >
 > 1. **通信选型**：单向推送 SSE / 双向 WebSocket / P2P WebRTC / 兜底长轮询
 > 2. **WebSocket 握手**：HTTP Upgrade + Sec-WebSocket-Key/Accept（SHA1 + GUID）
-> 3. **心跳重连**：30s ping/pong + 超时主动关闭 + 指数退避重连 + online 事件
+> 3. **心跳重连**：每次发 ping 都设超时，匹配 pong 后清除。重连使用单个退避任务，主动关闭时取消任务。
 > 4. **消息协议**：type + id + seq + data，ACK 机制 + 去重 + 断线补发
 > 5. **Nginx 代理**：proxy_http_version 1.1 + Upgrade/Connection 头 + ip_hash
 > 6. **Socket.IO**：房间 + 广播 + ACK + 自动降级，但非标准协议
