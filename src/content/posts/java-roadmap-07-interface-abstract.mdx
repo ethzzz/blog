@@ -529,6 +529,22 @@ public class PaymentDemo {
 
 这个设计的扩展性：**新增一种支付方式**（微信、银联）只需要写一个新类实现 `PaymentMethod`，业务代码不用改。这就是"面向接口编程"的威力。
 
+## 这条链路在真实项目里的位置
+
+Spring 的依赖注入和分层解耦全部建立在**面向接口编程**之上：`TaskRepository` 接口隔离 MyBatis 与内存测试替身，`PermGuard` 通过函数式接口接收路由数据源从而让 `common` 包零 `dao` 依赖（彻底消除包循环依赖）。`sealed` 密封类则用于枚举有限的领域结果或命令分支。
+
+## 常见坑
+
+- **接口与抽象类职责混淆**：只定义能力契约且可能被多种不相关类实现时用 `interface`；确实共享公共状态字段和模板骨架方法时才用 `abstract class`。
+- **把所有常量堆进常量接口 `implements Constants`**：会污染实现类的公共 API，常量应放在 `final` 工具类（私有构造器）或 `enum` 中。
+- **匿名内部类/非静态内部类持有外部类隐式引用**：在长生命周期任务或回调里容易导致外部大对象无法被 GC 回收，不需要访问外部实例时优先 `static class`。
+
+## 验收清单
+
+- [ ] 能把 `task-center` 的内存存储抽成 `TaskStore` 接口，并用两种不同实现无缝替换。
+- [ ] 能使用 `sealed interface` + `record` 建模有限结果类型，配合 `switch` 实现穷尽分支检查。
+- [ ] 知道接口 `default` 方法在向后兼容演进时的作用与菱形冲突解决规则。
+
 ## 练习
 
 1. **对照默认实现与覆盖。** 定义 `PayChannel` 的 `pay` 与默认 `feeCents()`，写一个沿用默认费率和一个覆盖费率的本地替身。**自检**时，以接口类型遍历时，两个渠道分别使用约定的费用。无需连接实际支付服务。
@@ -596,3 +612,7 @@ new Outer.Inner();
 - 面向接口编程：新增实现类不改业务代码
 
 到这里 OOP 三件套（类、继承、接口）就讲完了。下一阶段进入日常业务代码里出现频率最高的东西——集合框架 `List/Set/Map`。
+
+---
+
+> **路线导航**：[← 上一篇：06 · 继承与多态](/blog/posts/java-roadmap-06-oop-inheritance-polymorphism/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：08 · 集合框架 List / Set / Map →](/blog/posts/java-roadmap-08-collections/)

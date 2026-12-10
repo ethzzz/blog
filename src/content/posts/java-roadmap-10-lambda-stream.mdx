@@ -694,6 +694,22 @@ class OrderAnalytics {
 
 Java 版本看起来更"结构化"，JS 版本更"随手"，但表达力是一样的。
 
+## 这条链路在真实项目里的位置
+
+日常后端写数据转换（Entity → DTO 映射、按状态分组统计 `Collectors.groupingBy`、过滤权限集合、空值链式兜底 `Optional`）几乎全靠 Stream 与 Lambda。写得好代码像声明式 SQL 一样清晰，滥用则会在调试与性能上埋坑。
+
+## 常见坑
+
+- **在 `Stream` 里偷偷修改外部可变集合（有副作用）**：并行流下会直接数据错乱，且违背函数式声明意图；收集结果一律用 `toList()` / `Collectors.toMap(...)`。
+- **`Collectors.toMap` 未指定合并函数遇重复 Key 直接崩**：一旦数据源出现重复 ID 立刻抛 `IllegalStateException: Duplicate key`，稳妥写法永远补上 `(a, b) -> a`。
+- **拿 `Optional` 当类字段或方法参数**：`Optional` 不可序列化且平添装箱开销，它只适合作为「可能无值」的方法**返回值**。
+
+## 验收清单
+
+- [ ] 能熟练用 `filter` / `map` / `flatMap` / `groupingBy` 完成订单或任务的多维聚合统计。
+- [ ] 记住 `Collectors.toMap` 的重复键合并策略，避免线上脏数据引发 500。
+- [ ] 知道为什么小数据量与带阻塞 I/O 的任务绝不要随手加 `.parallelStream()`。
+
 ## 练习
 
 1. **生成同一份未完成任务清单。** 用普通循环和 Stream 分别过滤未完成任务，按优先级从高到低、同优先级按 ID 升序输出标题，本题约定数字 5 为最高优先级。**自检**时，按两个排序键对比整份输出，空快照返回空列表，原任务与列表顺序不变。
@@ -784,4 +800,8 @@ list.parallelStream()...
 - `Optional` 用于**方法返回类型**，别用作字段或参数
 - 并行流不是万金油，小数据反而慢
 
-最后一个阶段——多线程入门。前端习惯单线程 + 事件循环，Java 的多线程是完全不同的心智模型，也是最容易出 bug 的地方。
+语法与并发阶段的最后一站——多线程入门，之后会进入 Maven 工程实验与 Spring Boot 后端主线。前端习惯单线程 + 事件循环，Java 的多线程是完全不同的心智模型，也是最容易出 bug 的地方。
+
+---
+
+> **路线导航**：[← 上一篇：09 · 异常处理与泛型](/blog/posts/java-roadmap-09-exception-generics/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：11 · 多线程入门 →](/blog/posts/java-roadmap-11-thread-basics/)

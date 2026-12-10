@@ -1,0 +1,98 @@
+---
+title: 'Java 进阶选修：Spring Boot 接入大模型网关与 Tool Calling Agent'
+published: 2026-12-10T10:15:00+08:00
+description: '基于真实生产架构，用 Spring Boot 落地多平台模型网关、多 Key 冷却轮换、SSE 流式对话、OpenAI Tool Calling 多步 ReAct 循环与人工确认门禁。'
+tags: [Java, SpringBoot, AI工程, Agent, ToolCalling, SSE]
+category: Java学习路线
+draft: false
+---
+
+> **本章任务**：不引入臃肿黑盒框架，用原生 `java.net.http.HttpClient` + Spring Boot 搭出统一 `LlmGateway`，跑通「单轮流式对话 → 多步 Tool Calling Agent → Human-in-the-Loop 人工确认落库」。 [回到总览](/blog/posts/java-roadmap-00-overview/)
+
+很多 Java 后端一提接入 AI 就觉得非得单独起一套 Python 微服务。其实在真实业务里，**模型推理在云端 API，业务权限、数据库事务、领域规则全在 Java 侧**。只要把 OpenAI 兼容协议（Chat Completions + `tools` + SSE）封装成干净的网关与编排层，Spring Boot 就能直接驱动生产级 Agent——本站的「个人第二大脑 Agent」与「尖塔数值仿真 Multi-Agent」正是这套架构。
+
+## 一、架构全貌：网关隔离密钥，Agent 只管编排
+
+```text
+┌──────────────────┐   ┌───────────────────────┐   ┌──────────────────────┐   ┌────────────────────────┐
+│ Controller (SSE) │──▶│ ReAct Agent 编排器     │──▶│ LlmGateway 唯一门面   │──▶│ KeyRing + Transport    │
+│ 鉴权/限长/流推送  │   │ maxSteps / 坏JSON自修  │   │ 别名解析/白名单/记账  │   │ 401/429 冷却轮换+HTTP  │
+└──────────────────┘   └───────────┬───────────┘   └──────────────────────┘   └────────────────────────┘
+                                   │ 写操作只产出 proposal（Human-in-the-Loop 人工确认门禁）
+                                   ▼
+                       ┌──────────────────────────────────────────────────┐
+                       │ 确定性业务工具（查库 / 仿真器 / 检索）            │
+                       │ 执行结果包装为 role="tool" 回传进入下一轮推理     │
+                       └──────────────────────────────────────────────────┘
+```
+
+核心分层铁律：
+- **业务 Service 永远看不到 API Key**：调用方只传意图别名（如 `LlmGateway.chatWithTools("chat", messages, tools)`），由 `ModelRegistry` 解析平台与模型白名单，由 `KeyRing` 在遇到 `401 / 429` 时自动冷却 30 分钟并切到下一把 Key；
+- **模型可替换、业务不锁死**：通过 `LlmTransport` 接口隔离 OpenAI 兼容协议，换 DeepSeek / 通义千问 / 硅基流动 / 本地 Ollama 只改配置不改一行业务代码。
+
+## 二、Tool Calling 的 Java 数据建模
+
+用 JDK 17+ `record` 建模单步工具调用结果，**保留原始 `arguments` JSON 字符串**（不要在传输层直接反序列化失败就抛异常，而是交回 Agent 循环把格式错误喂回模型自修）：
+
+```java
+public record ToolCall(String id, String name, String arguments) {
+    public Map<String, Object> toOpenAiMap() {
+        return Map.of(
+            "id", id,
+            "type", "function",
+            "function", Map.of("name", name, "arguments", arguments)
+        );
+    }
+}
+
+public record ToolTurn(String content, List<ToolCall> toolCalls, String finishReason) {
+    public boolean hasToolCalls() {
+        return toolCalls != null && !toolCalls.isEmpty();
+    }
+}
+```
+
+## 三、ReAct 多步循环与自修正闭环
+
+Agent 执行器的骨架非常克制，核心只有四道护栏：**最大步数 `maxSteps`**、**参数校验失败回传 `role="tool"`**、**确定性沙盒工具**、**写操作门禁（Human-in-the-Loop）**：
+
+```java
+for (int step = 1; step <= maxSteps; step++) {
+    ToolTurn turn = caller.call(messages, tools);
+    if (!turn.hasToolCalls()) {
+        emit.accept(Map.of("type", "answer", "content", turn.content()));
+        break;
+    }
+    messages.add(turn.toAssistantMessage());
+    for (ToolCall tc : turn.toolCalls()) {
+        emit.accept(Map.of("type", "tool_call", "step", step, "name", tc.name()));
+        ToolResult res = executeToolSafely(tc.name(), tc.arguments());
+        emit.accept(Map.of("type", "tool_result", "ok", res.ok(), "summary", res.summary()));
+        // 哪怕参数 JSON 非法，也把错误原因作为 tool 观测回传给模型自行修正
+        messages.add(LlmGateway.toolResultMessage(tc.id(), JsonUtil.write(res.payload())));
+    }
+}
+```
+
+**Human-in-the-Loop（人工确认门禁）**：凡是涉及写数据库、改配置、发消息的工具，不要直接执行落库，而是设计成 `propose_xxx` 工具——把待提交的数据作为 `type: "proposal"` 事件推送给前端渲染成可编辑预览卡，由用户核对修改后点击「确认」再走标准业务接口入库。
+
+## 四、SSE 流式输出与可测试性
+
+1. **Nginx 必配 `proxy_buffering off`**：否则后端每步 `SseUtil.send(...)` 推送的事件会被 Nginx 攒满 4 KB 缓冲区，前端看到的效果就是卡住 15 秒然后一次性刷出来；
+2. **用函数式接口隔离模型做单测**：把模型调用抽象成 `@FunctionalInterface ModelCaller`，在 JUnit 5 里注入返回固定 `ToolTurn` 的 Mock Caller，就能零费用、100% 确定性地测试「坏 JSON 自修」「超步数兜底」「Multi-Agent 收敛」等边界路径。
+
+## 常见坑
+
+- **忘了把 `assistant`（带 `tool_calls`）消息追加回 `messages`**：直接追加 `role="tool"` 会被所有 OpenAI 兼容接口直接打回 HTTP 400。
+- **把推理模型的思考过程和 Tool Calling 混在一起导致超时**：做纯工具调度轮次时，支持的情况下优先关闭深度思考（如 `enable_thinking: false`），把单步规划延迟从 15 秒压到 1~2 秒。
+- **不做单用户配额与最大步数限制**：一旦模型陷入死循环反复调同一个工具，几分钟就能刷光当日额度。
+
+## 验收清单
+
+- [ ] 用 Mock `ModelCaller` 跑通一条包含「工具调用 → 坏 JSON 回传自修 → 最终回答」的 JUnit 5 单测。
+- [ ] 验证 Nginx 代理下的 SSE 事件是逐条实时到达前端，而非等待整次请求结束才一次性返回。
+- [ ] 可打开站内已落地的两个真实例子对照源码体验：[个人第二大脑 Agent](https://haolo.cloud/tools/brain) · [AI 试验场 ReAct 工作台](https://haolo.cloud/ailab/#/agent)。
+
+---
+
+> **路线导航**：[← 上一篇：进阶选修 · JVM 内存模型、G1/ZGC 与 OOM 排查](/blog/posts/java-roadmap-23-jvm-memory-gc/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/)

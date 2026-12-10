@@ -1,5 +1,5 @@
 ---
-title: '阶段十九：部署、日志与线上排查'
+title: 'Java 阶段十九：部署、日志与线上排查'
 published: 2026-11-12T15:00:00+08:00
 description: '从 Maven 生命周期到多阶段 Dockerfile、compose 与 Nginx，讲清一个 jar 如何变成能探活、能排障、能回滚的线上服务。'
 tags: [Java, Docker, 部署, 日志, 排查, 学习路线]
@@ -469,3 +469,7 @@ docker compose logs --since 5m app | grep -c ' ERROR '
 - traceId 要穿过过滤器、异步线程与响应头；脱敏靠「不打」，不靠正则。
 - jstack 看谁在等，jmap 看谁在占，Arthas 看运行时的真实调用；JRE 镜像里要自己带。
 - 发布只认 tag；迁移必须让 N 与 N-1 都能跑。
+
+---
+
+> **路线导航**：[← 上一篇：18 · Redis 缓存、分布式锁与异步任务](/blog/posts/java-roadmap-18-redis-cache-async/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：20 · 毕业项目：任务工单系统 →](/blog/posts/java-roadmap-20-graduation-workorder/)

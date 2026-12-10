@@ -17,10 +17,17 @@ const overviewPost = allPosts.find(
 const chapters = allPosts
 	.filter((post) => post !== overviewPost)
 	.map((post) => {
-		const label = post.slug.match(/^java-roadmap-(\d+[a-z]*)-/)?.[1] ?? "";
-		return { post, stage: Number.parseInt(label, 10), label: label.toUpperCase() };
+		const rawLabel = post.slug.match(/^java-roadmap-(\d+[a-z]*)-/)?.[1] ?? "";
+		const stage = Number.parseInt(rawLabel, 10);
+		const label =
+			stage === 22
+				? "挑战"
+				: stage === 21
+					? "附录"
+					: rawLabel.toUpperCase();
+		return { post, stage, label, sortKey: rawLabel.toUpperCase() };
 	})
-	.sort((a, b) => a.label.localeCompare(b.label, "en", { numeric: true }));
+	.sort((a, b) => a.sortKey.localeCompare(b.sortKey, "en", { numeric: true }));
 
 const groups = [
 	{
@@ -49,9 +56,14 @@ const groups = [
 		chapters: chapters.filter(({ stage }) => stage === 22),
 	},
 	{
+		title: "进阶选修专题",
+		description: "面向中高级后端与 AI 工程化：JVM 调优排查、大模型网关与 Agent 编排。",
+		chapters: chapters.filter(({ stage }) => stage >= 23),
+	},
+	{
 		title: "独立速成教程",
 		description: "按主题复习 Java 和 Spring Boot，数据库示例使用 Spring Data JPA。",
-		chapters: chapters.filter(({ stage }) => stage === 21 || stage > 22 || Number.isNaN(stage)),
+		chapters: chapters.filter(({ stage }) => stage === 21 || Number.isNaN(stage)),
 	},
 ].filter(({ chapters }) => chapters.length > 0);
 ---
@@ -62,6 +74,10 @@ const groups = [
 		<div class="mb-8">
 			<h1 class="text-3xl font-bold text-90 mb-2">Java 学习路线</h1>
 			<p class="text-75 text-lg">从 Java 基础到交付 Spring Boot 工单服务 · 共 {allPosts.length} 篇</p>
+			<div class="flex flex-wrap gap-4 mt-3 text-sm">
+				<a href="https://haolo.cloud/learn/java" class="link text-[var(--primary)]">配套：站内 Java 交互练习</a>
+				<a href="https://haolo.cloud/tools/flashcards" class="link text-[var(--primary)]">配套：SM-2 速查卡复习</a>
+			</div>
 		</div>
 
 		<!-- 总览卡片 -->

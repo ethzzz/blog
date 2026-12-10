@@ -563,6 +563,22 @@ public class LibraryDemo {
 }
 ```
 
+## 这条链路在真实项目里的位置
+
+从阶段十二开始，`task-center` 会明确分成 `Entity`（持久层）、`DTO / Request / Response`（接口契约）与 `Domain`（业务对象）。其中不可变 DTO 非常适合用 JDK 16+ 的 `record`，而有状态流转的领域对象则通过私有字段 + 业务方法守住不变量（例如禁止外部直接把 `status` 改成非法值）。
+
+## 常见坑
+
+- **暴露可变集合的直接引用**：`record` 虽然字段是 `final`，但如果组件是 `List`，外部仍能调用 `list.add(...)` 篡改内部状态；在紧凑构造器里用 `List.copyOf(...)` 防御复制。
+- **到处无脑加 Setter（贫血失控）**：允许任意地方 `task.setStatus(...)` 会让状态校验散落全仓，状态变更应封装成 `task.markDone()` 这类带校验的语义方法。
+- **把 `static` 字段当请求级缓存**：`static` 属于整个 JVM 进程、所有并发请求共享，用来存当前用户或临时状态会立刻引发跨用户串数据。
+
+## 验收清单
+
+- [ ] 能用封装（`private` 字段 + 构造器校验 + 行为方法）建模一个带不变量的 `Task` 类。
+- [ ] 能在 DTO 场景正确使用 `record`，并对可变集合参数做好防御性拷贝。
+- [ ] 能分清 `public` / `protected` / 包默认 / `private` 四档访问边界。
+
 ## 练习
 
 1. **让书对象守住约束。** 分别写一个有私有字段的 `Book` 和一个表达图书快照的 `record`。金额用非负整数分，标题去空白后不能为空。**自检**时，空白标题和负金额在创建时失败。类可以通过明确的方法更新金额，已有快照的字段保持原值。
@@ -628,3 +644,7 @@ p.x();
 - DTO 与快照适合用 `record`。有可变组件时，在边界上明确复制策略。
 
 下一阶段进入继承与多态——Java OOP 真正有意思的部分。
+
+---
+
+> **路线导航**：[← 上一篇：04 · 数组与字符串](/blog/posts/java-roadmap-04-arrays-and-strings/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：06 · 继承与多态 →](/blog/posts/java-roadmap-06-oop-inheritance-polymorphism/)

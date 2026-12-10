@@ -864,6 +864,22 @@ public class ConcurrentDownloader {
 - **`AtomicInteger`** 无锁计数器
 - **优雅关闭**：`shutdown` + `awaitTermination` + `shutdownNow` 三段式
 
+## 这条链路在真实项目里的位置
+
+阶段十八的异步导出、多模型并发探活以及阶段十九的死锁排查都直接建立在今天的心智模型上：Spring Web 容器本身就是多线程处理请求，任何共享状态（静态缓存、非线程安全集合、`ThreadLocal` 上下文传递）一旦没做好隔离，上线并发一来就会立刻炸锅。
+
+## 常见坑
+
+- **直接用 `Executors.newFixedThreadPool` / `newCachedThreadPool`**：前者默认无界队列 `Integer.MAX_VALUE` 堆积到 OOM，后者线程数无上限打满内存；生产一律手写有界 `ThreadPoolExecutor` 与明确拒绝策略。
+- **用完 `ThreadLocal` 不在 `finally` 里 `remove()`**：线程池线程会被复用，前一个用户的登录态或 `traceId` 会直接串给下一个请求。
+- **`synchronized` 锁错对象或嵌套加锁顺序不一致**：锁局部变量等于没锁；不同线程按相反顺序获取两把锁必现死锁，线上排查靠 `jstack`。
+
+## 验收清单
+
+- [ ] 能用 `CountDownLatch` + 多线程稳定复现一次非线程安全计数丢失，并用 `AtomicInteger` 或锁修复。
+- [ ] 能正确配置有界 `ThreadPoolExecutor`（核心/最大线程数、有界队列、命名工厂、拒绝策略），并确保 `ThreadLocal` 在 `finally` 清理。
+- [ ] 理解 JDK 21 虚拟线程适合 I/O 密集型任务，但仍需避免在虚拟线程内长耗时持有 `synchronized` 导致载体线程 pin 住。
+
 ## 练习
 
 线程实验放在独立进程。协调起跑和等待结束都设置超时，超时按失败处理。
@@ -949,3 +965,7 @@ Executors.newVirtualThreadPerTaskExecutor();
 - **十一**：并发入门
 
 继续做 [11A 工程预备实验](/blog/posts/java-roadmap-11a-maven-io-lab/)，把读文件、校验和测试收进一个 Maven 项目，再用 [Spring Boot + MyBatis](/blog/posts/java-roadmap-12-springboot-mybatis/) 把任务写入数据库。此处练过的线程池、异常传递和任务取消，会在 [Redis 与异步任务](/blog/posts/java-roadmap-18-redis-cache-async/) 的导出流程中用到。
+
+---
+
+> **路线导航**：[← 上一篇：10 · Lambda 与 Stream API](/blog/posts/java-roadmap-10-lambda-stream/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：11A · Maven、文件 I/O 与 JUnit 实验 →](/blog/posts/java-roadmap-11a-maven-io-lab/)

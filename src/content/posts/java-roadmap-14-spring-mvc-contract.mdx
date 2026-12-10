@@ -1,5 +1,5 @@
 ---
-title: '阶段十四：Spring MVC 与接口契约'
+title: 'Java 阶段十四：Spring MVC 与接口契约'
 published: 2026-11-12T10:00:00+08:00
 description: '从 DispatcherServlet 到统一错误响应，讲清一个接口如何做到参数可信、错误可读，并给出可 curl 验证的完整链路。'
 tags: [Java, SpringMVC, 接口契约, 参数校验, 学习路线]
@@ -17,6 +17,11 @@ draft: false
 > [阶段十二](/blog/posts/java-roadmap-12-springboot-mybatis/) 把 task-center 跑到了能增删改查，阶段十三解释了容器、代理与事务边界。这一篇只做一件事：把「能调用」推进到「有契约」。同样是 `POST /api/tasks`，这次从 DTO、参数校验、Service 到统一错误响应，每一步都给出完整文件、启动命令和 curl 输出；然后再拆开 DispatcherServlet，看这些注解究竟在哪一层生效。
 >
 > 读完应当能做到：给接口加一个字段时，先改 DTO 和错误码，再改实现，最后用五条 curl 证明新字段生效、旧行为没坏。前置是 12 的工程能启动，13 的「Bean 被代理」不陌生。
+
+> [!TIP]
+> **长文分段导览（约 50 分钟 · 建议分 2 次读完）**
+> - **第一段（契约与校验，25 分钟）**：`一、先跑起来` → `五、统一错误` —— 固定 DTO、参数校验与统一错误响应。
+> - **第二段（拦截与边界，25 分钟）**：`六、Filter、Interceptor、AOP` → `验收清单` —— 掌握请求三层拦截、文件上传安全与精度/时区边界。
 
 ## 一、先跑起来
 
@@ -900,6 +905,19 @@ curl -s 'http://127.0.0.1:8081/api/tasks?sort=id%3BDROP%20TABLE%20task'
 
 ## 二、机制：一个请求在容器里怎么走
 
+```text
+HTTP 请求
+  │
+  ▼
+┌──────────────┐   ┌────────────────────┐   ┌───────────────┐   ┌────────────────────┐   ┌──────────────────┐
+│ Filter 链     │──▶│ DispatcherServlet  │──▶│ Interceptor   │──▶│ Controller + @Valid│──▶│ Advice 统一返回  │
+│ traceId/鉴权  │   │ 路由分发 / 异常收敛 │   │ 权限门禁/耗时  │   │ 参数反序列化与校验   │   │ 标准 JSON 契约    │
+└──────────────┘   └────────────────────┘   └───────────────┘   └────────────────────┘   └──────────────────┘
+  * Filter 离容器最近（拿不到 HandlerMethod），Interceptor 懂路由，AOP 懂业务参数
+```
+
+
+
 很多「注解不生效」的困惑，本质是不知道代码停在了哪一步。下面这条链是 Spring MVC 处理一次请求的完整顺序，异常会从任意一步跳到最后一步。
 
 ```text
@@ -1308,3 +1326,7 @@ ECMAScript 只保证 ISO 8601 形式（带 `T`）的解析结果，空格分隔�
 - 上传的安全边界在文件名、扩展名和落盘路径三处，流式读写加原子移动是基本要求。
 - Long 和 `LocalDateTime` 是两个静默失真的高发区：一个丢精度，一个丢时区。
 - 本步在 task-center 只加列、加 DTO、加错误码、加统一返回；认证留给 16，索引留给 15，缓存留给 18。
+
+---
+
+> **路线导航**：[← 上一篇：13 · Spring 核心：IoC、生命周期与 AOP](/blog/posts/java-roadmap-13-spring-core-ioc-aop/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：15 · MySQL 索引、事务与慢 SQL →](/blog/posts/java-roadmap-15-mysql-index-transaction/)

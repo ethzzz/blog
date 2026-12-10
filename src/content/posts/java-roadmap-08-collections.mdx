@@ -675,6 +675,22 @@ public class LibraryService {
 - `Optional` 表示可能不存在的结果
 - `Stream` 做过滤、映射、聚合（阶段十详细讲）
 
+## 这条链路在真实项目里的位置
+
+集合是业务代码出场率最高的工具：`List` 承载分页结果，`Map` 做按 ID 索引（把嵌套循环的 `O(N²)` 降到 `O(N)`），`Set` 做权限码/标签去重，`ArrayDeque` 做广度优先遍历或滑动窗口。从阶段十一进入并发场景后，还需要知道哪些集合不能跨线程共享。
+
+## 常见坑
+
+- **遍历 `List` 时直接调用 `list.remove(x)`**：触发 `ConcurrentModificationException`；应使用 `removeIf(...)` 或 `Iterator.remove()`。
+- **用 `Arrays.asList(...)` 或 `List.of(...)` 后尝试 `add/remove`**：前者定长、后者完全不可变，修改会直接抛 `UnsupportedOperationException`；需要增删时包一层 `new ArrayList<>(...)`。
+- **把可变对象当作 `HashMap` 的 Key**：放入后修改参与 `hashCode` 的字段，会导致该条目再也查不到也删不掉（内存泄漏）。
+
+## 验收清单
+
+- [ ] 能根据查询/去重/排序需求正确在 `ArrayList`、`LinkedHashMap`、`HashSet`、`ArrayDeque` 间选型。
+- [ ] 能说清 `HashMap` 扩容（2 倍幂、负载因子 0.75）以及避免 `O(N²)` 关联查询的 Map 索引写法。
+- [ ] 已跑通文首的「内存任务板」，确认重复 ID 被拒绝且遍历删除不抛并发修改异常。
+
 ## 练习
 
 1. **从 Map 生成可重复的报表。** 用 `merge` 分别在 `HashMap` 和 `TreeMap` 上统计词频。**自检**时，输入 `[java, web, java, api]`，两版经显式排序都输出 `java=2、api=1、web=1`。Map 本身的迭代顺序不决定词频排名。
@@ -736,3 +752,7 @@ list.removeIf(s -> s.startsWith("a"));
 - `HashMap` 容量是 2 的幂，负载因子 0.75，链表长度 ≥ 8 转红黑树
 
 下一阶段进入异常处理和泛型，这两块是 Java 里"看着复杂但用起来其实很规整"的东西。
+
+---
+
+> **路线导航**：[← 上一篇：07 · 接口、抽象类与静态成员](/blog/posts/java-roadmap-07-interface-abstract/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：09 · 异常处理与泛型 →](/blog/posts/java-roadmap-09-exception-generics/)

@@ -363,6 +363,22 @@ nums[0] = 10;     // 索引访问
 
 数组长度**固定不变**，想要动态数组用 `ArrayList`（阶段八讲）。
 
+## 这条链路在真实项目里的位置
+
+在后续 `task-center` 与工单系统里，字段类型直接决定数据库列、JSON 序列化精度与内存占用：主键用 `long`/`Long`（防雪花 ID 溢出 `int` 且注意前端 JS 53 位精度），金额或费率一律用 `BigDecimal` 而非 `double`，开关和必填字段优先基本类型避免无意义 `NullPointerException`。
+
+## 常见坑
+
+- **用 `==` 比较 `Integer` / `Long`**：`-128 ~ 127` 命中缓存恰好为 `true`，一旦超过 `127`（如真实数据库主键 ID）就会静默变成 `false`；包装类一律用 `Objects.equals`。
+- **`new BigDecimal(0.1)` 构造陷阱**：传入 `double` 会把二进制误差一并带进去，必须用 `BigDecimal.valueOf(0.1)` 或字符串构造 `new BigDecimal("0.1")`。
+- **自动拆箱空指针**：数据库返回 `Integer count = null` 直接赋给 `int c = count` 会瞬间抛 NPE，边界处要先判空或用默认零值。
+
+## 验收清单
+
+- [ ] 能不查资料说出 `int`、`long`、`double`、`BigDecimal` 各自的适用场景与溢出边界。
+- [ ] 能复现 `Integer.valueOf(128) == Integer.valueOf(128)` 为 `false` 并用 `Objects.equals` 修复。
+- [ ] 结合 [C 端 SM-2 速查卡](https://haolo.cloud/tools/flashcards) 巩固基本类型位数与拆箱坑。
+
 ## 练习
 
 在 jshell 中逐题先预测，再运行。需要对比时，两组代码用相同的输入。
@@ -430,3 +446,7 @@ sb.toString();
 - `var` 只是类型推断，类型仍是静态的
 
 下一阶段进入运算符和流程控制，看看 Java 的 `if/for/switch` 跟 JS 有哪些细节差异。
+
+---
+
+> **路线导航**：[← 上一篇：01 · JDK、JRE、JVM 与第一个程序](/blog/posts/java-roadmap-01-env-and-hello/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：03 · 运算符与流程控制 →](/blog/posts/java-roadmap-03-operators-and-control-flow/)

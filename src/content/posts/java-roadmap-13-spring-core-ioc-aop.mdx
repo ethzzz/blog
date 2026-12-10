@@ -1,5 +1,5 @@
 ---
-title: '阶段十三：Spring 核心——IoC、Bean 生命周期与 AOP'
+title: 'Java 阶段十三：Spring 核心——IoC、Bean 生命周期与 AOP'
 published: 2026-11-12T09:00:00+08:00
 description: '从 Bean 生命周期、三级缓存到 AOP 代理，讲清 Spring 接管对象后事务为什么失效，并给出可复现的修复示例。'
 tags: [Java, Spring, IoC, AOP, 事务, 学习路线]
@@ -19,6 +19,11 @@ draft: false
 > 这一篇用「完成任务」一条链路补上。先用手写 JDK 代理复现自调用失效，只用 JDK、不装 Spring 也能跑；再把 `OperationLog` 与切面落进 `task-center`；最后解释三级缓存、代理选择和传播行为。
 >
 > 前置是阶段十二：`task-center` 能启动，端口 8081，包名 `com.demo.taskcenter`，表里有任务数据。Spring 相关代码需要 JDK 21、Maven 3.9 和 12 里的 MySQL。写作环境只有 JDK 17，Spring 段没有实际启动，命令与预期输出按 Spring Boot 3.x 的公开行为书写，验收以你本机为准。
+
+> [!TIP]
+> **长文分段导览（约 45 分钟 · 建议分 2 次读完）**
+> - **第一段（快速跑通，15 分钟）**：`一、先跑起来` → `四、Bean 生命周期` —— 掌握容器装配与构造器注入。
+> - **第二段（核心避坑，30 分钟）**：`五、五个 @Transactional 失效场景` → `验收清单` —— 吃透代理机制、事务传播与常见陷阱。
 
 ## 一、先跑起来
 
@@ -880,6 +885,16 @@ public class BadService {
 
 ## 四、Bean 生命周期
 
+```text
+┌────────────┐   ┌─────────────────┐   ┌────────────────────┐   ┌───────────────────────┐   ┌─────────────────┐
+│ 1. 实例化   │──▶│ 2. 属性注入      │──▶│ 3. 初始化回调       │──▶│ 4. BPP 后置处理       │──▶│ 5. 就绪 / 销毁  │
+│ 构造器创建  │   │ 依赖装配/三级缓存 │   │ @PostConstruct/Aware│   │ 生成 AOP / 事务代理   │   │ singletonObjects│
+└────────────┘   └─────────────────┘   └────────────────────┘   └───────────────────────┘   └─────────────────┘
+                 ▲ 同类内部 this.foo() 直接绕过第 4 步代理 → @Transactional / @Async / AOP 静默失效
+```
+
+
+
 **结论**：一个单例从「图纸」到「可用」再到「销毁」，中间有一串固定回调；代理在初始化后置阶段才出现，所以初始化方法里调本类事务方法不会生效。
 
 | 阶段 | 发生什么 | 谁触发 |
@@ -1320,3 +1335,7 @@ task-center/src/main/java/com/demo/taskcenter/
 | `singletonObjects` | 成品，优先命中 |
 | `earlySingletonObjects` | 半成品，可能是代理 |
 | `singletonFactories` | 生产半成品的工厂，推迟代理决策 |
+
+---
+
+> **路线导航**：[← 上一篇：12 · Spring Boot + MyBatis](/blog/posts/java-roadmap-12-springboot-mybatis/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：14 · Spring MVC 与接口契约 →](/blog/posts/java-roadmap-14-spring-mvc-contract/)

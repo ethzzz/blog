@@ -1,5 +1,5 @@
 ---
-title: '阶段十七：测试——JUnit 5、Mockito 与切片测试'
+title: 'Java 阶段十七：测试——JUnit 5、Mockito 与切片测试'
 published: 2026-11-12T13:00:00+08:00
 description: '从 JUnit 5 生命周期到 Mockito、@WebMvcTest 与 Testcontainers，讲清三层测试各证明什么，以及怎么证明改完没坏。'
 tags: [Java, JUnit5, Mockito, Testcontainers, 学习路线]
@@ -17,6 +17,11 @@ draft: false
 > [阶段十六](/blog/posts/java-roadmap-16-auth-and-security/) 给 task-center 接上了 `SecurityFilterChain`、JWT 过滤器、401/403 与 `owner_id`；[阶段十四](/blog/posts/java-roadmap-14-spring-mvc-contract/) 定下了 `ApiResponse`、`ErrorCode` 和校验分组。这一篇不新增业务，只回答一个问题：**怎么证明这些行为改完没坏**。顺序是先写一条会失败的 Service 单测，再补实现让它变绿；然后用 `@WebMvcTest` 一条一条断言 400、401、403；最后用 Testcontainers 起一个真的 MySQL 8.0，把「创建、读回、越权」跑在真实 SQL 上。
 >
 > 使用 JDK 21、Spring Boot 3.5.x、JUnit 5、Maven 3.9，包名 `com.demo.taskcenter`。命令后的摘要用于说明预期断言。实际执行数、失败数和跳过数，在本机的 Surefire 或 Failsafe 报告核对。毕业项目的测试装配已在 Docker 上验证，可用来对照配置。 [工单三层测试](/blog/posts/java-roadmap-20-graduation-workorder/#八三层测试)
+
+> [!TIP]
+> **长文分段导览（约 45 分钟 · 建议分 2 次读完）**
+> - **第一段（单测与 Mock，20 分钟）**：`一、先跑起来` → `五、Mockito` —— 掌握 JUnit 5 生命周期、断言与协作对象隔离。
+> - **第二段（切片与真库，25 分钟）**：`六、切片怎么裁剪上下文` → `验收清单` —— 用 Testcontainers 跑真实 MySQL 集成测试与回归底线。
 
 ## 一、先跑起来
 
@@ -1054,3 +1059,7 @@ WHERE title LIKE '集成-%'
 - Testcontainers 的可信度来自「同版本、同方言、同约束」，H2 的兼容模式证明不了索引、排序规则和事务行为；容器也不是生产。
 - 测试事务只覆盖加入它的事务，`REQUIRES_NEW`、`@Async`、容器线程都能逃出去；隔离靠唯一数据与独立清理，不靠回滚。
 - 覆盖率是探照灯不是成绩单，变异测试和负向用例才能说明断言有没有咬住行为；本步在 task-center 留下 5 个测试类，主链路的 10 条作为后续缓存与部署改动的回归底线。
+
+---
+
+> **路线导航**：[← 上一篇：16 · 认证、授权与接口安全](/blog/posts/java-roadmap-16-auth-and-security/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：18 · Redis 缓存、分布式锁与异步任务 →](/blog/posts/java-roadmap-18-redis-cache-async/)

@@ -677,3 +677,7 @@ class TaskControllerTest {
 4. **用 MockMvc 跑真实 CRUD 链路。** 在测试库中创建任务，从响应取 ID，再查列表与详情，最后删除。**自检**时，本章的创建响应为 200，两条读路径都能找到同一条记录。删除后详情 404、列表也查不到，重复运行测试不留数据。
 5. **用相同故障比较事务边界。** 在独立实验入口写两步更新，第一步完成后抛一个运行时异常。分别测试外部调用有事务的 public 方法和仅将事务注解加在同类 private 方法上。**自检**时，每次都用另一条查询检查落库状态，外部代理调用整组回滚。只有 private 注解的对照组会保留第一步。对照调用的外层与测试方法都不要开事务。
 6. **固定 MVC 的 400 契约。** 用 MockMvc 提交非数字 ID 与格式错误的 JSON。**自检**时，两类响应都是 HTTP 400，业务处理没有收到非法输入。合法 ID 但查无任务仍是 404。
+
+---
+
+> **路线导航**：[← 上一篇：11A · Maven、文件 I/O 与 JUnit 实验](/blog/posts/java-roadmap-11a-maven-io-lab/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：13 · Spring 核心：IoC、生命周期与 AOP →](/blog/posts/java-roadmap-13-spring-core-ioc-aop/)

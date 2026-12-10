@@ -1,7 +1,7 @@
 ---
 title: 'Java 学习路线总览：从语法到能上线的服务'
 published: 2026-11-10T08:00:00+08:00
-description: '用 24 篇文章从命令行任务板走到 Spring Boot 工单服务，再独立交付设备借还系统。每章有任务、过关结果与下一步。'
+description: '用 26 篇文章从命令行任务板走到 Spring Boot 工单服务，再独立交付设备借还系统并拓展 JVM 调优与大模型 Agent 网关。'
 tags: [Java, SpringBoot, 学习路线, 前端, 工程实践]
 category: Java学习路线
 draft: false
@@ -54,7 +54,9 @@ draft: false
 | 18 | [Redis 缓存、锁与异步任务](/blog/posts/java-roadmap-18-redis-cache-async/) | 缓存、有限线程池、导出与 Outbox |
 | 19 | [部署、日志与线上排查](/blog/posts/java-roadmap-19-deploy-and-troubleshoot/) | 容器、探活、死锁排查与回滚 |
 | 20 | [毕业项目：任务工单系统](/blog/posts/java-roadmap-20-graduation-workorder/) | 六张业务表、状态机与 25 条验收 |
-| 22 | [独立项目挑战：设备借还系统](/blog/posts/java-roadmap-22-independent-project/) | 自行设计、验证并交付一套新业务 |
+| 22 | [独立项目挑战：设备借还系统](/blog/posts/java-roadmap-22-independent-project/) | 自行设计、验证并交付一套新业务（12 条硬验收） |
+| 23 | [进阶选修：JVM 内存模型、G1/ZGC 与 OOM 排查](/blog/posts/java-roadmap-23-jvm-memory-gc/) | 容器内存配额、GC 日志判读与 OOM 复现定位 |
+| 24 | [进阶选修：Spring Boot 接入大模型网关与 Agent](/blog/posts/java-roadmap-24-spring-ai-agent/) | 多平台路由、Key 轮换、SSE 与 Tool Calling ReAct 闭环 |
 | 21 | [附录 · Java 全面精通速成（16 章）](/blog/posts/java-roadmap-21-complete-tutorial/) | 独立速成教程，横向复习与速查 |
 
 ## 练习项目怎么组织
@@ -69,4 +71,4 @@ draft: false
 
 工单项目跑通后，做一次新项目检验。先读设备借还的需求，关掉现成示例，自己写状态表与第一条测试。卡住时再按问题查回主线。能把新业务从空库启动、同时审批、进行权限检查、重试失败通知和回退旧版本，才算完成整条路线。 [开始独立项目挑战](/blog/posts/java-roadmap-22-independent-project/)
 
-> **配套路线** · [RuoYi 项目拆解](/blog/posts/ruoyi-roadmap-00-overview/) · [Docker 部署](/blog/posts/docker-roadmap-00-overview/)
+> **配套路线与站内练习** · [RuoYi 项目拆解](/blog/posts/ruoyi-roadmap-00-overview/) · [Docker 部署](/blog/posts/docker-roadmap-00-overview/) · [C 端 Java 交互练习](https://haolo.cloud/learn/java) · [SM-2 速查卡](https://haolo.cloud/tools/flashcards)

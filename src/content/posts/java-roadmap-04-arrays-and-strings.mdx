@@ -435,6 +435,22 @@ public class WordCount {
 // cherry: 1
 ```
 
+## 这条链路在真实项目里的位置
+
+`task-center` 接收前端搜索关键词、批量 CSV 导入和日志脱敏时，核心就是字符串规范化（`trim` / `strip` / 统一编码）、高频拼接（`StringBuilder`）和正则预编译。把边界处理在入口做好，下游 SQL 查询和校验逻辑会干净很多。
+
+## 常见坑
+
+- **在循环里用 `+=` 拼大字符串**：每次拼接都会分配新数组并拷贝，万级循环直接制造大量短命对象拖垮 GC，循环拼接一律换 `StringBuilder`。
+- **拿 `String.split(".")` 或 `split("|")` 切分**：入参是正则表达式而非普通字符，`.` 会匹配任意字符导致返回空数组，需转义 `\.` 或用 `Pattern.quote`。
+- **高频路径反复 `Pattern.compile`**：正则编译开销不小，热点接口里务必提到 `private static final Pattern`。
+
+## 验收清单
+
+- [ ] 能解释为什么 Java `String` 不可变，以及 `==` 与 `equals` 在字面量和 `new String` 下的区别。
+- [ ] 能写出预编译 `Pattern` + `StringBuilder` 的文本清洗函数，并通过空串、`null`、中文多字节边界测试。
+- [ ] 可到 [站内 Java 交互练习](https://haolo.cloud/learn/java) 刷完字符串与数组随堂题。
+
 ## 练习
 
 1. **实现数组文本输出。** 写 `myToString(int[] arr)`，格式与 `Arrays.toString` 一致。**自检**时，`[1, -2, 3]`、空数组和 `null` 分别输出 `[1, -2, 3]`、`[]`、`null`，原数组保持不变。
@@ -504,3 +520,7 @@ while (m.find()) m.group();
 - 常用正则 `Pattern` 提到静态字段避免重复编译
 
 到这里 Java 的语法基础就打完了。下一阶段进入面向对象的核心——类与对象，看看 Java 里"一切皆对象"到底是什么意思。
+
+---
+
+> **路线导航**：[← 上一篇：03 · 运算符与流程控制](/blog/posts/java-roadmap-03-operators-and-control-flow/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：05 · 面向对象：类与对象 →](/blog/posts/java-roadmap-05-oop-class-and-object/)

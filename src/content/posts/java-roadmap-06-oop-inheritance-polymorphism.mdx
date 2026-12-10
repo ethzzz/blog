@@ -587,6 +587,22 @@ public class ShapeDemo {
 }
 ```
 
+## 这条链路在真实项目里的位置
+
+在真实 Spring Boot 项目里，**继承用得很少、组合与多态用得极多**。`LlmTransport`（多模型平台传输）、支付渠道策略、工单通知通道，都是用「统一接口/基类引用 + 运行时多态分派」隔离变化点，而不是拉出五层深的 `extends` 继承树。
+
+## 常见坑
+
+- **重写 `equals` 却忘了重写 `hashCode`**：对象放进 `HashSet` 或作为 `HashMap` 的 key 时会找不到自己，IDE 生成或使用 `record` 可彻底避免。
+- **滥用继承代替组合**：为了复用两个工具方法就 `extends` 另一个业务类，导致父类一改子类全崩；不确定是否满足 `is-a` 关系时一律优先组合。
+- **构造器里调用可被重写的方法**：子类字段还没初始化完就会被父类构造器回调，读到默认值 `0` 或 `null`。
+
+## 验收清单
+
+- [ ] 能解释「编译看左边类型，运行看右边真实对象」的动态分派规则。
+- [ ] 能说明为什么 `equals` 与 `hashCode` 必须保持契约一致，并写出反例验证。
+- [ ] 面对新增一种业务策略（如新通知渠道）时，能用组合 + 多态做到不改调用方 `if/else`。
+
 ## 练习
 
 1. **统一处理不同图形。** 定义 `Shape.area()`，实现 `Circle` 与 `Rectangle`，用一个 `List<Shape>` 计算面积总和。**自检**时，半径 1 的圆和 2×3 的矩形合计接近 `Math.PI + 6`，遍历代码不需要判断具体类型。
@@ -654,3 +670,7 @@ public final class Immutable {}       // 类不能继承
 - 抽象类不能实例化，抽象方法必须由子类实现
 
 下一个阶段讲接口和抽象类的对比，看看 Java 里"契约式设计"是怎么做的。
+
+---
+
+> **路线导航**：[← 上一篇：05 · 面向对象：类与对象](/blog/posts/java-roadmap-05-oop-class-and-object/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：07 · 接口、抽象类与静态成员 →](/blog/posts/java-roadmap-07-interface-abstract/)

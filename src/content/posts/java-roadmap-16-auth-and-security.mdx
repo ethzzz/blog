@@ -1,5 +1,5 @@
 ---
-title: '阶段十六：认证、授权与接口安全'
+title: 'Java 阶段十六：认证、授权与接口安全'
 published: 2026-11-12T12:00:00+08:00
 description: '从 Session 与 JWT 的取舍到 SecurityFilterChain、RBAC 与数据归属校验，讲清登录之后如何保证「只能看自己的」。'
 tags: [Java, SpringSecurity, JWT, RBAC, 学习路线]
@@ -476,3 +476,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8081/api/auth/
 - JWT 把状态搬到客户端，代价是不可撤销；要立刻踢人就上短 TTL 加黑名单或版本号。
 - SecurityContext 活在 ThreadLocal 里，异步与线程池都要显式传播。
 - 密码只存 BCrypt，令牌只存哈希；refresh 要轮换并识别复用，注销要作废服务端那条。
+
+---
+
+> **路线导航**：[← 上一篇：15 · MySQL 索引、事务与慢 SQL](/blog/posts/java-roadmap-15-mysql-index-transaction/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：17 · JUnit 5、Mockito 与切片测试 →](/blog/posts/java-roadmap-17-testing-junit-mockito/)

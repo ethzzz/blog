@@ -159,6 +159,19 @@ INSERT INTO role (code) VALUES ('REPORTER'), ('AGENT'), ('ADMIN');
 
 ## 四、状态机
 
+```text
+┌──────────┐   接单    ┌─────────────┐  提交验收  ┌─────────────────┐  确认关闭  ┌────────┐
+│ PENDING  │─────────▶│ IN_PROGRESS │──────────▶│ WAITING_CONFIRM │──────────▶│  DONE  │
+└────┬─────┘          └──────▲──────┘           └────────┬────────┘           └────────┘
+     │ 取消                  │          退回重做           │
+     ▼                       └───────────────────────────┘
+┌───────────┐
+│ CANCELLED │   * 所有迁移走条件更新 WHERE id=? AND status=? AND version=?，并发抢单由 DB 兜底
+└───────────┘
+```
+
+
+
 | 动作 | 起点到终点 | 谁 | 拒绝码 |
 | :-- | :-- | :-- | :-- |
 | ACCEPT | PENDING 到 IN_PROGRESS | AGENT 自领，ADMIN 可指定 | 40303 / 40302 / 40911 |
@@ -679,3 +692,7 @@ echo "审计条数: $AUDIT_COUNT 失败项: $FAIL"
 - 测试分三层，集成跑真 MySQL；部署按 sha 打标签，回滚只回应用，迁移必须向后兼容。
 
 完成以后，尝试只通过需求、测试和阶段记录搭建另一种服务。 [开始独立项目挑战](/blog/posts/java-roadmap-22-independent-project/)
+
+---
+
+> **路线导航**：[← 上一篇：19 · 部署、日志与线上排查](/blog/posts/java-roadmap-19-deploy-and-troubleshoot/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：挑战 · 独立设计设备借还系统 →](/blog/posts/java-roadmap-22-independent-project/)

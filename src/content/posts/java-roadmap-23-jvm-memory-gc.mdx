@@ -1,0 +1,74 @@
+---
+title: 'Java 进阶选修：JVM 内存模型、G1/ZGC 与 OOM 排查实战'
+published: 2026-12-10T10:00:00+08:00
+description: '吃透 JDK 21 堆/元空间/直接内存边界、G1 与分代 ZGC 取舍、容器内存配额，以及从 GC 日志到堆转储的完整 OOM 排查链路。'
+tags: [Java, JVM, GC调优, OOM排查, 学习路线]
+category: Java学习路线
+draft: false
+---
+
+> **本章任务**：在 128 MB 小堆容器中主动复现一次堆溢出与元空间/内存泄漏，通过 GC 日志、`jstat` 与 `jmap` 定位根因，再验证 G1 与 ZGC 在延迟上的差异。 [回到总览](/blog/posts/java-roadmap-00-overview/)
+
+阶段一讲了源码到类加载，阶段十九讲了线上排查命令，但遇到「服务跑了三天突然 Full GC 卡死」或「容器没报 OOM 却被 Linux 直接 `OOMKilled (Exit 137)`」时，必须知道内存到底分了几块、GC 什么时候停顿、容器里 JVM 参数该怎么配。
+
+## 一、先跑起来：5 分钟复现一次可控的 Heap OOM
+
+准备一个最小复现类，把最大堆压到 `64m` 并开启 OOM 自动导堆与统一 GC 日志（JDK 21）：
+
+```bash
+java -Xms64m -Xmx64m \
+  -XX:+HeapDumpOnOutOfMemoryError \
+  -XX:HeapDumpPath=./oom.hprof \
+  -Xlog:gc*:file=./gc.log:time,uptime,level,tags \
+  OomRepro.java
+```
+
+观察两个产物：`gc.log` 里在崩溃前会连续出现密集的 `Pause Full (Allocation Failure)`，同时当前目录生成约 60 MB 的 `oom.hprof`。用 `jmap -histo:live <pid>` 或 Eclipse MAT 打开后，排在第一的 `Retained Heap` 就是泄漏点。
+
+## 二、机制：运行时内存区域与容器真实边界
+
+```text
+┌─────────────────────────── Linux 容器 cgroup 内存上限（RSS 超限即 Exit 137 OOMKilled）───────────────────────────┐
+│                                                                                                                   │
+│  ┌───────────────────────────────┐  ┌─────────────────────┐  ┌──────────────────────┐  ┌──────────────────────┐  │
+│  │ Java 堆 Heap (-Xmx / 65% RAM) │  │ 元空间 Metaspace    │  │ 直接内存 Direct      │  │ 线程栈 & CodeCache   │  │
+│  │ ┌────────────┐ ┌────────────┐ │  │ 类元数据（堆外）    │  │ Netty / NIO Buffer   │  │ 线程数 × -Xss        │  │
+│  │ │年轻代 Eden │ │老年代 Old  │ │  │ 须限 MaxMetaspace   │  │ 须限 MaxDirectMemory │  │ JIT 编译代码缓存     │  │
+│  │ └────────────┘ └────────────┘ │  └─────────────────────┘  └──────────────────────┘  └──────────────────────┘  │
+│  └───────────────────────────────┘                                                                                │
+└───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+**为什么容器总内存 1 GiB 不能把 `-Xmx` 配成 1 GiB？** 因为堆只是进程 RSS 的一部分——元空间、JIT 代码缓存、每个线程默认 1 MB 的栈以及 Netty/NIO 堆外直接内存全部吃容器配额。生产经验：小规格容器（512 MiB ~ 2 GiB）用 `-XX:MaxRAMPercentage=65.0` 并显式设 `-XX:MaxMetaspaceSize=256m`，给堆外留足 30%~35% 安全垫。
+
+## 三、G1 与 JDK 21 分代 ZGC 怎么选
+
+| 维度 | G1（JDK 17/21 默认） | 分代 ZGC（`-XX:+UseZGC -XX:+ZGenerational`） |
+| --- | --- | --- |
+| 停顿目标 | 几十毫秒级（默认 `-XX:MaxGCPauseMillis=200`） | 亚毫秒级（通常 `< 1 ms`，几乎与堆大小无关） |
+| 吞吐与 CPU 开销 | 综合吞吐更稳、2 核小机开销更低 | 染色指针与读屏障多吃 ~5%~10% CPU |
+| 适用场景 | 2C/4G 常规业务 API、批处理、绝大多数 Spring Boot 服务 | 对 P99 延迟极度敏感的网关、撮合、大堆（≥ 8 GB）实时服务 |
+
+**原则**：不要在没测过 GC 日志之前盲目换 GC 或堆砌十几个网上抄来的参数。JDK 21 默认 G1 + 合理的 `-XX:MaxRAMPercentage` + GC 日志，已经覆盖 90% 的 Web 服务需求。
+
+## 四、线上内存问题排查三步法
+
+1. **看趋势（`jstat -gcutil <pid> 2000`）**：关注 `O`（老年代占用）和 `FGC`（Full GC 次数）。如果每次 Full GC 后老年代占用几乎降不下去，大概率是**内存泄漏**（静态 Map 无限增长、未清理的 `ThreadLocal`、连接未关）；如果老年代锯齿状大幅回落但频繁触发，说明是**堆太小或大对象瞬时分配过多**（如一次查出 10 万行拼 Excel）。
+2. **看直方图（`jcmd <pid> GC.class_histogram | head -n 30`）**：比整份 dump 轻量得多，先看哪个业务类或 `byte[]` 实例数异常。
+3. **抓现场（`jmap -dump:live,format=b,file=heap.hprof <pid>`）**：⚠️ 生产执行 `live` dump 会触发一次 STW，务必先摘掉负载均衡流量或只在备用节点执行，下载到本地用 MAT / VisualVM 看 `GC Roots` 引用链。
+
+## 常见坑
+
+- **只看 JVM 堆监控不看容器 RSS**：堆才用 50%，容器却反复被 `OOMKilled (Exit 137)`，根因往往是没限制 `MaxMetaspaceSize`、动态代理类持续生成、或 Netty `ByteBuf` 泄漏堆外内存。
+- **线上忘记加 `-XX:+HeapDumpOnOutOfMemoryError`**：半夜 OOM 重启后现场荡然无存，第二天只能盲猜。
+- **在 2 核容器里照搬 32 核服务器的 GC 参数**：硬配过大的 `ParallelGCThreads` 或盲目开 ZGC 反而导致上下文切换飙升。
+
+## 验收清单
+
+- [ ] 能在本地用 `-Xmx64m` 复现 Heap OOM，并从 `gc.log` 读懂 Young GC 与 Full GC 的回收前后变化。
+- [ ] 能用 `jstat -gcutil` 区分「真内存泄漏」与「大对象瞬时峰值」。
+- [ ] 给 `task-center` 或工单项目的 `Dockerfile` 补齐 `-XX:MaxRAMPercentage`、`-XX:MaxMetaspaceSize` 与 `HeapDumpOnOutOfMemoryError`。
+
+---
+
+> **路线导航**：[← 上一篇：挑战 · 独立设计设备借还系统](/blog/posts/java-roadmap-22-independent-project/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：进阶选修 · Spring Boot 接入大模型网关与 Agent →](/blog/posts/java-roadmap-24-spring-ai-agent/)

@@ -731,6 +731,22 @@ String name = nameResult.orElse("Anonymous");
 - **函数式接口**：`map` 接受 `Function<T, R>`
 - **PECS 原则**：`Function<T, R>` 中 T 是生产者（读），R 是消费者（写）
 
+## 这条链路在真实项目里的位置
+
+在阶段十四的 Spring MVC 契约设计里，这套机制直接落地为 `@RestControllerAdvice` 统一异常处理：用继承 `RuntimeException` 的自定义业务异常携带错误码与 HTTP 状态，用泛型 `ApiResponse<T>` / `PageResult<T>` 统一包裹返回体，同时用 `try-with-resources` 保证文件流、HTTP 响应流与数据库连接绝不泄漏。
+
+## 常见坑
+
+- **吞掉异常或丢弃原始原因链**：`catch (Exception e) {}` 或 `throw new BizException("失败")` 不传 `e`，线上排查时堆栈直接断掉；重新包装必须 `throw new BizException("...", e)`。
+- **用受检异常污染业务 Service 签名**：层层 `throws IOException` 会破坏 Lambda 与事务回滚（`@Transactional` 默认只对 `RuntimeException` 回滚）；在边界转为非受检业务异常。
+- **忽略 PECS 原则导致泛型 API 难以复用**：只读入参用 `? extends T`（Producer Extends），只写入参用 `? super T`（Consumer Super）。
+
+## 验收清单
+
+- [ ] 能区分业务可预期异常（4xx）与系统不可预期异常（5xx），并在重新抛出时保留 `cause`。
+- [ ] 能用 `try-with-resources` 安全读取文件并解释多个资源时的关闭顺序与 suppressed 异常。
+- [ ] 能独立写出泛型 `Result<T>` 封装类，并解释类型擦除为什么禁止 `new T()`。
+
 ## 练习
 
 1. **区分可处理的业务失败。** 用受检异常 `InsufficientBalanceException` 表示余额不足，调用者分别用 `catch` 转成业务提示、用 `throws` 交给上层。**自检**时，余额 100、取 101 时余额仍为 100。取 100 得到 0。非法金额与余额不足可由调用者区分。
@@ -801,3 +817,7 @@ List<?> anything;                  // 只能读作 Object
 - `<T extends Number>` 限定类型边界，`<T extends A & B>` 多边界
 
 下一阶段进入现代 Java 最好用的部分——Lambda 和 Stream API，前端工程师上手最快的地方。
+
+---
+
+> **路线导航**：[← 上一篇：08 · 集合框架 List / Set / Map](/blog/posts/java-roadmap-08-collections/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：10 · Lambda 与 Stream API →](/blog/posts/java-roadmap-10-lambda-stream/)
