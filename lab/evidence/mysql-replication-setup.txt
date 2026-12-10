@@ -1,0 +1,9 @@
+等待两节点就绪…
+1. 主库建复制账号（MySQL 8.4 已移除 mysql_native_password，只能用默认的 caching_sha2_password）
+2. 从库配置源（GTID 自动定位，不用记 file/pos；GET_SOURCE_PUBLIC_KEY 是 caching_sha2 走 RSA 交换公钥必需）
+3. 复制状态
+4. 拓扑探针：主库写一条，从库读得到吗
+ERROR 1146 (42S02) at line 1: Table 'lab.probe' doesn't exist
+  从库读不到（复制没通）
+5. 从库只读边界：read_only 只挡非 super 账号
+ERROR 1290 (HY000) at line 1: The MySQL server is running with the --read-only option so it cannot execute this statement

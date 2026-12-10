@@ -1,0 +1,38 @@
+---
+import { getCollection } from "astro:content";
+import { PROJECT_GROUP } from "@constants/roadmap-modules";
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { getPostUrlBySlug, url } from "@utils/url-utils";
+
+const module = PROJECT_GROUP.modules.find((entry) => entry.url === "/dataviz-3d-workshop/");
+const posts = (await getCollection("posts", ({ data }) =>
+	data.category === module?.category && (!import.meta.env.PROD || !data.draft),
+)).sort((a, b) => a.slug.localeCompare(b.slug));
+const title = module?.title ?? "3D 数据大屏与数字孪生实战";
+---
+
+<MainGridLayout title={title}>
+	<div class="onload-animation">
+		<header class="mb-6">
+			<a href={url("/projects/")} class="link text-sm text-[var(--primary)]">项目实践</a>
+			<h1 class="text-3xl font-bold text-90 mt-2 mb-2">{title}</h1>
+			<p class="text-75">
+				用 Three.js、WebGL、Mapbox/Deck.gl 与 ECharts 做一个全视口 3D 监控大屏，逐章落地地理飞线、数字孪生沙盘、多行业实时遥测与 GPU 显存验收。
+			</p>
+			<div class="flex flex-wrap gap-4 mt-4">
+				<a href="https://haolo.cloud/tools/dataviz" class="link text-[var(--primary)]">打开在线大屏演练</a>
+				<a href={url("/threejs-roadmap/")} class="link text-[var(--primary)]">前置：Three.js 学习路线</a>
+			</div>
+		</header>
+		<ol class="space-y-3">
+			{posts.map((post) => (
+				<li>
+					<a href={getPostUrlBySlug(post.slug)} class="block card-base card-shadow p-5 group hover:shadow-lg transition-all">
+						<h2 class="text-lg font-bold text-90 group-hover:text-[var(--primary)] mb-1">{post.data.title}</h2>
+						<p class="text-75 text-sm">{post.data.description}</p>
+					</a>
+				</li>
+			))}
+		</ol>
+	</div>
+</MainGridLayout>

@@ -13,7 +13,7 @@ draft: false
 
 ## 建立实验项目
 
-使用 Node.js 24。在终端创建一个原生 JavaScript 项目，进入目录后安装依赖。使用 PowerShell 时，可用 `npm.cmd` 执行同样的命令。
+使用 Node.js 24。先在终端运行 `node -v` 确认版本，再在你准备存放练习项目的目录执行下列命令。使用 PowerShell 时，可把每行的 `npm` 换成 `npm.cmd`。
 
 ```bash
 npm create vite@latest inspection-viewer -- --template vanilla
@@ -23,7 +23,7 @@ npm install --save-exact three@0.187.0
 npm run dev
 ```
 
-把项目根目录的 `index.html` 改为下面这样，再创建 `src/main.js`。容器占据明确的高度，画布的 CSS 宽高与容器一致。
+用编辑器打开新建的 `inspection-viewer` 目录。先把项目根目录的 `index.html` **整份替换**为下方内容，再创建 `src` 文件夹和其中的 `main.js`（已有就用下一个代码块整份替换）。`#viewport` 决定容器高度，`#stage` 是画布 ID，JavaScript 会用这两个 ID 找到对应元素。
 
 ```html title="index.html"
 <!doctype html>
@@ -111,6 +111,8 @@ try {
 ```
 
 ## 练习与验收
+
+保存两个文件，打开 `npm run dev` 显示的网址。预期先看到蓝色立方体在浅色背景上转动，下方显示「三维预览已就绪」。若报 `Cannot read properties of null`，先检查 HTML 的三个 ID 以及 `<script>` 路径是否和代码一致。
 
 1. 将容器临时改窄一半，立方体仍应保持比例。检查 `camera.aspect` 和实际容器宽高一致。
 2. 将相机的 `far` 临时降到 `1`，确认立方体消失而背景依然可见。恢复后解释相机裁剪范围。

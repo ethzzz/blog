@@ -1,0 +1,130 @@
+{
+	"name": "Java 工单 · JWT 会话",
+	"baseUrl": "http://127.0.0.1:8081",
+	"users": {
+		"alice": {
+			"headers": { "Authorization": "Bearer {{user.token}}" },
+			"setup": [{
+				"name": "提交人登录",
+				"request": { "method": "POST", "path": "/api/auth/login", "body": { "username": "alice", "password": "{{env.WORKORDER_PASSWORD}}" } },
+				"expect": { "status": 200, "json": { "/code": 0 } },
+				"save": { "token": "/data/accessToken" }
+			}]
+		},
+		"bob": {
+			"headers": { "Authorization": "Bearer {{user.token}}" },
+			"setup": [{
+				"name": "处理人 Bob 登录",
+				"request": { "method": "POST", "path": "/api/auth/login", "body": { "username": "bob", "password": "{{env.WORKORDER_PASSWORD}}" } },
+				"expect": { "status": 200, "json": { "/code": 0 } },
+				"save": { "token": "/data/accessToken" }
+			}]
+		},
+		"carol": {
+			"headers": { "Authorization": "Bearer {{user.token}}" },
+			"setup": [{
+				"name": "处理人 Carol 登录",
+				"request": { "method": "POST", "path": "/api/auth/login", "body": { "username": "carol", "password": "{{env.WORKORDER_PASSWORD}}" } },
+				"expect": { "status": 200, "json": { "/code": 0 } },
+				"save": { "token": "/data/accessToken" }
+			}]
+		}
+	},
+	"steps": [
+		{
+			"name": "Alice 提交工单",
+			"user": "alice",
+			"request": { "method": "POST", "path": "/api/work-orders", "body": { "title": "场景测试 {{runId}}", "description": "测试打印机卡纸流程", "priority": 2 } },
+			"expect": { "status": 201, "json": { "/data/status": "PENDING", "/data/version": 0 } },
+			"save": { "order": "/data/id" }
+		},
+		{
+			"name": "匿名读取要求登录",
+			"request": { "path": "/api/work-orders/{{order}}" },
+			"expect": { "status": 401, "json": { "/code": 40101 } }
+		},
+		{
+			"name": "提交人不能自行受理",
+			"user": "alice",
+			"request": { "method": "POST", "path": "/api/work-orders/{{order}}/transitions", "body": { "action": "ACCEPT" } },
+			"expect": { "status": 403, "json": { "/code": 40303 } }
+		},
+		{
+			"name": "Bob 受理",
+			"user": "bob",
+			"request": { "method": "POST", "path": "/api/work-orders/{{order}}/transitions", "body": { "action": "ACCEPT" } },
+			"expect": { "status": 200, "json": { "/data/workOrder/status": "IN_PROGRESS", "/data/workOrder/version": 1 } }
+		},
+		{
+			"name": "Carol 看不到他人名下工单",
+			"user": "carol",
+			"request": { "path": "/api/work-orders/{{order}}" },
+			"expect": { "status": 403, "json": { "/code": 40301 } }
+		},
+		{
+			"name": "Bob 重复受理",
+			"user": "bob",
+			"request": { "method": "POST", "path": "/api/work-orders/{{order}}/transitions", "body": { "action": "ACCEPT" } },
+			"expect": { "status": 409, "json": { "/code": 40911 } }
+		},
+		{
+			"name": "Bob 提交处理结果",
+			"user": "bob",
+			"request": { "method": "POST", "path": "/api/work-orders/{{order}}/transitions", "body": { "action": "SUBMIT" } },
+			"expect": { "status": 200, "json": { "/data/workOrder/status": "WAITING_CONFIRM" } }
+		},
+		{
+			"name": "Alice 确认完成",
+			"user": "alice",
+			"request": { "method": "POST", "path": "/api/work-orders/{{order}}/transitions", "body": { "action": "CONFIRM" } },
+			"expect": { "status": 200, "json": { "/data/workOrder/status": "DONE", "/data/workOrder/version": 3 } }
+		},
+		{
+			"name": "只有四条有效审计",
+			"user": "alice",
+			"request": { "path": "/api/work-orders/{{order}}/audit" },
+			"expect": { "status": 200, "exists": ["/data/3"], "absent": ["/data/4"] }
+		},
+		{
+			"name": "新建用于并发受理的工单",
+			"user": "alice",
+			"request": { "method": "POST", "path": "/api/work-orders", "body": { "title": "并发受理 {{runId}}", "description": "验收唯一受理", "priority": 2 } },
+			"expect": { "status": 201, "json": { "/data/status": "PENDING" } },
+			"save": { "raceOrder": "/data/id" }
+		},
+		{
+			"name": "Bob 与 Carol 同时受理",
+			"parallel": [
+				{
+					"name": "Bob 受理同一单",
+					"user": "bob",
+					"request": { "method": "POST", "path": "/api/work-orders/{{raceOrder}}/transitions", "body": { "action": "ACCEPT" } }
+				},
+				{
+					"name": "Carol 受理同一单",
+					"user": "carol",
+					"request": { "method": "POST", "path": "/api/work-orders/{{raceOrder}}/transitions", "body": { "action": "ACCEPT" } }
+				}
+			],
+			"expectCounts": [
+				{ "count": 1, "expect": { "status": 200, "json": { "/data/workOrder/status": "IN_PROGRESS" } } },
+				{ "count": 1, "expect": { "anyOf": [
+					{ "status": 409, "json": { "/code": 40912 } },
+					{ "status": 403, "json": { "/code": 40302 } }
+				] } }
+			]
+		},
+		{
+			"name": "工单版本只增长一次",
+			"user": "alice",
+			"request": { "path": "/api/work-orders/{{raceOrder}}" },
+			"expect": { "status": 200, "json": { "/data/status": "IN_PROGRESS", "/data/version": 1 } }
+		},
+		{
+			"name": "并发最终只有一次受理审计",
+			"user": "alice",
+			"request": { "path": "/api/work-orders/{{raceOrder}}/audit" },
+			"expect": { "status": 200, "exists": ["/data/1"], "absent": ["/data/2"] }
+		}
+	]
+}

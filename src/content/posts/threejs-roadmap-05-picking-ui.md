@@ -9,11 +9,11 @@ draft: false
 
 本章交付两个入口：点击画布中的设备面板，或用键盘操作部件按钮。两个入口都写同一份 `selectedPartId`，详情区域也从这份状态派生。
 
-**从哪改** · 新建 `src/picking.js`，在 `src/main.js` 顶部导入 `pickPart`。先在 `mount()` 的 `onModel` 保存根节点，用一次点击在控制台确认 ID。然后在 `index.html` 加部件列表和详情区域，在 `mount()` 内用同一个选择函数连接两个入口。参考工程的 05 可对照结果。
+**开始前的画面** · 上一章的面板已能加载，盖板在动，可以拖动视角。下面先创建拾取函数，再接画布和按钮。每次选择都能在画布下方看到结果。
 
-## 从指针位置换算到相机射线
+## 第 1 步 · 创建拾取函数
 
-`clientX/Y` 与 `getBoundingClientRect()` 都是视口 CSS 像素。先减画布左上角，再除以画布宽高，映射到归一化设备坐标。Y 轴需要反向。画布绘图缓冲区的尺寸和 DPR 都不参与这步计算。
+创建 `src/picking.js`，把下面的代码整份贴进去。`clientX/Y` 和 `getBoundingClientRect()` 都使用视口的 CSS 像素。减去画布左上角，再除以宽高，就能知道点击位于画布的哪个比例位置。`ndc.set()` 将比例映射到相机使用的 `-1` 到 `1`，同时把屏幕向下的 Y 转为向上。
 
 ```js title="src/picking.js"
 import { Raycaster, Vector2 } from "three"
@@ -47,16 +47,88 @@ export function pickPart(event, canvas, camera, modelRoot) {
 }
 ```
 
-这个规则选择最近的可识别部件。若产品要求遮挡物挡住选择，遇到没有部件 ID 的最近命中点时应停止。把这一决定写进测试。对象背面是否命中也取决于材质的朝向设置。 [Raycaster 官方接口](https://threejs.org/docs/pages/Raycaster.html)
+命中网格后，函数沿它的父节点查找 `userData.partId`，因此标在整个盖板组上的 ID 也能被找到。练习模型提供 `base` 和 `cover` 两个 ID。 [Raycaster 官方接口](https://threejs.org/docs/pages/Raycaster.html)
 
-## 用业务 ID 对接页面
+## 第 2 步 · 放上部件按钮和详情
 
-练习 glTF 的 `extras.partId` 会随节点进入 `userData`。两个部件的 ID 分别是 `base` 和 `cover`。在 `onModel(root)` 记录当前模型，将二者映射到持久的标签与详情。替换模型时清除旧选择，再用新模型重新生成列表。
+打开根目录的 `index.html`，找到 `<p id="status" role="status"></p>`。在它下方、`</main>` 前新增这段。
 
-- 在画布的 `pointerdown` 保存位置与指针 ID。只有同一主指针释放、位移小于约定阈值时才执行拾取。`pointercancel` 时清除本次候选操作。这样相机拖动结束后不会顺便选中部件。
-- 为部件列表使用原生 `button`。通过 `aria-pressed` 表示选择状态，按钮按 Enter 或空格时执行同一个 `selectPart(id)`。
-- 若要表现高亮，可先用边框或包围盒辅助对象。让它位于拾取根节点之外，切换部件及卸载时清理。共享材质的其他网格不受影响。
-- 部件详情用 HTML 展示。即使 WebGL 预览不可用，用户仍可以通过列表阅读可用的静态说明。
+```html
+<section aria-labelledby="parts-title">
+  <h2 id="parts-title">设备部件</h2>
+  <div id="parts">
+    <button type="button" data-part-id="base" aria-pressed="false">基板</button>
+    <button type="button" data-part-id="cover" aria-pressed="false">检修盖板</button>
+  </div>
+  <p id="selection" aria-live="polite">未选中部件</p>
+</section>
+```
+
+打开 `src/main.js`，在顶部导入区新增这一行。
+
+```js
+import { pickPart } from "./picking.js"
+```
+
+在 `mount()` 中找到上一章的 `let modelRoot = null`，把下方代码新增在它后面、`const slot = createModelSlot(...)` 前面。两个按钮和画布将共用 `selectPart()`。
+
+```js
+const partDescriptions = {
+  base: "基板，固定在设备上。",
+  cover: "检修盖板，可以打开检查内部。",
+}
+const partButtons = document.querySelectorAll("#parts button")
+const selection = document.querySelector("#selection")
+const partEvents = new AbortController()
+let selectedPartId = null
+
+function selectPart(id) {
+  selectedPartId = id
+  selection.textContent = id ? partDescriptions[id] : "未选中部件"
+  for (const button of partButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.partId === selectedPartId))
+  }
+}
+
+for (const button of partButtons) {
+  button.addEventListener("click", () => selectPart(button.dataset.partId), {
+    signal: partEvents.signal,
+  })
+}
+```
+
+保存并点「基板」。预期能看到「基板，固定在设备上。」按 Tab 聚焦「检修盖板」，再按 Enter，应切换到盖板详情。
+
+## 第 3 步 · 把画布点击接到同一个选择函数
+
+在上一步的 `for` 循环后、`const slot` 前新增这段。按下时记录位置，抬起时确认指针相同且移动少于 8 个 CSS 像素，才把它当作点击。
+
+```js
+let pointerStart = null
+const pointerOptions = { signal: partEvents.signal }
+
+canvas.addEventListener("pointerdown", (event) => {
+  if (event.isPrimary && event.button === 0) {
+    pointerStart = { id: event.pointerId, x: event.clientX, y: event.clientY }
+  }
+}, pointerOptions)
+
+canvas.addEventListener("pointercancel", () => {
+  pointerStart = null
+}, pointerOptions)
+
+canvas.addEventListener("pointerup", (event) => {
+  const start = pointerStart
+  pointerStart = null
+  if (!start || start.id !== event.pointerId) return
+  if (Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 8) return
+  selectPart(pickPart(event, canvas, camera, modelRoot))
+}, pointerOptions)
+```
+
+在现有 `onModel(root)` 里，紧接着 `frameObject(root, camera, controls)` 加上 `selectPart(null)`，模型替换时就会清空上一份选择。清理函数里紧接着 `slot.dispose()` 加上 `partEvents.abort()`，一次移除本章添加的监听。
+
+**预期** · 点击 3D 盖板和点击下方盖板按钮会显示同一段文字。先选基板，再拖动相机，基板详情应保持。点画布上的空白处会清除选择。
 
 ## 练习与验收
 

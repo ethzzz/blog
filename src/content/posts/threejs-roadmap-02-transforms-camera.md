@@ -11,9 +11,9 @@ draft: false
 
 **从哪改** · 打开上一章的 `src/main.js`。先用父组替换 `scene.add(cube)`，观察两种坐标。再加控制器，最后添加取景函数。每完成一步就刷新一次，参考工程切到 02 可以对照拖动和复位。
 
-## 从局部坐标算到世界坐标
+## 第 1 步 · 把立方体挂到父组
 
-在场景中加入父组，并用控制台验证下面的实验。`cube.position` 是相对父组的坐标。父组平移和旋转后，子部件局部坐标仍为 `(1, 0, 0)`，世界坐标则需要经过整条父子链变换。
+打开 `src/main.js`，在 `mount()` 中找到紧跟 `const cube = new THREE.Mesh(geometry, material)` 的 `scene.add(cube)`。只把 `scene.add(cube)` 这一行替换为下面的代码。`cube.position` 是相对父组的坐标，世界坐标还要经过父组的旋转和平移。
 
 ```js
 const assembly = new THREE.Group()
@@ -26,26 +26,40 @@ console.log(cube.position.toArray())
 console.log(cube.getWorldPosition(new THREE.Vector3()).toArray())
 ```
 
-世界坐标预期接近 `(2, 0, -1)`。用浮点误差范围比较。将世界坐标转回局部坐标时先明确坐标属于哪个节点，例如 `assembly.worldToLocal(world.clone())` 得到相对父组的位置。可编辑枢轴通常用一层组表示，在组内调整几何体的位置。
+保存后打开浏览器控制台。预期两行依次是 `[1, 0, 0]` 和接近 `[2, 0, -1]` 的数组。若 Y 发生了变化，检查是否把 `assembly.rotation.y` 写成了 `assembly.position.y`。前者操作旋转，后者操作高度。
 
-## 让相机绕设备转动
+## 第 2 步 · 加上拖动视角
 
-把 `OrbitControls` 的导入放在 `src/main.js` 顶部，将创建控制器的代码放在 `mount()` 的父组实验后面。将目标设为设备中心，在现有动画回调内加入 `controls.update()`。在原来的销毁函数里加上 `controls.dispose()`。
+在 `src/main.js` 顶部的 Three.js 导入下面加一行。
 
 ```js
 import { OrbitControls } from "three/addons/controls/OrbitControls.js"
+```
 
+回到 `mount()`，在刚才两行 `console.log()` 后面、`const resize` 前面新增控制器。这里把观察目标设为立方体的世界坐标。
+
+```js
 const controls = new OrbitControls(camera, renderer.domElement)
-controls.target.copy(assembly.getWorldPosition(new THREE.Vector3()))
+controls.target.copy(cube.getWorldPosition(new THREE.Vector3()))
 controls.enableDamping = true
 controls.update()
 ```
 
-透视相机适合视距感明显的预览。正交相机适合尺寸对照与工程视图，物体的投影大小与深度无关。切换投影时各自维护视野参数，再更新投影矩阵。
+找到原来的 `renderer.setAnimationLoop(...)`，整段替换成下方代码。在 `mount()` 末尾的清理函数中，把 `controls.dispose()` 加在 `renderer.dispose()` 前面。
 
-## 用包围球做保守取景
+```js
+renderer.setAnimationLoop((time) => {
+  cube.rotation.y = time / 1800
+  controls.update()
+  renderer.render(scene, camera)
+})
+```
 
-把下列 `frameObject` 放在 `mount()` 外面。在 `mount()` 里的首次 `resize()` 后调用它，此时相机已有正确的宽高比。它通过世界空间包围球和较窄的一侧视角估算距离。切换或缩窄容器后可以重新聚焦。
+保存后按住鼠标左键拖动画布，再滚动滚轮。预期可以绕立方体转动和缩放，松手后有短暂的缓动。
+
+## 第 3 步 · 按设备尺寸自动取景
+
+把下列函数新增在 `function mount()` 的外面，例如紧挨着文件末尾的 `try { ... }` 上方。它根据设备的世界空间包围球估算相机距离。
 
 ```js
 function frameObject(root, camera, controls) {
@@ -68,12 +82,34 @@ function frameObject(root, camera, controls) {
 }
 ```
 
-裁剪范围要同时照顾场景的地板、远景与允许缩放的范围。这里先服务于单个设备预览。动画会改变边界时，应选择业务认可的取景时刻，或者为运动部件预留空间。
+在 `mount()` 底部找到 `observer.observe(viewport)` 和下一行 `resize()`，在 `resize()` **后面**加入这次调用，动画循环留在其后。取景第一个参数是 Three.js 父组 `assembly`。传入页面上的 `canvas` 会让包围盒读取不到三维对象的世界矩阵，出现 `object.updateWorldMatrix is not a function`。
+
+```js
+observer.observe(viewport)
+resize()
+frameObject(assembly, camera, controls)
+```
+
+需要手动复位时，在 `index.html` 的 `<p id="status" role="status"></p>` 上方新增按钮。
+
+```html
+<button id="reset-view" type="button">复位视角</button>
+```
+
+在 `frameObject(assembly, camera, controls)` 后面接上按钮事件，并在 `mount()` 的清理函数中加入 `resetViewButton.removeEventListener("click", resetView)`。这里每次点击都按当前容器宽高重新取景。
+
+```js
+const resetViewButton = document.querySelector("#reset-view")
+const resetView = () => frameObject(assembly, camera, controls)
+resetViewButton.addEventListener("click", resetView)
+```
+
+保存后拖动画面，再点「复位视角」。预期立方体回到画面中央。相机的近远裁剪也随取景更新。后续给场景加地板或运动部件时，可根据需要给裁剪范围留余量。
 
 ## 练习与验收
 
 1. 把子几何体换成宽 8、高 1 的矩形，再把视口改成竖屏比例。重新取景后能看到完整外轮廓。
-2. 让设备偏离原点，再旋转相机。交互中心应跟随设备。按钮触发 `controls.reset()` 时回到上次保存的取景。
+2. 让设备偏离原点，再旋转相机。交互中心应跟随设备。点「复位视角」能回到完整取景。
 3. 试着只改父组的旋转，验证子部件的局部坐标保持原值，世界坐标可预测。
 
 **带到下一章** · 保留组、控制器和 `frameObject`，把实验里故意拉宽的立方体尺寸恢复。

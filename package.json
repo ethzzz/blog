@@ -14,6 +14,7 @@
     "new-solution": "node scripts/new-solution.js",
     "check:content": "node scripts/check-content.js",
     "check:content:self": "node scripts/check-content.js --self-test",
+    "lab:scenario": "node tools/http-scenarios/cli.mjs",
     "format": "biome format --write ./src",
     "lint": "biome check --write ./src"
   },

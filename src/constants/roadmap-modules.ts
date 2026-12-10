@@ -216,6 +216,15 @@ export const PROJECT_GROUP: RoadmapGroup = {
 			chips: ["React", "Java", "Docker"],
 		},
 		{
+			title: "3D 数据大屏与数字孪生实战",
+			abbr: "大屏",
+			desc: "用 Three.js、WebGL、Mapbox/Deck.gl 与 ECharts 做实时监控大屏，覆盖 3D 地理飞线、数字孪生沙盘与性能验收。",
+			url: "/dataviz-3d-workshop/",
+			category: "3D大屏可视化实战",
+			slugPrefix: "dataviz-3d-workshop-",
+			chips: ["Three.js", "Deck.gl", "ECharts"],
+		},
+		{
 			title: "全栈进阶 12 周",
 			abbr: "12W",
 			desc: "按周练习全栈开发，每周完成一项可验收的交付物。",

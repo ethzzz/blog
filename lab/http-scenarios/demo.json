@@ -1,0 +1,76 @@
+{
+	"name": "体验课预约 · Cookie 会话",
+	"baseUrl": "http://127.0.0.1:8080",
+	"users": {
+		"ada": {
+			"setup": [{
+				"name": "Ada 登录",
+				"request": { "method": "POST", "path": "/session", "body": { "username": "ada", "password": "demo-pass" } },
+				"expect": { "status": 204 }
+			}]
+		},
+		"ben": {
+			"setup": [{
+				"name": "Ben 登录",
+				"request": { "method": "POST", "path": "/session", "body": { "username": "ben", "password": "demo-pass" } },
+				"expect": { "status": 204 }
+			}]
+		}
+	},
+	"steps": [
+		{
+			"name": "两个用户保持独立身份",
+			"parallel": [
+				{ "name": "Ada 的个人资料", "user": "ada", "request": { "path": "/api/me" }, "expect": { "status": 200, "json": { "/username": "ada" } } },
+				{ "name": "Ben 的个人资料", "user": "ben", "request": { "path": "/api/me" }, "expect": { "status": 200, "json": { "/username": "ben" } } },
+				{ "name": "匿名访问自己的资料", "request": { "path": "/api/me" }, "expect": { "status": 401 } }
+			]
+		},
+		{
+			"name": "Ada 预约一个名额",
+			"user": "ada",
+			"request": { "method": "POST", "path": "/api/registrations" },
+			"expect": { "status": 201, "json": { "/owner": "ada" } },
+			"save": { "reservationId": "/id" }
+		},
+		{
+			"name": "Ben 查看 Ada 的预约",
+			"user": "ben",
+			"request": { "path": "/api/registrations/{{reservationId}}" },
+			"expect": { "status": 403, "json": { "/error": "not_owner" } }
+		},
+		{
+			"name": "Ada 释放名额",
+			"user": "ada",
+			"request": { "method": "DELETE", "path": "/api/registrations/{{reservationId}}" },
+			"expect": { "status": 204 }
+		},
+		{
+			"name": "两人争抢最后一个名额",
+			"parallel": [
+				{
+					"name": "Ada 发出预约",
+					"user": "ada",
+					"request": { "method": "POST", "path": "/api/registrations" },
+					"expect": { "anyOf": [{ "status": 201, "json": { "/owner": "ada" } }, { "status": 409 }] }
+				},
+				{
+					"name": "Ben 发出预约",
+					"user": "ben",
+					"request": { "method": "POST", "path": "/api/registrations" },
+					"expect": { "anyOf": [{ "status": 201, "json": { "/owner": "ben" } }, { "status": 409 }] }
+				}
+			],
+			"expectCounts": [
+				{ "count": 1, "expect": { "status": 201 } },
+				{ "count": 1, "expect": { "status": 409, "json": { "/error": "no_seats" } } }
+			]
+		},
+		{
+			"name": "名额消耗一次",
+			"user": "ben",
+			"request": { "path": "/api/seats" },
+			"expect": { "status": 200, "json": { "/remaining": 0 } }
+		}
+	]
+}

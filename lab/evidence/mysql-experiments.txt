@@ -1,0 +1,51 @@
+生成时间: 2026-11-24 18:02:30 +0800｜mysql:8.4 一主一从，GTID + ROW binlog + log_replica_updates
+主库参数: 8.4.13	REPEATABLE-READ	1	1	ROW	ON	1
+预检: gtid=ON binlog=ROW log_bin=1
+从库 read_only = 1（应为 1）
+
+== 准备数据：10 万行 ==
+行数 = 100000，表统计: 0.0	0.0
+
+== 1. 执行计划：同一句 WHERE 四种写法 ==
+SQL: SELECT * FROM acct WHERE id=50000
+
+SQL: SELECT * FROM acct WHERE city='hz'
+
+SQL: SELECT city, balance FROM acct WHERE city='hz' ORDER BY balance LIMIT 10
+
+SQL: SELECT * FROM acct WHERE balance=500 ORDER BY id
+
+SQL: SELECT * FROM acct WHERE city='hz' OR balance=500
+
+提示：上面第 3 条应该看到 Extra 里的 Using index（覆盖索引），第 4 条是 type=ALL + Using filesort（balance 无索引），
+第 5 条若出现 index_merge/Using union，就是优化器把两个单列索引拼起来——它在数据分布倾斜时反而比全表扫更慢。
+
+== 2. MVCC：RR 下一次一致性读与当前读的分野 ==
+
+会话 A 三次读的结果差值就是 MVCC 的答案：快照读2 仍看到 100（ReadView 未变），当前读 FOR UPDATE 看到 777（读最新版本并加锁）。
+RC 与 RR 的差别只在 ReadView 的生成时机：RC 每条语句重建，RR 事务首条快照语句建一次。
+
+== 3. 间隙锁：范围加锁后，中间插入会被阻塞 ==
+  持锁期间的锁记录（performance_schema.data_locks）：
+
+== 3b. 死锁最小复现（两个会话反序更新同一组行） ==
+  上面两段输出的错误码里，被回滚的那一个是死锁牺牲者（ERROR 1213）。
+  InnoDB 死锁日志摘录（SHOW ENGINE INNODB STATUS 的 LATEST DETECTED DEADLOCK）：
+
+== 4. 刷盘：trx_commit=1 vs =2，进程级 SIGKILL 真的能区分吗 ==
+  trx_commit=1：kill 前 200 行 → 重启后 200 行，丢失 0
+  trx_commit=2：kill 前 200 行 → 重启后 200 行，丢失 0
+  判读：这里两种设置都丢 0 行 —— 因为 docker kill 杀的是 mysqld 进程，OS 页缓存与 redo 仍在。
+  所以「=2 会丢 1 秒事务」这个结论不能用进程重启来证明，必须整机掉电/内核崩溃。这个实验现场本身就是正文里要写的那条防假结论提醒。
+
+== 5. 复制延迟：主库灌 3 万行期间轮询从库 ==
+  采样序列: ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行 ?s/ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist行
+  观测到的最大 Seconds_Behind_Source = 0s
+  从库最终行数 = ERROR 1146 (42S02) at line 1: Table 'lab.acct' doesn't exist，主库 = 130000
+  注意 Seconds_Behind_Source 是「SQL 线程落后 IO 线程的秒数」，它按秒取整、且不含网络传输；真正的读己之写问题要用 GTID 等待（主库取 gtid，从库 WAIT_FOR_EXECUTED_GTID_SET）而不是读这个数。
+
+== 6. 从库拒绝业务写入（read_only 的实际作用范围） ==
+  lab 账号写入: ERROR 1290 (HY000) at line 1: The MySQL server is running with the --read-only option so it cannot execute this statement
+  root 写入:   （root 有 SUPER/CONNECTION_ADMIN，read_only 不挡它 —— 这正是误写从库事故能发生的原因）
+
+重跑：先 bash 00-setup-replication.sh，再 bash run-experiments.sh

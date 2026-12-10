@@ -1,0 +1,33 @@
+生成时间: 2026-11-24 17:43:25 +0800｜redis:7-alpine，1 主 2 从 + 3 哨兵
+哨兵: down-after=5000ms, failover-timeout=30000ms, quorum=2, parallel-syncs=1
+
+== 实验 A：副本健康的故障转移 ==
+当前主容器: dblab-redis-redis-master-1（动态发现，不假设名字）
+副本在线: connected_slaves:2
+写入回执: errors: 0, replies: 2000
+kill 前主 offset=71901 / 副本 offset=71901 → 未传播 0 字节
+240s 内未切换
+哨兵时间线:
+  --- sentinel-a ---
+  --- sentinel-b ---
+    24 Nov 2026 09:45:09.474 # +sdown master mymaster redis-master 6379
+  --- sentinel-c ---
+切换后 role:master 的容器 = 无
+
+== 实验 B：副本全部失联期间主库照常服务，然后宕机 ==
+主节点副本数: connected_slaves:0
+写入回执: errors: 0, replies: 2000
+主节点本地 b:* = 2000 个（全部已返回 OK，但没有任何副本收到）
+B 组 240s 内未切换
+切换后主 = dblab-redis-redis-replica-a-1
+新主 b:* = 0 个 → **2000 个已确认写入对客户端承诺过却永久消失**
+旧主自己的 AOF 里仍在（2000 个）——丢的不是数据，是「谁当主」的决定权，这就是分叉
+
+== 实验 C：min-replicas-to-write=1 / max-lag=5 ==
+副本失联后单次写: NOREPLICAS Not enough good replicas to write.
+批量写回执: errors: 500, replies: 500
+主节点 c:* = 0 个
+接回一个副本后再写: OK
+口径：N=1 且 lag>5s 时主库拒写 —— 丢失窗口压成 0，代价是写可用性。两个数必须一起报。
+
+重跑：bash 11-failover.sh（每组实验自带 down -v 重置）
