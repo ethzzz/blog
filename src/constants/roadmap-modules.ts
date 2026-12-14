@@ -127,12 +127,12 @@ export const ROADMAP_GROUPS: RoadmapGroup[] = [
 				chips: ["Spring Boot", "MySQL", "Redis", "部署"],
 			},
 			{
-				title: "Go 从零到能写服务",
+				title: "Go 从零到独立开发服务",
 				abbr: "Go",
-				desc: "标准库就能写出能上线的服务：值语义、并发模型、pprof 与部署，含毕业项目",
+				desc: "强引导实战教程：值语义、并发、net/http、鉴权缓存、pprof、毕业项目与独立挑战",
 				url: "/golang-roadmap/",
 				category: "Go学习路线",
-				chips: ["goroutine", "net/http", "标准库"],
+				chips: ["goroutine", "net/http", "标准库", "部署"],
 			},
 			{
 				title: "RuoYi 实战",

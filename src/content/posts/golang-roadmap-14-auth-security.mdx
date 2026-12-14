@@ -1,0 +1,375 @@
+---
+title: '14 · 认证、鉴权与 API 安全：密码哈希、Token 中间件、RBAC 与限流'
+published: 2026-12-14T10:00:00+08:00
+description: '补齐生产服务的安全防线：手把手实现 bcrypt 密码哈希、HMAC-SHA256 签名 Token、类型安全的 context 身份透传、RBAC 角色中间件、CORS 白名单与每 IP 令牌桶限流，并用 httptest 逐项验收 401/403/429。'
+tags: [Go, 认证鉴权, JWT, RBAC, 限流, 安全]
+category: Go学习路线
+draft: false
+---
+
+> **本章任务 · 给标准库 HTTP 服务装上 401/403/429 安全防线**
+>
+> 建立 `14-auth-security` 实验包：实现密码加盐哈希、签名 Token 签发与校验、`RequireAuth` + `RequireRole` 中间件以及令牌桶限流，并用 `httptest` 验证全部安全边界。
+>
+> **过关** · `go test -race -v ./...` 全绿：无令牌返回 `401`、普通用户访问管理接口返回 `403`、篡改 Token 载荷被拦截、触发限流返回 `429`。 [继续 15 缓存、并发治理与容器部署](/blog/posts/golang-roadmap-15-cache-concurrency-deploy/)
+
+> [!NOTE]
+> 会写 CRUD 只是能写 Demo，**能把「你是谁（Authentication）」「你能做什么（Authorization）」「别把服务打挂（Rate Limit）」三道门守住**，才算真正能把 Go 服务放到公网跑。
+
+---
+
+## 一、先跑起来：建立 `14-auth-security` 实验工程
+
+```bash
+mkdir -p go-roadmap-labs/14-auth-security
+cd go-roadmap-labs/14-auth-security
+go mod init example.com/authlab
+go get golang.org/x/crypto@latest golang.org/x/time@latest
+```
+
+### 1. 密码哈希 + HMAC-SHA256 签名 Token（看透 JWT 的本质）
+
+用标准库 `crypto/hmac` + `crypto/sha256` 实现极简签名令牌（原理与 JWT HS256 完全一致，无任何黑盒魔法；生产如需 RS256/JWKS 可平滑换用 `github.com/golang-jwt/jwt/v5`）：
+
+```go title="auth.go"
+package authlab
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/time/rate"
+)
+
+var (
+	ErrInvalidToken = errors.New("invalid token")
+	ErrExpiredToken = errors.New("token expired")
+)
+
+type Claims struct {
+	UserID string `json:"sub"`
+	Role   string `json:"role"`
+	Exp    int64  `json:"exp"`
+}
+
+// HashPassword 使用 bcrypt 自动生成随机盐值；绝不明文或裸 SHA256 存密码
+func HashPassword(plain string) (string, error) {
+	b, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+	return string(b), err
+}
+
+func VerifyPassword(hash, plain string) bool {
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
+}
+
+type TokenManager struct {
+	secret []byte
+	now    func() time.Time
+}
+
+func NewTokenManager(secret string) *TokenManager {
+	return &TokenManager{secret: []byte(secret), now: time.Now}
+}
+
+func (m *TokenManager) Sign(userID, role string, ttl time.Duration) (string, error) {
+	payload, err := json.Marshal(Claims{
+		UserID: userID,
+		Role:   role,
+		Exp:    m.now().Add(ttl).Unix(),
+	})
+	if err != nil {
+		return "", err
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(payload)
+	sig := m.mac(encoded)
+	return encoded + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func (m *TokenManager) Verify(token string) (Claims, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 2 {
+		return Claims{}, ErrInvalidToken
+	}
+	gotSig, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return Claims{}, ErrInvalidToken
+	}
+	// 必须用 hmac.Equal 做常量时间比对，防止计时侧信道攻击
+	if !hmac.Equal(gotSig, m.mac(parts[0])) {
+		return Claims{}, ErrInvalidToken
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return Claims{}, ErrInvalidToken
+	}
+	var c Claims
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return Claims{}, ErrInvalidToken
+	}
+	if m.now().Unix() > c.Exp {
+		return Claims{}, ErrExpiredToken
+	}
+	return c, nil
+}
+
+func (m *TokenManager) mac(data string) []byte {
+	h := hmac.New(sha256.New, m.secret)
+	h.Write([]byte(data))
+	return h.Sum(nil)
+}
+
+// 用私有零大小类型做 context key，彻底杜绝与其他包的 key 碰撞
+type claimsKey struct{}
+
+func ClaimsFrom(ctx context.Context) (Claims, bool) {
+	c, ok := ctx.Value(claimsKey{}).(Claims)
+	return c, ok
+}
+
+// RequireAuth 认证中间件：解析 Bearer Token 并写入 ctx
+func RequireAuth(tm *TokenManager) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if raw == "" || raw == r.Header.Get("Authorization") {
+				http.Error(w, `{"error":"缺少认证令牌"}`, http.StatusUnauthorized)
+				return
+			}
+			claims, err := tm.Verify(raw)
+			if err != nil {
+				http.Error(w, `{"error":"令牌无效或已过期"}`, http.StatusUnauthorized)
+				return
+			}
+			ctx := context.WithValue(r.Context(), claimsKey{}, claims)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+// RequireRole 鉴权中间件：必须在 RequireAuth 之后使用
+func RequireRole(allowed ...string) func(http.Handler) http.Handler {
+	allowSet := make(map[string]struct{}, len(allowed))
+	for _, r := range allowed {
+		allowSet[r] = struct{}{}
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			claims, ok := ClaimsFrom(r.Context())
+			if !ok {
+				http.Error(w, `{"error":"未登录"}`, http.StatusUnauthorized)
+				return
+			}
+			if _, pass := allowSet[claims.Role]; !pass {
+				http.Error(w, `{"error":"无权限访问"}`, http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// RateLimitByKey 演示按客户端标识（如 IP）做令牌桶限流
+func RateLimitByKey(rps rate.Limit, burst int) func(http.Handler) http.Handler {
+	var mu sync.Mutex
+	limiters := make(map[string]*rate.Limiter)
+
+	getLimiter := func(key string) *rate.Limiter {
+		mu.Lock()
+		defer mu.Unlock()
+		l, ok := limiters[key]
+		if !ok {
+			l = rate.NewLimiter(rps, burst)
+			limiters[key] = l
+		}
+		return l
+	}
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := r.Header.Get("X-Client-Key")
+			if key == "" {
+				key = r.RemoteAddr
+			}
+			if !getLimiter(key).Allow() {
+				http.Error(w, `{"error":"请求过于频繁，请稍后再试"}`, http.StatusTooManyRequests)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+```
+
+### 2. 写入全边界自动化测试 `auth_test.go`
+
+```go title="auth_test.go"
+package authlab
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/time/rate"
+)
+
+func TestPasswordHash(t *testing.T) {
+	hash, err := HashPassword("s3cr3t-pass!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !VerifyPassword(hash, "s3cr3t-pass!") {
+		t.Fatal("正确密码应该校验通过")
+	}
+	if VerifyPassword(hash, "wrong-pass") {
+		t.Fatal("错误密码不应校验通过")
+	}
+}
+
+func TestAuthRBACAndTamper(t *testing.T) {
+	tm := NewTokenManager("super-secret-signing-key")
+
+	adminHandler := RequireAuth(tm)(RequireRole("admin")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, _ := ClaimsFrom(r.Context())
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("welcome " + c.UserID))
+	})))
+
+	// 1. 无 Token → 401
+	rec := httptest.NewRecorder()
+	adminHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/stats", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no token: got %d, want 401", rec.Code)
+	}
+
+	// 2. 普通用户 Token → 403
+	memberTok, _ := tm.Sign("u-2", "member", time.Minute)
+	req := httptest.NewRequest(http.MethodGet, "/admin/stats", nil)
+	req.Header.Set("Authorization", "Bearer "+memberTok)
+	rec = httptest.NewRecorder()
+	adminHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("member token: got %d, want 403", rec.Code)
+	}
+
+	// 3. 篡改 Token → 401
+	tampered := "x" + strings.TrimPrefix(memberTok, memberTok[:1])
+	req = httptest.NewRequest(http.MethodGet, "/admin/stats", nil)
+	req.Header.Set("Authorization", "Bearer "+tampered)
+	rec = httptest.NewRecorder()
+	adminHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("tampered token: got %d, want 401", rec.Code)
+	}
+
+	// 4. 管理员 Token → 200
+	adminTok, _ := tm.Sign("u-1", "admin", time.Minute)
+	req = httptest.NewRequest(http.MethodGet, "/admin/stats", nil)
+	req.Header.Set("Authorization", "Bearer "+adminTok)
+	rec = httptest.NewRecorder()
+	adminHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin token: got %d, want 200", rec.Code)
+	}
+}
+
+func TestRateLimit429(t *testing.T) {
+	h := RateLimitByKey(rate.Every(time.Hour), 2)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for i := range 3 {
+		req := httptest.NewRequest(http.MethodGet, "/login", nil)
+		req.Header.Set("X-Client-Key", "ip-1.2.3.4")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		want := http.StatusOK
+		if i == 2 {
+			want = http.StatusTooManyRequests
+		}
+		if rec.Code != want {
+			t.Fatalf("req #%d: got %d, want %d", i+1, rec.Code, want)
+		}
+	}
+}
+```
+
+运行测试：
+
+```bash
+go test -race -v ./...
+```
+
+输出：3 组测试全绿，401/403/429/200 全部精准命中。
+
+---
+
+## 二、拆清机制：请求安全流水线与常见误区
+
+```mermaid
+flowchart LR
+  Req["HTTP Request"] --> CORS["CORS 白名单"]
+  CORS --> RL["令牌桶限流 (429)"]
+  RL --> Auth["RequireAuth 验签 (401)"]
+  Auth --> RBAC["RequireRole 角色检查 (403)"]
+  RBAC --> Biz["业务 Handler + 资源归属校验"]
+```
+
+### 必须分清的四条安全红线
+
+1. **认证（401）≠ 鉴权（403）≠ 数据越权（IDOR）**：
+   - `RequireRole("member")` 只证明你是普通用户；
+   - 访问 `GET /orders/{id}` 时，业务层还必须校验 `order.OwnerID == claims.UserID`（或 `claims.Role == "admin"`），否则别人改个 URL 里的 ID 就能看你的订单。
+2. **JWT Payload 是 Base64 编码，不是加密**：任何人都能解码看到里面的 `sub`/`role`，**绝不能把密码、身份证号、密钥塞进 Token**。
+3. **CORS 别无脑 `Access-Control-Allow-Origin: *` + `Allow-Credentials: true`**：浏览器直接拒绝该组合，生产必须维护明确域名白名单。
+4. **签名密钥绝不硬编码进仓库**：启动时从环境变量读取（如 `AUTH_SECRET`），为空直接拒绝启动。
+
+---
+
+## 三、常见坑速查
+
+| 坑 | 风险 | 正确做法 |
+|---|---|---|
+| 用 `==` 比较签名 | 理论可被计时攻击推断签名 | 使用 `hmac.Equal` 或 `subtle.ConstantTimeCompare` |
+| 用 `context.WithValue(ctx, "user", u)` 字符串 key | 第三方包撞 key 导致类型断言 panic | 使用未导出的空结构体 `type claimsKey struct{}` |
+| 限流 `map[string]*rate.Limiter` 只增不删 | 长期运行被海量扫描 IP 撑爆内存 | 定期清理过期 key、或使用 LRU / Redis 限流 |
+| 把 Token 打印进访问日志 | 日志泄露即全员账号沦陷 | 日志只打 `userID` 与 `requestID`，屏蔽 `Authorization` |
+
+---
+
+## 四、通关练习与过关自检
+
+### 动手挑战
+
+1. **给 `TokenManager` 补过期测试**：利用 `tm.now` 注入可控时钟（先签发 1 分钟过期 Token，再把时钟拨快 2 分钟），断言 `Verify` 返回 `ErrExpiredToken`。
+2. **实现 CORS 白名单中间件**：只放行白名单 `Origin`（如 `https://haolo.cloud`），对 `OPTIONS` 预检请求直接返回 `204 No Content`，补全 `httptest` 验证。
+3. **接入第 12 篇 `task-api`**：思考如何把 `RequireAuth` 挂在 `POST/PATCH/DELETE /tasks` 上，同时让 `GET /healthz` 保持匿名可访问。
+
+#### 卡住时看提示
+
+- `http.NewServeMux()` 中可以对单条路由包中间件：`mux.Handle("DELETE /tasks/{id}", RequireAuth(tm)(RequireRole("admin")(http.HandlerFunc(h.delete))))`，无需给 `/healthz` 挂鉴权。
+- 固定时钟写法：`now := time.Unix(1700000000, 0); tm.now = func() time.Time { return now }`，测试时只需改 `now = now.Add(2 * time.Minute)`。
+
+
+### 过关自检清单
+
+- [ ] 跑通 `bcrypt` 哈希与校验测试
+- [ ] `TestAuthRBACAndTamper` 与 `TestRateLimit429` 通过 `go test -race -v ./...`
+- [ ] 清楚 401 / 403 / 429 的语义区别以及 IDOR 资源归属校验
+- [ ] 养成私有 struct key + `hmac.Equal` + 环境变量密钥的安全习惯
+
+---
+
+> **路线导航**：[← 上一篇：11 · 测试与工程质量](/blog/posts/golang-roadmap-11-testing/) · [Go 学习路线合集](/blog/golang-roadmap/) · [下一篇：15 · 缓存、并发治理与容器部署 →](/blog/posts/golang-roadmap-15-cache-concurrency-deploy/)

@@ -7,11 +7,19 @@ category: Go学习路线
 draft: false
 ---
 
+> **本章任务 · 交付一个可上线的标准库任务 API（内存版 + SQLite 版）**
+>
+> 下载或按文件名搭建 `task-api` 工程，依次跑通内存版、SQLite 持久化版、全套契约测试与纯静态二进制构建。
+>
+> **过关** · `go test -race -v ./...` 全部通过，`CGO_ENABLED=0 go build` 产出可独立运行二进制，前端零改动联调成功。 [继续 13 泛型与约束](/blog/posts/golang-roadmap-13-generics/)
+
 > [!NOTE]
 > 这是本模块的毕业项目，也是**同一份契约的第三个实现**：
 > [React 篇](/blog/posts/react-roadmap-17-project-task-board/) 写前端、[Node 篇](/blog/posts/node-roadmap-13-project-task-api/) 写 NestJS 版、这一篇用 **Go 标准库**写。
 >
 > 任务资源使用字符串 ID，列表返回分页对象，删除成功返回 204。React API 层兼容 json-server 数组和正式分页响应，TypeScript SDK 使用正式分页契约。Go 示例先在本机验证，Node 的认证版本需要额外携带登录令牌。
+
+可以直接下载已打包好的完整工程，解压后进入 `golang-roadmap-labs/task-api`，执行 `go mod tidy && go test -race -v ./...` 对照正文逐文件拆解： [下载 Go 实验工程包（task-api）](/blog/golang-roadmap/labs.tar.gz)
 
 ---
 
@@ -925,3 +933,7 @@ npm run dev
 4. 用 `go test -bench` 对比"内存版 vs SQLite 版"的列表接口耗时，写下结论。
 
 > Go 的毕业标准：**能只靠标准库写出结构清晰、能测试、能部署、能优雅退出的服务**，并且说清每一层为什么这么分。
+
+---
+
+> **路线导航**：[← 上一篇：15 · 缓存、并发治理与容器部署](/blog/posts/golang-roadmap-15-cache-concurrency-deploy/) · [Go 学习路线合集](/blog/golang-roadmap/) · [下一篇：13 · 泛型与约束 →](/blog/posts/golang-roadmap-13-generics/)

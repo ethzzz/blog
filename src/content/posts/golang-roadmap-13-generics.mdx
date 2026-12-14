@@ -7,6 +7,12 @@ category: Go学习路线
 draft: false
 ---
 
+> **本章任务 · 用泛型和 Go 1.23 迭代器写出类型安全的通用容器**
+>
+> 在本地新建 `go-roadmap-labs/13-generics` 模块，亲手实现 `Set[T]`、`Stack[T]`、`Take[T](iter.Seq[T], n)` 与 `~` 底层类型约束，并对比泛型与 `[]any` 的 benchmark。
+>
+> **过关** · 能准确说出“何时用泛型、何时用接口”，并通过 `go test -bench . -benchmem ./...` 看到泛型相对 `interface{}` 的零装箱收益。 [进入 16 独立项目挑战](/blog/posts/golang-roadmap-16-independent-project/)
+
 > [!NOTE]
 > 这条路线从值语义、接口、并发一路写到项目，但一直没讲 **Go 1.18 引入的泛型**——不是不重要，而是它很容易被讲成语法演示。
 > 这一篇按「先解决什么问题 → 语法 → 约束 → 标准库 → 什么时候别用」的顺序走，代码全部是可运行的 Go 1.22+ 示例。
@@ -298,3 +304,14 @@ func BenchmarkSumInt(b *testing.B) {
 4. 用 `iter.Seq[T]` 实现分页读取器：每次 `yield` 一个元素，上游按页拉取，`break` 后不再请求下一页。
 5. 给 `Stack[T]` 加 `Drain() iter.Seq[T]`，要求遍历过程中 `break` 不影响栈的剩余元素（提示：先拷贝或按索引产出）。
 6. 写 benchmark 对比 `Sum[int]` 与 `SumAny([]any)` 的 `ns/op` 和 `B/op`，解释差异来源。
+
+### 过关自检清单
+
+- [ ] 能用 `~int | ~float64` 或 `cmp.Ordered` 让自定义命名类型满足泛型约束
+- [ ] 熟悉标准库 `slices` / `maps` / `cmp`，避免重复造轮子
+- [ ] 用 `iter.Seq[T]` 写通一个惰性迭代器，验证循环 `break` 后上游立即停止
+- [ ] 能清晰区分“泛型（类型多态）”与“接口（行为多态）”的边界
+
+---
+
+> **路线导航**：[← 上一篇：12 · 毕业项目：任务 API](/blog/posts/golang-roadmap-12-project-task-api/) · [Go 学习路线合集](/blog/golang-roadmap/) · [下一篇：16 · 独立项目挑战 →](/blog/posts/golang-roadmap-16-independent-project/)

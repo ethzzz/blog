@@ -1,242 +1,95 @@
 ---
 title: '05 · 并发（上）：goroutine 与 channel，先学会不泄漏'
 published: 2026-10-24T20:50:00+08:00
-description: 'goroutine 几 KB 就能起一个，所以"随手 go 一下"很容易泄漏。这篇讲清 goroutine 的生命周期、channel 的缓冲语义与关闭规则、select 的超时与非阻塞写法，以及超时后 goroutine 为什么还在跑。'
+description: '手把手实现一个可取消、无泄漏的 Worker Pool 并发任务处理器，彻底搞清 goroutine 生命周期、无缓冲/有缓冲 channel、发送方关闭铁律、select 超时与广播模式，并用测试断言检测 goroutine 泄漏。'
 tags: [Go, 并发, goroutine, channel, select]
 category: Go学习路线
 draft: false
 ---
 
+> **本章任务 · 写出一个可随时取消、零泄漏的 Worker Pool**
+>
+> 建立 `05-concurrency` 实验包：实现带 `context.Context` 的固定并发 Worker Pool，并用 `runtime.NumGoroutine()` 亲手复现一次 goroutine 泄漏再修复它。
+>
+> **过关** · `go test -race -count=5 -v ./...` 连续 5 轮零竞态全绿，取消时所有 worker 在 100ms 内退出。 [继续 06 并发（下）：sync 与 context](/blog/posts/golang-roadmap-06-concurrency-sync-context/)
+
 > [!NOTE]
-> 并发在 Go 里便宜到危险：`go f()` 一写就多一个执行体，**没有任何人负责回收它**。
-> 所以这一篇的重点不是"怎么起 goroutine"，而是**怎么保证它一定会结束**。
+> 在 Go 里启动一个 goroutine 只需要写两个字母 `go`、初始栈仅约 2KB——**正因为它便宜到毫无门槛，所以极容易泄漏**。
+> 这一篇最重要的心法只有一句：**写下 `go func()` 之前，先回答“它什么时候、靠什么条件退出”**。
 
 ---
 
-## 1. goroutine 是什么
+## 一、先跑起来：实现可取消的 Worker Pool
 
-```go
-go func() {
-	fmt.Println("我在另一个执行体里")
-}()
+创建实验目录：
+
+```bash
+mkdir -p go-roadmap-labs/05-concurrency
+cd go-roadmap-labs/05-concurrency
+go mod init example.com/concur
 ```
 
-- 它不是操作系统线程，是运行时的**用户态协程**，初始栈只有几 KB（线程通常是 MB 级）。
-- 由 Go runtime 调度到多个线程上（M:N 模型），所以你起十万个也不夸张。
-- **主 goroutine（main）结束，整个进程就退出**，其它 goroutine 直接被掐死——不会等它们。
+写入完整文件 `pool.go`，这是真实后端开发里复用率最高的并发骨架：
 
-```go
-func main() {
-	go fmt.Println("你可能看不到这句")
-	// 主函数返回 → 进程退出 → 上面那行可能没来得及执行
-}
-```
+```go title="pool.go"
+package concur
 
----
+import (
+	"context"
+	"sync"
+)
 
-## 2. 怎么等它结束：WaitGroup 或 channel
-
-```go
-var wg sync.WaitGroup
-for i := 0; i < 3; i++ {
-	wg.Add(1) // ⚠️ 必须在启动 goroutine 之前 Add
-	go func(id int) {
-		defer wg.Done()
-		fmt.Println("worker", id)
-	}(i) // ⚠️ 把 i 作为参数传进去，别在闭包里直接引用
-}
-wg.Wait()
-```
-
-或者用 channel 收结果：
-
-```go
-done := make(chan string)
-go func() { done <- doWork() }()
-fmt.Println(<-done) // 阻塞直到有值
-```
-
-`WaitGroup` 的三个坑：`Add` 写在 goroutine 里（可能在 `Wait` 之后才加，导致提前返回）、`wg` 按值传递（副本计数不共享）、忘了 `Done`（`Wait` 永久阻塞）。
-
----
-
-## 3. 泄漏：没结束的 goroutine 会一直占内存
-
-```go
-// 泄漏：没人读这个 channel，sending goroutine 永久阻塞
-func leak() {
-	ch := make(chan int)
-	go func() { ch <- 42 }() // 永远卡在这里
+type Result[Out any] struct {
+	Index int
+	Value Out
+	Err   error
 }
 
-// 泄漏：循环里没有退出条件
-func leakLoop() {
-	for i := 0; ; i++ {
-		go func() {
-			time.Sleep(time.Hour)
-		}()
+// RunPool 启动固定数量的 worker 并发处理 items，任何阻塞点都响应 ctx.Done()。
+func RunPool[In, Out any](
+	ctx context.Context,
+	items []In,
+	workers int,
+	fn func(context.Context, In) (Out, error),
+) []Result[Out] {
+	if workers <= 0 {
+		workers = 1
 	}
-}
-```
 
-**怎么发现**：
-
-```go
-// 测试里断言 goroutine 数量回到基线
-before := runtime.NumGoroutine()
-callMaybeLeaky()
-time.Sleep(50 * time.Millisecond)
-if after := runtime.NumGoroutine(); after > before {
-	t.Errorf("goroutine 泄漏: %d -> %d", before, after)
-}
-```
-
-线上用 `net/http/pprof` 的 `/debug/pprof/goroutine?debug=1` 直接看堆栈——**这是排查泄漏最快的手段**。
-
----
-
-## 4. channel：无缓冲是"交接"，有缓冲是"信箱"
-
-```go
-unbuffered := make(chan int)      // 发送与接收必须同时就绪
-buffered := make(chan int, 3)     // 缓冲没满就能发，没空就能收
-```
-
-| 类型 | 发送行为 | 典型用途 |
-|---|---|---|
-| 无缓冲 | 阻塞到有人接收 | 交接（握手）、严格同步 |
-| 有缓冲 | 满了才阻塞 | 解耦生产者/消费者、削峰 |
-
-方向类型让意图更清晰：
-
-```go
-func produce(out chan<- int) { out <- 1 }   // 只能发
-func consume(in <-chan int) int { return <-in } // 只能收
-```
-
----
-
-## 5. 关闭规则：只由发送方关，且只关一次
-
-```go
-ch := make(chan int, 3)
-go func() {
-	defer close(ch) // ✅ 发送方负责关
-	for i := 0; i < 3; i++ {
-		ch <- i
+	type job struct {
+		index int
+		item  In
 	}
-}()
 
-for v := range ch { // ✅ 关闭后自动结束循环
-	fmt.Println(v)
-}
-```
-
-四条铁律：
-
-1. **只由发送方关闭**（接收方不知道还有没有人要发）；
-2. **不要重复关闭**（panic: close of closed channel）；
-3. **关闭后不能再发**（panic: send on closed channel）；
-4. 关闭后接收**不会 panic**，会立刻拿到零值与 `ok=false`：
-
-```go
-v, ok := <-ch
-if !ok {
-	// 已关闭且无缓冲数据
-}
-```
-
-**广播**（关闭即广播）是常用技巧：
-
-```go
-quit := make(chan struct{})
-for i := 0; i < 3; i++ {
-	go func() {
-		<-quit // 一旦 close，所有等待者同时被唤醒
-		fmt.Println("收到退出信号")
-	}()
-}
-close(quit) // 一次性通知所有人
-```
-
----
-
-## 6. select：多路等待 + 超时 + 非阻塞
-
-```go
-select {
-case v := <-ch:
-	fmt.Println("收到", v)
-case <-time.After(2 * time.Second):
-	fmt.Println("超时")
-case <-ctx.Done():
-	fmt.Println("被取消:", ctx.Err())
-}
-```
-
-`default` 让操作变成非阻塞：
-
-```go
-select {
-case v := <-ch:
-	// 有数据
-default:
-	// 没数据，立刻走这里（常用于"尽力而为"的度量上报）
-}
-```
-
-⚠️ **`time.After` 在循环里会累积定时器**：
-
-```go
-// 差：每轮都新建一个 Timer，循环很久会攒一堆
-for {
-	select {
-	case <-ch:
-	case <-time.After(time.Second):
-	}
-}
-
-// 好：复用一个 Timer
-ticker := time.NewTicker(time.Second)
-defer ticker.Stop()
-for {
-	select {
-	case <-ch:
-	case <-ticker.C:
-	}
-}
-```
-
----
-
-## 7. Worker Pool：最常用的并发骨架
-
-```go
-func Process(ctx context.Context, items []Item, workers int) []Result {
-	jobs := make(chan Item)
-	results := make(chan Result, len(items))
+	jobs := make(chan job)
+	results := make(chan Result[Out], len(items))
 
 	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
+	for range workers {
+		wg.Add(1) // 铁律：必须在 go 之前 Add
 		go func() {
 			defer wg.Done()
-			for item := range jobs {
-				select {
-				case <-ctx.Done():
-					return // ctx 取消时立刻退出，不再处理新任务
-				default:
+			for j := range jobs {
+				// 开始处理前检查是否已取消
+				if ctx.Err() != nil {
+					return
 				}
-				results <- handle(item)
+				val, err := fn(ctx, j.item)
+				select {
+				case results <- Result[Out]{Index: j.index, Value: val, Err: err}:
+				case <-ctx.Done():
+					return
+				}
 			}
 		}()
 	}
 
+	// 生产者：负责投递任务，并在结束或取消时关闭 jobs（只由发送方关闭）
 	go func() {
-		defer close(jobs) // 生产者关 channel（发送方关）
-		for _, it := range items {
+		defer close(jobs)
+		for i, it := range items {
 			select {
-			case jobs <- it:
+			case jobs <- job{index: i, item: it}:
 			case <-ctx.Done():
 				return
 			}
@@ -245,7 +98,8 @@ func Process(ctx context.Context, items []Item, workers int) []Result {
 
 	wg.Wait()
 	close(results)
-	out := make([]Result, 0, len(items))
+
+	out := make([]Result[Out], 0, len(items))
 	for r := range results {
 		out = append(out, r)
 	}
@@ -253,38 +107,230 @@ func Process(ctx context.Context, items []Item, workers int) []Result {
 }
 ```
 
-要点：`jobs` 由生产者关闭；worker 用 `range jobs` 自动退出；**每个阻塞点都带 `ctx.Done()`**，否则取消后 worker 还在等。
+配上验证正常执行与提前取消的测试 `pool_test.go`：
+
+```go title="pool_test.go"
+package concur
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+func TestRunPoolSuccess(t *testing.T) {
+	items := []int{1, 2, 3, 4, 5, 6}
+	res := RunPool(context.Background(), items, 3, func(_ context.Context, n int) (int, error) {
+		return n * 10, nil
+	})
+
+	if len(res) != len(items) {
+		t.Fatalf("got %d results, want %d", len(res), len(items))
+	}
+	sum := 0
+	for _, r := range res {
+		if r.Err != nil {
+			t.Fatalf("unexpected err: %v", r.Err)
+		}
+		sum += r.Value
+	}
+	if sum != 210 {
+		t.Fatalf("sum=%d, want 210", sum)
+	}
+}
+
+func TestRunPoolCancelFast(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	items := make([]int, 20)
+	_ = RunPool(ctx, items, 4, func(ctx context.Context, n int) (int, error) {
+		select {
+		case <-time.After(500 * time.Millisecond):
+			return n, nil
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	})
+
+	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+		t.Fatalf("取消响应过慢: %v", elapsed)
+	}
+}
+```
+
+用 `-race` 连续跑 5 轮验证：
+
+```bash
+go test -race -count=5 -v ./...
+```
+
+输出：5 轮全部 `PASS`，`TestRunPoolCancelFast` 在 ~40ms 左右即返回，无竞态。
 
 ---
 
-## 8. 常见坑速查
+## 二、拆清机制：Worker Pool 生命周期与 Channel 四铁律
 
-| 坑 | 症状 | 做法 |
+### 1. 数据流与关闭链路
+
+```mermaid
+flowchart LR
+  Prod["生产者 goroutine<br/>defer close(jobs)"] -- "jobs chan" --> W1["Worker 1"]
+  Prod -- "jobs chan" --> W2["Worker 2"]
+  W1 -- "results chan (buffered)" --> Main["wg.Wait() → close(results)"]
+  W2 -- "results chan (buffered)" --> Main
+  Ctx["ctx.Done() 取消广播"] -. "唤醒所有阻塞点" .-> Prod
+  Ctx -. "唤醒所有阻塞点" .-> W1
+  Ctx -. "唤醒所有阻塞点" .-> W2
+```
+
+### 2. 无缓冲 vs 有缓冲 Channel
+
+| 类型 | 写法 | 行为语义 | 典型场景 |
+|---|---|---|---|
+| 无缓冲 | `make(chan int)` | 发送与接收必须同时就绪（同步握手） | 精确控制节奏、传递交接信号 |
+| 有缓冲 | `make(chan int, 16)` | 缓冲未满不阻塞，缓冲空时接收阻塞 | 削峰、防止发送方因接收方慢而卡死 |
+
+用**单向 channel 参数**写清意图，让编译器替你防错：
+
+```go
+func produce(out chan<- int) { out <- 1 }       // 只写
+func consume(in <-chan int) int { return <-in } // 只读
+```
+
+### 3. 关闭 Channel 的四条铁律
+
+1. **只由发送方关闭**（接收方永远不知道还有没有其他发送者）；
+2. **绝不重复关闭**（`panic: close of closed channel`）；
+3. **关闭后绝不再发**（`panic: send on closed channel`）；
+4. **关闭即广播**：`close(quit)` 会立刻唤醒所有正在 `<-quit` 上阻塞的 goroutine，接收方拿到零值且 `ok == false`。
+
+### 4. `select` 超时与非阻塞
+
+```go
+select {
+case v := <-ch:
+	fmt.Println("收到:", v)
+case <-ctx.Done():
+	return ctx.Err()
+case <-time.After(2 * time.Second):
+	return errors.New("timeout")
+}
+```
+
+> ⚠️ **性能陷阱**：在 `for { select { ... } }` 循环里千万不要反复调用 `time.After(...)`（Go 1.23 之前会造成定时器在触发前无法 GC，高频循环下内存暴涨；即便 Go 1.23+ 优化了回收，复用 `time.NewTicker` 或 `time.NewTimer` 依然更清晰、分配更少）。
+
+---
+
+## 三、刻意踩坑与排障演练：制造一次 goroutine 泄漏并修好它
+
+把下面的测试保存为 `leak_test.go`：
+
+```go title="leak_test.go"
+package concur
+
+import (
+	"runtime"
+	"testing"
+	"time"
+)
+
+// 经典超时泄漏：调用方超时走了，但后台 goroutine 往无缓冲 channel 发结果，永远卡死！
+func leakyFetch() int {
+	ch := make(chan int) // 坑：无缓冲
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		ch <- 42 // 没人接收，这个 goroutine 永远泄漏
+	}()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Millisecond):
+		return -1
+	}
+}
+
+// 修复版：给 1 格缓冲，发送方放完结果就能自然退出，随后 channel 会被 GC 回收
+func safeFetch() int {
+	ch := make(chan int, 1) // 关键修复：容量 1
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		ch <- 42
+	}()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Millisecond):
+		return -1
+	}
+}
+
+func TestGoroutineLeakDetection(t *testing.T) {
+	before := runtime.NumGoroutine()
+	for range 10 {
+		_ = leakyFetch()
+	}
+	time.Sleep(60 * time.Millisecond)
+	afterLeak := runtime.NumGoroutine()
+	if afterLeak <= before+5 {
+		t.Fatalf("预期观察到泄漏，before=%d afterLeak=%d", before, afterLeak)
+	}
+
+	beforeSafe := runtime.NumGoroutine()
+	for range 10 {
+		_ = safeFetch()
+	}
+	time.Sleep(60 * time.Millisecond)
+	afterSafe := runtime.NumGoroutine()
+	if afterSafe > beforeSafe+1 {
+		t.Fatalf("safeFetch 不应泄漏: before=%d after=%d", beforeSafe, afterSafe)
+	}
+}
+```
+
+运行：
+
+```bash
+go test -v -run TestGoroutineLeakDetection ./...
+```
+
+预期输出：`PASS`——你亲眼用代码证明了“超时返回 + 无缓冲 channel = 永久泄漏”，而加 1 格缓冲（或传递 `ctx`）即可彻底消除泄漏。线上排障时，直接看 `/debug/pprof/goroutine?debug=1` 就能一眼定位卡在 `chan send` 的堆栈。
+
+---
+
+## 四、常见坑速查
+
+| 坑 | 症状 | 正确做法 |
 |---|---|---|
-| 主函数不等 goroutine | 输出时有时无 | WaitGroup / 收 channel |
-| goroutine 无退出路径 | 内存涨、NumGoroutine 只增不减 | 每个 goroutine 都要有明确结束条件 |
-| 忘记 `wg.Add` 在启动前 | `Wait` 提前返回 | Add 在 `go` 之前 |
-| 接收方关 channel | 发送方 panic | 只由发送方关 |
-| 循环里 `time.After` | 定时器堆积 | 复用 `Ticker` 或 `Timer` |
-| 闭包直接引用循环变量 | 所有 goroutine 用同一个值 | 传参（Go 1.22 起已修，但显式传更清楚） |
-| 用无缓冲 channel 当队列 | 生产者被消费速度拖住 | 加缓冲或加中间层 |
+| `main()` 没等子 goroutine | 程序一闪退出，日志丢一半 | 用 `sync.WaitGroup` 或 channel 等待 |
+| `wg.Add(1)` 写在 `go func()` 内部 | `wg.Wait()` 偶尔提前返回 | `wg.Add(1)` 必须写在 `go` 之前 |
+| 超时返回但发送方写无缓冲 channel | goroutine 数量只增不减 | channel 设为缓冲 1，或 `select` 监听 `ctx.Done()` |
+| 接收方去 `close(ch)` | 发送方偶发 `panic: send on closed channel` | 坚持“只由发送方关闭” |
+| 忘记给 goroutine 留退出路径 | 服务跑几天 OOM | 每个 `go` 必须绑定 `ctx.Done()` 或有限任务通道 |
 
 ---
 
-## 小结
+## 五、通关练习与过关自检
 
-- goroutine 很轻，但没人替你回收；**每一个都要有结束条件**。
-- 无缓冲 = 交接，有缓冲 = 信箱；方向类型写清楚意图。
-- 关闭只由发送方做；关闭是"广播"。
-- `select` 处理多路与超时；循环里别用 `time.After`。
-- Worker Pool 是所有并发处理的母版：生产者关 jobs、worker range、处处响应 ctx。
+### 动手挑战
+
+1. **用 `close` 实现群发广播**：写一个 `StartBroadcaster(n int) (stop func())`，启动 `n` 个等待 `<-quit` 的 worker，调用 `stop()`（内部用 `sync.Once` 保证只 `close(quit)` 一次）后所有 worker 立即退出，并用 `WaitGroup` 验证全部归零。
+2. **改造 `RunPool` 保持输出顺序**：当前 `RunPool` 返回的切片顺序是按完成先后排列的，请利用 `Result.Index` 让返回值与输入 `items` 下标一一对应，并补充单元测试。
+3. **体验 `goleak`（可选加分）**：了解 Uber 开源的 `go.uber.org/goleak`，看看真实大型 Go 仓库如何在 CI 里自动拦截任何新增的 goroutine 泄漏。
+
+#### 卡住时看提示
+
+- 保持顺序最简单的做法：预先 `out := make([]Result[Out], len(items))`，读 `for r := range results { out[r.Index] = r }`；注意如果提前取消导致部分任务没执行，可以另外记录是否完成或用切片索引回填。
+- `stop()` 一定要包一层 `sync.Once`，否则调用两次 `stop()` 会 `panic: close of closed channel`。
+
+
+### 过关自检清单
+
+- [ ] `TestRunPoolSuccess` 与 `TestRunPoolCancelFast` 通过 `go test -race -count=5 ./...`
+- [ ] 已运行 `TestGoroutineLeakDetection`，亲眼看到无缓冲超时导致的泄漏与容量 1 的修复效果
+- [ ] 牢记并能复述 channel 关闭四条铁律
 
 ---
 
-## 练习
-
-1. 用 `WaitGroup` 并发抓 5 个 URL（可用 `http.Get`），汇总每个的状态码；再故意把 `wg.Add(1)` 写进 goroutine 里，观察行为异常。
-2. 制造一个 goroutine 泄漏（发送方写无缓冲 channel 且无人收），用 `runtime.NumGoroutine()` 断言它真的泄漏了，然后修好。
-3. 用 `select` + `time.After` 给一个慢操作加 2 秒超时；再把它改到循环里，用 pprof 或 `runtime.NumGoroutine` 观察差异。
-4. 实现 `Process(ctx, items, workers)`，要求取消时 100ms 内全部 worker 退出（用一个计数器验证）。
-5. 用 close 实现广播：3 个 goroutine 等同一个 `quit`，`close(quit)` 后全部打印退出。
+> **路线导航**：[← 上一篇：04 · 错误处理](/blog/posts/golang-roadmap-04-errors/) · [Go 学习路线合集](/blog/golang-roadmap/) · [下一篇：06 · 并发（下）：sync 与 context →](/blog/posts/golang-roadmap-06-concurrency-sync-context/)

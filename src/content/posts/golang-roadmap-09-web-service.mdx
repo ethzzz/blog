@@ -7,6 +7,12 @@ category: Go学习路线
 draft: false
 ---
 
+> **本章任务 · 搭起一套可平滑换框架的生产级 HTTP 服务骨架**
+>
+> 按 `cmd/api` + `internal/httpx` + `internal/task` 搭起分层服务，串联 `recover → requestID → logging` 中间件链、统一错误体与 `signal.NotifyContext` 优雅关闭。
+>
+> **过关** · 用 `curl -i` 验证 `X-Request-Id` 与统一 JSON 错误体；发一个 3 秒慢请求同时按 `Ctrl+C`，确认服务等请求跑完再退出。 [继续 10 数据层：database/sql](/blog/posts/golang-roadmap-10-database/)
+
 > [!NOTE]
 > 这一篇不教你"怎么用框架"，而是把**一个服务的骨架**搭出来：
 > 请求进来 → 中间件（requestID / 日志 / 恢复）→ 路由 → handler → 统一错误体 → 响应。
@@ -408,3 +414,14 @@ func main() {
 3. 给 `/slow` 加一个 3 秒 sleep 的 handler，然后发请求的同时按 Ctrl+C，观察日志里"shutting down"与请求是否被等完。
 4. 去掉 `ReadHeaderTimeout`，用 `nc` 手动发一个不完备的请求头，观察连接占用情况（再恢复配置）。
 5. 加一个 `GET /api/tasks/{id}` 的 404 分支，确认返回体是统一的 JSON 错误结构。
+
+### 过关自检清单
+
+- [ ] `cmd/api/main.go` 不含业务逻辑，只负责装配与信号退出
+- [ ] `curl -i` 能在响应头看到 `X-Request-Id` 并在服务端 JSON 日志中精准查到同一条记录
+- [ ] 刻意在 handler 里触发 `panic`，客户端收到统一 500 JSON 而非连接重置
+- [ ] 在途慢请求期间按 `Ctrl+C`，日志打印 `shutting down` 并在请求完成后打印 `bye`
+
+---
+
+> **路线导航**：[← 上一篇：08 · 标准库实战](/blog/posts/golang-roadmap-08-stdlib-http-json-log/) · [Go 学习路线合集](/blog/golang-roadmap/) · [下一篇：10 · 数据层：database/sql →](/blog/posts/golang-roadmap-10-database/)

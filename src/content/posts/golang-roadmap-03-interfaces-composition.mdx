@@ -1,89 +1,61 @@
 ---
 title: '03 · 接口与组合：没有 implements，面向对象换了个样子'
 published: 2026-10-24T20:46:00+08:00
-description: 'Go 的接口是隐式实现的：不写 implements，方法签名对上就算。这篇讲清小接口为什么是惯例、接口 nil 陷阱为什么会骗过判空、嵌入怎么替代继承，以及接口该定义在调用方还是实现方。'
+description: '通过可运行的通知解耦实验，掌握 Go 的隐式接口、小接口原则、接口定义在调用方、typed-nil 接口判空陷阱、结构体嵌入组合与类型断言，彻底告别 Java 式继承思维。'
 tags: [Go, 接口, 组合, 类型断言]
 category: Go学习路线
 draft: false
 ---
 
+> **本章任务 · 用“调用方小接口”解耦业务与外部发送器**
+>
+> 建立 `03-interfaces` 实验包：在业务包内定义 1 方法小接口 `Sender`，用内存 `fakeSender` 零依赖跑通单测，并亲手复现一次 `typed-nil` 接口判空骗局。
+>
+> **过关** · `go test -v ./...` 全绿，且能用编译期断言 `var _ Sender = (*EmailSender)(nil)` 锁定实现关系。 [继续 04 错误处理](/blog/posts/golang-roadmap-04-errors/)
+
 > [!NOTE]
-> 从 Java/C# 过来的人，找 `implements` 会找不到；从 JS 过来的人，会怀疑"这算不算类型安全"。
-> Go 的答案：**接口是"事后归纳"出来的**——先写类型，发现几个类型长得一样，再抽个接口。
-> 这个顺序反过来，就会抽出又大又没人用的接口。
+> 从 Java/TS 转过来时，最容易写出的“非地道 Go”就是：先建一个 `interfaces/` 目录，写满 10 个方法的大接口，再让实现类去凑。
+> Go 的正确顺序刚好相反：**先写具体类型 → 调用方按最小需要抽出 1–3 个方法的小接口 → 实现方甚至不需要知道这个接口存在**。
 
 ---
 
-## 1. 隐式实现：方法对上就算
+## 一、先跑起来：用隐式接口写出可测试的通知服务
 
-```go
-type Speaker interface {
-	Speak() string
+创建实验目录：
+
+```bash
+mkdir -p go-roadmap-labs/03-interfaces/internal/mail
+mkdir -p go-roadmap-labs/03-interfaces/internal/notify
+cd go-roadmap-labs/03-interfaces
+go mod init example.com/iface
+```
+
+### 1. 先写实现方（它完全不 import 业务包）
+
+```go title="internal/mail/client.go"
+package mail
+
+import "fmt"
+
+// Client 是具体实现，不需要声明 "implements Sender"
+type Client struct {
+	From string
 }
 
-type Dog struct{ Name string }
-
-func (d Dog) Speak() string { return d.Name + ": 汪" }
-
-type Robot struct{}
-
-func (r Robot) Speak() string { return "beep" }
-
-func main() {
-	speakers := []Speaker{Dog{Name: "旺财"}, Robot{}}
-	for _, s := range speakers {
-		fmt.Println(s.Speak())
-	}
+func (c *Client) Send(to, body string) error {
+	fmt.Printf("[MAIL from=%s to=%s] %s\n", c.From, to, body)
+	return nil
 }
 ```
 
-`Dog` 和 `Robot` 都没有声明"我实现了 Speaker"，但都可以塞进 `[]Speaker`。**这就是鸭子类型 + 编译期检查**。
+### 2. 再在调用方按需定义小接口
 
-好处：实现方不需要 import 接口所在的包（减少耦合）；坏处：光看类型定义看不出它实现了哪些接口——靠工具（`go doc`、IDE）或约定。
-
----
-
-## 2. 小接口是惯例，不是风格洁癖
-
-标准库里最强的两个接口各自只有一个方法：
-
-```go
-type Reader interface{ Read(p []byte) (n int, err error) }
-type Writer interface{ Write(p []byte) (n int, err error) }
-```
-
-于是 `os.File`、`bytes.Buffer`、`net.Conn`、`gzip.Reader`、`http.Response.Body` 全都能互换——**因为它们各自只需要一个方法**。
-
-对比一下"大接口"的代价：
-
-```go
-// 差：要测试一个函数，你得实现 6 个方法
-type UserRepo interface {
-	Get(id string) (*User, error)
-	List() ([]*User, error)
-	Create(u *User) error
-	Update(u *User) error
-	Delete(id string) error
-	Count() (int, error)
-}
-
-// 好：按调用方需要拆开，测试时只实现用到的那一个
-type UserGetter interface{ Get(id string) (*User, error) }
-```
-
-> 经验法则：**接口方法数 ≤ 3**。超过就该想想是不是把"数据访问"整个包成接口了。
-
----
-
-## 3. 接口定义在使用方（这是最反直觉的一条）
-
-Java 的习惯是"先定义接口，再写实现"。Go 反过来：**谁要用，谁定义接口**。
-
-```go
-// internal/notify/notify.go（使用方）
+```go title="internal/notify/service.go"
 package notify
 
-// 只需要"能发消息"这一件事，不关心对方是邮件还是短信
+import "errors"
+
+// Sender 定义在使用方：我只关心对方能不能 Send，不管它是邮件、短信还是飞书
 type Sender interface {
 	Send(to, body string) error
 }
@@ -92,64 +64,104 @@ type Service struct {
 	sender Sender
 }
 
-func New(s Sender) *Service { return &Service{sender: s} }
+func NewService(s Sender) *Service {
+	return &Service{sender: s}
+}
 
-func (s *Service) NotifyUser(email string) error {
-	return s.sender.Send(email, "你的任务已完成")
+func (s *Service) RemindTask(user, title string) error {
+	if user == "" {
+		return errors.New("接收人不能为空")
+	}
+	return s.sender.Send(user, "任务提醒："+title)
 }
 ```
 
-实现方（`internal/mail`）**完全不知道 `notify.Sender` 的存在**，只提供 `Send` 方法即可。测试时给一个假实现：
+### 3. 写单测：手写 8 行 `fakeSender`，不连任何外部服务
 
-```go
-type fakeSender struct{ sent []string }
+```go title="internal/notify/service_test.go"
+package notify
+
+import (
+	"testing"
+
+	"example.com/iface/internal/mail"
+)
+
+// 编译期契约检查：如果 *mail.Client 签名改坏了，编译立刻报错
+var _ Sender = (*mail.Client)(nil)
+
+type fakeSender struct {
+	records []string
+}
 
 func (f *fakeSender) Send(to, body string) error {
-	f.sent = append(f.sent, to)
+	f.records = append(f.records, to+"|"+body)
 	return nil
 }
-```
 
----
+func TestRemindTask(t *testing.T) {
+	fake := &fakeSender{}
+	svc := NewService(fake)
 
-## 4. 接口 nil 陷阱：判空会骗你
-
-```go
-type MyErr struct{}
-func (e *MyErr) Error() string { return "boom" }
-
-func do() error {
-	var e *MyErr = nil
-	return e // 注意：返回的 error 不是 nil！
-}
-
-func main() {
-	err := do()
-	if err != nil {
-		fmt.Println("有错误:", err) // 会打印，而且打印的是 nil 指针
+	if err := svc.RemindTask("alice@example.com", "提交周报"); err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(fake.records) != 1 || fake.records[0] != "alice@example.com|任务提醒：提交周报" {
+		t.Fatalf("unexpected records: %#v", fake.records)
 	}
 }
 ```
 
-原因：接口是"类型 + 值"两元组。`e` 是 `(*MyErr)(nil)`，装进 `error` 后类型部分是 `*MyErr`，所以整个接口不为 nil。
+运行测试：
 
-**解法**：函数返回具体指针时，用 nil 判断后再返回 nil：
-
-```go
-func do() error {
-	var e *MyErr
-	if e == nil {
-		return nil // 明确返回无类型的 nil
-	}
-	return e
-}
+```bash
+go test -v ./...
 ```
 
-这条坑在实际项目里非常常见，尤其是"包装错误"的时候。
+输出：
+
+```text
+=== RUN   TestRemindTask
+--- PASS: TestRemindTask (0.00s)
+PASS
+ok      example.com/iface/internal/notify    0.10s
+```
 
 ---
 
-## 5. 嵌入：用组合替代继承
+## 二、拆清机制：接口两元组、小接口与嵌入组合
+
+### 1. 为什么接口值“有时看起来像 nil，判空却不是 nil”
+
+在 Go 运行时里，任何接口变量本质上都是一个**两元组 `(type, value)`**：
+
+```mermaid
+flowchart LR
+  subgraph TrueNil["真正的 nil error"]
+    T1["type = nil"]
+    V1["value = nil"]
+  end
+  subgraph TypedNil["坑：typed-nil error"]
+    T2["type = *MyErr"]
+    V2["value = nil"]
+  end
+```
+
+只有当 **`type == nil` 且 `value == nil`** 时，`err == nil` 才为 `true`。
+只要你把一个值为 `nil` 的具体指针（如 `var e *MyErr = nil`）赋给 `error` 接口，它的 `type` 字段就变成了 `*MyErr`——于是 **`err != nil` 为真**！
+
+### 2. 小接口原则：方法数尽量 ≤ 3
+
+标准库里最具复用性的接口都极小：
+
+```go
+type Reader interface { Read(p []byte) (n int, err error) }
+type Writer interface { Write(p []byte) (n int, err error) }
+```
+
+因为只有 1 个方法，`os.File`、`bytes.Buffer`、`net.Conn`、`http.ResponseWriter` 全都能无缝拼接。业务代码同理：需要查用户就定义 `UserGetter`（1 个方法），不要动辄把 8 个 CRUD 方法全塞进一个 `UserRepo` 接口让每个单测都痛苦不堪。
+
+### 3. 结构体嵌入：组合替代继承（但没有虚函数覆盖）
 
 ```go
 type Base struct{ ID string }
@@ -157,88 +169,129 @@ type Base struct{ ID string }
 func (b Base) Describe() string { return "id=" + b.ID }
 
 type Task struct {
-	Base          // 嵌入：Task 自动获得 Describe 方法
+	Base          // 嵌入：字段 ID 和方法 Describe 自动提升到 Task
 	Title string
 }
-
-func main() {
-	t := Task{Base: Base{ID: "t-1"}, Title: "写代码"}
-	fmt.Println(t.Describe()) // 像继承一样调用
-	fmt.Println(t.ID)         // 字段也被提升
-}
 ```
 
-和继承的区别：**没有多态覆盖**。如果 `Task` 也定义了 `Describe`，那 `Base` 内部的调用仍然走 `Base` 的版本（不像虚函数）。
+关键区别：Go 的嵌入是**委托，不是继承**。如果 `Base` 内部有另一个方法调用了 `b.Describe()`，即使 `Task` 重写了 `Describe()`，`Base` 内部依然只会调 `Base` 自己的版本——不会像 Java 那样发生多态覆盖。
 
-嵌入接口也是同样的用法，用来"复用方法集"：
+### 4. 值接收者 vs 指针接收者的方法集规则
 
-```go
-type ReadWriteCloser interface {
-	io.Reader
-	io.Writer
-	io.Closer
-}
-```
+- 用**值接收者** `func (d Dog) Speak()` 定义方法：`Dog` 和 `*Dog` 都实现 `Speaker`。
+- 用**指针接收者** `func (r *Robot) Speak()` 定义方法：**只有 `*Robot`** 实现 `Speaker`，值 `Robot{}` 不满足。
+- 实践准则：**同一个类型的所有方法，接收者类型保持一致**；只要有一个方法需要修改字段（或结构体较大、含 `sync.Mutex`），就全部用指针接收者。
 
 ---
 
-## 6. 类型断言与 type switch
+## 三、刻意踩坑与排障演练：复现并修复 `typed-nil` 陷阱
 
-```go
-var v any = 42
+在 `internal/notify/nil_trap_test.go` 中亲手跑一遍这个线上高发 bug：
 
-// 单值形式：不是这个类型会 panic
-n := v.(int)
+```go title="internal/notify/nil_trap_test.go"
+package notify
 
-// 双值形式：安全，常用
-if n, ok := v.(int); ok {
-	fmt.Println("是 int", n)
+import "testing"
+
+type CustomErr struct{ Code int }
+
+func (e *CustomErr) Error() string { return "custom error" }
+
+// 坑写法：返回类型为 error，但内部声明了具体指针类型 *CustomErr
+func badCheck(ok bool) error {
+	var err *CustomErr // 值为 nil，但类型是 *CustomErr
+	if !ok {
+		err = &CustomErr{Code: 400}
+	}
+	return err // 即使 ok == true，返回的也是 (*CustomErr, nil)
 }
 
-// type switch：多种类型分支
+// 正确写法：直接返回无类型 nil，或把局部变量声明为 error
+func goodCheck(ok bool) error {
+	if !ok {
+		return &CustomErr{Code: 400}
+	}
+	return nil
+}
+
+func TestTypedNilTrap(t *testing.T) {
+	if err := badCheck(true); err == nil {
+		t.Fatal("预期 badCheck(true) 踩中 typed-nil 陷阱，结果却为 nil")
+	}
+	if err := goodCheck(true); err != nil {
+		t.Fatalf("goodCheck(true) 应返回 nil，实际得到 %v", err)
+	}
+}
+```
+
+运行：
+
+```bash
+go test -v -run TestTypedNilTrap ./...
+```
+
+预期输出：`TestTypedNilTrap` 通过，证明 `badCheck(true)` 虽然没出错，却让调用方的 `if err != nil` 误判为失败！
+
+---
+
+## 四、类型断言与 `type switch`（尽量少用 `any`）
+
+```go
+// 安全双值断言：类型不匹配不会 panic
+if n, ok := v.(int); ok {
+	fmt.Println("整数:", n)
+}
+
+// 多分支用 type switch
 switch x := v.(type) {
 case int:
-	fmt.Println("int", x)
+	fmt.Println("int:", x)
 case string:
-	fmt.Println("string", x)
+	fmt.Println("string:", x)
 case error:
-	fmt.Println("error", x.Error())
+	fmt.Println("err:", x.Error())
 default:
-	fmt.Printf("其他 %T\n", x)
+	fmt.Printf("其他类型: %T\n", x)
 }
 ```
 
-`any`（即 `interface{}`）要尽量少用：它把类型检查推迟到运行时，一旦断言错就 panic。**能定义接口就别用 any**。
+> 原则：能用具体类型或小接口解决的，绝不用 `any`（`interface{}`）。`any` 会把编译期错误拖延到线上 `panic`。
 
 ---
 
-## 7. 常见坑速查
+## 五、常见坑速查
 
-| 坑 | 症状 | 做法 |
+| 坑 | 症状 | 正确做法 |
 |---|---|---|
-| typed nil 装进接口 | `err != nil` 恒为真 | 返回前显式判 nil |
-| 接口定义在实现方 | 实现方 import 使用方，循环依赖 | 接口放使用方包里 |
-| 大接口 | 测试要写一堆空方法 | 拆成小接口 |
-| 用 any 传参 | 运行时 panic 才知道类型不对 | 用具体类型或小接口 |
-| 指针接收者 vs 值接收者混用 | 方法集不一致，接口实现失败 | 同一类型的方法接收者保持一致 |
-| 嵌入 + 同名方法 | 调用的是哪一个？ | 避免同名；必要时显式调用 `t.Base.Describe()` |
+| 返回具体类型的 `nil` 指针作为 `error` | `err != nil` 恒为真 | 返回前显式 `return nil`，或局部变量直接用 `error` 类型 |
+| 接口定义在实现包 | 循环依赖、强耦合 | 接口定义在调用方包内 |
+| 单值类型断言 `v.(string)` | 运行时直接 `panic` | 永远优先用 `s, ok := v.(string)` |
+| 把 `Robot{}` 传给指针接收者接口 | 编译报 `does not implement ... (method has pointer receiver)` | 传指针 `&Robot{}` |
+| 过度抽象大接口 | 单测被迫写十几个空桩方法 | 拆成 1–3 个方法的小接口 |
 
 ---
 
-## 小结
+## 六、通关练习与过关自检
 
-- 接口隐式实现：方法签名对上就行，不需要声明。
-- 小接口（1–3 个方法）是 Go 的核心惯例，它让标准库能互相拼接。
-- 接口定义在使用方，实现方不需要知道接口存在。
-- 接口 nil 陷阱：类型 + 值两元组，typed nil 不等于 nil。
-- 组合（嵌入）替代继承，但没有虚函数覆盖。
+### 动手挑战
+
+1. **新增一个 `WebhookSender` 实现**：新建 `internal/webhook/client.go` 实现 `Send(to, body string) error`，用 `var _ notify.Sender = (*webhook.Client)(nil)` 做编译期校验，不修改 `internal/notify` 任何业务代码即完成切换。
+2. **写一个 `Describe(v any) string`**：用 `type switch` 分别格式化 `int`、`string`、`error`、`[]string`，其他类型返回 `fmt.Sprintf("unknown(%T)", v)`，补全单元测试。
+3. **验证组合无虚函数覆盖**：写 `Base` 和嵌入 `Base` 的 `Task`，两者都实现 `Label() string`，并在 `Base` 上增加 `PrintLabel() string { return b.Label() }`，用测试验证 `Task{}.PrintLabel()` 调到的仍然是 `Base.Label()`。
+
+#### 卡住时看提示
+
+- 练习 1 中如果把 `var _ notify.Sender = (*Client)(nil)` 放在 `webhook` 包里，会让 `webhook` 反向依赖 `notify`；更好的做法是放在装配层（如 `cmd/` 或集成测试文件）里做编译期校验。
+- 练习 2 的 `[]string` 可配合 `strings.Join(x, ",")` 返回可读文本。
+
+
+### 过关自检清单
+
+- [ ] `internal/mail` 不 import `internal/notify`，却满足 `notify.Sender`
+- [ ] 已用 `var _ Sender = (*mail.Client)(nil)` 学会编译期契约校验
+- [ ] 亲手跑通 `TestTypedNilTrap`，能解释 `(type, value)` 两元组原理
+- [ ] 全包 `go test -v ./...` 与 `go vet ./...` 全绿
 
 ---
 
-## 练习
-
-1. 定义 `Speaker` 接口，让 `Dog`（值接收者）与 `Robot`（指针接收者）都实现它，验证两者都能放进同一个 slice。
-2. 复现接口 nil 陷阱：写一个返回 `*MyErr`（值为 nil）的函数，声明返回类型为 `error`，验证 `err != nil` 为真，然后修好它。
-3. 给一个 `UserGetter` 小接口写两个实现（真实 DB 版 + 内存 map 版），并用后者写测试。
-4. 用嵌入把 `Base` 的方法"继承"给 `Task`，再让 `Task` 定义同名方法，观察谁被调用。
-5. 写一个 `Describe(v any)`，用 type switch 支持 int/string/error/slice，其他类型打印 `%T`。
+> **路线导航**：[← 上一篇：02 · 类型系统与值语义](/blog/posts/golang-roadmap-02-value-semantics/) · [Go 学习路线合集](/blog/golang-roadmap/) · [下一篇：04 · 错误处理 →](/blog/posts/golang-roadmap-04-errors/)

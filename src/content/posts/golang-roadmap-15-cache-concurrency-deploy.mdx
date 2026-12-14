@@ -1,0 +1,293 @@
+---
+title: '15 · 缓存、并发治理与容器部署：Redis、singleflight、errgroup 与 distroless'
+published: 2026-12-14T10:10:00+08:00
+description: '手把手用 singleflight 防缓存击穿、用 errgroup 并发聚合下游并限制并发度、写出 15MB 级多阶段 distroless Dockerfile，并掌握 GOMEMLIMIT 与线上优雅滚动发布检查。'
+tags: [Go, Redis, singleflight, errgroup, Docker, 部署]
+category: Go学习路线
+draft: false
+---
+
+> **本章任务 · 挡住热点缓存击穿，并打出一个 < 20MB 的生产容器镜像**
+>
+> 建立 `15-cache-deploy` 实验包：实现 Cache-Aside + `singleflight` 合并回源、`errgroup` 有界并发聚合，并编写可直接复用的多阶段 `Dockerfile`。
+>
+> **过关** · 50 个并发同时击中同一冷 key 时，底层数据库回源次数严格等于 `1`；`go test -race -v ./...` 全绿，且掌握容器内存软上限 `GOMEMLIMIT` 配置。 [进入 12 毕业项目：任务 API](/blog/posts/golang-roadmap-12-project-task-api/)
+
+> [!NOTE]
+> 代码在本地跑通后，决定服务上线稳不稳的往往是三件事：**热点流量来时数据库扛不扛得住（缓存与 `singleflight`）**、**并发调多个下游时怎么控超时和并发数（`errgroup`）**、以及**镜像怎么打得又小又安全（多阶段构建 + `distroless`）**。
+
+---
+
+## 一、先跑起来：用 `singleflight` 挡住缓存击穿
+
+创建实验目录：
+
+```bash
+mkdir -p go-roadmap-labs/15-cache-deploy
+cd go-roadmap-labs/15-cache-deploy
+go mod init example.com/cachelab
+go get golang.org/x/sync@latest
+```
+
+写入 `cache.go`（用小接口抽象缓存，本地单测用内存版、生产一行切换 `github.com/redis/go-redis/v9`）：
+
+```go title="cache.go"
+package cachelab
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
+)
+
+var ErrCacheMiss = errors.New("cache miss")
+
+type Cache interface {
+	Get(ctx context.Context, key string) (string, error)
+	Set(ctx context.Context, key, val string, ttl time.Duration) error
+}
+
+// MemoryCache 仅用于本地实验与单测；生产替换为 go-redis 实现同一接口
+type MemoryCache struct {
+	mu    sync.RWMutex
+	items map[string]string
+}
+
+func NewMemoryCache() *MemoryCache {
+	return &MemoryCache{items: make(map[string]string)}
+}
+
+func (m *MemoryCache) Get(_ context.Context, key string) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	v, ok := m.items[key]
+	if !ok {
+		return "", ErrCacheMiss
+	}
+	return v, nil
+}
+
+func (m *MemoryCache) Set(_ context.Context, key, val string, _ time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.items[key] = val
+	return nil
+}
+
+// CachedLoader 演示 Cache-Aside + singleflight 防热点击穿
+type CachedLoader struct {
+	cache  Cache
+	loader func(ctx context.Context, key string) (string, error)
+	sf     singleflight.Group
+	ttl    time.Duration
+}
+
+func NewCachedLoader(cache Cache, ttl time.Duration, loader func(context.Context, string) (string, error)) *CachedLoader {
+	return &CachedLoader{cache: cache, ttl: ttl, loader: loader}
+}
+
+func (c *CachedLoader) Get(ctx context.Context, key string) (string, error) {
+	if v, err := c.cache.Get(ctx, key); err == nil {
+		return v, nil
+	}
+
+	// 同一时刻针对同一个 key 的并发回源，只放行 1 次，其余协程共享这次结果
+	v, err, _ := c.sf.Do(key, func() (any, error) {
+		// 回源前可再查一次缓存（Double-Check），防止刚写入就被重复回源
+		if cached, err := c.cache.Get(ctx, key); err == nil {
+			return cached, nil
+		}
+		val, err := c.loader(ctx, key)
+		if err != nil {
+			return "", err
+		}
+		_ = c.cache.Set(ctx, key, val, c.ttl)
+		return val, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return v.(string), nil
+}
+
+// FetchBatch 使用 errgroup.SetLimit 做有界并发聚合：任一失败立即取消其余任务
+func FetchBatch(ctx context.Context, keys []string, maxConcurrency int, fn func(context.Context, string) (string, error)) ([]string, error) {
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(maxConcurrency) // 关键：限制最大并发数，保护下游不被打垮
+
+	out := make([]string, len(keys))
+	for i, k := range keys {
+		g.Go(func() error {
+			val, err := fn(gCtx, k)
+			if err != nil {
+				return err
+			}
+			out[i] = val // 每个协程只写自己专属下标 i，无数据竞态
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+```
+
+写入并发测试 `cache_test.go`，验证 50 并发同时读一个冷 key 时数据库只被打中 1 次：
+
+```go title="cache_test.go"
+package cachelab
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestSingleflightPreventsStampede(t *testing.T) {
+	var dbHits atomic.Int32
+	loader := NewCachedLoader(NewMemoryCache(), time.Minute, func(_ context.Context, key string) (string, error) {
+		dbHits.Add(1)
+		time.Sleep(30 * time.Millisecond) // 模拟慢查询
+		return "val-" + key, nil
+	})
+
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v, err := loader.Get(context.Background(), "hot-item-1")
+			if err != nil || v != "val-hot-item-1" {
+				t.Errorf("got (%q, %v)", v, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := dbHits.Load(); got != 1 {
+		t.Fatalf("dbHits=%d, want 1（singleflight 应合并 50 次并发回源）", got)
+	}
+}
+
+func TestFetchBatchBounded(t *testing.T) {
+	keys := []string{"a", "b", "c", "d", "e"}
+	got, err := FetchBatch(context.Background(), keys, 2, func(_ context.Context, k string) (string, error) {
+		return fmt.Sprintf("ok:%s", k), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 5 || got[0] != "ok:a" || got[4] != "ok:e" {
+		t.Fatalf("unexpected batch output: %#v", got)
+	}
+}
+```
+
+运行竞态测试：
+
+```bash
+go test -race -v ./...
+```
+
+输出：`TestSingleflightPreventsStampede` 与 `TestFetchBatchBounded` 全绿，50 路并发只触发 1 次 DB 回源。
+
+---
+
+## 二、拆清机制：缓存三大问题与 Redis 接入姿势
+
+```mermaid
+flowchart LR
+  R["50 个并发请求 hot-item-1"] --> C{"Redis 命中?"}
+  C -- "命中" --> Ret["毫秒级返回"]
+  C -- "未命中" --> SF["singleflight.Do 合并为 1 路"]
+  SF --> DB["查数据库 (1 次)"]
+  DB --> Set["回写 Redis (TTL + 随机抖动)"]
+  Set --> Ret
+```
+
+| 问题 | 现象 | 标准解法 |
+|---|---|---|
+| **缓存击穿** | 单个热点 key 过期瞬间，海量请求同时打穿到 DB | `singleflight` 合并回源 |
+| **缓存穿透** | 恶意不断查不存在的 ID，每次都打到 DB | 缓存短 TTL 空值（如 30s）或布隆过滤器 |
+| **缓存雪崩** | 大量 key 在同一秒同时过期 | 给 TTL 加随机抖动（如 `5m + rand(0~60s)`） |
+| **写库后缓存不一致** | 先删缓存后写库，并发读把旧值回填 | **先更新数据库，再删除缓存**（Cache-Aside） |
+
+---
+
+## 三、生产级多阶段 Docker 部署与容器调优
+
+把 Go 服务打进容器时，**绝不要把 800MB 的 `golang` 构建镜像直接推到线上**。使用两阶段构建 + Google `distroless` 非 root 运行时，镜像体积可压到 **15–20MB**，且容器内没有 `sh`/`curl` 极大缩小攻击面：
+
+```dockerfile title="Dockerfile"
+# 阶段 1：编译静态二进制
+FROM golang:1.24-alpine AS builder
+WORKDIR /src
+
+# 先拷 go.mod/go.sum 利用 Docker 层缓存，代码改动不必重下依赖
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -ldflags="-s -w" -o /out/app ./cmd/api
+
+# 阶段 2：极简非 root 运行时（内置 CA 证书和时区，无 shell）
+FROM gcr.io/distroless/static-debian12:nonroot
+WORKDIR /app
+COPY --from=builder /out/app /app/app
+
+EXPOSE 8080
+USER nonroot:nonroot
+ENTRYPOINT ["/app/app"]
+```
+
+### 容器运行必配的两项 Go 运行时变量
+
+1. **`GOMEMLIMIT`**（Go 1.19+）：假设容器内存限制 `512MiB`，配置 `GOMEMLIMIT=430MiB`（约 85%）。当堆接近上限时 GC 会更积极回收，大幅降低被 Kubernetes/Docker OOMKill 的概率。
+2. **`GOMAXPROCS`**：容器内如果只分配了 2 核 CPU，宿主却有 64 核，旧版 Go 可能按 64 核开过多线程导致调度抖动；线上可引入 `go.uber.org/automaxprocs` 或直接显式设置环境变量 `GOMAXPROCS=2`。
+
+---
+
+## 四、常见坑速查
+
+| 坑 | 症状 | 正确做法 |
+|---|---|---|
+| `singleflight` 里用第一个请求的短 `ctx` 取消整个回源 | 请求 A 提前断开，连累共享结果的请求 B–Z 全失败 | 回源内部使用独立超时 `context.WithoutCancel(ctx)` + `WithTimeout` |
+| `errgroup` 不设 `SetLimit` | 传入 10000 条任务瞬间打死下游 | 显式 `g.SetLimit(16)` 控制并发上限 |
+| Dockerfile 先 `COPY . .` 再 `go mod download` | 每改一行代码都要重新拉全部依赖 | 先只拷 `go.mod` / `go.sum` 再 `go mod download` |
+| 用 `scratch` 镜像却访问 HTTPS 接口 | 报 `x509: certificate signed by unknown authority` | 用 `distroless/static` 或从 builder 拷 `/etc/ssl/certs/ca-certificates.crt` |
+
+---
+
+## 五、通关练习与过关自检
+
+### 动手挑战
+
+1. **避免 `singleflight` 级联取消**：改造 `CachedLoader.Get`，在 `c.sf.Do` 回调里用 `context.WithoutCancel(ctx)` 派生一个独立 3 秒超时的 `loadCtx`，并写测试验证：请求 A 在 5ms 后主动取消，请求 B 仍能顺利拿到回源结果。
+2. **给 `FetchBatch` 补一个快速失败用例**：让第 2 个 key 返回 error，验证 `FetchBatch` 立即取消 `gCtx` 并返回该错误。
+3. **实战打一个最小镜像**：把本篇的 `Dockerfile` 放到第 12 篇的 `task-api` 目录里执行 `docker build -t task-api:v1 .`，用 `docker images task-api:v1` 查看镜像大小。
+
+#### 卡住时看提示
+
+- `context.WithoutCancel(ctx)` 从 Go 1.21 起内置在标准库，保留父 `ctx` 的 `Value`（如 `requestID`），但切断取消信号传播，非常适合 `singleflight` 共享回源场景。
+- 如果本机拉取 `gcr.io/distroless/static-debian12:nonroot` 较慢，可临时替换为 `alpine:3.21`（记得 `apk add --no-cache ca-certificates`）验证同样的多阶段构建流程。
+
+
+### 过关自检清单
+
+- [ ] `TestSingleflightPreventsStampede` 通过，确认 50 并发只触发 1 次 DB 回源
+- [ ] `TestFetchBatchBounded` 通过 `-race`，掌握 `errgroup.SetLimit` 有界并发
+- [ ] 理解击穿、穿透、雪崩与 Cache-Aside 策略
+- [ ] 能写出利用层缓存的多阶段 Go `Dockerfile`，知道 `GOMEMLIMIT` 的作用
+
+---
+
+> **路线导航**：[← 上一篇：14 · 认证、鉴权与 API 安全](/blog/posts/golang-roadmap-14-auth-security/) · [Go 学习路线合集](/blog/golang-roadmap/) · [下一篇：12 · 毕业项目：任务 API →](/blog/posts/golang-roadmap-12-project-task-api/)

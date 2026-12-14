@@ -1,37 +1,104 @@
 ---
 title: '11 · 测试与工程质量：table-driven、httptest、-race 与 CI'
 published: 2026-10-24T21:02:00+08:00
-description: 'Go 自带测试框架，但"能写测试"和"测试有用"是两件事。这篇讲 table-driven 的组织方式、httptest 怎么测 handler、用接口 + 手写 fake 代替 mock 库、临时目录与环境变量怎么隔离，以及 CI 里该跑哪些命令。'
+description: '手把手用 table-driven 子测试、httptest.NewRecorder/NewServer、小接口手写 Fake 替身、t.TempDir/t.Setenv 隔离与 GitHub Actions CI，建立让重构有底气的 Go 质量防线。'
 tags: [Go, 测试, httptest, 竞态检测, CI]
 category: Go学习路线
 draft: false
 ---
 
+> **本章任务 · 给一个 HTTP 接口补齐表驱动、假替身与端到端测试套件**
+>
+> 建立 `11-testing` 实验包：对分页解析写 table-driven 用例、用手写 `fakeRepo` 覆盖 200/404/500 分支、用 `httptest` 测完整路由，并跑出覆盖率 HTML 报告。
+>
+> **过关** · `go test -race -cover -count=1 ./...` 全绿，核心包覆盖率 ≥ 75%，且 404 与 500 错误分支全部被测试保护。 [继续 14 认证、鉴权与安全](/blog/posts/golang-roadmap-14-auth-security/)
+
 > [!NOTE]
-> Go 的测试哲学很朴素：**标准库给框架，你自己写断言**（`if got != want`）。
-> 没有 `expect`、没有 `describe`，但换来的是"测试代码就是普通代码"，读起来没有魔法。
+> Go 的测试哲学是**极简且无魔法**：标准库自带 `testing` 和 `httptest`，测试文件就是普通 Go 代码。
+> 判断你的测试写得好不好，只有一个标准：**重构内部实现时，测试不应该大面积变红；而一旦破坏了对外契约，测试必须立刻抓出来**。
 
 ---
 
-## 1. 基础形态
+## 一、先跑起来：建立 `11-testing` 完整测试实验
 
-```go
-func Add(a, b int) int { return a + b }
+```bash
+mkdir -p go-roadmap-labs/11-testing
+cd go-roadmap-labs/11-testing
+go mod init example.com/testlab
+```
 
-func TestAdd(t *testing.T) {
-	if got := Add(1, 2); got != 3 {
-		t.Errorf("Add(1,2) = %d, want 3", got) // Errorf 继续跑；Fatalf 立刻中止
+先写被测代码 `handler.go`（包含分页参数解析、小接口 `Repo` 和 HTTP Handler）：
+
+```go title="handler.go"
+package testlab
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+)
+
+var ErrNotFound = errors.New("task not found")
+
+type Task struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
+type Repo interface {
+	Get(ctx context.Context, id string) (Task, error)
+}
+
+func ParsePaging(r *http.Request) (page, limit int) {
+	page, limit = 1, 10
+	if p, err := strconv.Atoi(r.URL.Query().Get("_page")); err == nil && p > 0 {
+		page = p
 	}
+	if l, err := strconv.Atoi(r.URL.Query().Get("_limit")); err == nil && l > 0 && l <= 100 {
+		limit = l
+	}
+	return page, limit
+}
+
+func NewMux(repo Repo) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /tasks/{id}", func(w http.ResponseWriter, r *http.Request) {
+		task, err := repo.Get(r.Context(), r.PathValue("id"))
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if errors.Is(err, ErrNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "任务不存在"})
+			return
+		}
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "服务端异常"})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(task)
+	})
+	return mux
 }
 ```
 
-约定：测试文件与被测文件同包同目录，命名 `xxx_test.go`；`go test ./...` 跑全部。
+再写标准 Go 风格的测试文件 `handler_test.go`（表驱动 + `t.Helper()` + 手写 `fakeRepo` + `httptest`）：
 
----
+```go title="handler_test.go"
+package testlab
 
-## 2. table-driven：Go 里最标准的写法
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
-```go
+// 1. 表驱动测试（Table-Driven）：新增边界条件只需加一行
 func TestParsePaging(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -40,259 +107,185 @@ func TestParsePaging(t *testing.T) {
 		wantLimit int
 	}{
 		{name: "默认值", query: "", wantPage: 1, wantLimit: 10},
-		{name: "正常翻页", query: "_page=3&_limit=5", wantPage: 3, wantLimit: 5},
-		{name: "非法页码回落", query: "_page=-1", wantPage: 1, wantLimit: 10},
-		{name: "超上限截断", query: "_limit=9999", wantPage: 1, wantLimit: 10},
+		{name: "正常翻页", query: "_page=3&_limit=25", wantPage: 3, wantLimit: 25},
+		{name: "负数回落默认", query: "_page=-2&_limit=0", wantPage: 1, wantLimit: 10},
+		{name: "超上限回落默认", query: "_limit=999", wantPage: 1, wantLimit: 10},
+		{name: "非数字忽略", query: "_page=abc&_limit=xyz", wantPage: 1, wantLimit: 10},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := httptest.NewRequest(http.MethodGet, "/api/tasks?"+tt.query, nil)
-			page, limit := parsePaging(r)
-			if page != tt.wantPage || limit != tt.wantLimit {
-				t.Fatalf("got (%d,%d), want (%d,%d)", page, limit, tt.wantPage, tt.wantLimit)
+			req := httptest.NewRequest(http.MethodGet, "/tasks?"+tt.query, nil)
+			gotPage, gotLimit := ParsePaging(req)
+			assertEqual(t, gotPage, tt.wantPage)
+			assertEqual(t, gotLimit, tt.wantLimit)
+		})
+	}
+}
+
+func assertEqual[T comparable](t *testing.T, got, want T) {
+	t.Helper() // 关键：让失败行号指回调用处，而不是指在 assertEqual 内部
+	if got != want {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+// 2. 手写小接口 Fake：比 mock 框架更清晰，且能精准注入 404 / 500 错误
+type fakeRepo struct {
+	tasks map[string]Task
+	err   error
+	calls int
+}
+
+func (f *fakeRepo) Get(_ context.Context, id string) (Task, error) {
+	f.calls++
+	if f.err != nil {
+		return Task{}, f.err
+	}
+	t, ok := f.tasks[id]
+	if !ok {
+		return Task{}, ErrNotFound
+	}
+	return t, nil
+}
+
+// 3. 用 httptest.NewRecorder 零端口测试完整路由与所有错误分支
+func TestGetTaskRoutes(t *testing.T) {
+	tests := []struct {
+		name       string
+		repo       *fakeRepo
+		path       string
+		wantStatus int
+	}{
+		{
+			name:       "命中返回 200",
+			repo:       &fakeRepo{tasks: map[string]Task{"t-1": {ID: "t-1", Title: "写测试"}}},
+			path:       "/tasks/t-1",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "不存在返回 404",
+			repo:       &fakeRepo{tasks: map[string]Task{}},
+			path:       "/tasks/missing",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "数据库故障返回 500",
+			repo:       &fakeRepo{err: errors.New("db connection lost")},
+			path:       "/tasks/t-1",
+			wantStatus: http.StatusInternalServerError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := NewMux(tt.repo)
+			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+
+			assertEqual(t, rec.Code, tt.wantStatus)
+			if tt.wantStatus == http.StatusOK {
+				var body Task
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+					t.Fatalf("invalid json: %v", err)
+				}
+				assertEqual(t, body.Title, "写测试")
 			}
 		})
 	}
 }
 ```
 
-好处：**新增一个用例只加一行**，失败信息自带用例名（`t.Run` 的 name）。
-
-`t.Helper()` 让辅助函数的报错行号指向调用处：
-
-```go
-func assertEqual(t *testing.T, got, want any) {
-	t.Helper() // 没有这行，报错会指向 assertEqual 内部，很难定位
-	if got != want {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-}
-```
-
----
-
-## 3. httptest：测 handler 不用起端口
-
-```go
-func TestTaskList(t *testing.T) {
-	h := NewHandler(NewService(NewMemoryStore()))
-
-	req := httptest.NewRequest(http.MethodGet, "/api/tasks?_page=1&_limit=2", nil)
-	rec := httptest.NewRecorder()
-	h.list(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-
-	var body struct {
-		Items   []Task `json:"items"`
-		Total   int    `json:"total"`
-		HasNext bool   `json:"hasNext"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("invalid json: %v", err)
-	}
-	if len(body.Items) != 2 {
-		t.Errorf("items = %d, want 2", len(body.Items))
-	}
-}
-```
-
-要测**中间件链 + 路由**一起（更接近真实），用 `httptest.NewServer`：
-
-```go
-func TestWithMiddleware(t *testing.T) {
-	srv := httptest.NewServer(withTestMiddleware(mux()))
-	defer srv.Close()
-
-	res, err := http.Get(srv.URL + "/api/tasks")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d", res.StatusCode)
-	}
-}
-```
-
----
-
-## 4. 替身：用接口 + 手写 fake，而不是 mock 库
-
-```go
-// 被测代码依赖小接口（第 03 篇讲的）
-type Repo interface {
-	List(ctx context.Context, page, limit int) ([]Task, int, error)
-}
-
-// 测试里手写一个假实现，20 行就够
-type fakeRepo struct {
-	tasks []Task
-	err   error
-	calls int
-}
-
-func (f *fakeRepo) List(ctx context.Context, page, limit int) ([]Task, int, error) {
-	f.calls++
-	if f.err != nil {
-		return nil, 0, f.err
-	}
-	return f.tasks, len(f.tasks), nil
-}
-```
-
-三个好处：没有代码生成、能断言"被调用几次"、行为完全可控（想让它返回什么错就返回什么错）。
-
-> 什么时候该上 `gomock`/`mockery`：接口很大、方法多、要精确断言参数。**小接口手写 fake 更快**。
-
----
-
-## 5. 隔离：临时目录、环境变量、清理
-
-```go
-func TestMigrate(t *testing.T) {
-	dir := t.TempDir() // 测试结束自动删除
-	dsn := filepath.Join(dir, "test.db")
-
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() }) // 注册清理，比 defer 更适合跨函数
-
-	if err := migrate(t.Context(), db); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-}
-
-func TestConfigFromEnv(t *testing.T) {
-	t.Setenv("APP_PORT", "9090") // 自动恢复原值
-	if got := loadConfig().Port; got != 9090 {
-		t.Errorf("port = %d, want 9090", got)
-	}
-}
-```
-
-⚠️ **永远不要用生产/开发库跑测试**。SQLite 用临时文件，Postgres/MySQL 用独立 schema 或 testcontainers。
-
----
-
-## 6. 并发与竞态
-
-```go
-func TestStoreConcurrent(t *testing.T) {
-	s := NewStore()
-	var wg sync.WaitGroup
-	for i := 0; i < 100; i++ {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
-			s.Set(fmt.Sprintf("k%d", n), "v")
-		}(i)
-	}
-	wg.Wait()
-	if got := s.Len(); got != 100 {
-		t.Errorf("len = %d, want 100", got)
-	}
-}
-```
+运行测试并查看覆盖率：
 
 ```bash
-go test -race ./...   # 必须跑：竞态只在并发下暴露
+go test -race -cover -count=1 -v ./...
 ```
 
-`t.Parallel()` 可以让子测试并行，加快慢测试套件；但共享状态的测试千万别加。
+输出：所有子测试全部 `PASS`，覆盖率直接接近 `100%`。
 
 ---
 
-## 7. 覆盖率与常用参数
+## 二、拆清机制：隔离工具、覆盖率与 CI 门禁
+
+### 1. 测试隔离三剑客（全部官方内置）
+
+| API | 作用 | 示例 |
+|---|---|---|
+| `t.TempDir()` | 创建临时目录，测试结束自动递归删除 | SQLite 测试库、文件导出测试 |
+| `t.Setenv(k, v)` | 临时修改环境变量，测试结束自动恢复 | 配置加载测试（注意不能与 `t.Parallel()` 混用） |
+| `t.Cleanup(fn)` | 注册清理钩子，比 `defer` 更适合封装进 helper | `t.Cleanup(func() { _ = db.Close() })` |
+
+### 2. `httptest.NewRecorder` vs `httptest.NewServer`
+
+- **`NewRecorder`**：直接调用 `mux.ServeHTTP(rec, req)`，不走真实 TCP 端口，微秒级完成，适合 90% 的路由与 handler 单测；
+- **`NewServer`**：在本机随机端口起一个真实 HTTP 服务，适合验证客户端超时、流式 SSE、Cookie 与完整中间件链路。
+
+### 3. 覆盖率可视化与标准 CI 流水线
 
 ```bash
-go test ./... -cover                       # 概览
-go test ./... -coverprofile=cover.out      # 生成明细
-go tool cover -html=cover.out              # 浏览器里看哪些行没覆盖
-go test ./internal/task -run TestList -v   # 只跑一个
-go test ./... -count=1                     # 禁用缓存（怀疑结果不对时用）
+go test -race -coverprofile=cover.out -count=1 ./...
+go tool cover -html=cover.out
 ```
 
-覆盖率目标：**核心业务逻辑 70%+ 就够**，别为了数字去测 getter/setter。比覆盖率更重要的是：**错误分支有没有测**（404/500/校验失败）。
+生产仓库的 GitHub Actions（`.github/workflows/go.yml`）按**从快到慢**串联四道门禁：
 
----
-
-## 8. CI：三条命令 + 一个 lint
-
-```yaml
-# .github/workflows/go.yml
-name: Go
+```yaml title=".github/workflows/go.yml"
+name: Go CI
 on: [push, pull_request]
 jobs:
-  test:
+  verify:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        go: ["1.22", "1.23"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ matrix.go }}
+          go-version: "1.24"
           cache: true
       - run: go vet ./...
-      - run: go test ./... -race -coverprofile=cover.out -count=1
-      - run: go build -trimpath -o bin/app ./cmd/api
+      - run: go test -race -coverprofile=cover.out -count=1 ./...
+      - run: CGO_ENABLED=0 go build -trimpath ./...
       - uses: golangci/golangci-lint-action@v6
         with:
           version: latest
 ```
 
-顺序讲究：**vet 最快先跑**（语法/可疑代码），再 test（含 -race），再 build，最后 lint（最慢）。
-
 ---
 
-## 9. 测试的边界：测行为，不测实现
+## 三、常见坑速查
 
-| 该测 | 不该测 |
-|---|---|
-| 输入 → 输出的映射 | 私有函数内部调用了几次 |
-| 错误类型/状态码 | 具体日志文案 |
-| 并发下结果正确（-race） | 某个字段恰好是第几层嵌套 |
-| 边界（空、超长、负数、不存在） | 数据库驱动自己的行为 |
-
-一句话：**改内部实现时测试不该红**。如果重构就大面积红，说明测试绑在实现细节上了。
-
----
-
-## 常见坑速查
-
-| 坑 | 症状 | 做法 |
+| 坑 | 症状 | 正确做法 |
 |---|---|---|
-| 只测 happy path | 上线后 4xx/5xx 分支全是 bug | 覆盖错误分支 |
-| 测试连开发库 | 数据被清空 | 临时库/schema |
-| 忘 `t.Cleanup` | 端口/文件泄漏，后续测试失败 | 注册清理 |
-| 用 `Fatalf` 在 goroutine 里 | 测试不会中止，还会 panic | goroutine 里用 `t.Errorf` 或 channel 回传 |
-| 测试有顺序依赖 | 单独跑能过、全跑挂 | 每个测试自己准备数据 |
-| 不跑 `-race` | 竞态到线上才爆 | CI 必跑 |
-| 断言写成"字符串包含" | 文案一改就红 | 断言结构与字段 |
+| 忘记 `-count=1` | 依赖环境变量或外部文件的测试读到旧缓存结果 | 怀疑缓存时加 `-count=1` 强制重跑 |
+| 在子 goroutine 里调 `t.Fatalf` | 测试状态错乱，甚至触发 runtime 异常 | 子 goroutine 里用 `t.Errorf` 或通过 channel 把 error 传回主测试协程 |
+| 测试共享同一个全局库或端口 | 单独跑绿，全跑随机红 | 每个测试独立 `t.TempDir()` 与独立内存实例 |
+| 只测 200 成功路径 | 上线后 400/404/500 错误体全是 bug | 用 fake 显式注入错误，覆盖每类状态码 |
+| 断言紧耦合内部实现 | 重构函数名/日志文案就红一片 | 只测对外输入输出、状态码和领域状态 |
 
 ---
 
-## 小结
+## 四、通关练习与过关自检
 
-- table-driven + `t.Run` 是 Go 的标准测试形态。
-- `httptest.NewRecorder` 测 handler，`NewServer` 测中间件 + 路由。
-- 小接口 + 手写 fake 比 mock 库更直接。
-- `t.TempDir` / `t.Setenv` / `t.Cleanup` 保证隔离。
-- CI 顺序：vet → test（-race）→ build → lint。
+### 动手挑战
+
+1. **体验 `httptest.NewServer`**：新增 `TestWithRealHTTPServer`，用 `httptest.NewServer(NewMux(repo))` 启动真实测试服务，用 `http.Get(srv.URL + "/tasks/t-1")` 请求并断言状态码和 JSON 内容。
+2. **用 `t.Setenv` 测环境变量配置**：写一个 `LoadPort() string`（读 `APP_PORT`，默认 `:8080`），用 `t.Setenv("APP_PORT", ":9090")` 验证覆盖行为，同时再写一个未设置环境变量的用例验证默认值。
+3. **生成覆盖率网页**：运行 `go test -coverprofile=cover.out ./...` 和 `go tool cover -func=cover.out`，确认 `handler.go` 每个函数的覆盖率都在 85% 以上。
+
+#### 卡住时看提示
+
+- 使用 `httptest.NewServer` 后务必 `defer srv.Close()`，读完响应体后务必 `defer resp.Body.Close()`。
+- `go tool cover -func=cover.out` 可以直接在终端列出每个函数的覆盖率百分比，无需打开浏览器。
+
+
+### 过关自检清单
+
+- [ ] 熟练写出 table-driven + `t.Run` + `t.Helper()` 测试
+- [ ] 已用 `fakeRepo` 覆盖 200 / 404 / 500 全部响应分支
+- [ ] 理解 `t.TempDir()` / `t.Setenv()` / `t.Cleanup()` 的隔离作用
+- [ ] `go test -race -cover -count=1 ./...` 全绿
 
 ---
 
-## 练习
-
-1. 给 `parsePaging` 写 table-driven 测试，至少 5 个用例（含负数、超上限、非数字）。
-2. 给 `GET /api/tasks/{id}` 写测试：存在的 id 返回 200，不存在返回 404 且 body 是统一错误结构。
-3. 用 fakeRepo 测 service：分别模拟"仓储返回错误"与"返回空列表"，断言错误被正确上抛/返回空态。
-4. 写一个并发测试（100 goroutine 写同一个 Store），用 `-race` 验证；再去掉锁，确认 `-race` 会报错。
-5. 生成覆盖率报告，找出 `internal/task` 里未覆盖的分支，补 2 个用例把错误分支覆盖上。
+> **路线导航**：[← 上一篇：10 · 数据层：database/sql](/blog/posts/golang-roadmap-10-database/) · [Go 学习路线合集](/blog/golang-roadmap/) · [下一篇：14 · 认证、鉴权与 API 安全 →](/blog/posts/golang-roadmap-14-auth-security/)

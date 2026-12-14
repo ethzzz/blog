@@ -1,135 +1,63 @@
 ---
 title: '04 · 错误处理：error 是值，不是异常'
 published: 2026-10-24T20:48:00+08:00
-description: 'Go 不抛异常，错误是普通返回值。这篇讲清：什么时候该包装（%w）、什么时候该判等（errors.Is）、自定义错误类型怎么配合 errors.As、为什么 panic 只该用于"不可恢复"，以及错误信息怎么写得能定位问题。'
+description: '通过可运行的配置加载与错误映射实验，彻底掌握 Go 的 %w 错误链包装、errors.Is 与 errors.As、AppError 状态码映射，以及 panic/recover 的进程边界规则。'
 tags: [Go, 错误处理, errors, panic]
 category: Go学习路线
 draft: false
 ---
 
+> **本章任务 · 搭起一套可追溯、可映射 HTTP 状态码的错误链**
+>
+> 建立 `04-errors` 实验包：实现配置加载、结构化校验错误 `ValidationError` 与 `AppError`，用测试验证 `%w` 穿透、哨兵错误判等以及 `recover` 边界兜底。
+>
+> **过关** · `go test -v ./...` 全绿，且能用代码证明 `%v` 会打断 `errors.Is` 而 `%w` 不会。 [继续 05 并发（上）：goroutine 与 channel](/blog/posts/golang-roadmap-05-concurrency-goroutine/)
+
 > [!NOTE]
-> 从 JS 来的人第一反应是"这么多 `if err != nil` 好啰嗦"。但换个角度：
-> **异常把控制流藏起来了**，你读代码时不知道哪一行会跳走；而 `if err != nil` 把每条失败路径都摆在明面上。
-> 代价是行数，收益是"能一眼看完所有分支"。
+> 从 JS/Java 转 Go 时，最常见的第一印象是“`if err != nil` 好啰嗦”。
+> 但上线后你会爱上它：**异常把控制流藏在暗处，而 `if err != nil` 把每一条失败路径摊在明面上**。这一篇带你写一套真实项目直接能搬走的错误处理骨架。
 
 ---
 
-## 1. 基本形态：返回值里带 error
+## 一、先跑起来：建立 `04-errors` 实验工程
 
-```go
-func LoadConfig(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var cfg Config
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, err
-	}
-	return &cfg, nil
-}
+```bash
+mkdir -p go-roadmap-labs/04-errors
+cd go-roadmap-labs/04-errors
+go mod init example.com/errlab
 ```
 
-三条约定：
+写入完整文件 `errors.go`，包含哨兵错误、结构化校验错误、可穿透的 `AppError` 和配置加载函数：
 
-1. `error` 永远是**最后一个返回值**；
-2. 有错误时，其它返回值给零值（`nil`、`0`、`""`），别返回"半个结果"；
-3. 错误要**往上抛就抛**，别静默吞掉（`_ = doSomething()` 是事故伏笔）。
+```go title="errors.go"
+package errlab
 
----
-
-## 2. 包装：加"上下文"但不丢原始错误
-
-```go
-// 差：原始错误丢了，只剩一句话
-if err != nil {
-	return fmt.Errorf("加载配置失败")
-}
-
-// 好：%w 把原始错误包进去，链条可追溯
-if err != nil {
-	return fmt.Errorf("加载配置 %s: %w", path, err)
-}
-```
-
-`%w` 与 `%v` 的区别：`%w` 会保留可 unwrap 的链，`%v` 只是拼字符串。
-
-```go
-err := fmt.Errorf("读取配置: %w", os.ErrNotExist)
-fmt.Println(errors.Is(err, os.ErrNotExist)) // true —— 用 %v 就会是 false
-```
-
-**包装的规范**：每层只加"这一层知道的信息"，不要重复。比如底层说 "no such file"，上层加 "读取配置 app.yaml"，最终信息就是：
-
-```
-加载配置 app.yaml: open app.yaml: no such file or directory
-```
-
-信息量刚好，不啰嗦。
-
----
-
-## 3. 判等用 errors.Is，取类型用 errors.As
-
-```go
-var (
-	ErrNotFound  = errors.New("资源不存在")
-	ErrConflict  = errors.New("资源冲突")
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strconv"
 )
 
-// 判等：穿透整条包装链
-if errors.Is(err, ErrNotFound) {
-	// 映射成 404
-}
-```
+// 1. 哨兵错误（用于区分“哪一类失败”）
+var (
+	ErrConfigMissing = errors.New("config file missing")
+	ErrConfigInvalid = errors.New("config json invalid")
+)
 
-自定义错误类型 + `errors.As`：
-
-```go
+// 2. 自定义结构化错误（需要携带字段名等上下文）
 type ValidationError struct {
 	Field   string
 	Message string
 }
 
 func (e *ValidationError) Error() string {
-	return e.Field + ": " + e.Message
+	return fmt.Sprintf("invalid %s: %s", e.Field, e.Message)
 }
 
-func parseAge(s string) (int, error) {
-	n, err := strconv.Atoi(s)
-	if err != nil {
-		return 0, &ValidationError{Field: "age", Message: "必须是数字"}
-	}
-	if n < 0 {
-		return 0, &ValidationError{Field: "age", Message: "不能为负"}
-	}
-	return n, nil
-}
-
-func main() {
-	_, err := parseAge("-1")
-	var ve *ValidationError
-	if errors.As(err, &ve) { // 注意：传的是 &ve（指针的指针）
-		fmt.Println("字段:", ve.Field, ve.Message)
-	}
-}
-```
-
-> 记忆：**判"是不是那个错误"用 Is；取"错误里的字段"用 As**。两者都能穿透 `%w` 的包装链。
-
----
-
-## 4. 哨兵错误 vs 自定义类型：怎么选
-
-| 场景 | 用法 | 例子 |
-|---|---|---|
-| 只需要区分"是哪一类失败" | 包级 `var ErrXxx = errors.New(...)` + `errors.Is` | `sql.ErrNoRows` |
-| 需要带结构化信息 | 自定义 struct + `errors.As` | 校验错误（字段、原因） |
-| 需要 HTTP 状态码映射 | 自定义类型实现 `StatusCode() int` | 业务错误 |
-
-给 Web 层用的写法：
-
-```go
+// 3. 面向 Web 层的统一业务错误，实现 Unwrap 以支持 errors.Is / errors.As 穿透
 type AppError struct {
 	Status  int
 	Code    string
@@ -138,100 +66,249 @@ type AppError struct {
 }
 
 func (e *AppError) Error() string { return e.Message }
-func (e *AppError) Unwrap() error { return e.Err } // 支持 errors.Is/As 穿透
+func (e *AppError) Unwrap() error { return e.Err }
 
-func NotFound(msg string) error {
-	return &AppError{Status: 404, Code: "NOT_FOUND", Message: msg}
+type Config struct {
+	Port int `json:"port"`
+}
+
+func LoadConfig(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// 同时保留哨兵错误和底层 os 错误（Go 1.20+ 支持多 %w）
+			return nil, fmt.Errorf("load %s: %w: %w", path, ErrConfigMissing, err)
+		}
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse %s: %w: %w", path, ErrConfigInvalid, err)
+	}
+	if cfg.Port <= 0 || cfg.Port > 65535 {
+		return nil, &AppError{
+			Status:  http.StatusUnprocessableEntity,
+			Code:    "INVALID_CONFIG",
+			Message: "端口配置非法",
+			Err:     &ValidationError{Field: "port", Message: "必须在 1~65535 之间"},
+		}
+	}
+	return &cfg, nil
+}
+
+func ParseAge(raw string) (int, error) {
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("parse age %q: %w", raw, &ValidationError{
+			Field:   "age",
+			Message: "必须是整数",
+		})
+	}
+	if n < 0 {
+		return 0, &ValidationError{Field: "age", Message: "不能为负数"}
+	}
+	return n, nil
+}
+
+// MapHTTPStatus 演示如何在 HTTP 边界统一翻译任意 error
+func MapHTTPStatus(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	var appErr *AppError
+	if errors.As(err, &appErr) {
+		return appErr.Status
+	}
+	var ve *ValidationError
+	if errors.As(err, &ve) {
+		return http.StatusUnprocessableEntity
+	}
+	if errors.Is(err, ErrConfigMissing) {
+		return http.StatusNotFound
+	}
+	return http.StatusInternalServerError
 }
 ```
 
-有了 `Unwrap`，上层既可以用 `errors.As` 取 `*AppError` 拿状态码，又能用 `errors.Is` 穿透到内部的哨兵错误。
+配上完整单元测试 `errors_test.go`：
+
+```go title="errors_test.go"
+package errlab
+
+import (
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLoadConfigErrorChains(t *testing.T) {
+	// 1. 文件不存在：同时命中自定义哨兵与 os.ErrNotExist
+	_, err := LoadConfig(filepath.Join(t.TempDir(), "nope.json"))
+	if !errors.Is(err, ErrConfigMissing) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ErrConfigMissing & os.ErrNotExist, got %v", err)
+	}
+	if got := MapHTTPStatus(err); got != http.StatusNotFound {
+		t.Fatalf("status=%d, want 404", got)
+	}
+
+	// 2. 端口非法：外层是 AppError，内层穿透拿到 ValidationError
+	badPortFile := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(badPortFile, []byte(`{"port": 99999}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadConfig(badPortFile)
+	if got := MapHTTPStatus(err); got != http.StatusUnprocessableEntity {
+		t.Fatalf("status=%d, want 422", got)
+	}
+	var ve *ValidationError
+	if !errors.As(err, &ve) || ve.Field != "port" {
+		t.Fatalf("expected ValidationError for port, got %v", err)
+	}
+}
+```
+
+运行测试：
+
+```bash
+go test -v ./...
+```
+
+输出：
+
+```text
+=== RUN   TestLoadConfigErrorChains
+--- PASS: TestLoadConfigErrorChains (0.00s)
+PASS
+ok      example.com/errlab    0.11s
+```
 
 ---
 
-## 5. panic 与 recover：只在边界用
+## 二、拆清机制：错误链、`Is`/`As` 与 `panic` 边界
 
-**该用 panic 的场景**（很少）：
+### 1. `%w` 错误链是怎么被穿透的
 
-- 程序启动时的配置错误（没法继续跑，早点崩）；
-- 不可能发生的不变量被破坏（`default:` 分支里 `panic("unreachable")`）；
-- 库的初始化失败（如 `regexp.MustCompile`）。
+```mermaid
+flowchart LR
+  Top["AppError (Status=422)"] -- "Unwrap()" --> Mid["fmt.Errorf('%w')"]
+  Mid -- "Unwrap()" --> Leaf["ValidationError (Field='port')"]
+```
 
-**不该用 panic 的场景**：参数校验、依赖调用失败、业务规则不满足——这些一律返回 error。
+- **`%w` vs `%v`**：`%w` 会保留底层 error 引用，让 `errors.Is` / `errors.As` 顺着 `Unwrap()` 一路往下找；`%v` 只做字符串拼接，链条就此断开。
+- **什么时候用 `errors.Is`，什么时候用 `errors.As`**：
+  - 判**“是不是某一个已知错误值”**（如 `sql.ErrNoRows`、`os.ErrNotExist`、`context.DeadlineExceeded`）→ 用 `errors.Is(err, target)`；
+  - 取**“某一个错误类型的字段”**（如拿 `*ValidationError` 的 `Field`、`*AppError` 的 `Status`）→ 用 `errors.As(err, &target)`（注意传指针的地址 `&target`）。
 
-`recover` 只该出现在"进程边界"：
+### 2. 错误文案写法：一眼定位“谁、做什么、为什么”
 
-```go
-func recoverMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer func() {
-			if rec := recover(); rec != nil {
-				log.Printf("panic: %v\n%s", rec, debug.Stack())
-				http.Error(w, "服务器内部错误", http.StatusInternalServerError)
-			}
-		}()
-		next.ServeHTTP(w, r)
+规则：**小写开头、不加句号、每层只加当前层知道的上下文**。
+
+```text
+❌ "加载配置失败: 读取文件失败: error"
+✅ "load app.json: open app.json: no such file or directory"
+```
+
+### 3. `panic` 与 `recover` 的严格边界
+
+- **可以 `panic` 的极少数场景**：启动期致命配置缺失、正则硬编码编译失败（`regexp.MustCompile`）、理论上绝对不可达的内部不变量破坏。
+- **绝不能 `panic` 的场景**：用户输入非法、数据库查不到、下游 HTTP 超时——全部返回 `error`。
+- **`recover` 只放在进程或请求边界**（如 HTTP recover 中间件），并且记住：**`recover` 只能接住当前 goroutine 的 panic**。你新起的子 goroutine 一旦 panic 未兜底，整个进程会直接退出。
+
+---
+
+## 三、刻意踩坑与排障演练
+
+在 `errors_test.go` 中追加两个测试，亲手验证 `%v` 断链与 `recover` 兜底：
+
+```go title="errors_trap_test.go"
+package errlab
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"testing"
+)
+
+func TestPercentVBreaksChain(t *testing.T) {
+	wrappedW := fmt.Errorf("read cfg: %w", os.ErrNotExist)
+	wrappedV := fmt.Errorf("read cfg: %v", os.ErrNotExist)
+
+	if !errors.Is(wrappedW, os.ErrNotExist) {
+		t.Fatal("%w 应该能被 errors.Is 穿透")
+	}
+	if errors.Is(wrappedV, os.ErrNotExist) {
+		t.Fatal("%v 不应该保留错误链")
+	}
+}
+
+// safeCall 演示如何在边界用 named return 把 panic 转成普通 error
+func safeCall(fn func()) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("recovered panic: %v", r)
+		}
+	}()
+	fn()
+	return nil
+}
+
+func TestRecoverBoundary(t *testing.T) {
+	err := safeCall(func() {
+		panic("unexpected nil deref")
 	})
+	if err == nil {
+		t.Fatal("预期捕获到 panic 并转为 error")
+	}
 }
 ```
 
-⚠️ 注意两点：
-1. `recover` 只能接住**同一个 goroutine** 里的 panic。子 goroutine 崩了照样带崩进程——子 goroutine 里要自己 defer recover。
-2. `recover` 之后不要在中间件里继续"假装成功"，必须返回 500。
+运行：
+
+```bash
+go test -v ./...
+```
+
+输出：三个测试全部 `PASS`。
 
 ---
 
-## 6. 错误信息的写法（影响排障速度）
+## 四、常见坑速查
 
-```
-❌ "error"
-❌ "失败了"
-❌ "user error"            // 不知道哪个 user、什么错
-✅ "创建用户 alice: email 已存在"   // 谁 + 做什么 + 为什么
-```
-
-规则：**小写开头、不要句号、不要重复上层已经说过的词**。
-
-```go
-// 底层（store 包）
-return fmt.Errorf("insert user: %w", err)
-
-// 中层（service 包）
-return fmt.Errorf("register %s: %w", email, err)
-
-// 输出
-// register alice@example.com: insert user: duplicate key value ...
-```
-
----
-
-## 7. 常见坑速查
-
-| 坑 | 后果 | 做法 |
+| 坑 | 后果 | 正确做法 |
 |---|---|---|
-| `_ = f()` 吞掉错误 | 静默失败，最难查 | 至少 log |
-| 用 `%v` 包装 | `errors.Is` 失效 | 用 `%w` |
-| 每层都重复上下文 | 日志变成"加载配置失败: 加载配置失败: ..." | 每层只加自己的信息 |
-| 用错误字符串做判断 | 改文案就崩 | 用哨兵错误或类型 |
-| 在 defer 里 recover 但没返回错误 | 调用方以为成功 | recover 后设置 named return 或返回 500 |
-| 自定义错误用值接收者 | `errors.As` 匹配失败 | 用指针接收者 |
+| `_ = doSomething()` 吞掉错误 | 静默丢数据，线上最难排障 | 要么返回，要么明确打日志 |
+| 包装时误写 `%v` | `errors.Is` / `errors.As` 全部失效 | 需要上游识别的错误一律用 `%w` |
+| 用 `err.Error() == "not found"` 判等 | 改一句提示文案逻辑就崩 | 用哨兵错误 + `errors.Is` |
+| 自定义错误用值接收者 | `var e *MyErr; errors.As(err, &e)` 匹配失败 | 统一使用指针接收者 `func (e *MyErr) Error() string` |
+| `recover()` 后没设置返回值 | 函数静默返回 `nil`，调用方以为成功 | 使用命名返回值 `(err error)` 或在 HTTP 层写 500 |
 
 ---
 
-## 小结
+## 五、通关练习与过关自检
 
-- error 是值：返回、传递、包装，都不特殊。
-- 加上下文用 `%w`；判等用 `errors.Is`；取类型用 `errors.As`。
-- 需要状态码等结构化信息时，自定义类型 + `Unwrap`。
-- panic 只用于"不可恢复"，`recover` 只放在进程/请求边界，子 goroutine 自己兜。
-- 错误信息要能回答"谁、做什么、为什么失败"。
+### 动手挑战
+
+1. **给 `LoadConfig` 增加非法 JSON 用例**：在 `errors_test.go` 里写入一个内容为 `{bad-json` 的临时文件，验证 `errors.Is(err, ErrConfigInvalid)` 为 `true`。
+2. **体验 `errors.Join`（Go 1.20+）**：写一个表单校验函数 `ValidateUser(name, email string) error`，同时校验姓名非空和邮箱包含 `@`，把所有错误用 `errors.Join(errs...)` 合并返回，并用测试验证一次能同时命中两个错误。
+3. **写一个 HTTP Recover 中间件雏形**：接收 `http.Handler`，在 `defer recover()` 里记录堆栈并返回 `500`，为第 09 篇铺垫。
+
+#### 卡住时看提示
+
+- `errors.Join(nil, nil)` 会直接返回 `nil`，非常方便把多条可选校验结果聚合后直接 `return errors.Join(errs...)`。
+- 打印堆栈使用 `runtime/debug` 包的 `debug.Stack()`。
+
+
+### 过关自检清单
+
+- [ ] `LoadConfig` 能区分文件缺失、JSON 非法和端口越界，并被 `errors.Is` / `errors.As` 正确识别
+- [ ] 已运行 `TestPercentVBreaksChain`，清楚 `%w` 与 `%v` 的本质区别
+- [ ] 已跑通 `safeCall` 的 `recover` 命名返回值写法
+- [ ] `go test -v ./...` 与 `go vet ./...` 全绿
 
 ---
 
-## 练习
-
-1. 写 `LoadConfig(path)`，对"文件不存在"与"JSON 非法"返回可区分的错误，并在 `main` 里用 `errors.Is` 分别处理。
-2. 定义一个 `ValidationError`（字段 + 原因），包两层 `%w` 后用 `errors.As` 取出来，验证能穿透。
-3. 实现 `AppError`（Status/Code/Message/Unwrap），写一个把任意 error 映射成 HTTP 状态码的函数，覆盖 404/409/422/500。
-4. 写一个中间件：捕获 handler 里的 panic，记录堆栈并返回 500；再写一个**没有** recover 的子 goroutine 触发 panic，观察进程行为。
-5. 对比 `fmt.Errorf("x: %v", err)` 与 `%w` 的差别：各写一行，用 `errors.Is` 验证。
+> **路线导航**：[← 上一篇：03 · 接口与组合](/blog/posts/golang-roadmap-03-interfaces-composition/) · [Go 学习路线合集](/blog/golang-roadmap/) · [下一篇：05 · 并发（上）：goroutine 与 channel →](/blog/posts/golang-roadmap-05-concurrency-goroutine/)

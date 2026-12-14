@@ -1,254 +1,345 @@
 ---
 title: '10 · 数据层：database/sql 的正确姿势（连接池、事务、迁移）'
 published: 2026-10-24T21:00:00+08:00
-description: 'database/sql 是接口层，不是驱动。这篇讲清连接池三个参数为什么必须调、context 怎么传下去、事务里 defer Rollback 的固定写法、NULL 值怎么扫、分页与总数怎么一次拿到，以及迁移脚本的最小做法。'
+description: '手把手用 modernc.org/sqlite 跑通 database/sql 的连接池配置、ctx 穿透查询、sql.NullString、事务 defer Rollback 固定模板与嵌入式迁移，并亲手验证事务回滚与行集关闭。'
 tags: [Go, database/sql, 事务, 连接池, 迁移]
 category: Go学习路线
 draft: false
 ---
 
+> **本章任务 · 写出可测试、带版本迁移与事务回滚的数据层**
+>
+> 建立 `10-database` 实验包：用纯 Go 驱动 `modernc.org/sqlite` 实现连接池初始化、版本表迁移、分页查询、NULL 安全扫描与原子转账事务。
+>
+> **过关** · `go test -race -v ./...` 全部通过，亲眼验证“余额不足中途报错时，扣款方余额完整回滚、版本迁移重复跑幂等跳过”。 [继续 11 测试与工程质量](/blog/posts/golang-roadmap-11-testing/)
+
 > [!NOTE]
-> `database/sql` 不实现数据库，它是一层**连接池 + 接口抽象**，具体驱动由 `github.com/lib/pq`、`github.com/go-sql-driver/mysql`、`modernc.org/sqlite` 之类提供。
-> 所以这一篇的每个知识点，换成任何数据库都成立。
+> `database/sql` 本身不包含任何数据库协议，它是官方提供的**连接池 + 统一接口抽象**。换掉驱动（`pgx` / `go-sql-driver/mysql` / `modernc.org/sqlite`）后，本篇的每一行连接池、事务和扫描代码都完全通用。
 
 ---
 
-## 1. 打开 ≠ 连接
+## 一、先跑起来：纯 Go SQLite 零依赖跑通数据层
 
-```go
+无需安装本机数据库服务，直接用纯 Go 驱动 `modernc.org/sqlite` 跑真实 SQL：
+
+```bash
+mkdir -p go-roadmap-labs/10-database
+cd go-roadmap-labs/10-database
+go mod init example.com/dblab
+go get modernc.org/sqlite@latest
+```
+
+写入完整数据层实现 `store.go`（含连接池参数、幂等迁移、`sql.ErrNoRows`、NULL 处理与转账事务）：
+
+```go title="store.go"
+package dblab
+
 import (
+	"context"
 	"database/sql"
-	_ "modernc.org/sqlite" // 纯 Go 版 SQLite 驱动（免 CGO）
+	"errors"
+	"fmt"
+	"time"
+
+	_ "modernc.org/sqlite"
 )
 
-func open(dsn string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", dsn) // 只校验 DSN，不建立连接
+var (
+	ErrNotFound          = errors.New("record not found")
+	ErrInsufficientFunds = errors.New("insufficient balance")
+)
+
+type Account struct {
+	ID      string
+	Name    string
+	Memo    string // 数据库里允许为 NULL
+	Balance int64
+}
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(ctx context.Context, dsn string) (*Store, error) {
+	db, err := sql.Open("sqlite", dsn) // 注意：Open 只校验格式，不会真正建连
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("sql open: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// 生产级连接池三件套（SQLite 文件库建议 MaxOpen=1 避免 SQLITE_BUSY；MySQL/PG 按实例配额设 20~50）
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	db.SetConnMaxIdleTime(2 * time.Minute)
+
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := db.PingContext(ctx); err != nil { // 这里才真正连
+	if err := db.PingContext(pingCtx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("db ping: %w", err)
+	}
+
+	s := &Store{db: db}
+	if err := s.Migrate(ctx); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
-	return db, nil
+	return s, nil
 }
-```
 
-`sql.DB` 是**连接池**，不是单个连接。它是长期对象，**整个进程共用一个**，不要每次请求 Open。
+func (s *Store) Close() error { return s.db.Close() }
 
----
-
-## 2. 连接池三参数：不调会出事故
-
-```go
-db.SetMaxOpenConns(25)                  // 同时最多 25 条连接
-db.SetMaxIdleConns(25)                  // 空闲保留 25 条（避免频繁建连）
-db.SetConnMaxLifetime(5 * time.Minute)  // 连接最多活 5 分钟
-db.SetConnMaxIdleTime(2 * time.Minute)  // 空闲超过 2 分钟就回收
-```
-
-| 参数 | 不设的后果 |
-|---|---|
-| MaxOpenConns | 默认不限 → 突发流量把数据库连接打满 |
-| MaxIdleConns | 默认 2 → 高峰期反复建连（TCP + TLS + 认证开销） |
-| ConnMaxLifetime | 连接不重建 → 遇到中间件/数据库的空闲断连，报 `connection reset` |
-| ConnMaxIdleTime | 长期空闲连接占着资源 |
-
-经验值：**MaxOpenConns 取"数据库最大连接数 ÷ 实例数"的 70%**，Lifetime 比云厂商的空闲断连时间短（常见 5 分钟）。
-
----
-
-## 3. 查询：把 ctx 一路传下去
-
-```go
-func (s *Store) List(ctx context.Context, page, limit int, status string) ([]Task, int, error) {
-	where := "where deleted_at is null"
-	args := []any{}
-	if status != "" && status != "all" {
-		where += " and status = ?"
-		args = append(args, status)
+// Migrate 演示最小版本化迁移：重复执行幂等跳过
+func (s *Store) Migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_version (
+			version INTEGER PRIMARY KEY,
+			applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+		)`); err != nil {
+		return fmt.Errorf("init schema_version: %w", err)
 	}
 
-	var total int
-	if err := s.db.QueryRowContext(ctx,
-		"select count(*) from tasks "+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
+	migrations := []struct {
+		version int
+		sql     string
+	}{
+		{
+			version: 1,
+			sql: `CREATE TABLE accounts (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				memo TEXT,
+				balance INTEGER NOT NULL CHECK(balance >= 0)
+			)`,
+		},
 	}
 
-	rows, err := s.db.QueryContext(ctx,
-		"select id, title, status, assignee, created_at from tasks "+where+
-			" order by created_at desc limit ? offset ?",
-		append(args, limit, (page-1)*limit)...)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer rows.Close() // ⚠️ 必须关，否则连接不还回池子
-
-	var out []Task
-	for rows.Next() {
-		var t Task
-		if err := rows.Scan(&t.ID, &t.Title, &t.Status, &t.Assignee, &t.CreatedAt); err != nil {
-			return nil, 0, err
+	for _, m := range migrations {
+		var count int
+		if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_version WHERE version = ?", m.version).Scan(&count); err != nil {
+			return err
 		}
-		out = append(out, t)
-	}
-	if err := rows.Err(); err != nil { // ⚠️ 遍历完必须检查
-		return nil, 0, err
-	}
-	return out, total, nil
-}
-```
-
-三条硬规则：**`defer rows.Close()`、遍历后查 `rows.Err()`、SQL 参数用占位符**（不要拼字符串，防注入）。
-
----
-
-## 4. NULL 与"没查到"
-
-```go
-type Task struct {
-	Desc      string         // 表里可能是 NULL
-	DeletedAt sql.NullTime   //
-}
-
-var desc sql.NullString
-err := db.QueryRowContext(ctx, "select desc from tasks where id = ?", id).Scan(&desc)
-if errors.Is(err, sql.ErrNoRows) {
-	return nil, ErrNotFound // 一定是判 ErrNoRows，不要靠 nil 判断
-}
-if err != nil {
-	return nil, err
-}
-if desc.Valid {
-	t.Desc = desc.String
-}
-```
-
-- `sql.ErrNoRows`：单行查询没结果，**这是正常业务分支**，不是异常。
-- `sql.NullString` / `NullInt64` / `NullTime`：带 `Valid` 标记，扫 NULL 不会报错。
-- 也可以直接扫进 `*string`（nil 表示 NULL），看团队习惯，选一种统一。
-
----
-
-## 5. 事务：固定写法，不要自由发挥
-
-```go
-func (s *Store) Transfer(ctx context.Context, from, to string, amount int) error {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
-	if err != nil {
-		return err
-	}
-	// 固定套路：失败就回滚；成功时 Commit 之后 Rollback 是无害的
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.ExecContext(ctx, "update accounts set balance = balance - ? where id = ?", amount, from); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, "update accounts set balance = balance + ? where id = ?", amount, to); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-```
-
-四个要点：
-
-1. `defer Rollback()` 放在 Commit 之前——**Commit 成功后 Rollback 返回 ErrTxDone，忽略即可**。
-2. 事务内**必须用 `tx.` 而不是 `db.`**，否则那条语句不在事务里（最隐蔽的 bug）。
-3. 事务尽量短：不要在里面调外部 HTTP 接口。
-4. 序列化隔离会更容易冲突，按业务选默认（多数是 ReadCommitted / RepeatableRead）。
-
----
-
-## 6. 迁移：最小可用方案
-
-不用框架也能做：一个 `migrations/` 目录 + `go:embed` + 版本表。
-
-```go
-//go:embed migrations/*.sql
-var migrationsFS embed.FS
-
-func migrate(ctx context.Context, db *sql.DB) error {
-	if _, err := db.ExecContext(ctx, `create table if not exists schema_version (
-		version integer primary key, applied_at timestamp default current_timestamp)`); err != nil {
-		return err
-	}
-
-	entries, err := fs.ReadDir(migrationsFS, "migrations")
-	if err != nil {
-		return err
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-
-	for _, e := range entries {
-		version := parseVersion(e.Name()) // 001_init.sql -> 1
-		var exists int
-		_ = db.QueryRowContext(ctx, "select count(*) from schema_version where version = ?", version).Scan(&exists)
-		if exists > 0 {
+		if count > 0 {
 			continue
 		}
-		body, _ := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
-		if _, err := db.ExecContext(ctx, string(body)); err != nil {
-			return fmt.Errorf("apply %s: %w", e.Name(), err)
+		if _, err := s.db.ExecContext(ctx, m.sql); err != nil {
+			return fmt.Errorf("apply v%d: %w", m.version, err)
 		}
-		if _, err := db.ExecContext(ctx, "insert into schema_version(version) values(?)", version); err != nil {
+		if _, err := s.db.ExecContext(ctx, "INSERT INTO schema_version(version) VALUES (?)", m.version); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-```
 
-团队项目建议直接用现成的：`pressly/goose`、`golang-migrate/migrate`、`atlas`。**核心原则不变**：迁移脚本入库、只前进、不手改线上表。
-
----
-
-## 7. N+1：先看查询次数，再谈优化
-
-```go
-// 差：1 次列表 + N 次查详情
-for _, t := range tasks {
-	_ = db.QueryRow("select assignee from users where id = ?", t.AssigneeID)
+func (s *Store) Create(ctx context.Context, a Account, nullMemo bool) error {
+	var memo sql.NullString
+	if !nullMemo {
+		memo = sql.NullString{String: a.Memo, Valid: true}
+	}
+	_, err := s.db.ExecContext(ctx,
+		"INSERT INTO accounts(id, name, memo, balance) VALUES (?, ?, ?, ?)",
+		a.ID, a.Name, memo, a.Balance,
+	)
+	return err
 }
 
-// 好：一次 IN 查询批量拿
-rows, _ := db.QueryContext(ctx, "select id, name from users where id in (?,?,?)", ids...)
+func (s *Store) Get(ctx context.Context, id string) (Account, error) {
+	var a Account
+	var memo sql.NullString
+	err := s.db.QueryRowContext(ctx,
+		"SELECT id, name, memo, balance FROM accounts WHERE id = ?", id,
+	).Scan(&a.ID, &a.Name, &memo, &a.Balance)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Account{}, ErrNotFound
+	}
+	if err != nil {
+		return Account{}, err
+	}
+	if memo.Valid {
+		a.Memo = memo.String
+	}
+	return a, nil
+}
+
+// Transfer 演示事务的固定写法：BeginTx → defer Rollback → 全程用 tx → Commit
+func (s *Store) Transfer(ctx context.Context, fromID, toID string, amount int64) error {
+	if amount <= 0 {
+		return errors.New("amount must be positive")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // Commit 成功后调用 Rollback 是无害的
+
+	// 扣款：用条件更新防止余额扣成负数（必须用 tx. 而不是 s.db.）
+	res, err := tx.ExecContext(ctx,
+		"UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?",
+		amount, fromID, amount,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrInsufficientFunds
+	}
+
+	// 入账：如果目标账户不存在，返回 ErrNotFound，defer Rollback 自动回滚上方扣款
+	res, err = tx.ExecContext(ctx,
+		"UPDATE accounts SET balance = balance + ? WHERE id = ?",
+		amount, toID,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
 ```
 
-排查手段：在驱动的日志里打印每条 SQL（或用 `sqlmock` 断言调用次数）；上线后看数据库的"每秒查询数"是否随列表页 QPS 线性放大。
+写入自动化测试 `store_test.go`：
+
+```go title="store_test.go"
+package dblab
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+)
+
+func TestStoreTransferAndRollback(t *testing.T) {
+	ctx := context.Background()
+	dsn := filepath.Join(t.TempDir(), "test.db")
+
+	st, err := Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	// 验证重复迁移幂等
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("second migrate failed: %v", err)
+	}
+
+	_ = st.Create(ctx, Account{ID: "a", Name: "Alice", Balance: 100}, true)  // memo 为 NULL
+	_ = st.Create(ctx, Account{ID: "b", Name: "Bob", Memo: "vip", Balance: 20}, false)
+
+	// 1. 验证 NULL 字段安全读取
+	alice, err := st.Get(ctx, "a")
+	if err != nil || alice.Memo != "" {
+		t.Fatalf("get alice: %+v, err=%v", alice, err)
+	}
+
+	// 2. 正常转账：a -> b 40
+	if err := st.Transfer(ctx, "a", "b", 40); err != nil {
+		t.Fatalf("transfer failed: %v", err)
+	}
+
+	// 3. 失败回滚：目标账户不存在，a 的余额必须保持 60 而不是被扣掉！
+	err = st.Transfer(ctx, "a", "ghost", 50)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("want ErrNotFound, got %v", err)
+	}
+	alice, _ = st.Get(ctx, "a")
+	bob, _ := st.Get(ctx, "b")
+	if alice.Balance != 60 || bob.Balance != 60 {
+		t.Fatalf("unexpected balances: alice=%d bob=%d, want 60/60", alice.Balance, bob.Balance)
+	}
+}
+```
+
+运行测试：
+
+```bash
+go test -race -v ./...
+```
+
+输出：`TestStoreTransferAndRollback` 通过，证明 NULL 扫描、幂等迁移和事务回滚全部生效。
 
 ---
 
-## 常见坑速查
+## 二、拆清机制：连接池、事务与工程选型
 
-| 坑 | 症状 | 做法 |
+### 1. 连接池四参数怎么配（MySQL / PostgreSQL 生产基准）
+
+| 参数 | 不设的风险 | 推荐配置 |
 |---|---|---|
-| 忘了 `rows.Close()` | 连接池耗尽，请求排队 | 紧跟 `defer rows.Close()` |
-| 只判 `err != nil` 不判 `ErrNoRows` | 404 变成 500 | `errors.Is(err, sql.ErrNoRows)` |
-| 事务里混用 `db.` | 部分语句不在事务内 | 一律用 `tx.` |
-| 拼 SQL 字符串 | 注入 + 无法复用预编译 | 占位符 + 参数 |
-| `sql.Open` 后不 Ping | 首次请求才暴露连不上 | 启动时 Ping |
-| 连接不设 Lifetime | 空闲断连报错 | 5 分钟重建 |
-| 在事务里调外部 API | 事务变长、锁等待 | 事务外做 IO |
+| `SetMaxOpenConns` | 默认无上限，流量洪峰直接打满 DB 连接数 | `(DB 最大连接数 ÷ 实例数) × 0.7`，常见 `20~50` |
+| `SetMaxIdleConns` | 默认仅 2，高峰期反复新建 TCP+TLS 连接 | 与 `MaxOpenConns` 接近或相等 |
+| `SetConnMaxLifetime` | 长连接被数据库/NAT 静默切断，报 `connection reset` | 小于云数据库 `wait_timeout`，常见 `5m` |
+| `SetConnMaxIdleTime` | 低峰期大量空闲连接长期占资源 | 常见 `2m` |
+
+### 2. 多行查询的三条铁律
+
+```go
+rows, err := db.QueryContext(ctx, "SELECT id, name FROM accounts LIMIT ? OFFSET ?", limit, offset)
+if err != nil {
+	return nil, err
+}
+defer rows.Close() // ① 必须关闭，否则连接永不归还连接池！
+
+for rows.Next() {
+	// Scan...
+}
+if err := rows.Err(); err != nil { // ② 遍历结束后必须查 rows.Err()
+	return nil, err
+}
+```
+③ 所有动态参数一律用占位符（`?` 或 Postgres 的 `$1`），绝不字符串拼接 SQL。
+
+### 3. 标准库 `database/sql` vs `sqlc` vs GORM 怎么选？
+
+| 方案 | 特点 | 适用场景 |
+|---|---|---|
+| `database/sql` | 零魔法、完全掌控 SQL 与扫描 | 中小服务、追求极致可控与零依赖 |
+| **`sqlc`**（强烈推荐） | 你写标准 `.sql`，编译期生成强类型 Go 代码 | 中大型生产服务：兼具手写 SQL 性能与零手写 `Scan` 样板 |
+| `GORM` | 类似 ActiveRecord，上手快 | 快速原型、简单后台 CRUD（复杂查询仍建议手写 SQL） |
 
 ---
 
-## 小结
+## 三、常见坑速查
 
-- `sql.DB` 是池；三参数（MaxOpen/MaxIdle/Lifetime）必须显式设。
-- 全链路传 ctx：`QueryContext` / `ExecContext` / `BeginTx(ctx, ...)`。
-- `rows.Close` + `rows.Err` 是标配；`ErrNoRows` 是正常分支。
-- 事务用固定模板：`BeginTx` → `defer Rollback` → `Commit`，且只用 `tx.`。
-- 迁移脚本入库、只前进；N+1 先量化再优化。
+| 坑 | 症状 | 正确做法 |
+|---|---|---|
+| 漏写 `defer rows.Close()` | 跑几百次请求后整个服务卡死超时 | `QueryContext` 成功下一行立刻 `defer rows.Close()` |
+| 事务里误写成 `s.db.ExecContext` | 回滚时那条 SQL 已经独立提交了 | 事务内全程严格只用 `tx.` |
+| 不区分 `sql.ErrNoRows` | 查不到记录返回 500 而不是 404 | 用 `errors.Is(err, sql.ErrNoRows)` 翻译成领域 `ErrNotFound` |
+| 在事务里调用外部 HTTP 接口 | 事务持锁时间拉长，拖垮整库并发 | 外部 IO 放在事务之外，必要时用 Outbox 模式 |
+| N+1 查询 | 列表 50 条触发 51 次 SQL | 用 `WHERE id IN (...)` 或 `JOIN` 批量查 |
 
 ---
 
-## 练习
+## 四、通关练习与过关自检
 
-1. 用 SQLite 建 `tasks` 表并插入 20 条，实现分页查询（`_page/_limit`），返回 `items/total/hasNext`。
-2. 故意不 `defer rows.Close()`，用 100 并发请求把连接池打满，观察 `context deadline exceeded`；修复后复测。
-3. 写一个转账事务（两个 update），在中途人为返回错误，验证两边的余额都没变。
-4. 给 `desc` 字段（可能为 NULL）用 `sql.NullString` 扫，写两个测试：有值 / 为 NULL。
-5. 写一个最小的 `go:embed` 迁移器，跑两次，验证第二次跳过（版本表里只有一行）。
+### 动手挑战
+
+1. **实现分页列表 `List(ctx, page, limit)`**：给 `Store` 增加分页查询方法，同时返回 `[]Account` 与总条数 `total`，严格遵循 `defer rows.Close()` 与 `rows.Err()`，并补测试验证第 1 页和越界页。
+2. **模拟余额不足回滚**：在 `store_test.go` 中增加用例，让 `a` 向 `b` 转账超过余额的金额，断言返回 `ErrInsufficientFunds` 且双方余额均未变。
+3. **了解生产迁移工具**：调研 `pressly/goose` 或 `golang-migrate/migrate`，思考“为什么生产数据库迁移只能向前追加版本号，不能回头修改已经跑过的 `001_init.sql`”。
+
+#### 卡住时看提示
+
+- 分页参数保护：`if page < 1 { page = 1 }`、`if limit <= 0 || limit > 100 { limit = 20 }`，`offset := (page - 1) * limit`。
+- `total` 单独用 `QueryRowContext(ctx, "SELECT COUNT(*) FROM accounts").Scan(&total)` 获取。
+
+
+### 过关自检清单
+
+- [ ] `go test -race -v ./...` 全部通过
+- [ ] 亲手验证过目标不存在时的事务自动回滚
+- [ ] 牢记 `sql.Open` 不建连，启动必须 `PingContext`
+- [ ] 牢记 `defer rows.Close()`、`rows.Err()` 与事务内只用 `tx.`
+
+---
+
+> **路线导航**：[← 上一篇：09 · 写一个 Web 服务](/blog/posts/golang-roadmap-09-web-service/) · [Go 学习路线合集](/blog/golang-roadmap/) · [下一篇：11 · 测试与工程质量 →](/blog/posts/golang-roadmap-11-testing/)
