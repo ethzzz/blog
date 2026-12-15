@@ -1,0 +1,169 @@
+---
+import { getCollection } from "astro:content";
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { getPostUrlBySlug } from "@utils/url-utils";
+
+const allPosts = await getCollection("posts", ({ data }) => {
+	return (
+		data.category === "Rust学习路线" &&
+		(import.meta.env.PROD ? data.draft !== true : true)
+	);
+});
+
+const overviewPost = allPosts.find((p) => p.slug.includes("00-overview"));
+
+const chapters = allPosts
+	.filter((p) => p !== overviewPost)
+	.map((post) => {
+		const rawNum = post.slug.match(/rust-roadmap-(\d+)/)?.[1] ?? "99";
+		const stage = Number.parseInt(rawNum, 10);
+		const label = rawNum.padStart(2, "0");
+		return { post, stage, label };
+	})
+	.sort((a, b) => a.stage - b.stage);
+
+const pickByStages = (order: number[]) =>
+	order
+		.map((s) => chapters.find((c) => c.stage === s))
+		.filter((item): item is (typeof chapters)[number] => Boolean(item));
+
+const groups = [
+	{
+		title: "阶段 1 · 入门",
+		description:
+			"能说清一个值是移动还是复制、谁负责释放，写出通过借用检查器的函数签名，并用结构体与枚举把业务状态建模成编译器可检查的类型。",
+		chapters: pickByStages([1, 2, 3]),
+	},
+	{
+		title: "阶段 2 · 进阶",
+		description:
+			"用 trait 划清抽象边界，用 Result 保留错误链，用 Arc<Mutex> 与 workspace 管住并发和依赖，能独立写一个可维护的 Rust 小服务。",
+		chapters: pickByStages([4, 5, 6]),
+	},
+	{
+		title: "阶段 3 · 实战",
+		description:
+			"能写出零分配的自定义迭代器与正确的闭包组合，用 Tokio 管住并发、超时与取消，并用 axum 搭起带共享状态、统一错误与优雅关闭的 HTTP 服务。",
+		chapters: pickByStages([7, 8, 9]),
+	},
+	{
+		title: "阶段 4 · 精通",
+		description:
+			"能在评审里指出一段 unsafe 代码违反的是哪条契约、并用 Miri 把修复验证出来；能用基准数据说明一次优化究竟快了哪一段，而不是凭感觉改写；能独立把一个多 crate 项目拆成 workspace，并让 fmt / clippy / test / audit 四道闸门在 CI 里稳定跑通、产出可分发到老系统的二进制。",
+		chapters: pickByStages([10, 11, 12]),
+	},
+].filter((g) => g.chapters.length > 0);
+---
+
+<MainGridLayout title="Rust 系统编程实战">
+	<div class="onload-animation">
+		<div class="mb-8">
+			<h1 class="text-3xl font-bold text-90 mb-2">Rust 系统编程实战</h1>
+			<p class="text-75 text-lg">从所有权、生命周期、trait 与 Result 错误链，到 Tokio 异步、axum Web 服务与 unsafe 边界 · 共 {allPosts.length} 篇</p>
+			<div class="flex flex-wrap gap-4 mt-3 text-sm">
+				<a href="https://haolo.cloud/learn/languages/rust" class="link text-[var(--primary)]">配套：在 NoteLab 分栏阅读器打卡并做随堂自测 ↗</a>
+				<a href="https://doc.rust-lang.org/book/" target="_blank" rel="noopener" class="link text-[var(--primary)]">参考：The Rust Programming Language ↗</a>
+			</div>
+		</div>
+
+		<div class="card-base card-shadow p-5 mb-6 bg-gradient-to-r from-[var(--btn-regular-bg)] to-transparent">
+			<div class="flex items-start gap-4">
+				<div class="flex-shrink-0 w-12 h-12 rounded-lg bg-[var(--primary)] flex items-center justify-center text-white dark:text-black/70 font-bold text-base">
+					Rust
+				</div>
+				<div class="flex-1">
+					<h2 class="text-lg font-bold text-90 mb-1">Rust 核心路线</h2>
+					<p class="text-75 text-sm mb-2">所有权、trait、异步与零成本抽象：把编译器的约束变成设计能力。</p>
+					<div class="flex flex-wrap gap-2 text-xs">
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">所有权</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">生命周期</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">trait</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Tokio</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">axum</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">unsafe</span>
+					</div>
+				</div>
+			</div>
+		</div>
+
+		{overviewPost && (
+			<a href={getPostUrlBySlug(overviewPost.slug)}
+			   class="block card-base card-shadow p-6 mb-6 hover:shadow-lg transition-all group">
+				<div class="flex items-start justify-between">
+					<div class="flex-1">
+						<div class="flex items-center gap-2 mb-2">
+							<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--primary)] text-white dark:text-black/70">
+								总览
+							</span>
+							<span class="text-sm text-50">
+								{overviewPost.data.published.toLocaleDateString("zh-CN")}
+							</span>
+						</div>
+						<h2 class="text-xl font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-2">
+							{overviewPost.data.title}
+						</h2>
+						<p class="text-75 text-sm line-clamp-2">
+							{overviewPost.data.description}
+						</p>
+					</div>
+					<div class="ml-4 text-[var(--primary)] opacity-0 group-hover:opacity-100 transition-opacity">
+						<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+							<path d="M5 12h14M12 5l7 7-7 7"/>
+						</svg>
+					</div>
+				</div>
+			</a>
+		)}
+
+		{groups.map((group) => (
+			<section class="mt-8">
+				<h2 class="text-xl font-bold text-90 mb-1">{group.title}</h2>
+				<p class="text-75 text-sm mb-4">{group.description}</p>
+				<div class="space-y-4">
+					{group.chapters.map(({ post, label }) => (
+						<a href={getPostUrlBySlug(post.slug)}
+						   class="block card-base card-shadow p-5 hover:shadow-lg transition-all group">
+							<div class="flex items-start gap-4">
+								<div class="flex-shrink-0 w-12 h-12 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-lg group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
+									{label}
+								</div>
+								<div class="flex-1 min-w-0">
+									<div class="flex items-center gap-2 mb-1">
+										<h3 class="text-lg font-bold text-90 group-hover:text-[var(--primary)] transition-colors">
+											{post.data.title}
+										</h3>
+									</div>
+									<p class="text-75 text-sm mb-2 line-clamp-2">
+										{post.data.description}
+									</p>
+									<div class="flex flex-wrap items-center gap-3 text-xs text-50">
+										<span>{post.data.published.toLocaleDateString("zh-CN")}</span>
+										{post.data.tags && post.data.tags.length > 0 && (
+											<span class="flex items-center gap-1">
+												{post.data.tags.slice(0, 3).map((tag) => (
+													<span class="px-1.5 py-0.5 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">
+														#{tag}
+													</span>
+												))}
+											</span>
+										)}
+									</div>
+								</div>
+								<div class="flex-shrink-0 text-[var(--primary)] opacity-0 group-hover:opacity-100 transition-opacity self-center">
+									<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+										<path d="M5 12h14M12 5l7 7-7 7"/>
+									</svg>
+								</div>
+							</div>
+						</a>
+					))}
+				</div>
+			</section>
+		))}
+
+		<div class="mt-8 p-4 rounded-lg bg-[var(--btn-regular-bg)] text-75 text-sm">
+			<p class="font-medium mb-1">💡 学习建议</p>
+			<p>每章均包含「事故场景 → 底层原理 → 代码逐行 → 完整示例 → 常见误区 → 动手任务」。建议按阶段顺序敲完每章动手任务，并在 <a href="https://haolo.cloud/learn/languages/rust" class="link text-[var(--primary)]">NoteLab 交互学习中心</a> 记录学习进度与完成随堂测验。</p>
+		</div>
+	</div>
+</MainGridLayout>

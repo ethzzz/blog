@@ -1,0 +1,168 @@
+---
+import { getCollection } from "astro:content";
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { getPostUrlBySlug } from "@utils/url-utils";
+
+const allPosts = await getCollection("posts", ({ data }) => {
+	return (
+		data.category === "C/C++学习路线" &&
+		(import.meta.env.PROD ? data.draft !== true : true)
+	);
+});
+
+const overviewPost = allPosts.find((p) => p.slug.includes("00-overview"));
+
+const chapters = allPosts
+	.filter((p) => p !== overviewPost)
+	.map((post) => {
+		const rawNum = post.slug.match(/c-roadmap-(\d+)/)?.[1] ?? "99";
+		const stage = Number.parseInt(rawNum, 10);
+		const label = rawNum.padStart(2, "0");
+		return { post, stage, label };
+	})
+	.sort((a, b) => a.stage - b.stage);
+
+const pickByStages = (order: number[]) =>
+	order
+		.map((s) => chapters.find((c) => c.stage === s))
+		.filter((item): item is (typeof chapters)[number] => Boolean(item));
+
+const groups = [
+	{
+		title: "阶段 1 · 入门",
+		description:
+			"能画出一块内存落在栈、堆还是静态区，说清指针的地址与类型各管什么，写出不发生泄漏与双重释放的 C 代码，并用 RAII 与智能指针把资源生命周期交给类型系统。",
+		chapters: pickByStages([1, 2, 3]),
+	},
+	{
+		title: "阶段 2 · 进阶",
+		description:
+			"能画出结构体的字节布局、说清一个 .c 从源码到可执行文件经历的四个阶段，并在模板与 STL 容器之间按访问模式正确选型——踩坑时能用 sizeof/offsetof、nm 与复杂度分析定位。",
+		chapters: pickByStages([4, 5, 6]),
+	},
+	{
+		title: "阶段 3 · 实战",
+		description:
+			"能独立定位一次线上内存崩溃、用数据说明一处性能瓶颈，并把一个小型 C/C++ 工程搭成可构建、可测试、可复现的样子。",
+		chapters: pickByStages([7, 8, 9]),
+	},
+	{
+		title: "阶段 4 · 精通",
+		description:
+			"能指出一段 C/C++ 代码里哪一行是未定义行为并用工具把它变成可复现的报错，能说清一次多线程读写靠什么建立先后关系并写出无数据竞争的同步代码，能判断一次头文件或结构体改动是否会破坏二进制兼容并设计出稳定的库边界。",
+		chapters: pickByStages([10, 11, 12]),
+	},
+].filter((g) => g.chapters.length > 0);
+---
+
+<MainGridLayout title="C / C++ 系统与内存实战">
+	<div class="onload-animation">
+		<div class="mb-8">
+			<h1 class="text-3xl font-bold text-90 mb-2">C / C++ 系统与内存实战</h1>
+			<p class="text-75 text-lg">理解指针、内存布局、RAII、编译链接与并发内存模型，从机器视角掌握程序运行本质 · 共 {allPosts.length} 篇</p>
+			<div class="flex flex-wrap gap-4 mt-3 text-sm">
+				<a href="https://haolo.cloud/learn/languages/c" class="link text-[var(--primary)]">配套：在 NoteLab 分栏阅读器打卡并做随堂自测 ↗</a>
+				<a href="https://en.cppreference.com/w/" target="_blank" rel="noopener" class="link text-[var(--primary)]">参考：cppreference 官方参考 ↗</a>
+			</div>
+		</div>
+
+		<div class="card-base card-shadow p-5 mb-6 bg-gradient-to-r from-[var(--btn-regular-bg)] to-transparent">
+			<div class="flex items-start gap-4">
+				<div class="flex-shrink-0 w-12 h-12 rounded-lg bg-[var(--primary)] flex items-center justify-center text-white dark:text-black/70 font-bold text-base">
+					C++
+				</div>
+				<div class="flex-1">
+					<h2 class="text-lg font-bold text-90 mb-1">C / C++ 核心路线</h2>
+					<p class="text-75 text-sm mb-2">指针、内存布局、RAII 与未定义行为：理解程序在机器上到底怎么跑。</p>
+					<div class="flex flex-wrap gap-2 text-xs">
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">指针与内存</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">RAII</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">编译链接</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">未定义行为</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">并发模型</span>
+					</div>
+				</div>
+			</div>
+		</div>
+
+		{overviewPost && (
+			<a href={getPostUrlBySlug(overviewPost.slug)}
+			   class="block card-base card-shadow p-6 mb-6 hover:shadow-lg transition-all group">
+				<div class="flex items-start justify-between">
+					<div class="flex-1">
+						<div class="flex items-center gap-2 mb-2">
+							<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--primary)] text-white dark:text-black/70">
+								总览
+							</span>
+							<span class="text-sm text-50">
+								{overviewPost.data.published.toLocaleDateString("zh-CN")}
+							</span>
+						</div>
+						<h2 class="text-xl font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-2">
+							{overviewPost.data.title}
+						</h2>
+						<p class="text-75 text-sm line-clamp-2">
+							{overviewPost.data.description}
+						</p>
+					</div>
+					<div class="ml-4 text-[var(--primary)] opacity-0 group-hover:opacity-100 transition-opacity">
+						<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+							<path d="M5 12h14M12 5l7 7-7 7"/>
+						</svg>
+					</div>
+				</div>
+			</a>
+		)}
+
+		{groups.map((group) => (
+			<section class="mt-8">
+				<h2 class="text-xl font-bold text-90 mb-1">{group.title}</h2>
+				<p class="text-75 text-sm mb-4">{group.description}</p>
+				<div class="space-y-4">
+					{group.chapters.map(({ post, label }) => (
+						<a href={getPostUrlBySlug(post.slug)}
+						   class="block card-base card-shadow p-5 hover:shadow-lg transition-all group">
+							<div class="flex items-start gap-4">
+								<div class="flex-shrink-0 w-12 h-12 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-lg group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
+									{label}
+								</div>
+								<div class="flex-1 min-w-0">
+									<div class="flex items-center gap-2 mb-1">
+										<h3 class="text-lg font-bold text-90 group-hover:text-[var(--primary)] transition-colors">
+											{post.data.title}
+										</h3>
+									</div>
+									<p class="text-75 text-sm mb-2 line-clamp-2">
+										{post.data.description}
+									</p>
+									<div class="flex flex-wrap items-center gap-3 text-xs text-50">
+										<span>{post.data.published.toLocaleDateString("zh-CN")}</span>
+										{post.data.tags && post.data.tags.length > 0 && (
+											<span class="flex items-center gap-1">
+												{post.data.tags.slice(0, 3).map((tag) => (
+													<span class="px-1.5 py-0.5 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">
+														#{tag}
+													</span>
+												))}
+											</span>
+										)}
+									</div>
+								</div>
+								<div class="flex-shrink-0 text-[var(--primary)] opacity-0 group-hover:opacity-100 transition-opacity self-center">
+									<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+										<path d="M5 12h14M12 5l7 7-7 7"/>
+									</svg>
+								</div>
+							</div>
+						</a>
+					))}
+				</div>
+			</section>
+		))}
+
+		<div class="mt-8 p-4 rounded-lg bg-[var(--btn-regular-bg)] text-75 text-sm">
+			<p class="font-medium mb-1">💡 学习建议</p>
+			<p>每章均包含「事故场景 → 底层原理 → 代码逐行 → 完整示例 → 常见误区 → 动手任务」。建议按阶段顺序敲完每章动手任务，并在 <a href="https://haolo.cloud/learn/languages/c" class="link text-[var(--primary)]">NoteLab 交互学习中心</a> 记录学习进度与完成随堂测验。</p>
+		</div>
+	</div>
+</MainGridLayout>

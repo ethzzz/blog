@@ -1,0 +1,168 @@
+---
+import { getCollection } from "astro:content";
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { getPostUrlBySlug } from "@utils/url-utils";
+
+const allPosts = await getCollection("posts", ({ data }) => {
+	return (
+		data.category === "AI Agent前端学习路线" &&
+		(import.meta.env.PROD ? data.draft !== true : true)
+	);
+});
+
+const overviewPost = allPosts.find((p) => p.slug.includes("00-overview"));
+
+const chapters = allPosts
+	.filter((p) => p !== overviewPost)
+	.map((post) => {
+		const rawNum = post.slug.match(/agent-frontend-roadmap-(\d+)/)?.[1] ?? "99";
+		const stage = Number.parseInt(rawNum, 10);
+		const label = rawNum.padStart(2, "0");
+		return { post, stage, label };
+	})
+	.sort((a, b) => a.stage - b.stage);
+
+const pickByStages = (order: number[]) =>
+	order
+		.map((s) => chapters.find((c) => c.stage === s))
+		.filter((item): item is (typeof chapters)[number] => Boolean(item));
+
+const groups = [
+	{
+		title: "阶段 1 · 流式链路",
+		description:
+			"把「服务端一次性算完再返回」换成「边算边到」：自己解析 SSE 帧、处理半包与多字节字符、把 token 到屏幕的链路做成批量提交，并且能在取消、重连、断点续写这些真实事故里不丢不重。",
+		chapters: pickByStages([1, 2, 3]),
+	},
+	{
+		title: "阶段 2 · 对话状态建模",
+		description:
+			"把「一个 messages 数组 + 一个 loading 布尔」升级成能支撑多轮、多会话、并发流的状态模型：消息拆成 part、会话各自一台状态机、订阅粒度细到单条消息，让流式高频写入不再拖垮整棵树。",
+		chapters: pickByStages([4, 5, 6]),
+	},
+	{
+		title: "阶段 3 · 过程可视化",
+		description:
+			"把 Agent 的中间状态做成一等公民：思考、工具调用、检索结果各有自己的事件与渲染器，用户能看懂它在做什么、为什么这么做，也能在关键节点中断或批准。",
+		chapters: pickByStages([7, 8, 9]),
+	},
+	{
+		title: "阶段 4 · 编排画布与性能",
+		description:
+			"把「拖拽式工作流设计器」拆成三件可验证的事：坐标与命中测试、节点图与撤销、长列表与渲染调度；并用性能预算与流式 E2E 让这些优化有数可依。",
+		chapters: pickByStages([10, 11, 12]),
+	},
+].filter((g) => g.chapters.length > 0);
+---
+
+<MainGridLayout title="AI Agent 前端实战">
+	<div class="onload-animation">
+		<div class="mb-8">
+			<h1 class="text-3xl font-bold text-90 mb-2">AI Agent 前端实战</h1>
+			<p class="text-75 text-lg">面向 AI Agent 前端工程：手搓 SSE 流式链路、多会话状态机、工具调用过程可视化与节点编排画布 · 共 {allPosts.length} 篇</p>
+			<div class="flex flex-wrap gap-4 mt-3 text-sm">
+				<a href="https://haolo.cloud/learn/languages/agent-frontend" class="link text-[var(--primary)]">配套：在 NoteLab 分栏阅读器打卡并做随堂自测 ↗</a>
+				<a href="https://haolo.cloud/learn/languages/agent-frontend" target="_blank" rel="noopener" class="link text-[var(--primary)]">参考：NoteLab 交互课程 ↗</a>
+			</div>
+		</div>
+
+		<div class="card-base card-shadow p-5 mb-6 bg-gradient-to-r from-[var(--btn-regular-bg)] to-transparent">
+			<div class="flex items-start gap-4">
+				<div class="flex-shrink-0 w-12 h-12 rounded-lg bg-[var(--primary)] flex items-center justify-center text-white dark:text-black/70 font-bold text-base">
+					Agent
+				</div>
+				<div class="flex-1">
+					<h2 class="text-lg font-bold text-90 mb-1">AI Agent 前端 核心路线</h2>
+					<p class="text-75 text-sm mb-2">照着 AI Agent 前端 JD 长的课：流式链路 → 对话状态 → 过程可视化 → 编排画布与性能，每节都停在「能跑出问题」和「能证明改对了」之间。</p>
+					<div class="flex flex-wrap gap-2 text-xs">
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">SSE 流式</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">增量渲染</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">状态机</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">工具卡片</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">编排画布</span>
+					</div>
+				</div>
+			</div>
+		</div>
+
+		{overviewPost && (
+			<a href={getPostUrlBySlug(overviewPost.slug)}
+			   class="block card-base card-shadow p-6 mb-6 hover:shadow-lg transition-all group">
+				<div class="flex items-start justify-between">
+					<div class="flex-1">
+						<div class="flex items-center gap-2 mb-2">
+							<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--primary)] text-white dark:text-black/70">
+								总览
+							</span>
+							<span class="text-sm text-50">
+								{overviewPost.data.published.toLocaleDateString("zh-CN")}
+							</span>
+						</div>
+						<h2 class="text-xl font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-2">
+							{overviewPost.data.title}
+						</h2>
+						<p class="text-75 text-sm line-clamp-2">
+							{overviewPost.data.description}
+						</p>
+					</div>
+					<div class="ml-4 text-[var(--primary)] opacity-0 group-hover:opacity-100 transition-opacity">
+						<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+							<path d="M5 12h14M12 5l7 7-7 7"/>
+						</svg>
+					</div>
+				</div>
+			</a>
+		)}
+
+		{groups.map((group) => (
+			<section class="mt-8">
+				<h2 class="text-xl font-bold text-90 mb-1">{group.title}</h2>
+				<p class="text-75 text-sm mb-4">{group.description}</p>
+				<div class="space-y-4">
+					{group.chapters.map(({ post, label }) => (
+						<a href={getPostUrlBySlug(post.slug)}
+						   class="block card-base card-shadow p-5 hover:shadow-lg transition-all group">
+							<div class="flex items-start gap-4">
+								<div class="flex-shrink-0 w-12 h-12 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-lg group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
+									{label}
+								</div>
+								<div class="flex-1 min-w-0">
+									<div class="flex items-center gap-2 mb-1">
+										<h3 class="text-lg font-bold text-90 group-hover:text-[var(--primary)] transition-colors">
+											{post.data.title}
+										</h3>
+									</div>
+									<p class="text-75 text-sm mb-2 line-clamp-2">
+										{post.data.description}
+									</p>
+									<div class="flex flex-wrap items-center gap-3 text-xs text-50">
+										<span>{post.data.published.toLocaleDateString("zh-CN")}</span>
+										{post.data.tags && post.data.tags.length > 0 && (
+											<span class="flex items-center gap-1">
+												{post.data.tags.slice(0, 3).map((tag) => (
+													<span class="px-1.5 py-0.5 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">
+														#{tag}
+													</span>
+												))}
+											</span>
+										)}
+									</div>
+								</div>
+								<div class="flex-shrink-0 text-[var(--primary)] opacity-0 group-hover:opacity-100 transition-opacity self-center">
+									<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+										<path d="M5 12h14M12 5l7 7-7 7"/>
+									</svg>
+								</div>
+							</div>
+						</a>
+					))}
+				</div>
+			</section>
+		))}
+
+		<div class="mt-8 p-4 rounded-lg bg-[var(--btn-regular-bg)] text-75 text-sm">
+			<p class="font-medium mb-1">💡 学习建议</p>
+			<p>每章均包含「事故场景 → 底层原理 → 代码逐行 → 完整示例 → 常见误区 → 动手任务」。建议按阶段顺序敲完每章动手任务，并在 <a href="https://haolo.cloud/learn/languages/agent-frontend" class="link text-[var(--primary)]">NoteLab 交互学习中心</a> 记录学习进度与完成随堂测验。</p>
+		</div>
+	</div>
+</MainGridLayout>
