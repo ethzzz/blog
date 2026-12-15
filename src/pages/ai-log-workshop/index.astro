@@ -4,11 +4,24 @@ import { PROJECT_GROUP } from "@constants/roadmap-modules";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import { getPostUrlBySlug, url } from "@utils/url-utils";
 
-const module = PROJECT_GROUP.modules.find((entry) => entry.url === "/ai-log-workshop/");
-const posts = (await getCollection("posts", ({ data }) =>
-	data.category === module?.category && (!import.meta.env.PROD || !data.draft),
-)).sort((a, b) => a.slug.localeCompare(b.slug));
+const module = PROJECT_GROUP.modules.find(
+	(entry) => entry.url === "/ai-log-workshop/",
+);
+const posts = (
+	await getCollection(
+		"posts",
+		({ data }) =>
+			data.category === module?.category &&
+			(!import.meta.env.PROD || !data.draft),
+	)
+).sort((a, b) => a.slug.localeCompare(b.slug));
 const title = module?.title ?? "AI 日志排障实战";
+
+const overviewPost = posts.find((post) => post.slug.endsWith("-00-overview"));
+const backendPosts = posts.filter((post) => post.slug.includes("-be-"));
+const frontendPosts = posts.filter((post) => post.slug.includes("-fe-"));
+const totalPosts =
+	backendPosts.length + frontendPosts.length + (overviewPost ? 1 : 0);
 ---
 
 <MainGridLayout title={title}>
@@ -16,21 +29,117 @@ const title = module?.title ?? "AI 日志排障实战";
 		<header class="mb-6">
 			<a href={url("/projects/")} class="link text-sm text-[var(--primary)]">项目实践</a>
 			<h1 class="text-3xl font-bold text-90 mt-2 mb-2">{title}</h1>
-			<p class="text-75">用 React、TypeScript 和 Java 做一个能主动查日志、关联请求并给出证据的排障工作台。</p>
-			<div class="flex flex-wrap gap-4 mt-4">
+			<p class="text-75 text-lg">前后端分开双系列 · 共 {totalPosts} 篇</p>
+			<div class="flex flex-wrap gap-4 mt-4 text-sm">
 				<a href="https://haolo.cloud/ai-log-workbench/" class="link text-[var(--primary)]">打开在线演练</a>
 				<a href={url("/ai-log-workshop/source.tar.gz")} class="link text-[var(--primary)]" download>下载 Docker 项目源码</a>
 			</div>
 		</header>
-		<ol class="space-y-3">
-			{posts.map((post) => (
-				<li>
-					<a href={getPostUrlBySlug(post.slug)} class="block card-base card-shadow p-5 group hover:shadow-lg transition-all">
-						<h2 class="text-lg font-bold text-90 group-hover:text-[var(--primary)] mb-1">{post.data.title}</h2>
-						<p class="text-75 text-sm">{post.data.description}</p>
-					</a>
-				</li>
-			))}
-		</ol>
+
+		<div class="card-base card-shadow p-5 mb-6 bg-gradient-to-r from-[var(--btn-regular-bg)] to-transparent">
+			<div class="flex items-start gap-4">
+				<div class="flex-shrink-0 w-12 h-12 rounded-lg bg-[var(--primary)] flex items-center justify-center text-white dark:text-black/70 font-bold text-lg">
+					日志
+				</div>
+				<div class="flex-1">
+					<h2 class="text-lg font-bold text-90 mb-1">React + Spring Boot · 双系列结构</h2>
+					<p class="text-75 text-sm mb-2">
+						共享总览先签接口契约，后端聚焦日志源、两轮追查编排与回归验收，前端聚焦相对路径请求层、鉴权门禁与证据定位交互。
+					</p>
+					<div class="flex flex-wrap gap-2 text-xs">
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Java 17</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Spring Boot</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">React</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">TypeScript</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Loki</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Docker</span>
+					</div>
+				</div>
+			</div>
+		</div>
+
+		{overviewPost && (
+			<a href={getPostUrlBySlug(overviewPost.slug)}
+			   class="block card-base card-shadow p-6 mb-6 hover:shadow-lg transition-all group">
+				<div class="flex items-start justify-between gap-4">
+					<div class="flex-1">
+						<div class="flex items-center gap-2 mb-2">
+							<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--primary)] text-white dark:text-black/70">
+								总览与接口契约
+							</span>
+						</div>
+						<h2 class="text-xl font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-2">
+							{overviewPost.data.title}
+						</h2>
+						<p class="text-75 text-sm">{overviewPost.data.description}</p>
+					</div>
+				</div>
+			</a>
+		)}
+
+		<div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+			<section aria-labelledby="ai-log-backend">
+				<div class="flex items-center justify-between mb-3">
+					<h2 id="ai-log-backend" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						后端系列（Spring Boot / 日志编排）
+					</h2>
+					<span class="text-xs text-50">{backendPosts.length} 篇</span>
+				</div>
+				<div class="space-y-3">
+					{backendPosts.map((post, index) => (
+						<a href={getPostUrlBySlug(post.slug)}
+						   class="block card-base card-shadow p-4 hover:shadow-lg transition-all group">
+							<div class="flex items-start gap-3">
+								<div class="flex-shrink-0 w-8 h-8 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-sm group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
+									{index + 1}
+								</div>
+								<div class="flex-1 min-w-0">
+									<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-1">
+										{post.data.title}
+									</h3>
+									<p class="text-75 text-sm line-clamp-2">{post.data.description}</p>
+								</div>
+							</div>
+						</a>
+					))}
+				</div>
+			</section>
+
+			<section aria-labelledby="ai-log-frontend">
+				<div class="flex items-center justify-between mb-3">
+					<h2 id="ai-log-frontend" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						前端系列（React / Vite 工作台）
+					</h2>
+					<span class="text-xs text-50">{frontendPosts.length} 篇</span>
+				</div>
+				<div class="space-y-3">
+					{frontendPosts.map((post, index) => (
+						<a href={getPostUrlBySlug(post.slug)}
+						   class="block card-base card-shadow p-4 hover:shadow-lg transition-all group">
+							<div class="flex items-start gap-3">
+								<div class="flex-shrink-0 w-8 h-8 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-sm group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
+									{index + 1}
+								</div>
+								<div class="flex-1 min-w-0">
+									<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-1">
+										{post.data.title}
+									</h3>
+									<p class="text-75 text-sm line-clamp-2">{post.data.description}</p>
+								</div>
+							</div>
+						</a>
+					))}
+				</div>
+			</section>
+		</div>
+
+		<div class="card-base card-shadow p-5 text-sm text-75">
+			<p class="font-bold text-90 mb-2">阅读与联调顺序</p>
+			<p>
+				先读总览定好 <code>/api/metadata</code> 与 <code>/api/investigations</code> 契约；偏后端可通读后端 01–03（日志源 → 两轮追查与证据校验 → 回归部署），偏前端可通读前端 01–02（请求与门禁 → 报告与证据定位），最后通过 Docker 多阶段镜像合流并运行 <code>node smoke.mjs</code> 验收。
+			</p>
+		</div>
 	</div>
 </MainGridLayout>

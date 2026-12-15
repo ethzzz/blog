@@ -9,6 +9,8 @@ export type RoadmapModule = {
 	chips: string[];
 	/** 同一分类中的子系列，用文章 slug 前缀限定范围。 */
 	slugPrefix?: string;
+	/** 项目实践卡片的结构/方向标识，如「前后端双系列」「前端专项」。 */
+	badge?: string;
 };
 
 export type RoadmapGroup = {
@@ -216,10 +218,40 @@ export const PROJECT_GROUP: RoadmapGroup = {
 		{
 			title: "社区全栈实战",
 			abbr: "社",
-			desc: "用 Express、NestJS 和 Next.js 做围炉社区，涵盖帖子、审核、搜索与功能迭代。",
+			desc: "用 Express、NestJS 和 Next.js 做围炉社区，按共享总览 + 后端/前端双系列推进帖子、审核、搜索与迭代。",
 			url: "/community-fullstack-roadmap/",
 			category: "社区全栈实战",
 			chips: ["Next.js", "NestJS", "Express"],
+			badge: "前后端双系列",
+		},
+		{
+			title: "AI 应用工作坊",
+			abbr: "AI",
+			desc: "前后端双系列做完团队知识库助手：后端覆盖流式、RAG、Agent/MCP 与部署，前端覆盖 SSE 解码与业务交互。",
+			url: "/ai-app-workshop/",
+			category: "AI应用开发学习路线",
+			slugPrefix: "ai-app-workshop-",
+			chips: ["MySQL", "RAG", "MCP"],
+			badge: "前后端双系列",
+		},
+		{
+			title: "AI 运营物料投放",
+			abbr: "运营",
+			desc: "前后端双系列做 App 首页 Banner 投放后台：后端覆盖规则引擎、投放位锁与 AI 评测，前端覆盖双角色表单与六人预演。",
+			url: "/ai-ops-workshop/",
+			category: "AI运营投放实战",
+			chips: ["MySQL", "运营后台", "结构化输出"],
+			badge: "前后端双系列",
+		},
+		{
+			title: "AI 日志排障实战",
+			abbr: "日志",
+			desc: "前后端双系列做 AI 日志排障工作台：后端覆盖 Spring Boot 追查编排与 Loki，前端覆盖 React 报告与证据定位。",
+			url: "/ai-log-workshop/",
+			category: "AI日志排障实战",
+			slugPrefix: "ai-log-workshop-",
+			chips: ["React", "Java", "Docker"],
+			badge: "前后端双系列",
 		},
 		{
 			title: "NoteLab 实战",
@@ -228,32 +260,7 @@ export const PROJECT_GROUP: RoadmapGroup = {
 			url: "/notelab/",
 			category: "notelab",
 			chips: ["Spring Boot", "三仓协同", "部署"],
-		},
-		{
-			title: "AI 应用工作坊",
-			abbr: "AI",
-			desc: "跟着五章教程做团队知识库助手，包含流式对话、引用、工具调用、多模态和发布验收。",
-			url: "/ai-app-workshop/",
-			category: "AI应用开发学习路线",
-			slugPrefix: "ai-app-workshop-",
-			chips: ["MySQL", "RAG", "MCP"],
-		},
-		{
-			title: "AI 运营物料投放",
-			abbr: "运营",
-			desc: "从零做 App 首页 Banner 投放后台，逐章实现规则预演、AI 草稿、人工审核发布和回归评测。",
-			url: "/ai-ops-workshop/",
-			category: "AI运营投放实战",
-			chips: ["MySQL", "运营后台", "结构化输出"],
-		},
-		{
-			title: "AI 日志排障实战",
-			abbr: "日志",
-			desc: "用 React、TypeScript 和 Java 实现自然语言查日志、跨服务请求追查和证据报告，支持 Docker 启动。",
-			url: "/ai-log-workshop/",
-			category: "AI日志排障实战",
-			slugPrefix: "ai-log-workshop-",
-			chips: ["React", "Java", "Docker"],
+			badge: "架构/运维实录",
 		},
 		{
 			title: "3D 数据大屏与数字孪生实战",
@@ -263,6 +270,7 @@ export const PROJECT_GROUP: RoadmapGroup = {
 			category: "3D大屏可视化实战",
 			slugPrefix: "dataviz-3d-workshop-",
 			chips: ["Three.js", "Deck.gl", "ECharts"],
+			badge: "前端专项",
 		},
 		{
 			title: "全栈进阶 12 周",
@@ -271,6 +279,7 @@ export const PROJECT_GROUP: RoadmapGroup = {
 			url: "/fullstack-12w/",
 			category: "全栈进阶12周",
 			chips: ["Node.js", "NestJS", "周计划"],
+			badge: "后端向周计划",
 		},
 	],
 };

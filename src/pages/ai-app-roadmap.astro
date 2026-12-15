@@ -2,24 +2,40 @@
 import { getCollection } from "astro:content";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import { AI_APP_CATEGORY, aiAppRoadmapOrder } from "@utils/ai-app-roadmap";
-import { getPostUrlBySlug } from "@utils/url-utils";
+import { getPostUrlBySlug, url } from "@utils/url-utils";
 
-const posts = await getCollection("posts", ({ data }) =>
-	data.category === AI_APP_CATEGORY && (!import.meta.env.PROD || !data.draft),
+const posts = await getCollection(
+	"posts",
+	({ data }) =>
+		data.category === AI_APP_CATEGORY && (!import.meta.env.PROD || !data.draft),
 );
 
-const sortedPosts = posts.sort((a, b) => aiAppRoadmapOrder(a.slug) - aiAppRoadmapOrder(b.slug));
+const sortedPosts = posts.sort(
+	(a, b) => aiAppRoadmapOrder(a.slug) - aiAppRoadmapOrder(b.slug),
+);
 const overview = sortedPosts.find((post) => aiAppRoadmapOrder(post.slug) === 0);
-const stages = sortedPosts.filter((post) => post.slug.startsWith("ai-app-workshop-"));
-const graduation = sortedPosts.find((post) => post.slug === "ai-app-roadmap-13-project-ai-app");
-const topics = sortedPosts.filter((post) => aiAppRoadmapOrder(post.slug) >= 100);
+const workshopOverview = sortedPosts.find(
+	(post) => post.slug === "ai-app-workshop-00-overview",
+);
+const backendStages = sortedPosts.filter((post) =>
+	post.slug.startsWith("ai-app-workshop-be-"),
+);
+const frontendStages = sortedPosts.filter((post) =>
+	post.slug.startsWith("ai-app-workshop-fe-"),
+);
+const graduation = sortedPosts.find(
+	(post) => post.slug === "ai-app-roadmap-13-project-ai-app",
+);
+const topics = sortedPosts.filter(
+	(post) => aiAppRoadmapOrder(post.slug) >= 100,
+);
 ---
 
 <MainGridLayout title="AI 应用开发实战">
 	<div class="onload-animation">
 		<header class="mb-6">
 			<h1 class="text-3xl font-bold text-90 mb-2">AI 应用开发实战</h1>
-			<p class="text-75 text-lg">跟着文档从第一条流式对话开始，做完一个团队知识库助手。</p>
+			<p class="text-75 text-lg">按前后端分开双系列做完团队知识库助手，配合右侧专题随时查阅原理。</p>
 		</header>
 
 		{overview && (
@@ -32,20 +48,63 @@ const topics = sortedPosts.filter((post) => aiAppRoadmapOrder(post.slug) >= 100)
 		)}
 
 		<div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-			<section aria-labelledby="workshop-heading">
-				<h2 id="workshop-heading" class="text-lg font-bold text-90 mb-3">按顺序做项目</h2>
-				<ol class="space-y-3">
-					{[...stages, ...(graduation ? [graduation] : [])].map((post) => (
-						<li>
-							<a href={getPostUrlBySlug(post.slug)} class="block card-base card-shadow p-4 group">
-								<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] mb-1">
-									{post.data.title}
-								</h3>
-								<p class="text-75 text-sm">{post.data.description}</p>
-							</a>
-						</li>
-					))}
-				</ol>
+			<section aria-labelledby="workshop-heading" class="space-y-5">
+				<div class="flex items-center justify-between">
+					<h2 id="workshop-heading" class="text-lg font-bold text-90">按双系列做项目</h2>
+					<a href={url("/ai-app-workshop/")} class="text-xs link text-[var(--primary)]">进入工作坊双栏视图</a>
+				</div>
+
+				{workshopOverview && (
+					<a href={getPostUrlBySlug(workshopOverview.slug)} class="block card-base card-shadow p-4 group">
+						<p class="text-xs text-50 mb-1">共享总览与接口契约</p>
+						<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] mb-1">
+							{workshopOverview.data.title}
+						</h3>
+						<p class="text-75 text-sm">{workshopOverview.data.description}</p>
+					</a>
+				)}
+
+				<div>
+					<h3 class="text-sm font-bold text-75 mb-2">后端系列（{backendStages.length} 篇）</h3>
+					<ol class="space-y-3">
+						{backendStages.map((post) => (
+							<li>
+								<a href={getPostUrlBySlug(post.slug)} class="block card-base card-shadow p-4 group">
+									<h4 class="text-base font-bold text-90 group-hover:text-[var(--primary)] mb-1">
+										{post.data.title}
+									</h4>
+									<p class="text-75 text-sm">{post.data.description}</p>
+								</a>
+							</li>
+						))}
+					</ol>
+				</div>
+
+				<div>
+					<h3 class="text-sm font-bold text-75 mb-2">前端系列（{frontendStages.length} 篇）</h3>
+					<ol class="space-y-3">
+						{frontendStages.map((post) => (
+							<li>
+								<a href={getPostUrlBySlug(post.slug)} class="block card-base card-shadow p-4 group">
+									<h4 class="text-base font-bold text-90 group-hover:text-[var(--primary)] mb-1">
+										{post.data.title}
+									</h4>
+									<p class="text-75 text-sm">{post.data.description}</p>
+								</a>
+							</li>
+						))}
+					</ol>
+				</div>
+
+				{graduation && (
+					<a href={getPostUrlBySlug(graduation.slug)} class="block card-base card-shadow p-4 group">
+						<p class="text-xs text-50 mb-1">端到端交付</p>
+						<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] mb-1">
+							{graduation.data.title}
+						</h3>
+						<p class="text-75 text-sm">{graduation.data.description}</p>
+					</a>
+				)}
 			</section>
 
 			<section aria-labelledby="topics-heading">

@@ -5,65 +5,138 @@ import { PROJECT_GROUP } from "@constants/roadmap-modules";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import { getPostUrlBySlug } from "@utils/url-utils";
 
-const projectArticleSlugs = [
-	"nextjs-roadmap-15-saas-project",
-	"react-roadmap-17-project-task-board",
-	"vue-roadmap-17-project-admin",
-	"java-roadmap-20-graduation-workorder",
-	"node-roadmap-13-project-task-api",
-	"golang-roadmap-12-project-task-api",
-	"python-roadmap-15-project-interview",
-	"typescript-roadmap-17-project-type-safe-sdk",
-	"js-roadmap-12-project-mini-libs",
-	"higress-roadmap-15-project-gateway-launch",
-	"browser-roadmap-12-project-perf-budget",
-	"engineering-roadmap-15-project-delivery-gates",
+const singleProjectGroups = [
+	{
+		id: "frontend-projects",
+		title: "前端与工程化实战",
+		desc: "页面架构、状态流、类型 SDK、性能预算与交付门禁。",
+		slugs: [
+			"react-roadmap-17-project-task-board",
+			"vue-roadmap-17-project-admin",
+			"typescript-roadmap-17-project-type-safe-sdk",
+			"js-roadmap-12-project-mini-libs",
+			"browser-roadmap-12-project-perf-budget",
+			"engineering-roadmap-15-project-delivery-gates",
+		],
+	},
+	{
+		id: "backend-projects",
+		title: "后端与网关实战",
+		desc: "服务端 API 契约、状态机持久化、网关路由与发布治理。",
+		slugs: [
+			"java-roadmap-20-graduation-workorder",
+			"node-roadmap-13-project-task-api",
+			"golang-roadmap-12-project-task-api",
+			"higress-roadmap-15-project-gateway-launch",
+		],
+	},
+	{
+		id: "fullstack-projects",
+		title: "全栈与综合实战",
+		desc: "前后端一体化多租户应用与综合交付复盘。",
+		slugs: [
+			"nextjs-roadmap-15-saas-project",
+			"python-roadmap-15-project-interview",
+		],
+	},
 ];
 
-const posts = await getCollection("posts", ({ data }) => !import.meta.env.PROD || !data.draft);
+const posts = await getCollection(
+	"posts",
+	({ data }) => !import.meta.env.PROD || !data.draft,
+);
 const postsBySlug = new Map(posts.map((post) => [post.slug, post]));
-const projectArticles = projectArticleSlugs.flatMap((slug) => {
-	const post = postsBySlug.get(slug);
-	return post ? [post] : [];
-});
+
+const groupedArticles = singleProjectGroups.map((group) => ({
+	...group,
+	articles: group.slugs.flatMap((slug) => {
+		const post = postsBySlug.get(slug);
+		return post ? [post] : [];
+	}),
+}));
+
 const projectSeries = PROJECT_GROUP.modules.map((module) => {
 	const { category, slugPrefix } = module;
-	const count = posts.filter((post) =>
-		post.data.category === category && (!slugPrefix || post.slug.startsWith(slugPrefix)),
+	const count = posts.filter(
+		(post) =>
+			post.data.category === category &&
+			(!slugPrefix || post.slug.startsWith(slugPrefix)),
 	).length;
 	return { module, count };
 });
+
+const dualTrackSeries = projectSeries.filter(
+	({ module }) => module.badge === "前后端双系列",
+);
+const specializedSeries = projectSeries.filter(
+	({ module }) => module.badge !== "前后端双系列",
+);
 ---
 
 <MainGridLayout title={PROJECT_GROUP.name}>
 	<div class="onload-animation">
 		<header class="mb-8">
 			<h1 class="text-3xl font-bold text-90 mb-2">{PROJECT_GROUP.name}</h1>
-			<p class="text-75 text-lg">按系列跟做完整应用，或挑一篇实战完成独立交付。</p>
+			<p class="text-75 text-lg">全栈项目统一按「共享总览 + 后端系列 + 前端系列」组织，单篇实战按前后端分组挑练。</p>
 		</header>
 
-		<section aria-labelledby="project-series" class="mb-8">
-			<h2 id="project-series" class="text-lg font-bold text-90 mb-3">项目系列</h2>
+		<section aria-labelledby="dual-track-series" class="mb-8">
+			<div class="flex items-center justify-between mb-3">
+				<h2 id="dual-track-series" class="text-lg font-bold text-90 flex items-center gap-2">
+					<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+					前后端双系列项目
+				</h2>
+				<span class="text-xs text-50">{dualTrackSeries.length} 套完整项目</span>
+			</div>
 			<div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-				{projectSeries.map(({ module, count }) => <RoadmapModuleCard module={module} count={count} />)}
+				{dualTrackSeries.map(({ module, count }) => <RoadmapModuleCard module={module} count={count} />)}
 			</div>
 		</section>
 
-		<section aria-labelledby="project-articles">
-			<h2 id="project-articles" class="text-lg font-bold text-90 mb-3">单篇实战</h2>
-			<ul class="grid grid-cols-1 md:grid-cols-2 gap-4">
-				{projectArticles.map((post) => (
-					<li>
-						<a href={getPostUrlBySlug(post.slug)} class="block h-full card-base card-shadow p-5 hover:shadow-lg transition-all group">
-							<p class="text-xs text-50 mb-1">{post.data.category}</p>
-							<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] mb-1">
-								{post.data.title}
+		<section aria-labelledby="specialized-series" class="mb-10">
+			<div class="flex items-center justify-between mb-3">
+				<h2 id="specialized-series" class="text-lg font-bold text-90 flex items-center gap-2">
+					<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+					专项实践与架构实录
+				</h2>
+				<span class="text-xs text-50">{specializedSeries.length} 个系列</span>
+			</div>
+			<div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+				{specializedSeries.map(({ module, count }) => <RoadmapModuleCard module={module} count={count} />)}
+			</div>
+		</section>
+
+		<section aria-labelledby="project-articles" class="space-y-8">
+			<div class="flex items-center justify-between">
+				<h2 id="project-articles" class="text-xl font-bold text-90">单篇实战（按端侧分组）</h2>
+			</div>
+			{groupedArticles.map((group) => (
+				<div aria-labelledby={group.id}>
+					<div class="flex flex-wrap items-baseline justify-between gap-2 mb-3">
+						<div>
+							<h3 id={group.id} class="text-base font-bold text-90 flex items-center gap-2">
+								<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+								{group.title}
 							</h3>
-							<p class="text-sm text-75">{post.data.description}</p>
-						</a>
-					</li>
-				))}
-			</ul>
+							<p class="text-xs text-50 mt-0.5">{group.desc}</p>
+						</div>
+						<span class="text-xs text-50">{group.articles.length} 篇</span>
+					</div>
+					<ul class="grid grid-cols-1 md:grid-cols-2 gap-4">
+						{group.articles.map((post) => (
+							<li>
+								<a href={getPostUrlBySlug(post.slug)} class="block h-full card-base card-shadow p-5 hover:shadow-lg transition-all group">
+									<p class="text-xs text-50 mb-1">{post.data.category}</p>
+									<h4 class="text-base font-bold text-90 group-hover:text-[var(--primary)] mb-1">
+										{post.data.title}
+									</h4>
+									<p class="text-sm text-75">{post.data.description}</p>
+								</a>
+							</li>
+						))}
+					</ul>
+				</div>
+			))}
 		</section>
 	</div>
 </MainGridLayout>

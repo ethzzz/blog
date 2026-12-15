@@ -1,40 +1,78 @@
 ---
-title: '00 · 项目总览：AI 日志排障工作台'
+title: '00 · 项目总览：AI 日志排障工作台（后端/前端双系列）'
 published: 2026-12-01T09:00:00+08:00
-description: '输入一句故障描述，从真实查询、跨服务日志追查，到可回看证据的诊断报告。React、TypeScript、Java 和 Docker 全流程实战。'
-tags: [项目实战, AI全栈, React, Java, Docker]
+updated: 2026-12-15T20:55:00+08:00
+description: '用 React、TypeScript 和 Spring Boot 打造自然语言日志排障工作台：按共享契约拆成后端 3 篇与前端 2 篇双系列，先定协议再分端实现与联调。'
+tags: [项目实战, AI全栈, 总览, React, Java, Docker]
 category: AI日志排障实战
 draft: false
 ---
 
-接口返回 502 时，研发通常先确认时间和环境，再看网关，找到请求标识后去下游服务继续查。这个项目把这一组动作搬到一个页面。输入「最近 30 分钟，创建订单接口为什么返回 502」，应用先搜网关，拿到 `traceId` 后逐项找关联日志，再给出报告。报告上的每个证据按钮都能跳转到对应的日志行。
+> [!NOTE]
+> 这是「AI 日志排障实战」共享总览。合集页：[AI 日志排障实战](/blog/ai-log-workshop/) · [打开在线演练](https://haolo.cloud/ai-log-workbench/) · [下载完整源码](/blog/ai-log-workshop/source.tar.gz)
 
-[打开在线演练](https://haolo.cloud/ai-log-workbench/) · [下载完整源码](/blog/ai-log-workshop/source.tar.gz) · [返回项目合集](/blog/ai-log-workshop/)
+接口返回 502 时，研发通常先确认时间和环境，再看网关，找到请求标识后去下游服务继续查。这个项目把整套排障动作搬到一个同源工作台里：输入「最近 30 分钟，创建订单接口为什么返回 502」，系统先查网关，拿到 `traceId` 后自动追查授权范围内的下游服务，再输出带可点击证据按钮的诊断报告。
 
-## 第一次演练
+参考源码 `lab/ai-log-workshop/` 本身已经按 `service/`（Java 17 + Spring Boot）与 `ui/`（React + TypeScript + Vite）前后端分离。本系列文章也按**共享总览 + 后端系列 + 前端系列**组织，方便按岗位整块通读，或先签好接口契约后分端并行实现。
 
-打开工作台，保留默认问题并点「开始排查」。查询区会显示两步。第一步筛网关里的 502，第二步用 `demo-order-502` 查授权范围内的服务。时间线应看到订单发起库存预留、库存请求排队、订单侧超时、网关返回 502。诊断报告引用后两条日志，并把库存为什么变慢留给下一步核查。
+## 1. 系统架构与源码边界
 
-再点「只有网关日志」并启动查询。这个场景能找到 504，但没有下游记录，报告会写明「证据不足」。这两个场景一起验收，才能区分系统是否真的按数据诊断。
+```text
+┌─────────────────────────────────────────────┐
+│  ui/ (React + TypeScript + Vite)            │
+│  密钥解锁 / 查询表单 / 轨迹 / 报告 / 时间线  │
+└──────────────────────┬──────────────────────┘
+                       │ 同源 HTTP (相对路径 ./api/*)
+┌──────────────────────▼──────────────────────┐
+│  service/ (Java 17 + Spring Boot)           │
+│  WorkbenchController → Investigator         │
+│    ├── ModelClient (JSON 规划与证据分析)     │
+│    └── LogSource (demo / local JSONL / Loki)│
+└─────────────────────────────────────────────┘
+```
 
-## 应用结构
-
-| 层 | 实现 | 职责 |
+| 端侧 | 目录与技术栈 | 核心职责 |
 | --- | --- | --- |
-| 操作界面 | React、TypeScript、Vite | 输入描述、覆盖查询条件、跳转证据 |
-| 排障编排 | Java 17、Spring Boot | 形成查询、执行追查、校验证据、返回报告 |
-| 日志读取 | 本地 JSONL 或 Loki | 在配置的环境和服务范围内读取日志 |
-| 模型调用 | Chat Completions JSON | 在已配置时提取查询条件并分析证据 |
-| 启动方式 | Docker Compose | 构建前端与 Java 服务，提供同源入口 |
+| 后端 | `service/`（Java 17、Spring Boot、Maven） | 鉴权与服务白名单、日志源读取与脱敏、两轮追查编排、模型调用与证据防幻觉校验、Docker 运行镜像 |
+| 前端 | `ui/`（React、TypeScript、Vite） | 子路径兼容请求层、401 自动切解锁表单、查询覆盖控制、三栏诊断视图与证据按钮焦点定位 |
+| 交付与验证 | `Dockerfile`、`compose.yaml`、`ops/nginx-workbench.conf`、`smoke.mjs` | 多阶段打包进单镜像、Nginx 子路径反代、6 类典型故障端到端冒烟回归 |
 
-公开演练使用固定日志和规则。私有实例可以接入开发日志、线上日志和真实模型。两者执行同样的查询编排与证据回看流程。
+## 2. 前后端接口契约
 
-## 章节与交付
+前后端并行开发前先对齐三个端点，其余实现细节两端互不耦合：
 
-| 章节 | 做完后能看到什么 |
-| --- | --- |
-| [01 · Docker 启动与本地日志](/blog/posts/ai-log-workshop-01-setup/) | 一条请求能在开发环境被主动查到 |
-| [02 · 自然语言转查询与自动追查](/blog/posts/ai-log-workshop-02-query/) | 第一次查故障，第二次沿同一个请求追查 |
-| [03 · 诊断报告与证据工作台](/blog/posts/ai-log-workshop-03-evidence/) | 点击报告引用能定位日志，缺日志时能看到缺口 |
-| [04 · Loki 与线上部署](/blog/posts/ai-log-workshop-04-deploy/) | 同一套代码既能起公网演练，也能起私有排障实例 |
-| [05 · 故障回归与交付验收](/blog/posts/ai-log-workshop-05-evaluation/) | 能用脚本复跑典型故障、证据缺失和无匹配场景 |
+| 端点 | 方法 | 鉴权 | 请求与响应核心字段 |
+| --- | --- | --- | --- |
+| `./api/health` | `GET` | 公开 | 返回 `status: "ok"`，供容器健康检查与 Nginx 探活 |
+| `./api/metadata` | `GET` | 私有模式需 Bearer | 返回 `environment`、`mode`（`demo`/`local`/`loki`）、`modelConfigured`、`referenceTime`、`services` |
+| `./api/investigations` | `POST` | 私有模式需 Bearer | 入参 `question`、`service`、`minutes`；返回 `modelStatus`（`used`/`fallback`/`disabled`）、`steps[]`、`logs[]`、`finding`（`status`、`title`、`summary`、`evidenceIds`、`nextStep`） |
+
+关键约定：
+- **相对路径同源**：前端一律基于 `document.baseURI` 访问 `./api/*`，使同一份打包产物同时兼容根路径 `/` 与线上子路径 `/ai-log-workbench/`。
+- **权限显式探测**：前端首屏先请求 `./api/metadata`，若收到 `401` 自动进入访问密钥解锁界面，不在本地持久化明文密钥。
+- **证据 ID 强一致**：后端确保 `finding.evidenceIds` 里的每一项都存在于同次响应的 `logs[]` 中，前端才能安全地滚动并定位到对应日志行。
+
+## 3. 双系列目录
+
+### 后端系列（Java / Spring Boot / Docker / 运维）
+
+| 篇目 | 主题 | 对应核心文件 |
+| --- | --- | --- |
+| [后端 01 · Spring Boot 骨架、Docker 打包与本地/Loki 日志源](/blog/posts/ai-log-workshop-be-01-setup-and-sources/) | 多阶段镜像构建、本地 JSONL 只读挂载、Loki 范围查询与公网/私有部署 | `Dockerfile`、`compose.yaml`、`LogSource.java`、`nginx-workbench.conf` |
+| [后端 02 · 自然语言转查询、两轮自动追查与证据校验](/blog/posts/ai-log-workshop-be-02-query-and-trace/) | `ModelClient.plan` 约束、覆盖优先级、沿 `traceId` 二次追查、证据 ID 核对与规则回退 | `WorkbenchController.java`、`Investigator.java`、`ModelClient.java`、`LogTypes.java` |
+| [后端 03 · 权限边界、脱敏合规与故障回归验收](/blog/posts/ai-log-workshop-be-03-regression-and-ops/) | 密钥鉴权、服务白名单隔离、日志脱敏核对与 `smoke.mjs` 回归门禁 | `smoke.mjs`、`LogSource.java`、`dev.env.example` |
+
+### 前端系列（React / TypeScript / Vite）
+
+| 篇目 | 主题 | 对应核心文件 |
+| --- | --- | --- |
+| [前端 01 · React + Vite 请求层、鉴权门禁与查询表单](/blog/posts/ai-log-workshop-fe-01-app-and-auth/) | Vite 相对路径打包、类型契约、401 解锁流、覆盖筛选器与演练场景切换 | `ui/vite.config.ts`、`ui/src/main.tsx` |
+| [前端 02 · 查询轨迹、诊断报告与可定位证据时间线](/blog/posts/ai-log-workshop-fe-02-report-and-timeline/) | 三栏工作台状态机、报告置信状态展示、证据点击定位与键盘无障碍焦点、纯文本防注入 | `ui/src/main.tsx`、`ui/src/styles.css` |
+
+## 4. 第一次演练与联调顺序
+
+1. **先看成品行为**：打开[在线演练](https://haolo.cloud/ai-log-workbench/)，先后运行「订单接口 502」与「只有网关日志」两个场景，直观对比「初步定位」与「证据不足」两种报告形态。
+2. **后端先行或双端并行**：先按后端 01–02 启动 `:8080` 服务并用 `curl` 验通 `/api/metadata` 与 `/api/investigations`；前端同时在 `ui/` 下用 Vite 代理 `/api` 独立开发并验证三种报告状态与证据跳转。
+3. **打包合流与回归**：通过后端 01 的 Docker 多阶段构建将 Vite 产物嵌入 Spring Boot `static` 目录，最后按后端 03 运行 `node smoke.mjs` 完成全链路交付验收。
+
+[进入后端 01](/blog/posts/ai-log-workshop-be-01-setup-and-sources/) · [进入前端 01](/blog/posts/ai-log-workshop-fe-01-app-and-auth/) · [返回项目合集](/blog/ai-log-workshop/)

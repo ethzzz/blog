@@ -18,16 +18,19 @@ draft: false
 
 参考源码位于本仓库的 `lab/ai-app-workshop/`。每章说明新增文件写在哪里，并提供按阶段下载的命令。默认 mock 可以练联调、中断、权限、引用、工具确认和评测。接入实际支持相应能力的模型后，再验收真实回答、语义检索、工具选择、视觉与转写。真实模型会产生供应商费用。
 
-## 实现顺序
+## 实现顺序（前后端双系列）
 
-| 阶段 | 完成后可以演示 | 实操和验证 |
+项目实战已按**共享总览 + 后端系列 + 前端系列**拆开，先对齐同源接口与 SSE 协议，再分端逐块落地：
+
+| 模块 | 篇目 | 核心内容与验证 |
 | --- | --- | --- |
-| [01 · 流式对话](/blog/posts/ai-app-workshop-01-chat/) | 发送、逐段显示、停止、刷新会话 | 模型请求与多轮上下文、客户端适配、SSE 边界、取消信号和状态持久化 |
-| [02 · 知识库与引用](/blog/posts/ai-app-workshop-02-rag/) | 导入文本、查资料、引用原文、证据不足时拒答 | Prompt 版本与结构化契约、分块、词项与向量检索、文档权限 |
-| [03 · Agent 与 MCP](/blog/posts/ai-app-workshop-03-agent-mcp/) | 用助手查询待办，确认后写入，外部客户端读取 | 函数调用循环、工具参数与步数限制、人工确认和幂等、MCP stdio |
-| [04 · 图片和语音](/blog/posts/ai-app-workshop-04-media/) | 图片描述和 WAV 转写，检查后继续文字对话 | 大小与类型校验、视觉请求、音频转写、失败后重试 |
-| [05 · 评测、运营与发布](/blog/posts/ai-app-workshop-05-release/) | 跑回归、提交反馈、查看用量、部署内测 | 指标与坏例归因、访问控制、配额、日志、HTTPS 反代、备份和回滚 |
-| [毕业验收](/blog/posts/ai-app-roadmap-13-project-ai-app/) | 从两个用户视角演示完整应用 | 跨用户隔离、真实模型质量、上线后排障与演进 |
+| 总览 | [实战 00 · 团队知识库助手总览](/blog/posts/ai-app-workshop-00-overview/) | 系统架构、13 个同源接口与 SSE 帧契约、分阶段联调节奏 |
+| 后端 01 | [后端 01 · MySQL 会话持久化、SSE 流式生成与 RAG 检索契约](/blog/posts/ai-app-workshop-be-01-chat-and-rag/) | 会话行锁与中断状态、切块与词项/向量检索、引用 Schema 校验与用户隔离 |
+| 后端 02 | [后端 02 · Agent 工具循环、人工确认事务、MCP stdio 与多模态接口](/blog/posts/ai-app-workshop-be-02-agent-mcp-media/) | 3 轮工具循环、10 分钟草案与幂等确认、只读 MCP stdio、图片/WAV 魔数校验 |
+| 后端 03 | [后端 03 · 评测基线、配额限流、可观测与生产发布回滚](/blog/posts/ai-app-workshop-be-03-eval-quota-deploy/) | 独立评测库门禁、同事务分钟/日配额、脱敏日志、Nginx SSE 反代与备份回滚 |
+| 前端 01 | [前端 01 · 工作台外壳、SSE 增量解码与可中断会话状态](/blog/posts/ai-app-workshop-fe-01-shell-and-streaming/) | 按阶段显隐面板、抗分块截断 SSE 解码器、`AbortController` 停止与会话竞态防护 |
+| 前端 02 | [前端 02 · 引用回看、Agent 确认流、媒体复用与用量反馈交互](/blog/posts/ai-app-workshop-fe-02-rag-agent-media-ops/) | 原文按需回看与级联清屏、防重确认流、WAV 兼容与人工复核回填、用量与反馈 |
+| 验收 | [毕业验收 · 交付团队知识库助手](/blog/posts/ai-app-roadmap-13-project-ai-app/) | 从 Alice 与 Bob 双身份演示完整应用、跨用户隔离、真机质量与回滚记录 |
 
 ## 页面、接口与数据归属
 
@@ -45,4 +48,4 @@ draft: false
 
 按顺序做完每章的「联调与验收」，保留每次验证的命令和结果。阶段编号就是运行命令里的参数。例如 `node --env-file=.env server.mjs 2` 打开前两章能力，`node --env-file=.env smoke.mjs 2` 在独立的 MySQL 测试库回归前两章。
 
-[开始实战 01](/blog/posts/ai-app-workshop-01-chat/) · [返回路线合集](/blog/ai-app-roadmap/)
+[进入工作坊总览](/blog/posts/ai-app-workshop-00-overview/) · [开始后端 01](/blog/posts/ai-app-workshop-be-01-chat-and-rag/) · [开始前端 01](/blog/posts/ai-app-workshop-fe-01-shell-and-streaming/) · [返回路线合集](/blog/ai-app-roadmap/)

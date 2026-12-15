@@ -1,40 +1,82 @@
 ---
-title: '00 · 项目总览：AI 运营物料投放工作台'
+title: '00 · 项目总览：AI 运营物料投放工作台（后端/前端双系列）'
 published: 2026-11-28T09:00:00+08:00
-description: '围绕 App 首页 Banner，从手工配置、六人预演和审核发布做起，再接入可查证据的 AI 草稿，完成内测交付。'
-tags: [项目实战, 运营后台, AI应用, MySQL]
+updated: 2026-12-15T20:58:00+08:00
+description: '围绕 App 首页 Banner 投放后台，按共享 API 契约拆成后端 3 篇（MySQL/规则引擎/事务锁/AI 评测）与前端 2 篇（双角色表单/六人预演对比/AI 建议与审计回溯）。'
+tags: [项目实战, 运营后台, AI应用, MySQL, 总览]
 category: AI运营投放实战
 draft: false
 ---
 
-运营同学输入「只给已经激活 Link 2、还没完成新手引导的用户展示教程，App 至少 2.5.0，本周五下线」。AI 生成待确认的投放建议，推荐已审核素材，并标出「本周五」还缺具体下线时刻。运营补全配置后，后台逐个模拟用户，展示谁会看到这条 Banner、其他人为什么没命中。审核员确认后才更新线上投放结果。
+> [!NOTE]
+> 这是「AI 运营物料投放」共享总览。合集页：[AI 运营物料投放](/blog/ai-ops-workshop/) · [项目实践](/blog/projects/)
 
-项目只做一个投放位 `home-banner`。读者最后交付一个可打开的运营后台、一个读取实际已发布版本的模拟客户端接口，以及一份能复跑的评测报告。所有机型、素材和用户均为演练数据。两套访问密钥用于切换运营员和审核员，数据库使用 MySQL。
+运营同学输入「只给已经激活 Link 2、还没完成新手引导的用户展示教程，App 至少 2.5.0，本周五下线」。系统先由 AI 生成附带原文证据和待确认项的投放建议，运营补全后对六名典型模拟用户做命中与获胜预演，再交由审核员审批发布，确保同一投放位不因并发发布冲突、线上模拟客户端始终只读已发布快照。
 
-## 章节与阶段验收
+项目聚焦单个投放位 `home-banner`，使用 Node.js 24、MySQL 8.4 与原生浏览器 ES Module。本文按**共享总览 + 后端系列 + 前端系列**拆开，先固定表结构与接口契约，再分别整块讲透后端与前端的工程实现。
 
-| 章节 | 做完后能演示 | 核心文件 |
+## 1. 系统分层与数据归属
+
+```text
+┌───────────────────────────────────────────────┐
+│  浏览器工作台 (index.html + app.mjs)          │
+│  双角色登录 / 活动表单 / 六人预演 / AI 提案    │
+└──────────────────────┬────────────────────────┘
+                       │ 同源 HTTP + Bearer Key
+┌──────────────────────▼────────────────────────┐
+│  Node.js 服务 (server.mjs)                    │
+│  ├── rules.mjs      版本/排期/人群规则与预演   │
+│  ├── assistant.mjs  AI 提案抽取与证据强校验    │
+│  └── db.mjs         MySQL 连接池/投放位行锁    │
+└──────────────────────┬────────────────────────┘
+                       │
+┌──────────────────────▼────────────────────────┐
+│  MySQL 8.4 (placements/campaigns/audit/ai)    │
+└───────────────────────────────────────────────┘
+```
+
+| 数据对象 | 保存位置 | 职责边界 |
 | --- | --- | --- |
-| [01 · 初始化与手工建活动](/blog/posts/ai-ops-workshop-01-setup/) | 从空目录起服务、切账号、保存和重新读取配置 | `fixtures.mjs`、`db.mjs`、`server.mjs` |
-| [02 · 规则引擎与人群预演](/blog/posts/ai-ops-workshop-02-preview/) | 看六个模拟用户的命中结果，预测改规则会新增谁 | `rules.mjs`、`rules.test.mjs`、`app.mjs` |
-| [03 · 审核发布与并发防护](/blog/posts/ai-ops-workshop-03-release/) | 走提交、退回、发布、下线，证明并发请求不会产生两次发布 | `db.mjs`、`smoke.mjs` |
-| [04 · AI 草稿与原文证据](/blog/posts/ai-ops-workshop-04-assistant/) | 从一句运营需求提取字段和证据，对比应用建议前后的人群 | `assistant.mjs`、`app.mjs` |
-| [05 · 质量评测与交付](/blog/posts/ai-ops-workshop-05-evaluation/) | 对比模型结果，执行回归，演练备份和下线恢复 | `eval-cases.json`、`eval.mjs`、`smoke.mjs` |
+| 用户与素材目录 | `fixtures.mjs` | 六名正反样本用户、已审核/未审核素材清单与默认示例配置 |
+| 投放位锁记录 | MySQL `placements` | `home-banner` 行用于并发发布时的 InnoDB 排他行锁 |
+| 活动与修订快照 | MySQL `campaigns` | 活动状态、乐观修订号 `revision` 与 JSON 投放配置；客户端只读 `published` |
+| 审核与变更审计 | MySQL `campaign_audit` | 每次写操作记录操作人、动作类型、修订快照及关联提案 ID |
+| AI 提案 | MySQL `ai_proposals` | 独立保存原始需求与模型建议，只有运营点击应用并保存后才挂入活动修订 |
 
-## 业务数据怎么流动
+## 2. 前后端 API 契约
 
-| 对象 | 保存位置 | 如何使用 |
+| 端点 | 方法 | 角色权限 | 作用与核心返回 |
+| --- | --- | --- | --- |
+| `/api/health` | `GET` | 公开 | 服务健康检查，返回 `ok: true` |
+| `/api/catalog` | `GET` | 运营 / 审核 | 返回当前 `role`、已审核 `materials`、`models`、`audience`、`demo`、`demoTime` |
+| `/api/campaigns` | `GET` / `POST` | 读双角色 / 写运营 | 查询活动列表；新建 `draft` 草稿（可附带 `proposalId`） |
+| `/api/campaigns/:id` | `PATCH` | 运营 | 携带 `revision` 更新草稿配置，旧修订返回 `409 STALE_REVISION` |
+| `/api/campaigns/:id/transition` | `POST` | 按状态校验 | 执行 `submit` / `return` / `publish` / `offline` 状态流转与冲突检测 |
+| `/api/campaigns/:id/audit` | `GET` | 运营 / 审核 | 读取该活动历史修订轨迹及关联原始需求与 AI 建议 |
+| `/api/preview` | `POST` | 运营 / 审核 | 对当前表单配置按指定 `at` 计算六人命中/预计获胜及排期冲突 |
+| `/api/compare` | `POST` | 运营 / 审核 | 对比 `before` 与当前 `config` 的预计获胜人群增减（`delta.added` / `removed`） |
+| `/api/ai/suggest` | `POST` | 运营 | 根据运营需求 `brief` 生成经证据校验的 `patch`、证据与待确认项 |
+| `/api/resolve` | `GET` | 运营 / 审核 | 模拟 App 客户端按 `user` 与 `at` 读取实际已发布获胜 Banner |
+
+## 3. 双系列目录
+
+### 后端系列（Node.js / MySQL / 规则引擎 / AI 评测）
+
+| 篇目 | 主题 | 核心文件 |
 | --- | --- | --- |
-| 用户与素材 | `fixtures.mjs` | 六个固定用户覆盖正反样本。素材记录适用机型和审核状态。 |
-| 投放位 | MySQL `placements` | `home-banner` 行是同一投放位并发发布时的事务锁。 |
-| 活动与规则 | MySQL `campaigns` | 状态、修订号和 JSON 配置一起保存。模拟客户端只读取 `published` 活动。 |
-| 审核与修改记录 | MySQL `campaign_audit` | 每次成功写入保存操作人、操作类型和对应的活动快照。 |
-| AI 建议 | MySQL `ai_proposals` 与浏览器表单 | 独立保存原需求和建议，应用并保存后通过提案 ID 关联到该次活动修订。 |
+| [后端 01 · MySQL 建模、鉴权与投放规则引擎](/blog/posts/ai-ops-workshop-be-01-schema-and-rules/) | 环境初始化、表结构、双角色鉴权、严格 UTC/版本比较与六人规则预演 | `compose.yaml`、`db.mjs`、`fixtures.mjs`、`rules.mjs`、`rules.test.mjs` |
+| [后端 02 · 双角色状态机、修订号与 MySQL 投放位锁](/blog/posts/ai-ops-workshop-be-02-workflow-and-locking/) | 完整审批流转、修订号防覆盖、投放位行锁解并发发布冲突与审计快照 | `db.mjs`、`server.mjs`、`smoke.mjs` |
+| [后端 03 · AI 提案证据契约、固定语料评测与内测交付](/blog/posts/ai-ops-workshop-be-03-ai-contract-and-eval/) | 证据与字段强一致性校验、真实模型切换、5 条语料回归评测与备份恢复 | `assistant.mjs`、`eval-cases.json`、`eval.mjs` |
 
-服务端根据时间区间、适用机型、App 版本和用户状态计算候选，再按优先级决定一个获胜活动。AI 负责把自然语言转成结构化建议。投放和审核由业务规则、状态机和数据库事务控制。
+### 前端系列（原生 ES Module 工作台 / 交互状态机）
 
-## 从哪开始
+| 篇目 | 主题 | 核心文件 |
+| --- | --- | --- |
+| [前端 01 · 运营工作台骨架、双角色门禁与脏状态表单](/blog/posts/ai-ops-workshop-fe-01-workbench-and-form/) | 单飞锁 `action()`、内存态双角色登录、表单序列化/反序列化、脏检查与 409 冲突恢复 | `index.html`、`styles.css`、`app.mjs` |
+| [前端 02 · 六人预演对比、AI 建议应用与审计回溯交互](/blog/posts/ai-ops-workshop-fe-02-preview-ai-and-audit/) | 命中与获胜双口径表格、AI 两阶段应用与 `before` 快照对比、模拟客户端与审计追溯 | `index.html`、`app.mjs` |
 
-使用 Node.js 24 和 MySQL 8.4，浏览器页面使用原生 HTML 与 JavaScript，方便逐步调试看见请求和返回值。工作坊附一套完整参考源码，克隆博客仓库后可以复制 `lab/ai-ops-workshop/`，博客发布后也可按第一章的命令下载。每章先跑通目标场景，再按文件地图重写或修改本章代码，最后按验收项截图或保留命令输出。
+## 4. 源码获取与联调顺序
 
-[开始第一章](/blog/posts/ai-ops-workshop-01-setup/) · [AI 运营投放合集](/blog/ai-ops-workshop/) · [项目实践](/blog/projects/)
+参考源码位于博客仓库 `lab/ai-ops-workshop/`，也可以在独立练习目录运行安装脚本拉取，随后先按后端 01 启动 MySQL 与 `:8790` 服务，再对照前端两篇核对每一条表单提交、预演与审核交互。
+
+[进入后端 01](/blog/posts/ai-ops-workshop-be-01-schema-and-rules/) · [进入前端 01](/blog/posts/ai-ops-workshop-fe-01-workbench-and-form/) · [返回项目合集](/blog/ai-ops-workshop/)

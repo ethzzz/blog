@@ -4,100 +4,172 @@ import { PROJECT_GROUP } from "@constants/roadmap-modules";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import { getPostUrlBySlug, url } from "@utils/url-utils";
 
-const workshop = PROJECT_GROUP.modules.find((module) => module.url === "/ai-app-workshop/");
+const workshop = PROJECT_GROUP.modules.find(
+	(module) => module.url === "/ai-app-workshop/",
+);
 
 const allPosts = await getCollection("posts", ({ data }) => {
 	return import.meta.env.PROD ? data.draft !== true : true;
 });
 
 const workshopPosts = allPosts
-	.filter((post) => workshop?.slugPrefix && post.data.category === workshop.category &&
-		post.slug.startsWith(workshop.slugPrefix))
+	.filter(
+		(post) =>
+			workshop?.slugPrefix &&
+			post.data.category === workshop.category &&
+			post.slug.startsWith(workshop.slugPrefix),
+	)
 	.sort((a, b) => a.slug.localeCompare(b.slug));
-const graduation = allPosts.find((post) => post.slug === "ai-app-roadmap-13-project-ai-app");
 
-const postNo = (slug: string) =>
-	slug.match(/ai-app-workshop-(\d+)/)?.[1] ?? "-";
+const overviewPost = workshopPosts.find((post) =>
+	post.slug.endsWith("-00-overview"),
+);
+const backendPosts = workshopPosts.filter((post) => post.slug.includes("-be-"));
+const frontendPosts = workshopPosts.filter((post) =>
+	post.slug.includes("-fe-"),
+);
+const graduation = allPosts.find(
+	(post) => post.slug === "ai-app-roadmap-13-project-ai-app",
+);
+const totalPosts =
+	backendPosts.length + frontendPosts.length + (overviewPost ? 1 : 0);
 ---
 
 <MainGridLayout title="AI 应用工作坊">
 	<div class="onload-animation">
-		<div class="mb-8">
-			<h1 class="text-3xl font-bold text-90 mb-2">AI 应用工作坊</h1>
+		<header class="mb-6">
+			<a href={url("/projects/")} class="link text-sm text-[var(--primary)]">项目实践</a>
+			<h1 class="text-3xl font-bold text-90 mt-2 mb-2">AI 应用工作坊</h1>
 			<p class="text-75 text-lg">
-				五关从流式对话做到评测发布 · 共 {workshopPosts.length} 篇
+				团队知识库助手 · 前后端分开双系列 · 共 {totalPosts} 篇
 			</p>
 			<p class="text-50 text-sm mt-2">
-				每篇都对应 <code>lab/ai-app-workshop/</code> 里的可运行源码，可按文件单独下载，跟着跑一遍再改。
+				每篇都对应 <code>lab/ai-app-workshop/</code> 里的可运行源码，可按阶段单独下载并运行 <code>smoke.mjs</code> 验收。
 			</p>
+		</header>
+
+		<div class="card-base card-shadow p-5 mb-6 bg-gradient-to-r from-[var(--btn-regular-bg)] to-transparent">
+			<div class="flex items-start gap-4">
+				<div class="flex-shrink-0 w-12 h-12 rounded-lg bg-[var(--primary)] flex items-center justify-center text-white dark:text-black/70 font-bold text-lg">
+					AI
+				</div>
+				<div class="flex-1">
+					<h2 class="text-lg font-bold text-90 mb-1">Node.js + MySQL + 流式工作台 · 双系列结构</h2>
+					<p class="text-75 text-sm mb-2">
+						先在共享总览定好 13 个同源接口与 SSE 帧协议，再按后端（对话/RAG/Agent/MCP/多模态/评测部署）与前端（SSE 解码/状态机/引用与确认流）分别深入。
+					</p>
+					<div class="flex flex-wrap gap-2 text-xs">
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">MySQL 8.4</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">SSE 流式</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">RAG</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Agent & MCP</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">多模态</span>
+					</div>
+				</div>
+			</div>
 		</div>
 
-		{workshopPosts.length === 0 ? (
-			<div class="card-base p-8 text-center text-75">还没有文章，第一篇在路上。</div>
-		) : (
-			<div class="space-y-4">
-				{
-					workshopPosts.map((post) => (
-						<a
-							href={getPostUrlBySlug(post.slug)}
-							class="block card-base card-shadow p-5 hover:shadow-lg transition-all group"
-						>
-							<div class="flex items-start gap-4">
-								<div class="flex-shrink-0 w-12 h-12 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-lg group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
-									{postNo(post.slug)}
-								</div>
+		{overviewPost && (
+			<a href={getPostUrlBySlug(overviewPost.slug)}
+			   class="block card-base card-shadow p-6 mb-6 hover:shadow-lg transition-all group">
+				<div class="flex items-start justify-between gap-4">
+					<div class="flex-1">
+						<div class="flex items-center gap-2 mb-2">
+							<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--primary)] text-white dark:text-black/70">
+								总览与接口契约
+							</span>
+						</div>
+						<h2 class="text-xl font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-2">
+							{overviewPost.data.title}
+						</h2>
+						<p class="text-75 text-sm">{overviewPost.data.description}</p>
+					</div>
+				</div>
+			</a>
+		)}
 
+		<div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+			<section aria-labelledby="ai-app-backend">
+				<div class="flex items-center justify-between mb-3">
+					<h2 id="ai-app-backend" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						后端系列（存储 / RAG / Agent / MCP / 部署）
+					</h2>
+					<span class="text-xs text-50">{backendPosts.length} 篇</span>
+				</div>
+				<div class="space-y-3">
+					{backendPosts.map((post, index) => (
+						<a href={getPostUrlBySlug(post.slug)}
+						   class="block card-base card-shadow p-4 hover:shadow-lg transition-all group">
+							<div class="flex items-start gap-3">
+								<div class="flex-shrink-0 w-8 h-8 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-sm group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
+									{index + 1}
+								</div>
 								<div class="flex-1 min-w-0">
-									<h3 class="text-lg font-bold text-90 group-hover:text-[var(--primary)] transition-colors truncate">
+									<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-1">
 										{post.data.title}
 									</h3>
-									<p class="text-75 text-sm mb-2 line-clamp-2">
-										{post.data.description}
-									</p>
-									<div class="flex items-center gap-3 text-xs text-50">
-										<span>{post.data.published.toLocaleDateString("zh-CN")}</span>
-										{post.data.tags && post.data.tags.length > 0 && (
-											<span class="flex items-center gap-1">
-												{post.data.tags.slice(0, 3).map((tag) => (
-													<span class="px-1.5 py-0.5 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">
-														#{tag}
-													</span>
-												))}
-											</span>
-										)}
-									</div>
-								</div>
-
-								<div class="flex-shrink-0 text-[var(--primary)] opacity-0 group-hover:opacity-100 transition-opacity self-center">
-									<svg
-										width="20"
-										height="20"
-										viewBox="0 0 24 24"
-										fill="none"
-										stroke="currentColor"
-										stroke-width="2"
-									>
-										<path d="M5 12h14M12 5l7 7-7 7" />
-									</svg>
+									<p class="text-75 text-sm line-clamp-2">{post.data.description}</p>
 								</div>
 							</div>
 						</a>
-					))
-				}
+					))}
+				</div>
+			</section>
+
+			<section aria-labelledby="ai-app-frontend">
+				<div class="flex items-center justify-between mb-3">
+					<h2 id="ai-app-frontend" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						前端系列（SSE 解码 / 状态机 / AI 业务交互）
+					</h2>
+					<span class="text-xs text-50">{frontendPosts.length} 篇</span>
+				</div>
+				<div class="space-y-3">
+					{frontendPosts.map((post, index) => (
+						<a href={getPostUrlBySlug(post.slug)}
+						   class="block card-base card-shadow p-4 hover:shadow-lg transition-all group">
+							<div class="flex items-start gap-3">
+								<div class="flex-shrink-0 w-8 h-8 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-sm group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
+									{index + 1}
+								</div>
+								<div class="flex-1 min-w-0">
+									<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-1">
+										{post.data.title}
+									</h3>
+									<p class="text-75 text-sm line-clamp-2">{post.data.description}</p>
+								</div>
+							</div>
+						</a>
+					))}
+				</div>
+			</section>
+		</div>
+
+		{graduation && (
+			<div class="mb-6">
+				<a href={getPostUrlBySlug(graduation.slug)}
+				   class="block card-base card-shadow p-5 hover:shadow-lg transition-all group">
+					<div class="flex items-center gap-2 mb-1">
+						<span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">
+							端到端验收
+						</span>
+					</div>
+					<h2 class="text-lg font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-1">
+						{graduation.data.title}
+					</h2>
+					<p class="text-75 text-sm">{graduation.data.description}</p>
+				</a>
 			</div>
 		)}
 
-		<div class="card-base card-shadow p-5 text-sm text-75 mt-6">
-			<p class="font-bold text-90 mb-2">怎么用这个工作坊</p>
+		<div class="card-base card-shadow p-5 text-sm text-75">
+			<p class="font-bold text-90 mb-2">阅读与联调顺序</p>
 			<p class="mb-2">
-				先按 01 到 05 的顺序搭建，每关先跑通示例，再读代码并完成练习。
-				{graduation && (
-					<>完成后按 <a class="link text-[var(--primary)]" href={getPostUrlBySlug(graduation.slug)}>毕业验收</a> 演示完整应用。</>
-				)}
+				先读总览明确五阶段接口契约；后端按 01 → 02 → 03 逐步打开 <code>server.mjs 1..5</code> 并配合 <code>smoke.mjs</code> 验收，前端按 01 → 02 拆解流式解码与引用/确认/媒体交互，最后按毕业验收以 Alice 与 Bob 双身份走通完整演示。
 			</p>
 			<p>
-				配套路线：<a class="link text-[var(--primary)]" href={url("/ai-app-roadmap/")}>AI 应用开发</a>
-				（讲原理与设计，工作坊负责动手）
+				关联路线：<a class="link text-[var(--primary)]" href={url("/ai-app-roadmap/")}>AI 应用开发学习路线（含专题参考）</a>
 			</p>
 		</div>
 	</div>
