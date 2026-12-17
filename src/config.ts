@@ -60,10 +60,15 @@ export const navBarConfig: NavBarConfig = {
 		{
 			name: PROJECT_GROUP.name,
 			url: "/projects/",
-			children: [{
-				title: "项目系列",
-				items: PROJECT_GROUP.modules.map(({ title, url }) => ({ name: title, url })),
-			}],
+			children: [
+				{
+					title: "项目系列",
+					items: PROJECT_GROUP.modules.map(({ title, url }) => ({
+						name: title,
+						url,
+					})),
+				},
+			],
 		},
 		{
 			name: "练习实践",

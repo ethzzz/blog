@@ -44,9 +44,7 @@ export type SeriesInfo = {
  * 否则后注册的子模块会把「AI应用开发学习路线」的文章指到子页面上。
  */
 const ROADMAP_URL_BY_CATEGORY = new Map<string, string>(
-	CONTENT_MODULES
-		.filter((m) => !m.slugPrefix)
-		.map((m) => [m.category, m.url]),
+	CONTENT_MODULES.filter((m) => !m.slugPrefix).map((m) => [m.category, m.url]),
 );
 
 /**

@@ -47,6 +47,24 @@ export default defineConfig({
 			"/blog/posts/react-roadmap-17-project-task-board/",
 		// Next.js（2026-10-26）：新增 Metadata/SEO 篇为 14，SaaS 实战后移到 15
 		"/posts/nextjs-roadmap-14-saas-project/": "/blog/posts/nextjs-roadmap-15-saas-project/",
+		// AI 日志排障实战（2026-12-15）：重构为后端/前端双系列
+		"/posts/ai-log-workshop-01-setup/": "/blog/posts/ai-log-workshop-be-01-setup-and-sources/",
+		"/posts/ai-log-workshop-02-query/": "/blog/posts/ai-log-workshop-be-02-query-and-trace/",
+		"/posts/ai-log-workshop-03-evidence/": "/blog/posts/ai-log-workshop-fe-02-report-and-timeline/",
+		"/posts/ai-log-workshop-04-deploy/": "/blog/posts/ai-log-workshop-be-01-setup-and-sources/",
+		"/posts/ai-log-workshop-05-evaluation/": "/blog/posts/ai-log-workshop-be-03-regression-and-ops/",
+		// AI 运营物料投放（2026-12-15）：重构为后端/前端双系列
+		"/posts/ai-ops-workshop-01-setup/": "/blog/posts/ai-ops-workshop-be-01-schema-and-rules/",
+		"/posts/ai-ops-workshop-02-preview/": "/blog/posts/ai-ops-workshop-fe-02-preview-ai-and-audit/",
+		"/posts/ai-ops-workshop-03-release/": "/blog/posts/ai-ops-workshop-be-02-workflow-and-locking/",
+		"/posts/ai-ops-workshop-04-assistant/": "/blog/posts/ai-ops-workshop-be-03-ai-contract-and-eval/",
+		"/posts/ai-ops-workshop-05-evaluation/": "/blog/posts/ai-ops-workshop-be-03-ai-contract-and-eval/",
+		// AI 应用工作坊（2026-12-15）：重构为后端/前端双系列
+		"/posts/ai-app-workshop-01-chat/": "/blog/posts/ai-app-workshop-fe-01-shell-and-streaming/",
+		"/posts/ai-app-workshop-02-rag/": "/blog/posts/ai-app-workshop-be-01-chat-and-rag/",
+		"/posts/ai-app-workshop-03-agent-mcp/": "/blog/posts/ai-app-workshop-be-02-agent-mcp-media/",
+		"/posts/ai-app-workshop-04-media/": "/blog/posts/ai-app-workshop-be-02-agent-mcp-media/",
+		"/posts/ai-app-workshop-05-release/": "/blog/posts/ai-app-workshop-be-03-eval-quota-deploy/",
 	},
 	// 混合渲染（hybrid）：整站仍是静态产物（默认 prerender=true），
 	// 只有 src/pages/solutions/ 下的两个页面显式 `export const prerender = false`。

@@ -26,9 +26,19 @@ const files = [
 
 export const GET: APIRoute = () => {
 	const root = resolve("lab");
-	const archive = execFileSync("tar", ["-czf", "-", "-C", root, ...files.map((file) => "ai-log-workshop/" + file)], {
-		maxBuffer: 4 * 1024 * 1024,
-	});
+	const archive = execFileSync(
+		"tar",
+		[
+			"-czf",
+			"-",
+			"-C",
+			root,
+			...files.map((file) => `ai-log-workshop/${file}`),
+		],
+		{
+			maxBuffer: 4 * 1024 * 1024,
+		},
+	);
 	return new Response(new Uint8Array(archive), {
 		headers: {
 			"Content-Type": "application/gzip",

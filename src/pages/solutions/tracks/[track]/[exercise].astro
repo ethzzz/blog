@@ -1,8 +1,8 @@
 ---
-import type { GetStaticPaths, InferGetStaticPropsType } from "astro";
 import { PRACTICE_TRACKS } from "@constants/practice-tracks";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import { getPostUrlBySlug, url } from "@utils/url-utils";
+import type { GetStaticPaths, InferGetStaticPropsType } from "astro";
 
 export const getStaticPaths = (() =>
 	PRACTICE_TRACKS.flatMap(({ id, name, topics }) =>
@@ -22,7 +22,8 @@ export const getStaticPaths = (() =>
 	)) satisfies GetStaticPaths;
 
 type Props = InferGetStaticPropsType<typeof getStaticPaths>;
-const { exercise, trackId, trackName, topicTitle, previous, next } = Astro.props;
+const { exercise, trackId, trackName, topicTitle, previous, next } =
+	Astro.props;
 const trackPath = `/solutions/tracks/${trackId}/`;
 ---
 

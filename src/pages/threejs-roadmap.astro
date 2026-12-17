@@ -11,11 +11,14 @@ if (!module) throw new Error("Three.js roadmap is missing from the registry");
 
 const chapters = await getCollection(
 	"posts",
-	({ data }) => data.category === module.category &&
+	({ data }) =>
+		data.category === module.category &&
 		(import.meta.env.DEV || data.draft !== true),
 );
 chapters.sort((a, b) => a.slug.localeCompare(b.slug));
-const start = chapters.find(({ slug }) => slug.startsWith("threejs-roadmap-01-"));
+const start = chapters.find(({ slug }) =>
+	slug.startsWith("threejs-roadmap-01-"),
+);
 ---
 
 <MainGridLayout title={module.title} description={module.desc}>

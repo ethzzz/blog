@@ -4,10 +4,17 @@ import { PROJECT_GROUP } from "@constants/roadmap-modules";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import { getPostUrlBySlug, url } from "@utils/url-utils";
 
-const module = PROJECT_GROUP.modules.find((entry) => entry.url === "/dataviz-3d-workshop/");
-const posts = (await getCollection("posts", ({ data }) =>
-	data.category === module?.category && (!import.meta.env.PROD || !data.draft),
-)).sort((a, b) => a.slug.localeCompare(b.slug));
+const module = PROJECT_GROUP.modules.find(
+	(entry) => entry.url === "/dataviz-3d-workshop/",
+);
+const posts = (
+	await getCollection(
+		"posts",
+		({ data }) =>
+			data.category === module?.category &&
+			(!import.meta.env.PROD || !data.draft),
+	)
+).sort((a, b) => a.slug.localeCompare(b.slug));
 const title = module?.title ?? "3D 数据大屏与数字孪生实战";
 ---
 

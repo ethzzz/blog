@@ -24,10 +24,20 @@ const sortedPosts = allPosts.sort(
 const overviewPost = sortedPosts.find((p) => p.slug.includes("00-overview"));
 const stagePosts = sortedPosts.filter((p) => !p.slug.includes("00-overview"));
 const extensionStage = 11;
-const extensionCount = stagePosts.filter((post) => getStageNumber(post.slug) >= extensionStage).length;
+const extensionCount = stagePosts.filter(
+	(post) => getStageNumber(post.slug) >= extensionStage,
+).length;
 const tracks = [
-	{ stage: 1, label: "初次学习 Docker", detail: "01–04 · 镜像、容器、数据卷、Compose" },
-	{ stage: 5, label: "部署自己的项目", detail: "05–06 · 镜像交付、HTTPS、回滚" },
+	{
+		stage: 1,
+		label: "初次学习 Docker",
+		detail: "01–04 · 镜像、容器、数据卷、Compose",
+	},
+	{
+		stage: 5,
+		label: "部署自己的项目",
+		detail: "05–06 · 镜像交付、HTTPS、回滚",
+	},
 	{ stage: 7, label: "排障和运维", detail: "07–10 · 排障、安全、NoteLab 实战" },
 ];
 ---

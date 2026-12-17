@@ -18,7 +18,9 @@ const sharedPost = sortedPosts.find((post) => post.data.tags.includes("总览"))
 const iterationPosts = sortedPosts.filter((post) =>
 	post.slug.startsWith("community-fullstack-iteration-"),
 );
-const coursePosts = sortedPosts.filter((post) => post !== sharedPost && !iterationPosts.includes(post));
+const coursePosts = sortedPosts.filter(
+	(post) => post !== sharedPost && !iterationPosts.includes(post),
+);
 const backendPosts = coursePosts.filter((post) =>
 	post.data.tags.includes("后端"),
 );
@@ -26,7 +28,10 @@ const frontendPosts = coursePosts.filter((post) =>
 	post.data.tags.includes("前端"),
 );
 const totalPosts =
-	backendPosts.length + frontendPosts.length + iterationPosts.length + (sharedPost ? 1 : 0);
+	backendPosts.length +
+	frontendPosts.length +
+	iterationPosts.length +
+	(sharedPost ? 1 : 0);
 ---
 
 <MainGridLayout title="社区全栈实战">

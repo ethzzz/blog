@@ -1,8 +1,11 @@
 ---
-import type { GetStaticPaths, InferGetStaticPropsType } from "astro";
-import { countPracticeExercises, PRACTICE_TRACKS } from "@constants/practice-tracks";
+import {
+	countPracticeExercises,
+	PRACTICE_TRACKS,
+} from "@constants/practice-tracks";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import { url } from "@utils/url-utils";
+import type { GetStaticPaths, InferGetStaticPropsType } from "astro";
 
 export const getStaticPaths = (() =>
 	PRACTICE_TRACKS.map((track) => ({

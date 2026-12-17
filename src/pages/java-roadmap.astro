@@ -20,11 +20,7 @@ const chapters = allPosts
 		const rawLabel = post.slug.match(/^java-roadmap-(\d+[a-z]*)-/)?.[1] ?? "";
 		const stage = Number.parseInt(rawLabel, 10);
 		const label =
-			stage === 22
-				? "挑战"
-				: stage === 21
-					? "附录"
-					: rawLabel.toUpperCase();
+			stage === 22 ? "挑战" : stage === 21 ? "附录" : rawLabel.toUpperCase();
 		return { post, stage, label, sortKey: rawLabel.toUpperCase() };
 	})
 	.sort((a, b) => a.sortKey.localeCompare(b.sortKey, "en", { numeric: true }));
@@ -37,12 +33,14 @@ const groups = [
 	},
 	{
 		title: "语言进阶与工程预备",
-		description: "练习集合、异常、Stream 和并发，再用 Maven 和 JUnit 验证任务文件导入。",
+		description:
+			"练习集合、异常、Stream 和并发，再用 Maven 和 JUnit 验证任务文件导入。",
 		chapters: chapters.filter(({ stage }) => stage >= 8 && stage <= 11),
 	},
 	{
 		title: "后端工程",
-		description: "从任务 CRUD 做起，逐步加入接口契约、数据库优化、权限、测试、缓存和部署。",
+		description:
+			"从任务 CRUD 做起，逐步加入接口契约、数据库优化、权限、测试、缓存和部署。",
 		chapters: chapters.filter(({ stage }) => stage >= 12 && stage <= 19),
 	},
 	{
@@ -57,13 +55,17 @@ const groups = [
 	},
 	{
 		title: "进阶选修专题",
-		description: "面向中高级后端与 AI 工程化：JVM 调优排查、大模型网关与 Agent 编排。",
+		description:
+			"面向中高级后端与 AI 工程化：JVM 调优排查、大模型网关与 Agent 编排。",
 		chapters: chapters.filter(({ stage }) => stage >= 23),
 	},
 	{
 		title: "独立速成教程",
-		description: "按主题复习 Java 和 Spring Boot，数据库示例使用 Spring Data JPA。",
-		chapters: chapters.filter(({ stage }) => stage === 21 || Number.isNaN(stage)),
+		description:
+			"按主题复习 Java 和 Spring Boot，数据库示例使用 Spring Data JPA。",
+		chapters: chapters.filter(
+			({ stage }) => stage === 21 || Number.isNaN(stage),
+		),
 	},
 ].filter(({ chapters }) => chapters.length > 0);
 ---
