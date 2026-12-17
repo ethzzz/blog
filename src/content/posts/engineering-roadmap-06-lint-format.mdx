@@ -1,102 +1,114 @@
 ---
-title: '06 · 代码规范（ESLint / Prettier / Stylelint）'
+title: '06 · 代码规范（ESLint / Prettier / Stylelint / Biome）'
 published: 2026-09-30T23:30:00+08:00
-description: 'ESLint 查代码问题、Prettier 管格式、Stylelint 管样式，三者职责不能混。给出 ESLint 9 flat config 与 Prettier 的分工模板、存量代码的分级治理策略，以及如何让编辑器和 CI 用同一份配置。'
-tags: [前端工程化, ESLint, Prettier, Stylelint, 代码规范]
+description: 'ESLint 查语义问题、Prettier 管纯格式、Stylelint 管样式，以及新一代一体化工具 Biome 的选型取舍；给出 ESLint 9 flat config 模板、冲突机理、存量代码渐进治理与编辑器-CI 同源方案。'
+tags: [前端工程化, ESLint, Prettier, Stylelint, Biome, 代码规范]
 category: 前端工程化学习路线
 draft: false
 ---
 
-## 规范的真正价值：砍掉 review 里的噪音
-
-没人会因为"引号用单还是双"离职，但每个 PR 都会为此争论两句。规范的作用只有一个：**把这些不值得讨论的事交给机器，让人只讨论逻辑**。
-
-所以配置的目标不是"最严格"，而是**规则稳定、误报少、执行成本低**。三条里缺一条，团队就会绕过它。
+> [!NOTE]
+> 代码规范的终极价值从来不是"让代码长得好看"，而是**把 Code Review 里 80% 无意义的风格争论（单引号还是双引号、分号加不加、导入怎么排）彻底交给机器**，让工程师把宝贵的精力全部花在架构、并发、边界条件与业务逻辑上。
 
 ---
 
-## 三个工具的边界（混了就互相打架）
+## 1. 工具边界与架构演进：经典三件套 vs 一体化 Rust 工具链
 
-| 工具 | 管什么 | 不管什么 |
+团队配规范最容易踩的第一个坑，就是**让两个工具去管同一件事**。必须先划清职责红线：
+
+| 工具 | 核心职责（做什么） | 绝对边界（不做什么） |
 | --- | --- | --- |
-| **ESLint** | 潜在 bug、坏味道、导入顺序、hooks 依赖、`no-unused-vars` | 不动格式（缩进、引号、换行） |
-| **Prettier** | 纯格式（缩进、引号、行宽、尾逗号） | 不理解代码语义，不管你写得好不好 |
-| **Stylelint** | CSS/SCSS 的语法、重复选择器、未知属性 | 不管 JS |
+| **ESLint 9（Flat Config）** | 语法与**类型感知**逻辑检查（漏 `await` 的悬空 Promise、Hooks 依赖漏写、未使用变量、架构跨层禁止导入） | **彻底退出格式领域**（不配 `semi`/`quotes`/`indent`，全部交给 Formatter） |
+| **Prettier** | 纯粹的 AST 打印格式化（缩进、引号、行宽、尾逗号） | 不理解语义、不分析类型、不改业务逻辑 |
+| **Stylelint** | CSS / SCSS / Tailwind 样式语法、重复选择器、无效颜色与属性顺序 | 不管 JS/TS |
+| **Biome（新一代 Rust 一体化方案）** | 单一二进制同时完成 JS/TS/JSON/CSS 的 Lint + Format（速度比 ESLint + Prettier 快 **15–30 倍**，零冲突配置） | 目前深度自定义插件生态与部分复杂 Type-aware 规则（如极细粒度的 TS 类型流分析）仍在追赶 ESLint |
 
-**必须先立这条规矩**：格式问题全归 Prettier，ESLint 里的格式类规则全部关掉，否则两个工具会互相改对方的结果（保存一次变一次，最典型的"保存后还是红的"）。
+### 冲突的底层机理：为什么"保存一次代码跳一次"？
 
-现代做法：ESLint 用 `eslint-config-prettier` 一次性关掉所有冲突规则。
+如果你在 ESLint 里开了 `semi: ['error', 'always']`，又在 Prettier 里写了 `"semi": false`，当你按下 `Ctrl+S`：
+1. Prettier 先把行尾分号全部删掉；
+2. ESLint 立刻报警并在 `fixAll` 时把分号重新加回去；
+3. 下次保存再被 Prettier 删掉——文件陷入无限振荡，PR Diff 充满格式噪音。
+
+**铁律**：使用 ESLint + Prettier 组合时，**必须在配置数组最末尾挂载 `eslint-config-prettier`**，一次性关闭 ESLint 所有与格式重叠的规则；或者在新项目直接采用 **Biome**，从根源消除多工具打架。
 
 ---
 
-## ESLint 9：flat config 模板
+## 2. ESLint 9 Flat Config 生产模板（含高价值类型感知规则）
 
-ESLint 9 默认用 `eslint.config.js`（扁平配置），`.eslintrc` 已废弃。
+ESLint 9 起旧版 `.eslintrc.*` 与 `.eslintignore` 正式废弃，统一使用单文件 JS 模块 `eslint.config.js`——配置本身就是标准数组，**后面的项覆盖前面的项**，所见即所得：
 
 ```js
 // eslint.config.js
 import js from '@eslint/js';
-import tseslint from 'typescript-eslint';
+import prettier from 'eslint-config-prettier';
 import react from 'eslint-plugin-react';
 import reactHooks from 'eslint-plugin-react-hooks';
-import prettier from 'eslint-config-prettier';
+import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
-  // 忽略产物与依赖（不要用 .eslintignore，已废弃）
-  { ignores: ['dist/**', 'node_modules/**', 'coverage/**'] },
+  // 1. 全局忽略（必须作为独立对象，仅含 ignores 键才会全局生效！）
+  { ignores: ['dist/**', 'node_modules/**', 'coverage/**', '.next/**'] },
 
   js.configs.recommended,
+  // 2. 开启类型感知推荐规则集（由 TypeScript 类型服务驱动，能抓到纯语法规则抓不到的真 bug）
   ...tseslint.configs.recommendedTypeChecked,
 
   {
     files: ['**/*.{ts,tsx}'],
     languageOptions: {
       parserOptions: {
-        projectService: true,        // 让类型感知规则生效（比 project: [...] 简单）
+        projectService: true, // ESLint 9 + typescript-eslint v8 推荐，自动就近找 tsconfig
         tsconfigRootDir: import.meta.dirname,
       },
     },
     plugins: { react, 'react-hooks': reactHooks },
     rules: {
-      // 类型感知里最值钱的几条
-      '@typescript-eslint/no-floating-promises': 'error',   // 忘了 await
-      '@typescript-eslint/no-misused-promises': 'error',     // async 传给了同步回调
-      '@typescript-eslint/await-thenable': 'error',
-      '@typescript-eslint/no-unnecessary-condition': 'warn',
-      // 未使用变量：允许下划线开头（约定为"故意忽略"）
-      '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
-      // hooks 依赖：误报多，先 warn
+      // 最值钱的四条类型感知规则：直接拦截线上静默故障
+      '@typescript-eslint/no-floating-promises': 'error', // 忘了 await 的异步调用
+      '@typescript-eslint/no-misused-promises': 'error', // 把 async 函数错传给不接收 Promise 的回调
+      '@typescript-eslint/await-thenable': 'error', // 对非 Promise 值无意义 await
+      '@typescript-eslint/consistent-type-imports': ['error', { prefer: 'type-imports' }],
+      // 下划线开头的未使用参数视为故意忽略
+      '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
+      'react-hooks/rules-of-hooks': 'error',
       'react-hooks/exhaustive-deps': 'warn',
-      // 明确禁止的偷懒写法
       'no-console': ['warn', { allow: ['warn', 'error'] }],
     },
   },
 
-  // 必须放最后：关掉与 Prettier 冲突的规则
+  // 3. 永远放在数组最后：彻底关闭所有与 Prettier 冲突的格式规则
   prettier,
 );
 ```
 
-```json
-// package.json
-{
-  "scripts": {
-    "lint": "eslint .",
-    "lint:fix": "eslint . --fix",
-    "format": "prettier --write .",
-    "format:check": "prettier --check ."
+### 为什么 `no-floating-promises` 这一条就值回 2 倍执行耗时？
+
+```ts
+// ❌ 没有 await，也没有 .catch()
+function onSaveClick() {
+  saveDraftToServer(draft); // 一旦网络抖动 reject，直接变 unhandledRejection，用户以为保存成功了！
+}
+
+// ✅ 明确 await + 错误处理，或在确需后台触发时显式写 void + .catch()
+async function onSaveClick() {
+  try {
+    await saveDraftToServer(draft);
+  } catch (err) {
+    toast.error('保存失败，请重试');
   }
 }
 ```
 
-`recommendedTypeChecked` 需要类型信息，跑起来比纯语法检查慢 2–3 倍，但能抓到的 bug 是高一个量级的——**`no-floating-promises` 这一条就值回票价**（没有 await 的 Promise 拒绝会变成 unhandled rejection，线上表现为"操作偶发没生效"）。
+纯 AST 语法检查根本不知道 `saveDraftToServer` 返回的是不是 `Promise`——只有挂载了 `projectService: true` 的类型感知规则才能跨文件推导返回类型并精准拦截。
 
 ---
 
-## Prettier：只做格式，配置越少越好
+## 3. Prettier、Stylelint 与 Biome 最小配置模板
+
+### Prettier（配置项越少越好，定下就别改）
 
 ```json
-// .prettierrc.json
 {
   "semi": true,
   "singleQuote": true,
@@ -106,133 +118,218 @@ export default tseslint.config(
 }
 ```
 
-```text
-# .prettierignore
-dist
-coverage
-pnpm-lock.yaml
-```
-
-三条经验：
-
-1. **配置项不要多**：团队吵得最凶的 `semi`、`singleQuote` 定下来就别再动，改一次全仓库 diff。
-2. **`printWidth` 决定 review 的舒适度**：100 比默认 80 更适合现代宽屏。
-3. **Prettier 不格式化 Markdown 表格**（会打乱对齐），需要的话用 `prettier-plugin-*` 或干脆排除。
-
----
-
-## Stylelint：CSS 的 lint
+### Stylelint（适配现代 CSS 与 Tailwind）
 
 ```js
 // stylelint.config.js
 export default {
-  extends: ['stylelint-config-standard', 'stylelint-config-recommended-vue'],
+  extends: ['stylelint-config-standard'],
   rules: {
-    'selector-class-pattern': null,          // 允许 BEM 之外的命名
-    'no-descending-specificity': null,       // 与 Tailwind 工具类冲突，关掉
-    'declaration-block-no-redundant-longhand-properties': true,
+    'selector-class-pattern': null,
+    'no-descending-specificity': null, // 与原子化工具类冲突时关闭
+    'at-rule-no-unknown': [true, { ignoreAtRules: ['tailwind', 'apply', 'layer', 'theme'] }],
   },
   ignoreFiles: ['dist/**', 'node_modules/**'],
 };
 ```
 
-Tailwind 项目要额外装 `stylelint-config-tailwindcss`，否则 `@apply`、`@tailwind` 会报"未知 at-rule"。
-
----
-
-## 存量代码怎么治（这是真正难的部分）
-
-在一个 5 万行的老项目里开 `recommendedTypeChecked`，你会得到 3000 个错误，然后团队当天就把 lint 关掉了。正确姿势是**分级 + 增量**：
-
-### 第一步：只让改动过的文件受约束
-
-```bash
-# 只检查本次改动涉及的文件
-git diff --name-only --diff-filter=ACMR origin/main...HEAD \
-  | grep -E '\.(ts|tsx|js|jsx)$' \
-  | xargs -r npx eslint
-```
-
-这条命令直接就是 07 篇 `lint-staged` 的雏形——**新代码必须干净，老代码慢慢还债**。
-
-### 第二步：错误降级成警告，先上 CI 但不阻断
-
-```js
-rules: { '@typescript-eslint/no-explicit-any': 'warn' }
-```
-
-先让数字可见（每周看 warning 总数在降），再考虑变 error。
-
-### 第三步：按目录逐步变 error
-
-```js
-{
-  files: ['src/features/new-*/**'],
-  rules: { '@typescript-eslint/no-explicit-any': 'error' },
-}
-```
-
-新模块用严格规则，老模块维持，半年后老模块自然被替换掉。
-
-### 第四步（可选）：给存量加 `eslint-disable` 基线
-
-```bash
-# 一次性给现存问题打上 disable 注释，之后新增一个就红
-npx eslint . --fix-type directive
-```
-
-> 关键认知：**规范的敌人不是"规则不严"，而是"一次上太严导致全员绕过"**。
-
----
-
-## 编辑器与 CI 必须是同一份配置
-
-最常见的分裂：本地 IDE 插件用的是自己的内置规则，CI 用的是仓库配置 → 本地全绿、CI 全红。
-
-- VS Code 装 `ESLint` / `Prettier` 扩展，并在 `.vscode/settings.json` 里指定：
+### Biome 一体化替代（适合追求极速 CI 的现代 TS/React/Astro 项目）
 
 ```json
 {
-  "editor.defaultFormatter": "esbenp.prettier-vscode",
-  "editor.formatOnSave": true,
-  "editor.codeActionsOnSave": { "source.fixAll.eslint": "explicit" },
-  "eslint.useFlatConfig": true
+  "$schema": "https://biomejs.dev/schemas/1.9.4/schema.json",
+  "organizeImports": { "enabled": true },
+  "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2, "lineWidth": 100 },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "recommended": true,
+      "suspicious": { "noExplicitAny": "warn" }
+    }
+  }
 }
 ```
 
-- 把 `.vscode/settings.json` 和 `.vscode/extensions.json`（推荐扩展）一起入库——**新人 clone 下来就是一致的开发环境**，这比写文档有效。
+CI 里一条 `pnpm exec biome ci ./src` 同时完成格式检查 + 语义检查 + 导入排序，500 个文件不到 200ms。
 
 ---
 
-## 常见坑
+## 4. 存量老仓库治理策略：如何避免"一开规则全员暴动"
+
+在一个 8 万行、攒了三年历史债的老项目里直接开启 `recommendedTypeChecked` 并设成 CI 阻断，结果一定是满屏 4,000 个红错，业务迭代卡死，第二天老板下令把 Lint 关了。真正落得下去的是**四阶渐进棘轮（Ratchet）治理法**：
+
+1. **增量冻结（新代码零容忍）**：通过 `git diff --name-only origin/main...HEAD` 或 `lint-staged`，只对**本次 PR 改动的文件**执行严格规则（`--max-warnings=0`），先止住增量出血。
+2. **存量降级为指标可观测**：对全仓库高噪声规则（如 `no-explicit-any`）先设 `warn` 或记录在基线快照里，设定**棘轮门禁（Ratchet Gate）**：允许存量 warning 存在，但本次提交的 warning 总数**绝不能比主干基线多哪怕 1 条**（只许减、不许增！）。
+3. **按新目录分区升级 `error`**：在 Flat Config 里对新业务域（`files: ['src/features/v2/**']`）单独开启全量 `error`，老模块随业务迭代自然重构淘汰。
+4. **编辑器与 CI 共享同一份配置**：把 `.vscode/settings.json` 与 `.vscode/extensions.json` 提交入库，让每个新成员 clone 后按下保存就自动套用同一套规则，杜绝"本地绿、CI 红"。
+
+---
+
+## 5. 完整可运行 Demo：`demo-06-lint-governance.ts`
+
+下面的零依赖 TypeScript 脚本实现了三项实用的规范治理引擎并全部跑通断言：**① Flat Config 冲突扫描器（检查 ESLint 是否混入了格式规则、以及 `eslint-config-prettier` 是否正确置于末尾兜底）**、**② 增量文件路由器（仅筛选本次 PR 改动且不在 `ignores` 中的文件送检，避免误伤未改动老文件）**、**③ 存量债务棘轮门禁（Ratchet Gate：存量 warning 持平或下降放行，哪怕新增 1 条立刻阻断 CI）**！
+
+保存为 `demo-06-lint-governance.ts`，直接运行：
+
+```ts
+// demo-06-lint-governance.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-06-lint-governance.ts
+// 直接运行（Node 22.18+/24）：node demo-06-lint-governance.ts
+import assert from 'node:assert/strict';
+
+type RuleSeverity = 'off' | 'warn' | 'error';
+
+interface FlatConfigBlock {
+  readonly name: string;
+  readonly ignores?: readonly string[];
+  readonly files?: readonly string[];
+  readonly rules?: Readonly<Record<string, RuleSeverity>>;
+}
+
+const PRETTIER_OWNED_RULES = new Set(['semi', 'quotes', 'indent', 'comma-dangle', 'max-len']);
+
+// 1. 解析 ESLint 9 Flat Config 最终生效规则，检测与 Prettier 冲突
+function evaluateFlatConfig(blocks: readonly FlatConfigBlock[]): {
+  effectiveRules: Record<string, RuleSeverity>;
+  prettierConflicts: string[];
+} {
+  const effectiveRules: Record<string, RuleSeverity> = {};
+  for (const block of blocks) {
+    if (!block.rules) continue;
+    for (const [rule, sev] of Object.entries(block.rules)) {
+      effectiveRules[rule] = sev;
+    }
+  }
+  const prettierConflicts = Object.entries(effectiveRules)
+    .filter(([rule, sev]) => PRETTIER_OWNED_RULES.has(rule) && sev !== 'off')
+    .map(([rule]) => rule);
+
+  return { effectiveRules, prettierConflicts };
+}
+
+// 2. 增量门禁：过滤 ignores，仅对本次改动文件分组路由检查
+function selectChangedTargets(
+  changedFiles: readonly string[],
+  ignoredPrefixes: readonly string[],
+): { tsFiles: string[]; cssFiles: string[] } {
+  const tsFiles: string[] = [];
+  const cssFiles: string[] = [];
+  for (const file of changedFiles) {
+    if (ignoredPrefixes.some((p) => file.startsWith(p))) continue;
+    if (/\.(ts|tsx|js|jsx)$/.test(file)) tsFiles.push(file);
+    else if (/\.(css|scss)$/.test(file)) cssFiles.push(file);
+  }
+  return { tsFiles, cssFiles };
+}
+
+// 3. 存量债务棘轮门禁（Ratchet）：错误数必须为 0，且 warning 数绝不允许超过主干基线
+interface RatchetResult {
+  readonly pass: boolean;
+  readonly reason: string;
+  readonly deltaWarnings: number;
+}
+
+function checkRatchetGate(opts: {
+  baselineWarnings: number;
+  currentErrors: number;
+  currentWarnings: number;
+}): RatchetResult {
+  const delta = opts.currentWarnings - opts.baselineWarnings;
+  if (opts.currentErrors > 0) {
+    return { pass: false, reason: `Blocked: ${opts.currentErrors} error(s) found`, deltaWarnings: delta };
+  }
+  if (delta > 0) {
+    return {
+      pass: false,
+      reason: `Ratchet blocked: warnings increased by +${delta} (${opts.baselineWarnings} -> ${opts.currentWarnings})`,
+      deltaWarnings: delta,
+    };
+  }
+  return {
+    pass: true,
+    reason: delta < 0 ? `Passed & reduced warnings by ${-delta}!` : 'Passed at baseline',
+    deltaWarnings: delta,
+  };
+}
+
+// --- 断言验证 ---
+const prettierOverrideBlock: FlatConfigBlock = {
+  name: 'eslint-config-prettier',
+  rules: { semi: 'off', quotes: 'off', indent: 'off', 'comma-dangle': 'off', 'max-len': 'off' },
+};
+const teamCustomBlock: FlatConfigBlock = {
+  name: 'team-rules',
+  rules: {
+    '@typescript-eslint/no-floating-promises': 'error',
+    semi: 'error', // 误写了一条格式规则
+  },
+};
+
+// A. prettier 放在自定义规则前面 -> 自定义里的 semi: error 覆盖回来，触发冲突报警！
+const badOrder = evaluateFlatConfig([prettierOverrideBlock, teamCustomBlock]);
+assert.deepEqual(badOrder.prettierConflicts, ['semi']);
+
+// B. prettier 放数组最末尾 -> 冲突规则被安全关闭，逻辑规则完整保留！
+const goodOrder = evaluateFlatConfig([teamCustomBlock, prettierOverrideBlock]);
+assert.deepEqual(goodOrder.prettierConflicts, []);
+assert.equal(goodOrder.effectiveRules['@typescript-eslint/no-floating-promises'], 'error');
+
+// C. 增量变更路由：自动排除 dist/ 与 node_modules/
+const targets = selectChangedTargets(
+  ['src/orders/pay.ts', 'src/styles/card.css', 'dist/assets/index.js', 'README.md'],
+  ['dist/', 'node_modules/'],
+);
+assert.deepEqual(targets, { tsFiles: ['src/orders/pay.ts'], cssFiles: ['src/styles/card.css'] });
+
+// D. 棘轮门禁：存量 120 条 warning，还掉 3 条通过，新增 1 条直接拦截！
+const reduced = checkRatchetGate({ baselineWarnings: 120, currentErrors: 0, currentWarnings: 117 });
+assert.equal(reduced.pass, true);
+assert.equal(reduced.deltaWarnings, -3);
+
+const regressed = checkRatchetGate({ baselineWarnings: 120, currentErrors: 0, currentWarnings: 121 });
+assert.equal(regressed.pass, false);
+assert.match(regressed.reason, /increased by \+1/);
+
+console.log('✅ demo-06-lint-governance 全部 4 组冲突/增量/棘轮断言通过');
+```
+
+---
+
+## 6. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 保存后文件一直在变 | ESLint 格式规则与 Prettier 冲突 | 装 `eslint-config-prettier` 并放最后 |
-| ESLint 报"找不到 tsconfig" | `projectService` 的 `tsconfigRootDir` 没设，或文件不在 include 里 | 配 `tsconfigRootDir`；确认文件被 tsconfig 覆盖 |
-| lint 跑一次要 60 秒 | 用了类型感知规则但没开缓存 | `eslint . --cache`（本地；CI 不缓存） |
-| CI 里 lint 全红但本地绿 | 版本不一致 | 锁版本（`eslint`、`typescript` 都精确版本） |
-| `@apply` 报未知 at-rule | Stylelint 不认 Tailwind 指令 | 加 `stylelint-config-tailwindcss` |
-| 忽略某个文件不生效 | ESLint 9 不再读 `.eslintignore` | 写进 `eslint.config.js` 的 `ignores` |
+| VS Code 按 `Ctrl+S` 后分号/引号来回跳动 | ESLint 开启了格式规则且未在末尾挂 `eslint-config-prettier` | 删掉 ESLint 格式规则并将 `prettier` 放配置数组最后 |
+| 升级 ESLint 9 后 `.eslintignore` 里的目录全都被扫描报错 | ESLint 9 彻底废弃 `.eslintignore`，只读配置里的 `ignores` | 在 `eslint.config.js` 顶部添加仅含 `{ ignores: [...] }` 的独立全局忽略对象 |
+| 配了 `{ files: ['**/*.ts'], ignores: ['dist/**'] }` 但 `dist/` 还是被扫 | 带 `files` 键的对象里的 `ignores` 只作用于该块，不是全局忽略 | 把 `ignores` 单独提成一个不含任何其它键的顶层对象 |
+| CI 跑 ESLint 耗时 90 秒以上 | 开启了类型感知规则且扫描了产物目录或大型生成文件 | 确保排除 `dist/`/`.next/`/自动生成代码；本地用 `eslint . --cache` |
+| 本地编辑器一片绿，一推 PR 在 CI 报几十个格式错 | 成员 IDE 装的 Prettier/ESLint 版本与仓库不一致，或未启用工作区设置 | 精确锁工具版本并提交 `.vscode/settings.json` 与 `.vscode/extensions.json` |
+| 老仓库一加规范报错上千条，团队被迫关掉检查 | 一步到位对全量历史文件启用严格 `error` | 改用「增量变更严格 + 存量 warning 棘轮门禁 + 新目录分区升级」四步法 |
 
 ---
 
-## 验收清单
+## 7. 验收清单
 
-- [ ] 仓库里有 `eslint.config.js`（flat config），且 `prettier` 配置在数组最后
-- [ ] 格式问题全部由 Prettier 负责，ESLint 里没有格式类规则
-- [ ] `npm run lint` 与 IDE 保存时的行为一致（同一份配置）
-- [ ] 开启了至少 3 条类型感知规则（`no-floating-promises` 是底线）
-- [ ] 有"只检查改动文件"的入口（为 07 篇的 lint-staged 做准备）
-- [ ] 显式 `any` 的数量有统计，每一处都有理由
+- [ ] 仓库采用 ESLint 9 Flat Config（`eslint.config.js`）+ Prettier（且 `eslint-config-prettier` 位于最末尾），或统一采用 Biome
+- [ ] 格式与语义职责彻底分离，连续按两次保存代码零抖动
+- [ ] 至少启用了 `no-floating-promises`、`no-misused-promises`、`consistent-type-imports` 等核心逻辑规则
+- [ ] `.vscode/settings.json` 已入库，本地保存行为与 CI 命令（`pnpm lint` / `pnpm format:check`）100% 一致
+- [ ] 具备针对变更文件的增量检查入口，老项目有 warning 基线棘轮策略
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-06-lint-governance.ts`
 
 ---
 
-## 练习
+## 8. 练习
 
-1. **制造一次工具打架**：在配置里加回 `semi: ['error','always']`（ESLint）同时 Prettier 设 `"semi": false`，保存同一个文件两次，观察两次结果是否不同。
-   *自检*：能解释"两个工具都在改同一处格式"导致的振荡。
-2. **给老项目做增量治理**：在一个有几百个 lint 错误的项目里，只对 `git diff` 出的文件跑 lint，并把它写成脚本。
-   *自检*：脚本能对空输入安全退出（`xargs -r`），且不误伤未改动文件。
-3. **验证类型感知规则的价值**：写一个 `async function save() {}` 并调用时不加 `await`，确认 ESLint 报 `no-floating-promises`。
-   *自检*：能说明"没 await 的失败会变成 unhandled rejection，线上表现为静默失败"。
+1. **复现并修复工具打架**：在一个测试仓库中故意在 `eslint-config-prettier` 之后追加 `semi: ['error', 'always']`，同时 `.prettierrc` 设 `"semi": false`，连续执行 `prettier --write` 和 `eslint --fix` 观察同一文件的反复变更，再调换顺序验证稳定。  
+   **自检**：调换后连续运行两次 `eslint --fix && prettier --write`，`git diff` 必须完全为空。
+2. **验证类型感知规则捉虫**：写一段未 `await` 也未 `catch` 的异步函数调用，确认 `eslint` 精准报出 `@typescript-eslint/no-floating-promises`。  
+   **自检**：能说明为何纯语法检查捉不到这类 Bug，并写出 `await` 或显式 `void fn().catch(...)` 两种合规修法。
+3. **为存量仓库写一条棘轮检查脚本**：记录当前 `eslint .` 的 warning 总数作为基线，规定 CI 中新提交的 warning 数超过基线时退出码为 1。  
+   **自检**：人为新增 1 条 warning 时脚本以非零状态退出，删除后恢复通过。
+
+---
+
+## 小结
+
+好的代码规范像高速公路的护栏：**平时感觉不到存在，偏离车道时立刻拉回**。下一篇把这套规范焊进 Git 的 `pre-commit`、`commit-msg` 与 `pre-push` 生命周期里，彻底告别靠人自觉。

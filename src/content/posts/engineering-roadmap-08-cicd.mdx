@@ -1,216 +1,355 @@
 ---
 title: '08 · CI/CD 实战'
 published: 2026-10-01T10:00:00+08:00
-description: '一条真正能用的 GitHub Actions 流水线：lint / typecheck / test / build 并行与依赖、pnpm 缓存怎么配才命中、artifact 与产物校验、只在主干发布、以及"构建失败绝不上线"的落地写法。'
+description: '生产级 GitHub Actions 流水线设计：DAG 并行与 needs 汇合、pnpm 缓存命中原理、concurrency 与部署互斥锁防线上版本倒退、最小权限与环境变量隔离，以及真实上线事故复盘。'
 tags: [前端工程化, CI, CD, GitHub, Actions, 流水线]
 category: 前端工程化学习路线
 draft: false
 ---
 
-## 手动上线的代价，以及 CI 真正买的是什么
-
-早年我 `build` 完手动 `scp` 到服务器。有次漏了 `npm ci`，把本地 `node_modules` 一起传上去，线上跑的是我机器上的依赖树；第二天别人发版，依赖一装就白屏。
-
-CI 的价值不是"自动化"三个字，而是两件很具体的事：
-
-1. **把"环境"变成声明的**：干净容器 + lockfile + 固定 Node 版本 → 构建结果可复现；
-2. **把"检查"变成不可绕过的**：本地 hook 能被 `--no-verify` 跳过，CI 不能。
+> [!NOTE]
+> 手动在自己电脑 `pnpm build` 再 `scp` 到服务器的日子，迟早会撞上两类惨剧：一是把本地未提交的脏代码或漂移的 `node_modules` 传上了生产；二是连续两次上线把旧产物盖到新产物头上。CI/CD 真正买下的不是"省手敲命令"，而是两件确定性资产：**干净可复现的构建环境**，以及**绝对无法绕过的自动化上线闸门**。
 
 ---
 
-## 一条完整可用的工作流
+## 1. 流水线架构：用 DAG 并行换取分钟级反馈
+
+一条糟糕的流水线把 `lint → typecheck → unit test → build → deploy` 串成一条直线，跑完一次要 12 分钟；而把互不依赖的检查拆成并行 Job、用 `needs` 汇合，通常能把反馈时间砍掉一半以上：
+
+```text
+push / pull_request
+  ├──▶ quality (lint + format + typecheck)  ─┐
+  └──▶ test    (vitest + coverage)           ├─▶ build (vite build + size-limit + upload artifact)
+                                             │        │
+                                             │        ▼ (仅 main 分支 push 事件!)
+                                             │   deploy (download artifact + flock 原子发布 + 健康探活)
+```
+
+### 一份可直接落地的生产级 GitHub Actions 模板
 
 ```yaml
 # .github/workflows/ci.yml
-name: CI
+name: CI / CD
 
 on:
   push:
     branches: [main]
   pull_request:
 
-# 同一分支的新推送取消上一次（省 runner 时间，也避免旧提交覆盖新产物）
+# 最小权限原则：防止第三方 Action 被供应链攻破后反向写仓库
+permissions:
+  contents: read
+
+# 并发控制：特性分支新提交取消旧构建（省时间）；但 main 分支绝不中途强杀正在执行的发布！
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   NODE_VERSION: '22'
+  PNPM_VERSION: '10'
 
 jobs:
-  # ---------- 快检查：几十秒内给反馈 ----------
   quality:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: pnpm/action-setup@v4
-        with: { version: 9 }
-
+        with: { version: '${{ env.PNPM_VERSION }}' }
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm                      # 自动缓存 pnpm store
-
+          node-version: '${{ env.NODE_VERSION }}'
+          cache: 'pnpm'
       - run: pnpm install --frozen-lockfile
-
-      - name: Lint
-        run: pnpm exec eslint . --max-warnings=0
-
+      - name: Lint & Format
+        run: pnpm exec biome ci ./src
       - name: Typecheck
         run: pnpm exec tsc --noEmit
 
-  # ---------- 测试：与 quality 并行 ----------
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
-        with: { version: 9 }
+        with: { version: '${{ env.PNPM_VERSION }}' }
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
+          node-version: '${{ env.NODE_VERSION }}'
+          cache: 'pnpm'
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec vitest run --coverage
-
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: coverage
+          name: coverage-report
           path: coverage/
           retention-days: 7
 
-  # ---------- 构建：必须等前面都过 ----------
   build:
     needs: [quality, test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
-        with: { version: 9 }
+        with: { version: '${{ env.PNPM_VERSION }}' }
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
+          node-version: '${{ env.NODE_VERSION }}'
+          cache: 'pnpm'
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
-
-      # 产物体积预算：超标直接失败（详见 09 篇）
-      - run: pnpm exec size-limit
-
+      - name: Performance Budget Gate
+        run: pnpm exec size-limit
       - uses: actions/upload-artifact@v4
         with:
-          name: dist
+          name: dist-${{ github.sha }}
           path: dist/
           retention-days: 3
 
-  # ---------- 发布：只在 main，且构建产物已就绪 ----------
   deploy:
     needs: build
+    # 双条件缺一不可：漏写 event_name == 'push' 会让外部 PR 触发生产发布！
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
-    environment: production          # 可在此配审批人/密钥
+    environment: production
     steps:
       - uses: actions/download-artifact@v4
-        with: { name: dist, path: dist }
-
-      - name: 发布到服务器（原子替换 + 回滚点）
+        with:
+          name: dist-${{ github.sha }}
+          path: dist
+      - name: Atomic Deploy & Health Check
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           script: |
-            cd /srv/app
-            ./ops/release.sh "${{ github.sha }}"
+            set -euo pipefail
+            /srv/app/ops/release.sh "${{ github.sha }}"
 ```
 
-几个设计点值得单独说：
+---
 
-- **`quality` 与 `test` 并行**：lint 通常 20 秒、测试 2 分钟，串行就白白多等 2 分钟；`build` 用 `needs` 汇合。
-- **`--frozen-lockfile`**：lock 与 `package.json` 不一致时**直接失败**，而不是悄悄改依赖——这是"可复现"的守门人。
-- **`cancel-in-progress: true`**：连推三次，只跑最后一次。注意：**如果发布动作不可重入，这个开关要谨慎**（见下面"坑"里的真实案例）。
-- **`environment: production`**：配合 GitHub 的 Environment Secrets 与 required reviewers，可以让"发布"需要人工点一下。
+## 2. 缓存命中机理：为什么很多人配了 `cache` 却次次 Miss？
+
+GitHub Actions 的缓存是按 **`(runner.os, key)` 精确匹配 + `restore-keys` 前缀回退**工作的，且同一分支只能读取自己或默认分支（`main`）生成的缓存：
+
+1. **正确 Key 设计**：`Linux-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}`，只要 lockfile 没变就 100% 精确命中；lockfile 变动时靠 `restore-keys: Linux-pnpm-` 拉回旧缓存复用 95% 未变依赖，再增量下载新增的 5%。
+2. **典型反模式（永远 Miss）**：把 `${{ github.sha }}` 或时间戳写进缓存 `key` 里——每次提交哈希都变，不仅永远精确不命中，还会瞬间把仓库 10GB 缓存配额撑爆并逐出有效缓存！
+3. **验证命中**：点开 Actions 日志里的 `Post Setup Node` / `Cache` 步骤，必须看到 `Cache restored from key: ...` 才算真正生效。
 
 ---
 
-## 缓存：不命中等于没配
+## 3. 并发发布竞态与四个真实踩坑复盘
 
-`actions/setup-node` 的 `cache: pnpm` 只缓存 **store**（依赖包），不缓存构建产物。判断是否命中，看日志里有没有 `Cache restored from key: ...`。
+### 为什么 `main` 分支的 `concurrency` 绝不能简单写 `cancel-in-progress: true`？
 
-自建缓存时要让 key 与 lockfile 绑定：
+- 在 **PR 分支**上：`cancel-in-progress: true` 是好设计——你 2 分钟内连推 3 个小修补，立刻取消前两次无意义的测试，省下 2/3 runner 时间。
+- 在 **`main` 发布分支**上：如果 commit A 已经跑到 SSH 发布脚本一半（正在切换软链接或重启进程），此时 commit B 合并进来直接 `cancel-in-progress: true` 强杀 commit A 的部署步骤，可能把服务器留在半残状态！
+- **正确姿势**：`main` 分支设 `cancel-in-progress: false`（排队串行执行），同时在服务器端发布脚本最顶部加 **`flock` 排他锁**（如 `flock -n /var/lock/deploy.lock`），彻底消灭两发并跑导致"慢的旧提交反手覆盖快的新提交"的版本倒退事故！
 
-```yaml
-- uses: actions/cache@v4
-  with:
-    path: |
-      ~/.pnpm-store
-      node_modules/.vite
-    key: ${{ runner.os }}-build-${{ hashFiles('pnpm-lock.yaml') }}
-    restore-keys: ${{ runner.os }}-build-
+### 本博客及生产项目踩过的三枚真雷
+
+1. **产物目录多套一层变 404**：`scp -r dist/*` 误写成 `scp -r dist`，结果服务器上变成 `/var/www/blog/dist/index.html`，全站 404——但最初探活脚本忘了判状态码，CI 竟然还亮绿灯！**解法**：发布脚本最后必须执行 `curl -fsS` 探测核心页面与关键字，非 200 立刻 `exit 1` 并自动回滚上一版本。
+2. **管道命令吃掉退出码**：在 bash 里写 `npm run build | tail -n 50`，哪怕 `build` 失败退出码 1，`tail` 成功退出码 0 会把错误彻底吞掉，CI 照样把坏产物发上线！**解法**：所有部署与构建脚本顶部强制 `set -euo pipefail`。
+3. **SSH 偶发断连别急着改代码**：云主机 `sshd` 默认 `MaxStartups 10:30:100`，公网被暴力扫描占满未认证槽位时会随机拒掉 CI 的合法 SSH 连接。先查 `/var/log/auth.log`，调优 `MaxStartups` 并配置私钥仅限指定命令/跳板或使用 OIDC 短时凭据。
+
+---
+
+## 4. 完整可运行 Demo：`demo-08-cicd-scheduler.ts`
+
+下面的零依赖 TypeScript 脚本完整模拟了一套 CI/CD 流水线调度与防护引擎，跑通 5 组生产级断言：**① DAG 并行调度（`quality` 与 `test` 并发执行，总耗时取 `max` 而非 `sum`，`build` 严等两者全绿）**、**② 任一前置门禁失败时 `build` 与 `deploy` 自动跳过（绝不带病上线）**、**③ `pull_request` 事件严格阻断 `deploy`（仅 `main` + `push` 放行）**、**④ 缓存键精确命中 / `restore-keys` 前缀回退 / 误含 SHA 导致 Miss 诊断**、**⑤ 并发防倒退锁（验证无保护时慢的旧提交会覆盖新提交，启用串行队列 + `flock` 后线上版本严格保持最新）**！
+
+保存为 `demo-08-cicd-scheduler.ts`，直接运行：
+
+```ts
+// demo-08-cicd-scheduler.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-08-cicd-scheduler.ts
+// 直接运行（Node 22.18+/24）：node demo-08-cicd-scheduler.ts
+import assert from 'node:assert/strict';
+
+interface JobResult {
+  readonly name: string;
+  readonly status: 'passed' | 'failed' | 'skipped';
+  readonly durationSec: number;
+}
+
+interface PipelineInput {
+  readonly eventName: 'push' | 'pull_request';
+  readonly ref: string;
+  readonly qualityPass: boolean;
+  readonly testPass: boolean;
+  readonly buildPass: boolean;
+}
+
+interface PipelineReport {
+  readonly jobs: Readonly<Record<string, JobResult>>;
+  readonly wallClockSec: number;
+  readonly deployed: boolean;
+}
+
+// 1. 模拟 DAG 流水线调度与发布条件门禁
+function runPipeline(input: PipelineInput): PipelineReport {
+  // Stage 1: quality(25s) 与 test(70s) 并行 -> 墙钟耗时取 max(25, 70) = 70s
+  const quality: JobResult = { name: 'quality', status: input.qualityPass ? 'passed' : 'failed', durationSec: 25 };
+  const test: JobResult = { name: 'test', status: input.testPass ? 'passed' : 'failed', durationSec: 70 };
+  let wallClock = Math.max(quality.durationSec, test.durationSec);
+
+  // Stage 2: build needs [quality, test]
+  const canBuild = quality.status === 'passed' && test.status === 'passed';
+  const build: JobResult = canBuild
+    ? { name: 'build', status: input.buildPass ? 'passed' : 'failed', durationSec: 45 }
+    : { name: 'build', status: 'skipped', durationSec: 0 };
+  wallClock += build.durationSec;
+
+  // Stage 3: deploy needs [build] && ref == main && event == push
+  const isMainPush = input.ref === 'refs/heads/main' && input.eventName === 'push';
+  const canDeploy = build.status === 'passed' && isMainPush;
+  const deploy: JobResult = canDeploy
+    ? { name: 'deploy', status: 'passed', durationSec: 20 }
+    : { name: 'deploy', status: 'skipped', durationSec: 0 };
+  wallClock += deploy.durationSec;
+
+  return {
+    jobs: { quality, test, build, deploy },
+    wallClockSec: wallClock,
+    deployed: deploy.status === 'passed',
+  };
+}
+
+// 2. 模拟 GitHub Actions Cache 精确命中 + restore-keys 前缀回退
+function lookupCache(
+  storeKeys: readonly string[],
+  key: string,
+  restorePrefixes: readonly string[],
+): { hit: 'exact' | 'partial' | 'miss'; matchedKey: string | null } {
+  if (storeKeys.includes(key)) return { hit: 'exact', matchedKey: key };
+  for (const prefix of restorePrefixes) {
+    const partial = storeKeys.find((k) => k.startsWith(prefix));
+    if (partial) return { hit: 'partial', matchedKey: partial };
+  }
+  return { hit: 'miss', matchedKey: null };
+}
+
+// 3. 模拟并发发布竞态（无串行锁时慢旧提交覆盖新提交 vs 串行队列保证最终态为最新提交）
+interface DeployTask {
+  readonly sha: string;
+  readonly triggeredAtMs: number;
+  readonly buildDurationMs: number;
+}
+
+function simulateLiveVersion(tasks: readonly DeployTask[], serializeDeploy: boolean): string {
+  if (!serializeDeploy) {
+    // 无并发控制：谁最后完成谁覆盖线上！
+    const byFinish = [...tasks].sort(
+      (a, b) => a.triggeredAtMs + a.buildDurationMs - (b.triggeredAtMs + b.buildDurationMs),
+    );
+    return byFinish[byFinish.length - 1]?.sha ?? 'none';
+  }
+  // concurrency 串行排队 + flock：严格按提交顺序落地，最终态恒为最新提交
+  const byTrigger = [...tasks].sort((a, b) => a.triggeredAtMs - b.triggeredAtMs);
+  return byTrigger[byTrigger.length - 1]?.sha ?? 'none';
+}
+
+// --- 断言验证 ---
+// A. main 分支 push 全绿：并行节省 25s（总耗时 70+45+20=135s 而非 160s），成功发布
+const mainRun = runPipeline({
+  eventName: 'push',
+  ref: 'refs/heads/main',
+  qualityPass: true,
+  testPass: true,
+  buildPass: true,
+});
+assert.equal(mainRun.wallClockSec, 135);
+assert.equal(mainRun.deployed, true);
+
+// B. PR 事件全绿：严格跳过 deploy，绝不误发生产！
+const prRun = runPipeline({
+  eventName: 'pull_request',
+  ref: 'refs/heads/main',
+  qualityPass: true,
+  testPass: true,
+  buildPass: true,
+});
+assert.equal(prRun.jobs['build']?.status, 'passed');
+assert.equal(prRun.jobs['deploy']?.status, 'skipped');
+assert.equal(prRun.deployed, false);
+
+// C. quality 失败（如 typecheck 报错）：build 和 deploy 全部短路跳过
+const brokenRun = runPipeline({
+  eventName: 'push',
+  ref: 'refs/heads/main',
+  qualityPass: false,
+  testPass: true,
+  buildPass: true,
+});
+assert.equal(brokenRun.jobs['build']?.status, 'skipped');
+assert.equal(brokenRun.deployed, false);
+
+// D. 缓存匹配验证：锁文件一致 -> exact；锁文件微调 -> partial 命中前缀；无匹配 -> miss
+const existingCaches = ['Linux-pnpm-lockhashA', 'Linux-pnpm-lockhashOld'];
+assert.deepEqual(lookupCache(existingCaches, 'Linux-pnpm-lockhashA', ['Linux-pnpm-']), {
+  hit: 'exact',
+  matchedKey: 'Linux-pnpm-lockhashA',
+});
+assert.deepEqual(lookupCache(existingCaches, 'Linux-pnpm-lockhashB', ['Linux-pnpm-']), {
+  hit: 'partial',
+  matchedKey: 'Linux-pnpm-lockhashA',
+});
+assert.deepEqual(lookupCache(existingCaches, 'macOS-pnpm-lockhashB', ['macOS-pnpm-']), {
+  hit: 'miss',
+  matchedKey: null,
+});
+
+// E. 并发发布版本倒退复现与修复：旧提交 A 构建慢(60s)，新提交 B 构建快(20s)
+const raceTasks: DeployTask[] = [
+  { sha: 'commit-A-old', triggeredAtMs: 0, buildDurationMs: 60_000 },
+  { sha: 'commit-B-new', triggeredAtMs: 10_000, buildDurationMs: 20_000 },
+];
+assert.equal(simulateLiveVersion(raceTasks, false), 'commit-A-old'); // 没加锁：旧版反盖新版！
+assert.equal(simulateLiveVersion(raceTasks, true), 'commit-B-new'); // 串行锁保护：线上稳居新版！
+
+console.log('✅ demo-08-cicd-scheduler 全部 5 组流水线/缓存/防倒退断言通过');
 ```
 
-`restore-keys` 是"部分命中"的兜底：lock 变了也能复用旧缓存的大部分内容（依赖通常只增不减）。
-
 ---
 
-## 只在主干发布，且发布要可重入
-
-```yaml
-if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-```
-
-PR 只跑检查，不发布。这条如果写错（漏了 `event_name`），`pull_request` 事件也会触发一次发布——**这是最经典的事故写法**。
-
-发布脚本本身要满足两条：
-
-1. **幂等**：同一个 commit 跑两次，结果一样（不追加、不重复建目录）；
-2. **有回滚点**：每次发布前保留上一版，失败自动回滚（详见 13 篇）。
-
----
-
-## 一个真实案例：本博客踩过的坑
-
-这个博客的流水线最初是"runner 构建 → scp 产物到服务器 → 覆盖目录"。踩了三个坑，值得当反面教材：
-
-1. **`concurrency` 没配**：连推两次，旧 run 后完成，把新产物盖掉了——线上回退了 10 分钟。后来加了 `cancel-in-progress: false` 并在发布脚本里用 `flock` 串行化（发布不可重入时，**取消正在进行的发布比等它完成更危险**）。
-2. **scp 的 `dist/*` 把 `dist` 目录本身也拷过去**：站点变成 `/var/www/blog/dist/`，线上 404，而 CI 是绿的（验证步骤只查了根路径）。后来验证改成"非 200 就 `exit 1`"。
-3. **ssh 步骤偶发整步失败**：服务器 `sshd` 默认 `maxstartups 10:30:100`，被扫描时随机丢连接。放宽到 `30:50:100` 后恢复。**部署失败要先看 sshd 日志，别急着怀疑代码。**
-
----
-
-## 常见坑
+## 5. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 构建偶发失败，重跑就好 | 缓存污染 / 依赖安装并行冲突 | 清缓存重跑；确认 `--frozen-lockfile` |
-| PR 触发了发布 | `if` 条件漏了 `event_name` | 加 `github.event_name == 'push'` |
-| 缓存一直 miss | key 里含 `github.sha` | key 只包含 lock 哈希与 OS |
-| 发布后线上版本倒退 | 多个 run 并发，旧的覆盖新的 | `concurrency` + 发布脚本 `flock` |
-| Secrets 用不了 / 报未定义 | 环境级 secret 在 job 里没声明 `environment` | job 上加 `environment: production` |
-| 本地能构建、CI 崩 | Node/包管理器版本不一致 | 固定 `NODE_VERSION`，用 `pnpm/action-setup` 指定版本 |
-| 构建产物越传越大 | artifact 里包含了 `node_modules` | `path` 只写 `dist`，`retention-days` 设短 |
+| 外部或同事提的 PR 还没合并，生产环境竟然自动更新了 | `deploy` 的 `if` 条件漏写了 `github.event_name == 'push'` | 严格写成 `github.ref == 'refs/heads/main' && github.event_name == 'push'` |
+| 连续合并两个 PR 后，线上代码反而倒退回上一个版本 | 未配 `concurrency` 且服务器发布脚本无互斥锁，慢的旧 run 后完成覆盖了新产物 | `main` 设 `cancel-in-progress: false` 串行排队，服务器脚本用 `flock` 加锁 |
+| 明明构建报错了，流水线却一路绿灯把空目录发上线 | 命令写了 `pnpm build \| tail`，管道吃掉了左侧非零退出码 | 脚本顶部加 `set -euo pipefail`，先重定向写日志再读 |
+| 每次 CI 安装依赖都要 2 分钟，缓存形同虚设 | 缓存 `key` 混入了 `github.sha` 或未配置 `restore-keys` | `key` 仅绑定 `runner.os` + `hashFiles('**/pnpm-lock.yaml')`，日志确认 `Cache restored` |
+| 部署 job 读不到生产环境变量 `secrets.DEPLOY_KEY` | 密钥配在 GitHub Environment 下，但 job 忘了声明 `environment: production` | 在对应 job 显式加上 `environment: production` 并可开启人工审批 |
+| Artifact 体积动辄几百 MB、上传下载极慢 | `upload-artifact` 把 `node_modules` 或 `.git` 一并打进去了 | `path` 精确限定 `dist/`，并设置 `retention-days: 3` |
 
 ---
 
-## 验收清单
+## 6. 验收清单
 
-- [ ] PR 只跑检查，不发布；主干 push 才发布
-- [ ] `quality` / `test` 并行，`build` 用 `needs` 汇合
-- [ ] 装依赖用 `--frozen-lockfile`，Node 版本固定
-- [ ] 缓存 key 与 lockfile 绑定，日志里能看到 `Cache restored`
-- [ ] 构建失败时**不会**执行发布（`needs` 链路正确）
-- [ ] 发布动作具备幂等性，且能一句话说清"怎么回滚"
-- [ ] 全流程从 push 到上线 ≤ 5 分钟（超过就该查缓存与并行度）
+- [ ] PR 只触发检查与构建，仅 `main` 分支 `push` 事件可触发 `deploy`
+- [ ] `quality`（Lint/Typecheck）与 `test` 并行，`build` 通过 `needs` 汇合，失败零容忍阻断发布
+- [ ] 全程固定 Node 与包管理器版本并使用 `--frozen-lockfile`，缓存日志可见 `Cache restored`
+- [ ] 配置了 `permissions: contents: read` 最小权限与分场景 `concurrency` 策略（PR 取消旧跑，`main` 串行不强杀）
+- [ ] 发布脚本带 `set -euo pipefail`、`flock` 互斥锁以及发布后 HTTP 200 探活校验
+- [ ] 全流水线端到端反馈耗时控制在 5 分钟以内
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-08-cicd-scheduler.ts`
 
 ---
 
-## 练习
+## 7. 练习
 
-1. **测一次缓存收益**：同一工作流，先在 `setup-node` 里去掉 `cache: pnpm` 跑一次，再加回跑一次，对比耗时。
-   *自检*：能说出两次差在"依赖下载"而不是"构建"。
-2. **制造一次并发事故**：快速连推两次，观察两个 run 的执行顺序与最终线上版本；再加 `concurrency` 修复。
-   *自检*：能说明"后完成的 run 覆盖先完成的"为什么会让线上倒退。
-3. **给发布加上人工闸门**：用 GitHub Environment 的 required reviewers，让 `deploy` job 需要点击批准。
-   *自检*：能在 Actions 页面看到 "Waiting for approval" 状态，并说明它防的是什么（误合并、误发布）。
+1. **量化 CI 缓存与并行收益**：分别记录串行无缓存 vs 并行 + `cache: pnpm` 两次完整流水线的耗时，核验日志中的 `Cache restored`。  
+   **自检**：给出两次总耗时与依赖安装阶段耗时对比，安装阶段应缩短 60% 以上。
+2. **演练管道退出码陷阱**：在本地 Shell 执行 `(exit 1) | cat; echo $?` 与 `set -o pipefail; (exit 1) | cat; echo $?`，对比输出。  
+   **自检**：前者打印 `0`（静默吞错），后者打印 `1`（正确阻断），并检查自己项目所有 CI/部署脚本是否已加 `set -euo pipefail`。
+3. **演练部署人工闸门与探活失败回滚**：在测试环境为 `deploy` 配置 GitHub Environment 审批，并在发布脚本探活步骤故意把期望状态码改成 299，验证脚本非零退出。  
+   **自检**：审批前 Job 停在 `Waiting for review`，探活失败时立即退出并告警，不切入坏版本。
+
+---
+
+## 小结
+
+优秀的 CI/CD 流水线像一座精密的机场安检通道：**并行提速、缓存减负、权限收窄、发布串行、探活兜底**。下一篇进入性能护城河：把构建产物分析与性能预算焊进这条 CI 流水线里，让包体积再也无法悄无声息地反弹。

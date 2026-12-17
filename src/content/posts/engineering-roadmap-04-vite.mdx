@@ -1,94 +1,107 @@
 ---
 title: '04 · Vite 原理与实战'
 published: 2026-09-30T22:00:00+08:00
-description: 'Vite 快在哪：开发期原生 ESM 免打包 + esbuild 预构建，生产期交给 Rollup。讲清依赖预构建、env 分级与注入、build 配置要点、库模式，以及从 Webpack 迁移的检查清单。'
+description: 'Vite 快在双引擎架构：开发期原生 ESM 按需编译 + esbuild 依赖预构建 + 精准 HMR 模块图，生产期 Rollup 打包；含生产配置、import.meta.env 静态替换边界、库模式与 Webpack 迁移清单。'
 tags: [前端工程化, Vite, esbuild, ESM, 开发服务器]
 category: 前端工程化学习路线
 draft: false
 ---
 
-## 快的本质：把"打包"从开发期挪走
-
-Webpack 的开发服务器要先**把整个应用打包一遍**才能响应第一个请求——项目越大，冷启动越慢。
-
-Vite 换了个思路：**开发期不打包**。
-
-```text
-浏览器请求 /src/main.tsx
-  → Vite 把这一个文件转译成 ESM（esbuild，毫秒级）
-  → 浏览器顺着 import 继续请求下一个文件
-  → 按需转译，永远只处理"当前页真正用到"的模块
-```
-
-代价是：**请求数变多**（一个页面几百个模块请求）。所以 Vite 做了第二件事——**依赖预构建**。
+> [!NOTE]
+> Webpack 开发服务器慢的根源在于**启动时必须先把整个应用的全量依赖图打包完毕**才能亮出首屏；项目长到 2,000 个模块时，冷启动 30 秒、改一行热更新 3 秒成了家常便饭。Vite 做了一个釜底抽薪的架构切分：**开发期利用浏览器原生 ESM 按需编译（零打包），生产期交给 Rollup（未来演进至 Rust 引擎 Rolldown）做深度优化打包。**
 
 ---
 
-## 依赖预构建：为什么不预构建就慢
+## 1. Vite 双引擎架构：为什么开发期能毫秒启动
 
-你的源码有 100 个文件，但 `react`、`lodash-es` 这些依赖内部有**几千个模块**。如果不处理，浏览器要发几千个请求，瀑布流直接卡死。
+```text
+[开发期 vite dev]
+  1. 扫描入口 HTML -> 用 esbuild 把 node_modules 依赖预构建进 node_modules/.vite/deps/
+  2. 直接起 HTTP 服务器（几乎 0ms 等待），不打包任何 src/ 业务源码！
+  3. 浏览器打开 /index.html -> 请求 /src/main.tsx
+  4. Vite 拦截请求 -> esbuild 毫秒级转译单文件 + 把裸模块名 'react' 重写为 '/node_modules/.vite/deps/react.js?v=xxxx'
+  5. 浏览器顺着 ESM import 按需拉取当前页真正用到的模块（其它 50 个未打开的路由压根不编译！）
 
-预构建做两件事：
-
-1. **CJS → ESM**：把 `react` 这种 CJS 包转成 ESM，浏览器才能直接 import；
-2. **合并**：把 `lodash-es` 的几百个内部模块打成一个文件，请求数从几百降到 1。
-
-产物缓存到 `node_modules/.vite/deps`，所以**第二次启动几乎瞬间完成**。
-
-```bash
-# 依赖变了但缓存没更新（常见于 link 本地包）
-rm -rf node_modules/.vite   # 或 vite --force
+[生产期 vite build]
+  全量走 Rollup 打包 -> Tree-shaking + Scope Hoisting + CSS 抽离 + Code Splitting + contenthash
 ```
 
-`vite.config.ts` 里可以强制某些包参与/不参与预构建：
+### 机制拆解：依赖预构建（Dependency Pre-Bundling）解决了哪两个致命问题？
+
+很多人以为 Vite 开发期"什么都不打包"，其实不然——如果不对 `node_modules` 做预构建，开发服务器会直接瘫痪：
+
+1. **CJS / UMD 兼容浏览器 ESM**：大量经典依赖（如 `react`、`react-dom`）仍是 CommonJS 格式，浏览器原生 `<script type="module">` 根本不认识 `module.exports`。esbuild 在启动时把它们统一转换为标准 ESM。
+2. **消灭模块请求瀑布流**：像 `lodash-es` 这样的纯 ESM 包内部拆了 600 多个小文件，如果直接透传给浏览器，`import { debounce } from 'lodash-es'` 会瞬间触发 600 个 HTTP 请求，浏览器并发队列直接卡死 5 秒。预构建把这 600 个内部文件**合并成单个 `lodash-es.js`**，请求数从 600 骤降为 1，同时加上强缓存头 `Cache-Control: max-age=31536000,immutable`（源码模块则用 `304 Not Modified` 协商缓存）！
 
 ```ts
+// vite.config.ts：精细干预预构建
 export default defineConfig({
   optimizeDeps: {
-    include: ['lodash-es', 'echarts'],   // 动态 import 的包不会被自动扫描到，手动加
-    exclude: ['my-local-lib'],           // 本地 link 的包别预构建，改了能立即生效
+    // 动态 import() 或深层条件路径里的 CJS/大型 ESM 包，静态扫描抓不到会引发二次页面刷新 -> 手动预热
+    include: ['lodash-es', 'echarts', 'dayjs/locale/zh-cn'],
+    // Monorepo 内部本地包或 npm link 的调试包 -> 排除预构建，改源码立即 HMR 生效
+    exclude: ['@acme/ui'],
   },
 });
 ```
 
-> 判断是否命中预构建：浏览器 DevTools → Network，看 `node_modules/.vite/deps/react.js?v=xxxx` 这类带 hash 的请求，是否存在。
+> **排障标志**：在开发期如果你看到浏览器莫名**自动整页刷新一次**，同时终端打印 `✨ new dependencies optimized: xxx`，说明某个懒加载路由首次命中了一个未被预构建的依赖，Vite 临时触发了二次优化并刷新页面。把该包名加进 `optimizeDeps.include` 即可根治。
 
 ---
 
-## 一份生产可用的配置
+## 2. HMR 模块图机制：为什么 Vite 改代码永远是常数级耗时
+
+Webpack 改一个文件往往需要重新构建受影响的整条 chunk 链，项目越大 HMR 越慢；而 Vite 在内存中维护了一张精确的 **ModuleGraph**：
+
+1. 当你保存 `src/components/Button.tsx` 时，Chokidar 监听到文件变更；
+2. Vite 只把 `Button.tsx` 对应的单个节点标为失效，沿着反向引用边（`importers`）向上冒泡，直到找到第一个声明了 `import.meta.hot.accept()` 的 **HMR 边界**（React 项目由 `@vitejs/plugin-react` 自动注入 Fast Refresh 边界）；
+3. 通过 WebSocket 向浏览器推送极小 JSON 消息：`{ type: 'update', updates: [{ path: '/src/components/Button.tsx', timestamp: 173444... }] }`；
+4. 浏览器只需带新 `?t=timestamp` 重新请求这 1 个文件并局部替换，**与项目总模块数（100 个还是 10,000 个）完全无关！**
+
+---
+
+## 3. 一份可直接上生产的 `vite.config.ts`
 
 ```ts
 // vite.config.ts
-import { defineConfig, loadEnv } from 'vite';
-import react from '@vitejs/plugin-react';
 import { fileURLToPath, URL } from 'node:url';
+import react from '@vitejs/plugin-react';
+import { defineConfig, loadEnv } from 'vite';
 
 export default defineConfig(({ mode }) => {
+  // 第三参传 '' 读取全量环境变量（仅在构建脚本 Node 侧可见，不会自动泄露到浏览器）
   const env = loadEnv(mode, process.cwd(), '');
 
   return {
-    base: env.VITE_BASE ?? '/',        // 部署在子路径时必须改这个（如 /blog/）
+    plugins: [react()],
+    // 部署到子路径（如 https://haolo.cloud/app/）必须同步修改 base，否则静态资源全 404
+    base: env.VITE_BASE || '/',
 
     resolve: {
       alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
+      // 防止 Monorepo 或多版本依赖引入两份 React 实例
+      dedupe: ['react', 'react-dom'],
     },
 
     server: {
       port: 5173,
+      strictPort: true,
       proxy: {
-        '/api': { target: 'http://localhost:8001', changeOrigin: true },
+        '/api': { target: 'http://127.0.0.1:8001', changeOrigin: true },
       },
     },
 
     build: {
-      target: 'es2020',               // 决定语法降级程度
-      sourcemap: 'hidden',            // 生成 map 但不写引用注释（上传监控平台，别发 CDN）
-      chunkSizeWarningLimit: 600,     // KB，超过就提醒你该拆了
+      target: 'es2020',
+      sourcemap: 'hidden', // 生成 .map 供监控平台反解，但产物 JS 里不写引用注释
+      chunkSizeWarningLimit: 500,
       rollupOptions: {
         output: {
-          manualChunks: {
-            react: ['react', 'react-dom'],
-            vendor: ['axios', 'dayjs'],
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (/[\\/](react|react-dom|scheduler)[\\/]/.test(id)) return 'vendor-react';
+            if (id.includes('echarts')) return 'vendor-echarts';
+            return 'vendor-common';
           },
         },
       },
@@ -97,133 +110,255 @@ export default defineConfig(({ mode }) => {
 });
 ```
 
-三点说明：
+---
 
-- **`base`**：部署到 `https://x.com/blog/` 就必须写 `/blog/`，否则所有资源 404（本博客就是这个坑）。
-- **`build.target`**：`es2020` 覆盖 95%+ 现代浏览器；要兼容更老环境就得降到 `es2015` 并加 polyfill（Vite 不再内置 polyfill）。
-- **`manualChunks`**：把稳定的三方包拆出来，改业务代码不会让用户重新下载 React。
+## 4. `import.meta.env` 的静态替换机制与安全边界
+
+Vite 只把以 **`VITE_`** 开头的环境变量暴露给客户端代码（可通过 `envPrefix` 修改），并且加载优先级严格固定：`.env.[mode].local` > `.env.[mode]` > `.env.local` > `.env`。
+
+**关键底层机制（构建期静态字符串替换）**：
+生产构建时，Vite 会做类似 `define` 的 AST 静态替换——把 `import.meta.env.VITE_API_BASE` 直接原地替换成字符串字面量 `"https://haolo.cloud/api"`！由此引出两条必记推论：
+
+1. **动态取值会失效**：`const k = 'VITE_API_BASE'; import.meta.env[k]` 在开发期可能碰巧读到，生产构建后却变成 `undefined`！必须始终静态直写 `import.meta.env.VITE_API_BASE`。
+2. **绝不把任何私钥、Token、数据库密码写进 `VITE_` 变量**：静态替换后它们会明文躺在浏览器可下载的 JS 产物里，任何人在 DevTools `Ctrl+Shift+F` 一秒搜出！
+3. **多环境同一份 Docker 镜像**：因为 `VITE_` 在构建期就写死了，如果你需要"一次构建、在测试/预发/生产注入不同接口域名"，必须改走**运行期注入**（详见第 13 篇：启动容器时由入口脚本生成 `/env.js` 挂到 `window.__ENV__`）。
 
 ---
 
-## 环境变量：`import.meta.env` 的规矩
-
-Vite 只把**以 `VITE_` 开头**的变量注入客户端，这是一道安全边界：
-
-```bash
-# .env.development
-VITE_API_BASE=http://localhost:8001
-VITE_FEATURE_NEW_UI=true
-
-# .env.production
-VITE_API_BASE=https://api.example.com
-```
+## 5. 库模式（Library Mode）：用 Vite 输出规范的 NPM 包
 
 ```ts
-if (import.meta.env.VITE_FEATURE_NEW_UI === 'true') { /* ... */ }
-console.log(import.meta.env.MODE);       // development / production
-console.log(import.meta.env.PROD);       // boolean
-```
+// vite.config.ts（组件库/工具库专用）
+import { resolve } from 'node:path';
+import { defineConfig } from 'vite';
 
-⚠️ **注入是"文本替换"**，发生在构建期：
-
-```ts
-// 危险：变量会被原样替换进产物，等于把值写死在 JS 里
-const key = import.meta.env.VITE_SECRET_KEY;
-```
-
-所以三条铁律：
-
-1. **密钥绝不进 `VITE_` 前缀的变量**（构建后任何人都能在 JS 里搜到）；
-2. 需要保密的配置走**服务端注入**（见 13 篇：运行期配置）；
-3. `.env.local` 加进 `.gitignore`，`.env.example` 入库作为文档。
-
----
-
-## 库模式：把组件库打成 npm 包
-
-```ts
-// vite.config.ts
 export default defineConfig({
   build: {
     lib: {
-      entry: 'src/index.ts',
-      name: 'MyLib',
-      formats: ['es', 'cjs'],           // 双格式，兼容 import 与 require
-      fileName: (format) => `index.${format === 'es' ? 'mjs' : 'cjs'}`,
+      entry: resolve(__dirname, 'src/index.ts'),
+      formats: ['es', 'cjs'],
+      fileName: (format) => (format === 'es' ? 'index.mjs' : 'index.cjs'),
     },
     rollupOptions: {
-      external: ['react', 'react-dom'],  // 宿主提供，不打进产物
-      output: {
-        globals: { react: 'React', 'react-dom': 'ReactDOM' },
-      },
+      // 宿主提供的框架与运行时依赖一律 external，绝不打进库产物！
+      external: ['react', 'react-dom', 'react/jsx-runtime'],
     },
   },
 });
 ```
 
-配 `package.json`：
-
-```json
-{
-  "main": "./dist/index.cjs",
-  "module": "./dist/index.mjs",
-  "types": "./dist/index.d.ts",
-  "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.mjs", "require": "./dist/index.cjs" }
-  },
-  "peerDependencies": { "react": ">=18" },
-  "sideEffects": false
-}
-```
-
-`external` + `peerDependencies` + `sideEffects: false` 这三件套，决定了用户装你的库会不会出现"两份 React"和"摇不掉"。
+⚠️ 注意：Vite 库模式默认**不会生成 `.d.ts` 类型声明文件**，必须搭配 `tsc --emitDeclarationOnly` 或 `vite-plugin-dts` 生成类型文件，并在 `package.json` 的 `exports` 中对齐 `types` / `import` / `require`（详见第 16 篇）。
 
 ---
 
-## 常见坑
+## 6. 完整可运行 Demo：`demo-04-vite-dev-server.ts`
+
+下面的零依赖 TypeScript 脚本模拟了 Vite 开发服务器最核心的四条管线并全部跑通断言：**① `optimizeDeps` 预构建合并（将 `lodash-es` 内部的 3 个子模块合并为 1 个预构建产物，请求数 3→1）**、**② 裸模块导入重写（把 `import ... from 'lodash-es'` 重写为带缓存指纹的 `/node_modules/.vite/deps/lodash-es.js?v=<hash>`）**、**③ `VITE_` 安全前缀过滤与构建期静态替换（绝不泄露 `DATABASE_URL` / `SECRET_KEY`）**、**④ HMR ModuleGraph 沿反向依赖边精准冒泡定位最近 `accept` 边界 vs 无边界回落整页刷新**！
+
+保存为 `demo-04-vite-dev-server.ts`，直接运行：
+
+```ts
+// demo-04-vite-dev-server.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-04-vite-dev-server.ts
+// 直接运行（Node 22.18+/24）：node demo-04-vite-dev-server.ts
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+
+// 1. 模拟依赖预构建：将多文件 ESM / CJS 依赖合并为单文件并生成版本哈希
+interface PrebundleEntry {
+  readonly pkgName: string;
+  readonly mergedUrl: string;
+  readonly originalFileCount: number;
+  readonly code: string;
+}
+
+function prebundleDeps(
+  deps: Readonly<Record<string, readonly string[]>>,
+  lockHash: string,
+): ReadonlyMap<string, PrebundleEntry> {
+  const version = crypto.createHash('sha256').update(lockHash).digest('hex').slice(0, 8);
+  const out = new Map<string, PrebundleEntry>();
+  for (const [pkgName, internalFiles] of Object.entries(deps)) {
+    out.set(pkgName, {
+      pkgName,
+      mergedUrl: `/node_modules/.vite/deps/${pkgName}.js?v=${version}`,
+      originalFileCount: internalFiles.length,
+      code: `/* prebundled ${pkgName} (${internalFiles.length} files -> 1) */`,
+    });
+  }
+  return out;
+}
+
+// 2. 模拟源码按需转译：裸模块路径重写 + VITE_ 前缀环境变量安全替换
+function transformSource(opts: {
+  code: string;
+  prebundled: ReadonlyMap<string, PrebundleEntry>;
+  rawEnv: Readonly<Record<string, string>>;
+}): string {
+  // 2a. 裸模块重写：import ... from 'pkg' -> '/node_modules/.vite/deps/pkg.js?v=...'
+  let transformed = opts.code.replace(
+    /from\s+['"]([^./'"][^'"]*)['"]/g,
+    (full, specifier: string) => {
+      const hit = opts.prebundled.get(specifier);
+      return hit ? `from '${hit.mergedUrl}'` : full;
+    },
+  );
+
+  // 2b. 安全过滤：仅允许 VITE_ 前缀变量静态替换，敏感服务端变量一律 undefined
+  transformed = transformed.replace(
+    /import\.meta\.env\.([A-Z0-9_]+)/g,
+    (_full, key: string) => {
+      if (!key.startsWith('VITE_')) return 'undefined';
+      const val = opts.rawEnv[key];
+      return val !== undefined ? JSON.stringify(val) : 'undefined';
+    },
+  );
+
+  return transformed;
+}
+
+// 3. 模拟 HMR ModuleGraph 冒泡算法
+interface ModuleNode {
+  readonly id: string;
+  readonly isSelfAccepting: boolean;
+  readonly importers: readonly string[];
+}
+
+interface HmrDecision {
+  readonly action: 'hmr-update' | 'full-reload';
+  readonly boundaries: readonly string[];
+}
+
+function propagateHmr(
+  changedId: string,
+  graph: Readonly<Record<string, ModuleNode>>,
+): HmrDecision {
+  const boundaries = new Set<string>();
+  const visited = new Set<string>();
+  let deadEnd = false;
+
+  const walk = (id: string): void => {
+    if (visited.has(id)) return;
+    visited.add(id);
+    const node = graph[id];
+    if (!node) {
+      deadEnd = true;
+      return;
+    }
+    if (node.isSelfAccepting) {
+      boundaries.add(node.id);
+      return;
+    }
+    if (node.importers.length === 0) {
+      // 冒泡到了入口模块仍无 accept 边界 -> 必须整页刷新
+      deadEnd = true;
+      return;
+    }
+    for (const parent of node.importers) {
+      walk(parent);
+    }
+  };
+
+  walk(changedId);
+  if (deadEnd) return { action: 'full-reload', boundaries: [] };
+  return { action: 'hmr-update', boundaries: [...boundaries].sort() };
+}
+
+// --- 断言验证 ---
+// A. 依赖预构建：lodash-es 内部多文件合并为 1 个带指纹的 URL
+const prebundled = prebundleDeps(
+  {
+    'lodash-es': ['debounce.js', 'throttle.js', 'isObject.js'],
+    react: ['cjs/react.development.js'],
+  },
+  'pnpm-lock-v9-abc123',
+);
+const lodashEntry = prebundled.get('lodash-es');
+assert.ok(lodashEntry);
+assert.equal(lodashEntry.originalFileCount, 3);
+assert.match(lodashEntry.mergedUrl, /^\/node_modules\/\.vite\/deps\/lodash-es\.js\?v=[0-9a-f]{8}$/);
+
+// B. 源码转换：裸模块重写 + VITE_ 安全替换（DATABASE_URL 绝不能泄露！）
+const transformed = transformSource({
+  code: [
+    `import { debounce } from 'lodash-es';`,
+    `import { helper } from './helper.ts';`,
+    `const api = import.meta.env.VITE_API_BASE;`,
+    `const leak = import.meta.env.DATABASE_URL;`,
+  ].join('\n'),
+  prebundled,
+  rawEnv: {
+    VITE_API_BASE: 'https://haolo.cloud/api',
+    DATABASE_URL: 'postgres://secret-password',
+  },
+});
+assert.ok(transformed.includes(`from '${lodashEntry.mergedUrl}'`));
+assert.ok(transformed.includes(`from './helper.ts'`)); // 相对路径保持不变
+assert.ok(transformed.includes(`const api = "https://haolo.cloud/api";`));
+assert.ok(transformed.includes(`const leak = undefined;`));
+assert.equal(transformed.includes('secret-password'), false);
+
+// C. HMR 冒泡：修改纯工具函数 utils.ts -> 精准命中两个 React 组件边界，不刷新整页
+const graph: Record<string, ModuleNode> = {
+  '/src/main.tsx': { id: '/src/main.tsx', isSelfAccepting: false, importers: [] },
+  '/src/App.tsx': { id: '/src/App.tsx', isSelfAccepting: true, importers: ['/src/main.tsx'] },
+  '/src/Card.tsx': { id: '/src/Card.tsx', isSelfAccepting: true, importers: ['/src/App.tsx'] },
+  '/src/utils.ts': { id: '/src/utils.ts', isSelfAccepting: false, importers: ['/src/App.tsx', '/src/Card.tsx'] },
+  '/src/bootstrap.ts': { id: '/src/bootstrap.ts', isSelfAccepting: false, importers: ['/src/main.tsx'] },
+};
+
+const hmrUtils = propagateHmr('/src/utils.ts', graph);
+assert.deepEqual(hmrUtils, {
+  action: 'hmr-update',
+  boundaries: ['/src/App.tsx', '/src/Card.tsx'],
+});
+
+// D. 修改无任何 accept 边界保护的 bootstrap.ts -> 冒泡到入口，退化为 full-reload
+const hmrBoot = propagateHmr('/src/bootstrap.ts', graph);
+assert.deepEqual(hmrBoot, { action: 'full-reload', boundaries: [] });
+
+console.log('✅ demo-04-vite-dev-server 全部 4 组预构建/安全替换/HMR 断言通过');
+```
+
+---
+
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 改了本地 link 的包不生效 | 被预构建缓存了 | `optimizeDeps.exclude` 掉它，或 `--force` |
-| 动态 `import()` 的包没被预构建，首屏卡 | 预构建只扫描静态入口 | `optimizeDeps.include` 手动加 |
-| 部署到子路径后白屏 | `base` 没改 | 设 `base: '/子路径/'` |
-| 生产报 `process is not defined` | 依赖里用了 Node 全局 | `define: { 'process.env.NODE_ENV': JSON.stringify(mode) }` |
-| 某个 CJS 依赖 import 后是空对象 | 预构建没覆盖，或包没有 ESM 入口 | 加进 `optimizeDeps.include`；确认包的 `exports` |
-| HMR 后状态丢失/整页刷新 | 组件没走 fast refresh（如默认导出匿名组件） | 导出具名组件；检查 `@vitejs/plugin-react` 是否生效 |
-| SSR 时报 `window is not defined` | 模块顶层访问了浏览器 API | 移到 `onMounted`/`useEffect` 内，或 `typeof window !== 'undefined'` 守卫 |
+| 开发时打开某个二级页面，浏览器突然整页自动刷新一次 | 懒加载路由首次用到未预构建的依赖，触发了二次 `optimizeDeps` | 将终端提示的包名加入 `optimizeDeps.include` 提前预热 |
+| 改了本地 `workspace:*` 或 `npm link` 的包源码，页面不更新 | 该本地包被缓存在 `node_modules/.vite/deps` 里了 | 把包名加入 `optimizeDeps.exclude`，必要时执行 `vite --force` |
+| 本地 `vite dev` 正常，部署到子路径 `/blog/` 后全站白屏 404 | `base` 仍是默认的 `'/'`，构建产物 HTML 写了绝对根路径 `/assets/...` | 在 `vite.config.ts` 配 `base: '/blog/'` |
+| 动态写 `import.meta.env[key]` 本地有值、生产变成 `undefined` | 生产构建仅对静态属性访问 `import.meta.env.VITE_XXX` 做 AST 原地替换 | 改用静态直写属性，或通过 `switch` 显式映射 |
+| 构建产物里被扫出第三方接口密钥 | 把服务端私钥错配了 `VITE_` 前缀 | 立即吊销密钥；前端绝不直连需要私钥的三方接口，统一走后端代理 |
+| 生产运行报 `process is not defined` 或 `Buffer is not defined` | 某个老旧第三方包假设存在 Node.js 全局变量（Vite 不再自动 polyfill） | 优先换现代纯浏览器替代库；万不得已用 `define` 或最小 polyfill 插件兜底 |
+| 改了组件代码但 React state 每次都重置 | 组件使用了匿名默认导出或同一文件混导出了非组件常量/工具函数 | 导出具名组件，并将非组件常量/Hook 拆到独立文件 |
 
 ---
 
-## 从 Webpack 迁到 Vite：检查清单
+## 8. 验收清单
 
-- [ ] `base` 与部署路径一致（子路径最容易漏）
-- [ ] `resolve.alias` 与 `tsconfig.paths` 对齐（Vite 不读 tsconfig 的 paths）
-- [ ] `process.env.*` 全部替换成 `import.meta.env.*`
-- [ ] 找出所有 CJS 依赖，加进 `optimizeDeps.include`
-- [ ] `require()` 全部改成 `import`（Vite 不处理运行时 require）
-- [ ] 静态资源引用从 `require('./a.png')` 改成 `new URL('./a.png', import.meta.url).href`
-- [ ] 环境变量前缀从 `REACT_APP_` 换成 `VITE_`
-- [ ] CI 里 `npm run build` 的产物目录仍是 `dist`（Vite 默认就是）
-- [ ] 生产 sourcemap 策略确认（默认 `false`，建议改 `hidden` + 上传）
+- [ ] 能清晰解释 Vite「开发期原生 ESM + esbuild 预构建」与「生产期 Rollup 打包」的分工与取舍
+- [ ] 能在浏览器 Network 面板识别 `node_modules/.vite/deps/` 强缓存与源码 `304` 协商缓存
+- [ ] `vite.config.ts` 的 `base` 与真实部署路径一致，`resolve.alias` 与 `tsconfig.json` 对齐
+- [ ] 全仓库检索 `VITE_` 确认零敏感密钥，且没有动态访问 `import.meta.env[key]`
+- [ ] 生产构建开启 `sourcemap: 'hidden'` 且配置了 `manualChunks` 拆分稳定框架依赖
+- [ ] 能说出从 Webpack 迁移到 Vite 的 5 项必改点（`require`、`process.env`、`publicPath`→`base`、静态资源 `new URL`、CJS 预构建）
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-04-vite-dev-server.ts`
 
 ---
 
-## 验收清单
+## 9. 练习
 
-- [ ] 能解释"Vite 开发快"的两个原因（免打包 + 预构建），并说清各自的代价
-- [ ] 知道预构建缓存在哪、什么时候要 `--force`
-- [ ] 项目的 `base` 与真实部署路径一致，子路径下刷新页面不白屏
-- [ ] 所有 `VITE_` 变量里没有密钥（能自己搜一遍确认）
-- [ ] 生产产物里 React 被拆成独立 chunk，改业务代码不改变它的 hash
-- [ ] 能说出 3 个"Vite 不处理、必须改代码"的 Webpack 写法
+1. **观测预构建缓存收益**：清空 `node_modules/.vite` 后运行 `pnpm dev`，观察终端耗时与 Network 中 `deps/` 响应头；不清空缓存重启一次，对比启动时间与请求数。  
+   **自检**：能从 Network 截图/日志里找到 `Cache-Control: max-age=31536000,immutable` 的预构建依赖与合并后的单文件 URL。
+2. **验证 `import.meta.env` 静态替换与安全审计**：在页面中分别读取 `import.meta.env.VITE_APP_TITLE` 和一个未加前缀的 `SECRET_TOKEN`，跑完 `pnpm build` 后在 `dist/assets/*.js` 里全局搜索这两个值。  
+   **自检**：`VITE_APP_TITLE` 的明文直接出现在压缩 JS 中，而 `SECRET_TOKEN` 的值在 `dist/` 中检索结果为 0 命中。
+3. **演练一次 `base` 子路径部署**：把 `base` 改为 `/demo/` 构建，用 `npx serve dist` 观察直接打开 `/` 时的资源 404，再把 `dist` 放到子目录 `tmp/demo` 下通过 `npx serve tmp` 打开 `/demo/` 恢复正常。  
+   **自检**：能解释 HTML 中 `<script src="/demo/assets/...">` 是构建期固化的路径，Nginx/CDN 挂载路径必须与 `base` 严格一致。
 
 ---
 
-## 练习
+## 小结
 
-1. **量化差异**：同一个中型项目分别用 Webpack 5 和 Vite 启动，记录冷启动时间与首次页面可交互时间。
-   *自检*：给出两组数字，并解释 Webpack 的时间花在"预先打包全量"、Vite 花在"按需转译 + 预构建依赖"。
-2. **观察预构建**：清空 `node_modules/.vite` 后启动，看终端输出的 "Pre-bundling dependencies"，然后在 DevTools 里找到 `deps/` 请求。
-   *自检*：能指出被合并的包名，并说明合并前后的请求数差异。
-3. **制造 base 事故**：把 `base` 从 `/` 改成 `/app/`，构建后直接用 `npx serve dist` 打开首页，观察资源 404，再改回来。
-   *自检*：能解释"HTML 里资源路径是构建期写死的，不是运行时算的"。
+Vite 把开发期和生产期解耦后，既用浏览器原生 ESM + esbuild 预构建把本地反馈压到毫秒级，又靠 Rollup 守住了生产产物的体积与长缓存底线。下一篇进入 L1 地基的最后一环：TypeScript 工程化配置（`moduleResolution`、`strict`、项目引用与类型门禁）。

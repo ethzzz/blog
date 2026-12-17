@@ -1,200 +1,339 @@
 ---
 title: '09 · 构建产物分析与性能预算'
 published: 2026-10-01T11:00:00+08:00
-description: '先量化再优化：用 visualizer / source-map-explorer 定位体积大户，按 ROI 排序的六种瘦身手段，把体积预算写进 CI（size-limit）形成棘轮，避免"优化三个月、反弹两周"。'
+description: '先量化再优化：rollup-plugin-visualizer 与 source-map-explorer 的底层差异，raw/gzip/brotli 与主线程解析代价，按 ROI 排序的六种瘦身手段，以及用 size-limit 在 CI 建立性能预算棘轮防反弹。'
 tags: [前端工程化, 性能优化, 打包分析, 体积, 性能预算]
 category: 前端工程化学习路线
 draft: false
 ---
 
-## 没有预算的优化，一定会反弹
-
-第一次做体积优化时我砍掉了 400KB，颇有成就感。三个月后回到 1.8MB——因为**没有任何东西阻止别人继续加**。
-
-体积优化和减肥一样：**单次努力没用，机制才有用**。这篇讲两件事：怎么量（分析），怎么锁（预算）。
+> [!NOTE]
+> 第一次做包体积优化，花两周把首屏 JS 砍掉了 400KB，团队欢呼雀跃；三个月后再看，体积悄悄涨回了 1.8MB——因为**没有任何自动化机制拦住下一个人随手 `import` 一个重库**。性能治理和减肥一样：**靠运动式突击一定会反弹，唯有把体积预算焊进 CI 形成「棘轮」，才能让速度长期在线。**
 
 ---
 
-## 一、先学会看
+## 1. 先量化再动手：三种体积分析工具的底层差异
 
-### 三种工具的差别
+很多优化失败在第一步：看错了指标。不同分析工具的数据源不同，适用场景也完全不同：
 
-| 工具 | 输入 | 特点 | 适合 |
+| 工具 | 数据来源 | 展示颗粒度 | 最佳使用场景 |
 | --- | --- | --- | --- |
-| `rollup-plugin-visualizer` | 构建统计 | Vite/Rollup 原生，能看 chunk 组成、gzip 体积 | **Vite 项目首选** |
-| `source-map-explorer` | 产物 + sourcemap | 按**源码归属**算面积，能精确到"这 80KB 来自哪个文件" | 深挖单个大 chunk |
-| `webpack-bundle-analyzer` | stats.json | Webpack 生态标准，交互式 treemap | Webpack 项目 |
-
-```bash
-# Vite：构建时生成可交互报告
-pnpm add -D rollup-plugin-visualizer
-```
+| **`rollup-plugin-visualizer`** | Rollup/Vite 构建期模块图与输出统计 | Chunk 组成、依赖引用链、支持同时看 `raw` / `gzip` / `brotli` | **Vite 项目日常体检首选** |
+| **`source-map-explorer`** | 压缩后 JS 产物 + `.map` 行列映射表 | 逐字节反推压缩产物归属到哪一个源码文件 | **精准解剖单个异常臃肿的 Chunk**（最贴近最终线上字节） |
+| **`webpack-bundle-analyzer` / Rsdoctor** | `stats.json` 构建统计 | 交互式矩形树图 + 重复依赖/加载链路剖析 | Webpack / Rspack 大型工程 |
 
 ```ts
-// vite.config.ts
+// vite.config.ts —— 按需通过 ANALYZE=1 开启，避免污染日常构建产物
 import { visualizer } from 'rollup-plugin-visualizer';
 
 export default defineConfig({
-  plugins: [visualizer({ filename: 'dist/stats.html', gzipSize: true, brotliSize: true })],
+  plugins: [
+    process.env.ANALYZE === '1' &&
+      visualizer({ filename: 'dist/stats.html', gzipSize: true, brotliSize: true, open: true }),
+  ].filter(Boolean),
 });
 ```
 
-```bash
-# source-map-explorer：看某个 chunk 里究竟是谁占的
-npx source-map-explorer 'dist/assets/*.js' --gzip
-```
+### 打开分析报告必须按顺序看的三个真相
 
-### 看三个数字，不是看一个
-
-打开报告先看这个顺序：
-
-1. **最大的单 chunk**（超过 250KB 未压缩就要查）；
-2. **重复依赖**（同一个库出现多个版本，最常见的隐形浪费）；
-3. **首屏关键路径**（HTML 里直接引用的 JS/CSS 总量，这个才影响 LCP）。
-
-> 一个常见误判：报告里的面积是**未压缩体积**。`echarts` 未压缩 3MB、gzip 后 330KB。**判断线上影响要看 gzip/brotli 后的数字**。
+1. **同时看 `gzip/brotli` 和 `raw（未压缩）`**：
+   - **传输耗时**取决于 `brotli` / `gzip` 体积（例如 `echarts` 未压缩 3MB，gzip 后约 330KB）；
+   - **CPU 解析与编译耗时**取决于 `raw` 体积！在千元安卓机上，浏览器解压后仍要逐字节 Parse & Compile 全部 3MB JS，主线程直接卡死 800ms+（直接拉爆 INP 与 TTI）——**两者缺一不可，不能只看 gzip 自我安慰！**
+2. **排查「重复依赖（Duplicate Packages）」**：在树图里搜索 `dayjs`、`lodash`、`zod`、`tslib`，经常能揪出同一个库因为版本冲突被打进来了 2–3 份。
+3. **只盯着首屏关键路径（Initial Chunks）**：HTML 里直接 `<script>` / `<link rel="modulepreload">` 引入的同步 Chunk 总量决定 LCP；异步弹窗 Chunk 只要不是几 MB，优先级远低于首屏。
 
 ---
 
-## 二、按 ROI 排序的六种手段
+## 2. 按 ROI（投入产出比）排序的六把瘦身手术刀
 
-### 1. 换库（收益最大，风险中等）
+### 1. 替换重型历史依赖（ROI 最高，1 天砍掉 30%–60%）
 
-| 老方案 | 替代 | 体积变化（gzip 估算） |
-| --- | --- | --- |
-| `moment`（含 locale） | `dayjs`（+ 2 个插件） | 230KB → 7KB |
-| `lodash`（全量） | `lodash-es` 按需 / 手写 | 70KB → 5–15KB |
-| `axios` | 原生 `fetch` 封装 | 13KB → 0 |
-| `classnames` | 模板字符串 | 1KB → 0 |
+| 高危老依赖 | 现代轻量替代 | 常见 gzip 体积变化 | 根因 |
+| --- | --- | --- | --- |
+| `moment`（默认打包全部语言包） | `dayjs` / `date-fns`（ESM 按需） | ~230KB → ~7KB | `moment` 把 100 多种 locale 全量打进 CJS |
+| `lodash`（CJS 整包） | `lodash-es` 按需 / 原生 ES2023 API | ~70KB → 3–12KB | CJS 无法 Tree-shaking |
+| `import * as Icons from 'lucide-react'` | 具名静态导入 `import { Search } from 'lucide-react'` | ~400KB → ~2KB | 命名空间动态索引阻断死代码消除 |
+| 大型全功能图表库全量导入 | 按需注册图表组件（如 ECharts `echarts/core`） | ~330KB → ~95KB | 只用折线图却把 3D/地图/雷达全打进来了 |
 
-收益最大，但要评估 API 差异与团队熟悉度。**新项目从一开始就别引入 moment。**
+### 2. 路由与重交互组件懒加载（削峰首屏）
 
-### 2. 按需引入（收益中等，成本极低）
-
-```ts
-// ❌ 整个库进来
-import { DatePicker } from 'antd';
-
-// ✅ 现代库本身支持 tree-shaking，但要确保 import 是静态可分析的
-// antd v5 已默认支持；老版本需要 babel-plugin-import
-```
-
-图标库是重灾区：`import * as Icons from 'lucide-react'` 会把 1500 个图标全打进来。
-
-### 3. 动态导入（收益取决于场景）
+**判据**：用户打开页面后 10 秒内大概率点不到的能力（富文本编辑器、代码高亮、图表大屏、PDF 导出、管理员设置弹窗），**一律通过动态 `import()` 拆出首屏**：
 
 ```ts
-// 非首屏才需要的能力
-const openEditor = async () => {
-  const { Editor } = await import('./Editor');   // 独立 chunk
-  return Editor;
-};
+// 点击"导出 PDF"按钮时才按需下载重型渲染库
+async function handleExportPdf(orderId: string) {
+  const { renderOrderPdf } = await import('@/features/pdf/renderOrderPdf');
+  await renderOrderPdf(orderId);
+}
 ```
 
-判断标准：**用户 10 秒内用不到的东西，都不该在首屏 chunk 里**（地图、图表、富文本、导出、上传）。
+### 3. 稳定依赖拆分 + 精准预加载（改善复访与路由切换）
 
-### 4. 分包与预加载（不是减体积，是改顺序）
+- 用 `manualChunks` / `splitChunks` 把极少变动的 `react` / `react-dom` 独立成 vendor chunk，配合 `contenthash` 实现跨发版长缓存；
+- 对用户**高概率跳转的下一页**（如列表页 hover 卡片时）插入 `<link rel="modulepreload">` 或提前调用 `import('./DetailPage')` 预热缓存，既不阻塞首屏，又实现点击秒开。
 
-```ts
-// 拆出稳定 vendor，提升缓存命中
-manualChunks: { react: ['react', 'react-dom'] }
+### 4. 图片与字体瘦身（往往比 JS 省得更多）
 
-// 告诉浏览器"下一页大概率要用"，提前空转下载
-<link rel="modulepreload" href="/assets/detail.js">
-```
+- **图片**：统一转 WebP / AVIF，严禁把 2,400px 宽的原图塞进 300px 卡片里（白白浪费 64 倍像素体积）；首屏 LCP 主图加 `fetchpriority="high"` 且**禁止**加 `loading="lazy"`；
+- **中文字体**：一套完整中文 TTF 动辄 8MB–15MB，必须用 `fonttools subset` 或按 Unicode Range 切片（或直接用系统字体栈），绝不能全量直出。
 
-### 5. 资源瘦身
+### 5. 传输层 Brotli 预压缩与防重复压缩
 
-- 图片：WebP/AVIF + 合理尺寸（一张 2000px 的图塞进 300px 容器是最常见的浪费）；
-- 字体：只保留需要的字重与字符子集（`fonttools subset`），中文字体尤其必须；
-- 图标：优先 SVG sprite 而不是 icon font。
+在 Nginx / CDN 开启 Brotli（比 Gzip 平均再省 15%–20%），更推荐在构建期用 `vite-plugin-compression` 直接预生成 `.br` / `.gz` 静态文件，配合 Nginx `brotli_static on; gzip_static on;` 实现零 CPU 实时压缩开销。
 
-### 6. 压缩与传输
+### 6. 消除隐形依赖膨胀（`pnpm why` + `overrides`）
 
-- JS/CSS 用 brotli（比 gzip 再小 15–20%），nginx 配 `brotli on;`；
-- 确认 CDN 没有对已压缩产物二次压缩（无效且耗 CPU）。
+一旦在树图里发现两个版本的同名库，执行 `pnpm why <pkg>` 找出拉入旧版本的元凶，能升则升，不能升则在确认兼容的前提下用 `pnpm.overrides` 强制收敛为单版本。
 
 ---
 
-## 三、把预算写进 CI：棘轮机制
+## 3. 把性能预算焊进 CI：棘轮机制（Ratchet）
 
-`size-limit` 是最省事的方案：它按"实际加载的 chunk"算 gzip 体积，超了就失败。
-
-```bash
-pnpm add -D size-limit @size-limit/file
-```
+单次优化只能爽一周；要让体积**只降不升**，必须把 `size-limit`（或自定义预算脚本）放进 CI 的 `build` Job 作为必过门禁：
 
 ```json
 // package.json
 {
   "size-limit": [
-    { "name": "首屏 JS", "path": "dist/assets/index-*.js", "limit": "150 kB" },
-    { "name": "首屏 CSS", "path": "dist/assets/index-*.css", "limit": "30 kB" },
-    { "name": "单个 chunk 上限", "path": "dist/assets/*.js", "limit": "250 kB" }
+    { "name": "首屏核心 JS（gzip）", "path": "dist/assets/index-*.js", "limit": "140 kB" },
+    { "name": "首屏 CSS（gzip）", "path": "dist/assets/index-*.css", "limit": "30 kB" },
+    { "name": "任意单 Chunk 上限（gzip）", "path": "dist/assets/*.js", "limit": "220 kB" }
   ]
 }
 ```
 
-```yaml
-# CI 里加一步（见 08 篇的 build job）
-- run: pnpm exec size-limit
+### 预算阈值设计的生死线
+
+| 错误设法 | 必然结局 | 正确设法（棘轮） |
+| --- | --- | --- |
+| 直接把阈值设成"理想值"（当前 300KB，硬设 120KB） | 第一天 CI 全红、阻断所有业务需求，下午就被团队删掉 | **Day 1 设为「当前实测值 + 2% 缓冲」**，立刻止血不准反弹 |
+| 只打 Warning 不阻断合并 | 没人看黄字，半年后静默膨胀一倍 | **超过阈值直接退出码 1 阻断 PR**；确需引入大库必须在 PR 里写明替换/懒加载方案并经架构评审调额 |
+| 一成不变不复盘 | 永远停在旧水位 | 每月优化砍掉 20KB 后，**同步把预算上限下调 20KB**，锁死战果 |
+
+---
+
+## 4. 体积预算如何映射到用户体验指标（Core Web Vitals）
+
+| 指标 | 生产达标红线（75 分位） | 与构建产物的直接因果 |
+| --- | --- | --- |
+| **LCP（最大内容绘制）** | 不超过 2.5s | 受首屏同步 JS/CSS 传输体积、LCP 主图尺寸与字体加载阻塞直接支配 |
+| **INP（交互到下一帧绘制）** | 不超过 200ms | 受未压缩 JS 总量（主线程解析/水合长任务）与同步重计算阻塞支配 |
+| **CLS（累积布局偏移）** | 不超过 0.1 | 受未声明宽高的图片、异步广告位与 Web 字体回退切换支配 |
+
+---
+
+## 5. 完整可运行 Demo：`demo-09-bundle-budget-gate.ts`
+
+下面的零依赖 TypeScript 脚本直接调用 Node 内置 `node:zlib` 的真实 `gzipSync`，完整实现了一个**构建产物分析 + 重复依赖检测 + 性能预算棘轮门禁引擎**，跑通 4 组生产断言：**① 真实计算各 Chunk 的 raw 与 gzip 字节数，核算首屏同步 JS 总量**、**② 扫描跨 Chunk 重复依赖多版本（揪出双份 `dayjs`）**、**③ 预算门禁拦截超标的同步首屏 Chunk 或超限单 Chunk**、**④ 棘轮收紧校验（禁止无审批调高预算上限，只允许持平或收紧）**！
+
+保存为 `demo-09-bundle-budget-gate.ts`，直接运行：
+
+```ts
+// demo-09-bundle-budget-gate.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-09-bundle-budget-gate.ts
+// 直接运行（Node 22.18+/24）：node demo-09-bundle-budget-gate.ts
+import assert from 'node:assert/strict';
+import zlib from 'node:zlib';
+
+interface BuiltChunk {
+  readonly fileName: string;
+  readonly isInitial: boolean; // 是否在首屏同步加载
+  readonly content: string;
+  readonly packages: readonly { name: string; version: string }[];
+}
+
+interface BudgetConfig {
+  readonly maxInitialGzipBytes: number;
+  readonly maxSingleChunkGzipBytes: number;
+  readonly maxInitialRawBytes: number; // 同时守住主线程解析开销
+}
+
+interface AuditReport {
+  readonly pass: boolean;
+  readonly initialGzipBytes: number;
+  readonly initialRawBytes: number;
+  readonly duplicatePackages: readonly string[];
+  readonly violations: readonly string[];
+}
+
+function auditBundle(chunks: readonly BuiltChunk[], budget: BudgetConfig): AuditReport {
+  let initialGzipBytes = 0;
+  let initialRawBytes = 0;
+  const violations: string[] = [];
+  const pkgVersions = new Map<string, Set<string>>();
+
+  for (const chunk of chunks) {
+    const rawBuf = Buffer.from(chunk.content, 'utf8');
+    const gzipBuf = zlib.gzipSync(rawBuf, { level: 9 });
+
+    if (chunk.isInitial) {
+      initialRawBytes += rawBuf.byteLength;
+      initialGzipBytes += gzipBuf.byteLength;
+    }
+
+    if (gzipBuf.byteLength > budget.maxSingleChunkGzipBytes) {
+      violations.push(
+        `Chunk ${chunk.fileName} gzip ${gzipBuf.byteLength}B exceeds single limit ${budget.maxSingleChunkGzipBytes}B`,
+      );
+    }
+
+    for (const p of chunk.packages) {
+      const set = pkgVersions.get(p.name) ?? new Set<string>();
+      set.add(p.version);
+      pkgVersions.set(p.name, set);
+    }
+  }
+
+  if (initialGzipBytes > budget.maxInitialGzipBytes) {
+    violations.push(
+      `Initial JS gzip ${initialGzipBytes}B exceeds budget ${budget.maxInitialGzipBytes}B`,
+    );
+  }
+  if (initialRawBytes > budget.maxInitialRawBytes) {
+    violations.push(
+      `Initial JS raw ${initialRawBytes}B exceeds parse budget ${budget.maxInitialRawBytes}B`,
+    );
+  }
+
+  const duplicatePackages: string[] = [];
+  for (const [name, versions] of pkgVersions.entries()) {
+    if (versions.size > 1) {
+      duplicatePackages.push(`${name}@${[...versions].sort().join('+')}`);
+    }
+  }
+
+  return {
+    pass: violations.length === 0 && duplicatePackages.length === 0,
+    initialGzipBytes,
+    initialRawBytes,
+    duplicatePackages,
+    violations,
+  };
+}
+
+// 棘轮规则校验：未获显式审批时，PR 不允许把预算上限调松！
+function validateBudgetRatchet(opts: {
+  prevLimitBytes: number;
+  nextLimitBytes: number;
+  hasArchApproval: boolean;
+}): { ok: boolean; reason: string } {
+  if (opts.nextLimitBytes > opts.prevLimitBytes && !opts.hasArchApproval) {
+    return {
+      ok: false,
+      reason: `Ratchet violation: budget loosened from ${opts.prevLimitBytes} to ${opts.nextLimitBytes} without approval`,
+    };
+  }
+  return { ok: true, reason: 'Ratchet respected' };
+}
+
+// 造一段伪随机不可过度压缩的 JS 字符串来贴近真实压缩率
+function makePayload(seed: string, units: number): string {
+  const lines: string[] = [];
+  for (let i = 0; i < units; i += 1) {
+    lines.push(`export const f_${seed}_${i} = (x) => (x * ${(i * 37 + 13) % 997}) ^ ${i * 19};`);
+  }
+  return lines.join('\n');
+}
+
+// --- 断言验证 ---
+const budget: BudgetConfig = {
+  maxInitialGzipBytes: 2_500,
+  maxSingleChunkGzipBytes: 2_000,
+  maxInitialRawBytes: 12_000,
+};
+
+// A. 健康产物：核心首屏在预算内，重型编辑器拆在异步 chunk 且无重复依赖 -> PASS
+const healthyChunks: BuiltChunk[] = [
+  {
+    fileName: 'index.a1b2c3.js',
+    isInitial: true,
+    content: makePayload('app', 60),
+    packages: [{ name: 'dayjs', version: '1.11.13' }],
+  },
+  {
+    fileName: 'vendor-react.d4e5f6.js',
+    isInitial: true,
+    content: makePayload('react', 50),
+    packages: [{ name: 'react', version: '19.0.0' }],
+  },
+  {
+    fileName: 'async-editor.998877.js',
+    isInitial: false, // 异步懒加载，不计入首屏预算
+    content: makePayload('editor', 80),
+    packages: [{ name: 'codemirror', version: '6.0.1' }],
+  },
+];
+const okReport = auditBundle(healthyChunks, budget);
+assert.equal(okReport.pass, true);
+assert.equal(okReport.duplicatePackages.length, 0);
+assert.ok(okReport.initialGzipBytes < okReport.initialRawBytes);
+
+// B. 劣化产物：往首屏塞入大体积代码 + 出现双份 dayjs -> 门禁精准拦截！
+const bloatedChunks: BuiltChunk[] = [
+  ...healthyChunks,
+  {
+    fileName: 'vendor-moment-oops.112233.js',
+    isInitial: true,
+    content: makePayload('moment', 220),
+    packages: [{ name: 'dayjs', version: '1.10.7' }], // 与 1.11.13 冲突
+  },
+];
+const failReport = auditBundle(bloatedChunks, budget);
+assert.equal(failReport.pass, false);
+assert.deepEqual(failReport.duplicatePackages, ['dayjs@1.10.7+1.11.13']);
+assert.ok(failReport.violations.some((v) => v.includes('Initial JS gzip')));
+assert.ok(failReport.violations.some((v) => v.includes('Initial JS raw')));
+
+// C. 棘轮校验：私自调松预算被拦，收紧预算放行
+assert.equal(
+  validateBudgetRatchet({ prevLimitBytes: 150_000, nextLimitBytes: 180_000, hasArchApproval: false }).ok,
+  false,
+);
+assert.equal(
+  validateBudgetRatchet({ prevLimitBytes: 150_000, nextLimitBytes: 135_000, hasArchApproval: false }).ok,
+  true,
+);
+
+console.log('✅ demo-09-bundle-budget-gate 全部 3 组体积/重复依赖/棘轮断言通过');
 ```
 
-关键是**预算从"当前值"开始，只降不升**：
-
-| 做法 | 效果 |
-| --- | --- |
-| 预算设成"理想值" | 第一天就红，团队直接注释掉这一步 |
-| 预算设成"当前值 + 0%" | 谁加谁红，被迫先优化再加功能 |
-| 每月 review 一次并下调 5% | 持续瘦身 |
-
-这套机制叫**棘轮（ratchet）**：只允许往一个方向转。它是唯一能防反弹的办法。
-
 ---
 
-## 四、性能预算不只是体积
-
-体积只是手段，用户感知的是指标：
-
-| 指标 | 目标（移动 4G） | 直接相关 |
-| --- | --- | --- |
-| **LCP**（最大内容绘制） | < 2.5s | 首屏 JS/CSS、图片、字体 |
-| **INP**（交互到绘制） | < 200ms | 主线程长任务、大组件渲染 |
-| **CLS**（布局偏移） | < 0.1 | 图片缺尺寸、字体切换、动态插入 |
-
-体积预算卡住的是 LCP 的主要来源；INP 靠代码分割与长任务拆分（见[浏览器与性能那篇](/blog/posts/browser-roadmap-12-project-perf-budget/)）；CLS 靠显式尺寸。
-
----
-
-## 常见坑
+## 6. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 报告里某库占 3MB，但线上没感觉 | 看的是未压缩体积 | 看 gzip/brotli 列 |
-| 按需引入后体积没变 | 包是 CJS 的，摇不掉 | 换 ESM 版本（`lodash-es`） |
-| 同一个库出现两份 | 版本冲突（依赖树里两个 major） | `pnpm why <pkg>` 定位，用 `overrides` 收敛 |
-| 拆了 chunk 但首屏更慢 | 拆太碎，HTTP/1.1 请求数爆炸 | 合并小 chunk（>20KB 才值得单独拆） |
-| size-limit 数字和报告对不上 | 它按"实际请求链"算，而非全量产物 | 以 size-limit 为准（更接近用户真实下载量） |
-| 预算加了没人管 | 只在 CI 报警，没人在意 | 把"体积变化"写进 PR 模板，超标必须说明 |
+| 报告里一个库占 2.5MB，但 gzip 只有 240KB，觉得不用管 | 忽略了移动端解压缩后的 JS 解析与执行成本（raw 体积直接拖慢 INP） | 首屏预算同时监控 `gzip`（网络）与 `raw`（主线程解析） |
+| 把 `import { debounce } from 'lodash'` 改完体积纹丝不动 | `lodash` 是 CJS 包，不支持 ESM 静态摇树 | 换成 `lodash-es` 或按单文件子路径 `lodash/debounce` 导入 |
+| 拆了 50 个极小的异步 Chunk 后页面反而更慢 | 过度切分导致 Gzip 字典效率下降且增加请求瀑布流 | 仅对大于 25KB 或真实路由边界进行拆分，小工具合并进公共块 |
+| 在首屏 LCP 大图上加了 `loading="lazy"`，LCP 反而退化 600ms | `lazy` 延迟了浏览器预加载扫描器发现主图的时机 | 首屏可见核心图片移除 `loading="lazy"`，改为 `fetchpriority="high"` |
+| CI 里加了 `size-limit`，结果预算超标时同事顺手把 `limit` 改大就合并了 | 缺少预算棘轮的 Code Review 红线（`CODEOWNERS`） | 把 `package.json` 或 `.size-limit.json` 纳入核心维护者审批，调大预算必附说明 |
+| 每次发版把 `dist/stats.html` 一起传上了生产静态目录 | 未区分日常构建与 `ANALYZE=1` 分析构建 | 仅在 `ANALYZE=1` 环境变量下启用 visualizer，且输出到 `.tmp` 或排除上传 |
 
 ---
 
-## 验收清单
+## 7. 验收清单
 
-- [ ] 能给出首屏 JS 的 **gzip 后**体积，以及最大的 3 个模块名
-- [ ] 项目里没有 moment / 全量 lodash / 全量图标库
-- [ ] 非首屏能力（图表、编辑器、地图）走动态导入，且有独立 chunk
-- [ ] 稳定三方包被拆成独立 chunk，改业务代码不改变其 hash
-- [ ] CI 里有 `size-limit`，且预算是"当前值"而不是理想值
-- [ ] 能说出你项目的 LCP 目标值和当前实测值
+- [ ] 能用 `rollup-plugin-visualizer` 或 `source-map-explorer` 列出首屏体积最大的前 3 个模块及其 raw/gzip 字节数
+- [ ] 项目内无 `moment`、无全量 `lodash`、无 `import * as Icons` 通配图标导入
+- [ ] 图表、富文本、地图、导出等非首屏重模块已全部走动态 `import()` 拆成独立异步 Chunk
+- [ ] 通过 `pnpm why` 与树图确认核心依赖无多版本重复打包
+- [ ] CI 已接入 `size-limit`（或等价脚本），阈值按当前基线设棘轮且超标即阻断
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-09-bundle-budget-gate.ts`
 
 ---
 
-## 练习
+## 8. 练习
 
-1. **找到体积最大的三个模块**：用 visualizer 生成报告，按 gzip 排列，记录名字与大小。
-   *自检*：三个模块加起来占首屏 JS 的比例 > 50%，说明找对了方向。
-2. **做一次换库实验**：把 moment 换成 dayjs（只替换用到的 API），对比构建产物 gzip 体积。
-   *自检*：给出前后数字，并说明为什么 locale 是 moment 体积的主要来源。
-3. **给 CI 加预算并故意超标**：配一个把 `limit` 设成当前值 80% 的预算，推一次看是否变红，再调回。
-   *自检*：能解释"预算设太严会被直接删掉"，以及棘轮为什么要从当前值开始。
+1. **做一次真实产物解剖**：运行 `ANALYZE=1 pnpm build` 生成报告，按 gzip 体积排序记下首屏前 3 大模块名称及占比。  
+   **自检**：若前 3 大模块合计占首屏 JS 超过 50%，写出针对其中至少 1 个模块的可执行瘦身方案（换库或懒加载）。
+2. **用 `source-map-explorer` 查证重复依赖**：对生产构建的 `.js` + `.map` 跑一次分析，检查是否存在同一个第三方包出现两份以上目录路径。  
+   **自检**：记录完整检查结果；若发现重复版本，用 `pnpm why` 查明引入链。
+3. **接入一条会真正变红的 CI 体积门禁**：按当前首屏 gzip 体积配置 `size-limit`，临时在入口引入一个大 JSON 文件验证门禁报红退出，再删掉恢复绿灯。  
+   **自检**：超标时命令行明确打印超出字节数并返回非零退出码。
+
+---
+
+## 小结
+
+体积优化的三步闭环：**先看图找大头（同时看 gzip 与 raw）→ 按 ROI 从换库与懒加载下手 → 把当前水位锁进 CI 棘轮**。接下来两篇讨论中大型组织演进的两个重型架构工具：微前端与 Monorepo。

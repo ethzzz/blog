@@ -1,48 +1,56 @@
 ---
 title: '16 · 组件库 / NPM 包发布与版本治理（扩展篇）'
 published: 2026-11-05T20:00:00+08:00
-description: '补齐工程化路线最后一公里：从目录与 exports 映射、ESM/CJS 双产物、peerDependencies，到 Changesets 版本与 changelog、dist-tags 预发布、npm provenance 与发布前冒烟，给出可执行的发包清单。'
+description: '工程化最后一公里：package.json 条件 exports 顺序与双产物（ESM/CJS + .d.ts/.d.cts）机理、peerDependencies 边界、Changesets 自动化版本、dist-tags 预发布、OIDC npm provenance 与 publint/attw 发包前六道检查。'
 tags: [前端工程化, npm, 组件库, Changesets, semver, 发布]
 category: 前端工程化学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 前 15 篇把构建、规范、CI、Monorepo、质量门禁与交付都讲完了，但「把代码变成别人能 `npm install` 的包」这一步一直没落地。
-> 发包不是 `npm publish` 一条命令：入口映射错一个条件，用户就会遇到「类型找不到 / ESM 报错 / 打包后重复 React」。
-> 这一篇按「结构 → 产物 → 依赖 → 版本 → 发布 → 验证」走一遍。
+> 把业务代码打成自己部署的网站只是半程；**把组件库或 SDK 发布成别人 `pnpm add` 就能在 ESM、CJS、Vite、Webpack、Next.js、TypeScript `NodeNext` 下零报错消费的 NPM 包**，才是检验工程化功底的试金石。发包绝不是敲一行 `npm publish`——`exports` 里 `types` 放错了一行顺序，就会让下游所有 TS 用户类型全丢！
 
-## 1. 包的结构：先决定别人怎么 import
+---
 
-```
-my-ui/
+## 1. 包结构与 `exports` 条件映射：先定契约再写代码
+
+在写第一行构建配置前，先在 `package.json` 设计好你的对外入口契约：
+
+```text
+@acme/ui/
 ├── src/
 │   └── index.ts
 ├── dist/
-│   ├── index.js          ESM
-│   ├── index.cjs         CJS
-│   ├── index.d.ts        ESM 类型
-│   └── index.d.cts       CJS 类型
+│   ├── index.js          # ESM 产物（因为 package.json 声明了 "type": "module"）
+│   ├── index.d.ts        # ESM 类型声明
+│   ├── index.cjs         # CJS 产物（显式 .cjs 后缀，绝不与 ESM 混用）
+│   ├── index.d.cts       # CJS 专属类型声明（NodeNext 下 require 必需！）
+│   └── styles.css        # 独立样式入口
 ├── package.json
 ├── tsconfig.json
 └── tsup.config.ts
 ```
 
-```jsonc
+```json
 {
   "name": "@acme/ui",
   "version": "1.4.0",
   "type": "module",
   "sideEffects": ["*.css"],
-  "files": ["dist"],
+  "files": ["dist", "README.md", "LICENSE"],
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     },
     "./styles.css": "./dist/styles.css",
     "./package.json": "./package.json"
@@ -50,232 +58,305 @@ my-ui/
 }
 ```
 
-几个约定：
+### 两个最容易踩爆的底层机制
 
-| 字段 | 作用 | 常见错误 |
-| :-- | :-- | :-- |
-| `exports` | 现代解析入口（优先级最高） | 只写 `main`，ESM 项目拿不到 |
-| `types` | 类型入口 | 放在 `import/require` 之后，TS 找不到 |
-| `sideEffects` | 帮助 tree-shaking | 漏标 CSS，样式被摇掉 |
-| `files` | 发布白名单 | 把 `src/`、测试、sourcemap 一起发出去 |
-| `type: module` | `.js` 视为 ESM | CJS 产物必须用 `.cjs` 后缀 |
+1. **为什么 `exports` 里的 `"types"` 必须永远排在 `"default"` / `"import"` / `"require"` 前面？**
+   Node.js 与 TypeScript 解析条件导出对象时**严格按属性定义顺序自上而下短路匹配**。如果你写成 `{ "import": "./dist/index.js", "types": "./dist/index.d.ts" }`，TypeScript 在解析 ESM 导入时先命中了 `"import"` 就直接返回，永远看不到排在后面的 `"types"`！
+2. **为什么双产物需要分别提供 `.d.ts` 与 `.d.cts`（Masquerading as ESM 陷阱）？**
+   在 `"type": "module"` 的包里，`.d.ts` 文件会被 TypeScript 的 `moduleResolution: "NodeNext"` 视为 **ESM 类型**。如果下游是一个 CommonJS 项目执行 `require('@acme/ui')`，而你的 `exports.require` 却复用了 ESM 的 `./dist/index.d.ts`，TypeScript 会报经典的「Masquerading as ESM」错误（`attw` 工具会直接标红拦下）！正确做法是分别为 `import` 配 `.d.ts`、为 `require` 配 `.d.cts`。
 
-**`exports` 的顺序有讲究**：`types` 必须放在最前面（TS 的自定义条件先匹配），然后 `import`、`require`、`default`。
+---
 
-## 2. 双产物：ESM + CJS 不是复制两份
+## 2. 双产物构建（tsup）与依赖边界铁律
 
-用 `tsup`（esbuild）最省事：
+### tsup 一站式输出双格式 + 双类型声明
 
 ```ts
 // tsup.config.ts
-import { defineConfig } from "tsup";
+import { defineConfig } from 'tsup';
 
 export default defineConfig({
-  entry: ["src/index.ts"],
-  format: ["esm", "cjs"],
+  entry: ['src/index.ts'],
+  format: ['esm', 'cjs'], // 自动产出 index.js + index.cjs 以及 index.d.ts + index.d.cts
   dts: true,
   clean: true,
   sourcemap: true,
-  external: ["react", "react-dom"],
   treeshake: true,
+  // 宿主提供的框架运行时必须 external，绝不打进库产物！
+  external: ['react', 'react-dom', 'react/jsx-runtime'],
 });
 ```
 
-产物命名要显式：
+### 三类依赖的生死红线
 
-```jsonc
-{
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs"
+| 字段 | 归属准则 | 典型例子 | 放错后果 |
+| --- | --- | --- | --- |
+| `dependencies` | 库自身运行必需、且不要求与宿主共享单例的小型工具 | `clsx`、`floating-ui` | 把 `react` 放这里 → 宿主装出两份 React，Hooks 崩溃 |
+| `peerDependencies` | **必须与宿主共享唯一实例**的框架或核心运行时 | `react`、`react-dom`、`vue` | 范围写 `*` 失去兼容保护，写死 `18.2.0` 卡死用户升级；推荐主版本区间 `^18.2.0 \|\| ^19.0.0` |
+| `devDependencies` | 仅本仓开发/测试/打包所需（发包时宿主不装） | `tsup`、`vitest`、`typescript`、`publint` | 误把运行时工具放这里 → 用户安装后运行时报找不到模块 |
+
+> **`files` 白名单红线**：永远用白名单 `"files": ["dist"]` 精确声明打包进 `.tgz` 的文件（`package.json`、`README.md`、`LICENSE` npm 会自动包含），切勿依赖黑名单 `.npmignore`——否则一不小心就会把 `.env.local`、测试固件、甚至 50MB 的截图目录发到公网 npm！
+
+---
+
+## 3. Changesets 自动化版本、预发布 `dist-tags` 与 OIDC Provenance
+
+### 预发布绝不污染 `latest` 标签
+
+发测试版时千万别直接跑 `npm publish`（默认会立刻把 `latest` 指针切到你的 `beta` 版，导致所有执行 `pnpm add @acme/ui` 的正式用户全装上测试版！）：
+
+```bash
+# 1. 预发布：必须显式带 --tag beta（或 next / canary）
+pnpm version 1.5.0-beta.0 --no-git-tag-version
+pnpm publish --tag beta --no-git-checks
+# 用户按需尝鲜：pnpm add @acme/ui@beta（不影响 latest！）
+
+# 2. 正式版发布：Changesets 自动升级版本、写 CHANGELOG、发 latest 并打 Tag
+pnpm changeset version
+pnpm install --lockfile-only
+pnpm changeset publish
+```
+
+### 供应链安全加分项：`--provenance`（SLSA 来源证明）
+
+在 GitHub Actions 里给发布 Job 配置 `permissions: { id-token: write, contents: write }` 并执行 `npm publish --provenance --access public`（或使用 npm Trusted Publishing OIDC 免长期密钥）：npm 官网包页面会点亮绿色验证徽章，密码学证明该 `.tgz` 确由指定公开仓库的指定 Commit 在干净 CI 环境中构建产出，杜绝开发者本机被盗号投毒。
+
+---
+
+## 4. 发包前必过的六道自动化检查
+
+```bash
+# 1. 类型与双产物构建
+pnpm exec tsc --noEmit && pnpm run build
+
+# 2. 清点即将发往 npm 的真实文件清单（杜绝泄露源码/密钥/大文件）
+npm pack --dry-run
+
+# 3. 校验 package.json exports / main / types / 扩展名是否合乎生态规范
+npx publint
+
+# 4. 校验 ESM/CJS/Bundler/Node16 四种解析模式下类型声明是否全部无误
+npx @arethetypeswrong/cli --pack .
+
+# 5. 真实打成 tarball 装到隔离临时目录，分别用 ESM import 和 CJS require 实测导入
+PKG=$(npm pack --silent)
+TMP=$(mktemp -d)
+(cd "$TMP" && npm init -y >/dev/null && npm install "$OLDPWD/$PKG" >/dev/null \
+  && node --input-type=module -e "import * as m from '@acme/ui'; console.log('ESM ok:', Object.keys(m))" \
+  && node -e "const m = require('@acme/ui'); console.log('CJS ok:', Object.keys(m))")
+rm -rf "$TMP" "$PKG"
+```
+
+### 发错版本怎么补救？`deprecate` + 发 Patch，绝不靠 `unpublish`
+
+npm 不允许覆盖已发布的同一版本号；一旦发了带严重 Bug 的 `1.4.1`：
+- **标准正道**：立刻发修复版 `1.4.2`，并执行 `npm deprecate @acme/ui@1.4.1 "样式缺失，请立即升级至 1.4.2"` 警示所有安装方；
+- **严禁习惯性 `npm unpublish`**：哪怕在 72 小时窗口内撤包，也会导致所有已把 `1.4.1` 锁进 `pnpm-lock.yaml` 的下游业务 CI 瞬间全红崩溃！
+
+---
+
+## 5. 完整可运行 Demo：`demo-16-npm-pkg-validator.ts`
+
+下面的零依赖 TypeScript 脚本手写了一套轻量级 **`publint` + `attw` + 发包安全预检引擎**，一次跑通 5 组发包门禁断言：**① 校验 `exports` 条件顺序（`"types"` 排在 `"default"` 后立刻报错）**、**② 校验 `"type": "module"` 下 ESM/CJS 双产物与 `.d.ts`/`.d.cts` 类型匹配（防止 CJS 误拿 ESM 类型）**、**③ 拦截 `react`/`react-dom` 误写入 `dependencies` 而不是 `peerDependencies`**、**④ 校验 `files` 白名单与 `sideEffects`（拦截 `.env`/`src/` 泄露与 CSS 被误摇树）**、**⑤ 校验预发布版本号（如 `1.5.0-beta.0`）严禁发布到 `latest` dist-tag**！
+
+保存为 `demo-16-npm-pkg-validator.ts`，直接运行：
+
+```ts
+// demo-16-npm-pkg-validator.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-16-npm-pkg-validator.ts
+// 直接运行（Node 22.18+/24）：node demo-16-npm-pkg-validator.ts
+import assert from 'node:assert/strict';
+
+interface ExportConditionMap {
+  readonly [condition: string]: string | ExportConditionMap;
+}
+
+interface PackageManifest {
+  readonly name: string;
+  readonly version: string;
+  readonly type?: 'module' | 'commonjs';
+  readonly files?: readonly string[];
+  readonly sideEffects?: boolean | readonly string[];
+  readonly exports?: Readonly<Record<string, string | ExportConditionMap>>;
+  readonly dependencies?: Readonly<Record<string, string>>;
+  readonly peerDependencies?: Readonly<Record<string, string>>;
+}
+
+interface PublishPlan {
+  readonly manifest: PackageManifest;
+  readonly packedFiles: readonly string[];
+  readonly distTag: string;
+  readonly hasCssAssets: boolean;
+}
+
+const PEER_ONLY_FRAMEWORKS = new Set(['react', 'react-dom', 'vue', 'svelte']);
+
+function validateConditionOrder(pathKey: string, obj: ExportConditionMap, errors: string[]): void {
+  const keys = Object.keys(obj);
+  const typesIdx = keys.indexOf('types');
+  if (typesIdx > 0) {
+    errors.push(`exports["${pathKey}"]: "types" MUST be the first condition (found at index ${typesIdx})`);
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === 'object' && v !== null) {
+      validateConditionOrder(`${pathKey}.${k}`, v, errors);
     }
   }
 }
-```
 
-如果 CJS 需要独立的类型声明（`d.cts`），确保构建工具生成或在 `exports.require.types` 指向它。**不要**让 CJS 用户拿到 ESM 的 `.d.ts`——在 `moduleResolution: node16` 的项目里会报「ESM 类型不能被 require」。
+function validatePublishPlan(plan: PublishPlan): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  const { manifest, packedFiles, distTag, hasCssAssets } = plan;
 
-## 3. 依赖边界：dependencies / peerDependencies / devDependencies
-
-| 类型 | 放什么 | 例子 |
-| :-- | :-- | :-- |
-| `dependencies` | 包运行时**自己**用、用户不需要感知 | `clsx`、`date-fns` |
-| `peerDependencies` | 用户必须提供、且要和用户版本一致 | `react`、`react-dom`、`vue` |
-| `devDependencies` | 只在本仓开发/构建用 | `typescript`、`vitest`、`tsup` |
-
-组件库把 React 写进 `dependencies` 的后果：用户项目里出现两份 React → hooks 报错、包体积翻倍。
-
-```jsonc
-{
-  "peerDependencies": {
-    "react": ">=18.0.0 <20.0.0",
-    "react-dom": ">=18.0.0 <20.0.0"
-  },
-  "peerDependenciesMeta": {
-    "react-dom": { "optional": true }
+  // 1. exports 顺序 + 双产物后缀与类型匹配检查（模拟 publint + attw）
+  const rootExp = manifest.exports?.['.'];
+  if (!rootExp || typeof rootExp !== 'object') {
+    errors.push('Missing object exports["."] entry');
+  } else {
+    validateConditionOrder('.', rootExp, errors);
+    const reqEntry = rootExp['require'];
+    if (manifest.type === 'module' && typeof reqEntry === 'object' && reqEntry !== null) {
+      const cjsCode = reqEntry['default'];
+      const cjsTypes = reqEntry['types'];
+      if (typeof cjsCode === 'string' && !cjsCode.endsWith('.cjs')) {
+        errors.push(`Under type:"module", require.default must end with .cjs (got ${cjsCode})`);
+      }
+      if (typeof cjsTypes === 'string' && !cjsTypes.endsWith('.d.cts')) {
+        errors.push(`Masquerading as ESM: require.types should be .d.cts (got ${cjsTypes})`);
+      }
+    }
   }
+
+  // 2. 框架类依赖必须放 peerDependencies，严禁放 dependencies
+  for (const dep of Object.keys(manifest.dependencies ?? {})) {
+    if (PEER_ONLY_FRAMEWORKS.has(dep)) {
+      errors.push(`Framework "${dep}" MUST be in peerDependencies, not dependencies`);
+    }
+  }
+
+  // 3. files 白名单与敏感文件防泄露检查
+  if (!manifest.files || manifest.files.length === 0) {
+    errors.push('MUST declare explicit "files" allowlist in package.json');
+  }
+  for (const f of packedFiles) {
+    if (/^\.env/.test(f) || f.startsWith('src/') || f.endsWith('.test.ts')) {
+      errors.push(`Forbidden file in tarball: ${f}`);
+    }
+  }
+
+  // 4. 包含样式的组件库不能把 sideEffects 设为 false
+  if (hasCssAssets && manifest.sideEffects === false) {
+    errors.push('sideEffects: false will tree-shake away CSS! Use ["*.css"]');
+  }
+
+  // 5. 预发布版本号（含 -beta / -rc / -alpha）严禁发布到 latest dist-tag！
+  const isPrerelease = /-[0-9A-Za-z.-]+$/.test(manifest.version);
+  if (isPrerelease && distTag === 'latest') {
+    errors.push(`Prerelease version "${manifest.version}" MUST NOT publish to "latest" dist-tag`);
+  }
+
+  return { ok: errors.length === 0, errors };
 }
+
+// --- 断言验证 ---
+// A. 完美合规的组件库发布方案 -> 0 错误放行
+const goodPlan: PublishPlan = {
+  manifest: {
+    name: '@acme/ui',
+    version: '1.4.0',
+    type: 'module',
+    files: ['dist'],
+    sideEffects: ['*.css'],
+    exports: {
+      '.': {
+        import: { types: './dist/index.d.ts', default: './dist/index.js' },
+        require: { types: './dist/index.d.cts', default: './dist/index.cjs' },
+      },
+      './styles.css': './dist/styles.css',
+    },
+    dependencies: { clsx: '^2.1.0' },
+    peerDependencies: { react: '^18.2.0 || ^19.0.0', 'react-dom': '^18.2.0 || ^19.0.0' },
+  },
+  packedFiles: ['package.json', 'README.md', 'dist/index.js', 'dist/index.cjs', 'dist/index.d.ts', 'dist/index.d.cts', 'dist/styles.css'],
+  distTag: 'latest',
+  hasCssAssets: true,
+};
+assert.deepEqual(validatePublishPlan(goodPlan), { ok: true, errors: [] });
+
+// B. 预发布 beta 版配 --tag beta -> 合规放行
+assert.equal(
+  validatePublishPlan({ ...goodPlan, manifest: { ...goodPlan.manifest, version: '1.5.0-beta.0' }, distTag: 'beta' }).ok,
+  true,
+);
+
+// C. 踩满全部 6 个典型坑的坏方案 -> 逐条精准拦截！
+const badPlan: PublishPlan = {
+  manifest: {
+    name: '@acme/ui',
+    version: '1.5.0-beta.1',
+    type: 'module',
+    sideEffects: false, // 坑 1：把 CSS 摇没
+    exports: {
+      '.': {
+        import: { default: './dist/index.js', types: './dist/index.d.ts' }, // 坑 2：types 放 default 后面！
+        require: { types: './dist/index.d.ts', default: './dist/index.js' }, // 坑 3：CJS 误用 .js 与 .d.ts
+      },
+    },
+    dependencies: { react: '^19.0.0' }, // 坑 4：react 放进 dependencies
+  },
+  packedFiles: ['package.json', '.env.local', 'src/Button.tsx'], // 坑 5：缺 files 白名单且泄露 .env 与 src
+  distTag: 'latest', // 坑 6：beta 版覆盖了 latest
+  hasCssAssets: true,
+};
+const badRes = validatePublishPlan(badPlan);
+assert.equal(badRes.ok, false);
+assert.ok(badRes.errors.some((e) => e.includes('"types" MUST be the first condition')));
+assert.ok(badRes.errors.some((e) => e.includes('Masquerading as ESM')));
+assert.ok(badRes.errors.some((e) => e.includes('peerDependencies')));
+assert.ok(badRes.errors.some((e) => e.includes('Forbidden file in tarball: .env.local')));
+assert.ok(badRes.errors.some((e) => e.includes('sideEffects: false')));
+assert.ok(badRes.errors.some((e) => e.includes('MUST NOT publish to "latest"')));
+
+console.log('✅ demo-16-npm-pkg-validator 全部发包契约/双产物/依赖/tag 断言通过');
 ```
 
-范围写太宽（`*`）等于没约束，写太窄（`18.2.0`）会让用户升级困难；用主版本区间 + 明确的支持矩阵。
-
-## 4. 版本与发布：交给 Changesets
-
-手改 `version` 迟早出错。Monorepo/单包都用 Changesets：
-
-```bash
-npm i -D @changesets/cli
-npx changeset init
-```
-
-每次改动提交一个 changeset：
-
-```md
 ---
-"@acme/ui": minor
+
+## 6. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 下游 TS 用户导入包时完全没有类型提示或报找不到声明 | `exports` 里 `"types"` 写在了 `"import"`/`"default"` 之后，或 `files` 漏了 `.d.ts` | `"types"` 永远置于每个条件对象第一位，用 `publint` 核验 |
+| 下游 CommonJS + `NodeNext` 项目导入报 `Masquerading as ESM` | `"type": "module"` 的包给 `require` 入口指向了 `.d.ts` 而非 `.d.cts` | 用 `tsup` 等工具同时产出 `.d.ts` 与 `.d.cts` 并在 `exports` 分别指向，用 `attw --pack .` 验证全绿 |
+| 用户装了你的组件库后直接报 `Invalid hook call` | 把 `react` 写进了 `dependencies` 或构建时忘了把 `react` 标为 `external` | 移入 `peerDependencies` 并在构建配置 `external: ['react', 'react-dom', 'react/jsx-runtime']` |
+| 用户生产打包后组件库样式全没了 | `package.json` 写了 `"sideEffects": false` 把样式导入摇掉了 | 改为 `"sideEffects": ["*.css", "*.scss"]` 并在 `exports` 显式暴露样式入口 |
+| 发完测试版 `1.5.0-beta.0` 后，正式用户执行 `npm i` 全装上了 beta 版 | 忘了加 `--tag beta`，npm 默认把 `latest` 指向了刚发的版本 | 预发布必加 `--tag beta`；若已误发立即用 `npm dist-tag add pkg@1.4.0 latest` 切回 |
+| `npm pack` 打出 15MB 的包，甚至带上了 `.env` 与单元测试 | 没写 `files` 白名单 | 显式声明 `"files": ["dist"]`，发包前强制检查 `npm pack --dry-run` |
+
 ---
 
-新增 Toast 组件；Button 增加 loading 状态。
-```
+## 7. 验收清单
 
-发布流程：
+- [ ] `package.json` 已声明 `files` 白名单、`sideEffects`（含样式白名单）与顺序正确的条件 `exports`
+- [ ] 双产物（ESM `.js` + `.d.ts`、CJS `.cjs` + `.d.cts`）齐备，`npx publint` 与 `npx @arethetypeswrong/cli --pack .` 全部全绿通过
+- [ ] 框架依赖（`react`/`vue` 等）位于 `peerDependencies` 且已配置构建 `external`，产物中确认不含框架源码
+- [ ] 版本号与 `CHANGELOG.md` 交由 Changesets 管理，预发布强制使用 `--tag beta`，CI 发布已启用 `--provenance`
+- [ ] 执行过 `npm pack` 并在独立临时目录完成 ESM `import` 与 CJS `require` 真实冒烟测试
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-16-npm-pkg-validator.ts`
 
-```bash
-npx changeset version     # 按 changeset 升版本、写 CHANGELOG
-npm install               # 更新 lock
-npx changeset publish     # 发布所有版本有变化的包 + 打 git tag
-```
+---
 
-| 变更 | 版本 |
-| :-- | :-- |
-| 修 bug、内部重构 | patch |
-| 新增向后兼容能力 | minor |
-| 破坏性变更 | major（0.x 可 minor） |
+## 8. 练习
 
-**预发布**用 dist-tags，不要占用正式版本号：
+1. **用 `publint` 与 `attw` 体检一个真实包**：对任意本地包（或新建最小 tsup 工程）运行 `npm pack --dry-run`、`npx publint` 与 `npx @arethetypeswrong/cli --pack .`，故意把 `"types"` 挪到 `"default"` 后面复现报错再修回。  
+   **自检**：修复后 `publint` 0 warning/error，`attw` 表格中 `node10`、`node16 (from CJS)`、`node16 (from ESM)`、`bundler` 全部显示绿勾。
+2. **完成一次隔离目录 Tarball 冒烟**：跑 `npm pack` 生成 `.tgz` 并安装到 `/tmp/pkg-smoke` 目录，同时用 ESM 和 CJS 两条 `node -e` 命令验证导出符号。  
+   **自检**：两种模块加载方式均无报错且打印出完整的预期导出键名列表。
+3. **验证预发布 `dist-tags` 与安全补救策略**：用 `demo-16-npm-pkg-validator.ts` 验证预发布拦截逻辑，并写下当你误发一个有 Bug 的正式版本时，为何优先 `patch + npm deprecate` 而非 `npm unpublish`。  
+   **自检**：能清晰说明 `unpublish` 会如何导致所有锁定了旧版本的下游 CI 瞬间大面积失败。
 
-```bash
-npm version 1.5.0-beta.0 --no-git-tag-version
-npm publish --tag beta
-# 用户安装：npm i @acme/ui@beta
-```
-
-正式发布后再 `npm dist-tag add @acme/ui@1.5.0 latest`，把 `latest` 指过去。
-
-## 5. 发布前的六道检查
-
-```bash
-# 1) 包里到底装了什么（最容易被忽略）
-npm pack --dry-run
-
-# 2) 入口与类型是否正确（publint + attw）
-npx publint
-npx attw --pack .
-
-# 3) 类型检查与构建
-tsc --noEmit && npm run build
-
-# 4) 产物冒烟：装到临时目录真实 import 一次
-mkdir /tmp/pkg-test && cd /tmp/pkg-test
-npm init -y && npm i /path/to/pkg.tgz
-node -e "import('@acme/ui').then(m => console.log(Object.keys(m)))"
-node -e "console.log(Object.keys(require('@acme/ui')))"   # CJS
-
-# 5) 组件库渲染冒烟（jsdom / happy-dom）
-# 6) 发布来源证明（CI 里）
-npm publish --provenance --access public
-```
-
-`npm publish` 的常见拒绝原因：
-
-| 报错 | 原因 |
-| :-- | :-- |
-| `403 Forbidden` | 没登录 / 没权限 / scoped 包未加 `--access public` |
-| `EPUBLISHCONFLICT` | 版本已存在（npm 不允许覆盖） |
-| `402 Payment Required` | 私有包但账号无付费计划 |
-| `EOTP` | 账号开了 2FA，需要一次性密码或使用 granular token |
-
-## 6. CI 发布（GitHub Actions 示意）
-
-```yaml
-name: release
-on:
-  push:
-    branches: [main]
-permissions:
-  contents: write
-  id-token: write        # provenance / keyless
-jobs:
-  release:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 22, registry-url: "https://registry.npmjs.org" }
-      - run: npm ci
-      - run: npm run build && npx publint && npx attw --pack .
-      - uses: changesets/action@v1
-        with:
-          publish: npx changeset publish
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-```
-
-关键点：
-
-- 发布只在 `main` 上触发，且要求 PR 阶段已经跑过测试；
-- 用 **granular access token**（限制包范围）而不是账号级 token；
-- 开启 `--provenance`，让 npm 页面显示「由哪个仓库/commit 构建」；
-- 版本提交与 tag 由 Changesets 生成，别手打。
-
-## 7. 发布之后：废弃、回滚与支持
-
-npm **不支持覆盖已有版本**，发布错了只能：
-
-```bash
-# 标记废弃（推荐）：用户安装会看到警告
-npm deprecate @acme/ui@1.4.1 "该版本存在样式丢失问题，请升级到 1.4.2"
-
-# 撤销发布（72 小时内，且可能影响依赖它的项目）
-npm unpublish @acme/ui@1.4.1
-```
-
-策略：
-
-- 小问题 → 发 patch + `deprecate` 旧版本；
-- 破坏性问题 → 发 major + 迁移指南；
-- 安全漏洞 → 立即 patch + 公告 + 依赖方升级提醒；
-- 不要用 `unpublish` 当常规回滚，很多 CI 会因此挂掉。
-
-## 8. 常见坑
-
-| 现象 | 原因 | 处理 |
-| :-- | :-- | :-- |
-| 用户报 `Cannot find module` | `exports` 没覆盖子路径 | 加 `./xxx` 映射并测 `attw` |
-| 类型提示丢失 | `types` 条件顺序错 / 未发布 d.ts | `types` 放最前，`files` 含 dist |
-| ESM/CJS 双包冲突 | 同一包被加载两次 | 正确 `exports` + `peerDependencies` |
-| 样式被 tree-shaking 掉 | `sideEffects` 标错 | 标记 `*.css` |
-| 包体巨大 | 把 src/测试/sourcemap 发了 | `files` 白名单 + `npm pack --dry-run` |
-| React hooks 报错 | 两份 React | 移到 peerDependencies |
-| 发布成功但用户装不到新版 | dist-tag 没更新 | `npm dist-tag ls` 检查 |
+---
 
 ## 小结
 
-- 先设计 `exports` 与类型入口，再写构建；
-- ESM/CJS 双产物 + 正确的类型声明，是「库能用」的底线；
-- React/Vue 这类运行时放 `peerDependencies`；
-- 版本交给 Changesets，预发布用 dist-tags；
-- 发布前 `npm pack --dry-run` + `publint` + `attw` + 真实安装冒烟；
-- 发布后靠 deprecate/新版本回滚，别依赖 unpublish。
-
-## 练习
-
-1. 把一个内部组件库改成双产物（ESM+CJS），用 `attw --pack` 验证四种解析模式（node16 import/require、bundler）全部通过。
-2. 写 `exports` 同时暴露 `./styles.css` 与 `./package.json`，并验证打包器能正确 tree-shake。
-3. 把 React 从 `dependencies` 移到 `peerDependencies`，在示例项目中确认只有一份 React。
-4. 用 Changesets 完成一次 patch + 一次 minor：生成 CHANGELOG、打 tag、模拟 `changeset publish`。
-5. 发布一个 `beta` 预发布版本，验证 `npm i pkg@beta` 与 `latest` 互不影响，再手动把 latest 指向正式版。
-6. 故意把 `exports.types` 放错顺序，复现类型丢失，再用 `publint` 定位并修复。
+发好一个 NPM 包的六步闭环：**先定顺序严谨的 `exports` 契约 → 产出 ESM/CJS 双格式双类型 → 严守 `peerDependencies` 与 `files` 白名单 → 用 `publint` + `attw` + tarball 冒烟验收 → Changesets + OIDC Provenance 自动发布 → 故障靠新版本 + `deprecate` 优雅止损**。至此，前端工程化全部 17 篇路线圆满收官。

@@ -1,210 +1,294 @@
 ---
 title: '10 · 微前端'
 published: 2026-10-01T12:00:00+08:00
-description: '微前端是组织问题的技术解：iframe / qiankun 沙箱 / Module Federation 三种集成方式的取舍，CSS 与 JS 隔离的三道难题，通信设计，以及"什么情况下不该上"的清单。'
+description: '微前端是组织问题的技术解：iframe / qiankun 沙箱 / Module Federation 三种集成机制的底层原理，JS Proxy 沙箱、CSS 隔离与路由协同难题，通信原则与"何时绝不该上微前端"决策清单。'
 tags: [前端工程化, 微前端, qiankun, ModuleFederation, 架构]
 category: 前端工程化学习路线
 draft: false
 ---
 
-## 先说结论：微前端不是技术选型，是组织选型
-
-它会带来的好处，全都是**组织级**的：
-
-- 5 个团队能在同一个页面并行发版，互不阻塞；
-- 老 Angular 系统能一块块换成 React，不用整体重写；
-- 某个子应用崩了，不至于整页白屏。
-
-代价也全是**技术级**的：路由冲突、样式污染、重复依赖、调试困难、构建链路变长。**团队没到那个规模，上微前端等于给自己造债。**
-
-判断标准（满足两条以上才考虑）：
-
-- 3 个以上团队需要改同一个页面，发版互相阻塞；
-- 存在无法短期统一的技术栈（老系统迁移期）；
-- 单体仓库构建已经超过 10 分钟，而团队又无法拆仓。
+> [!NOTE]
+> 微前端不是用来秀架构图的「技术升级」，它是解决**多团队并行交付冲突**的「**组织架构解**」。它换来的全是组织收益（独立发布、异构技术栈并存、渐进重构遗留系统），付出的全是实打实的技术债（路由协同、样式污染、全局泄漏、依赖重复、联调链路拉长）。**团队没痛到发版天天互相卡脖子，千万别上微前端。**
 
 ---
 
-## 三种集成方式
+## 1. 先做决策：满足哪两条才配谈微前端？
 
-| 方案 | 集成时机 | 隔离性 | 独立部署 | 主要代价 |
-| --- | --- | --- | --- | --- |
-| **iframe** | 运行时（浏览器原生） | **最强**（完全隔离） | 天然支持 | 弹窗/路由/白屏体验差，通信只能 postMessage |
-| **qiankun / single-spa** | 运行时（JS 加载 + 沙箱） | 中（需沙箱补） | 支持 | 需要基座、样式与全局污染需处理 |
-| **Module Federation** | 构建时声明，运行时加载远程模块 | 弱（共享同一全局环境） | 支持 | 版本与依赖共享复杂，调试链路长 |
+以下四条里至少满足两条，上微前端才是正收益；否则请立刻转向「目录分层 + 代码分割」或「Monorepo（第 11 篇）」：
 
-### iframe：被低估的方案
+1. **3 个以上独立团队**长期共改同一个后台门户，合包发版天天互相排队阻塞；
+2. 存在**无法一次性推倒重写**的遗留技术栈（如 Vue 2 / Angular 老系统需要按模块逐步迁向 React/Next.js）；
+3. 不同业务域有截然不同的发布节奏与 SLA（例如订单核心模块每天发 5 次，报表大盘两周发 1 次，且要求报表崩了不能拖垮订单）；
+4. 组织已经具备完善的统一 CI/CD、灰度与前端可观测体系（否则把 1 个单体的运维混乱乘以 6 倍，只会迎来灾难）。
 
-如果子应用是"独立功能块"（报表、监控大盘、第三方嵌入），iframe 的隔离性是其他方案做不到的：CSS、JS、`localStorage`、cookie 全隔离。
+---
 
-它的真实缺点集中在体验层：弹窗被限制在 iframe 内、路由与浏览器地址栏不同步、高度自适应麻烦、首屏有白屏过程。**能用 iframe 解决的，别上微前端框架。**
+## 2. 三大主流集成机制的底层原理对比
 
-### qiankun：sandbox + 生命周期
+| 维度 | `iframe`（含 Wujie 变形） | 运行时基座（qiankun / single-spa） | 构建+运行期模块共享（Module Federation 2.0） |
+| --- | --- | --- | --- |
+| **加载机制** | 浏览器原生创建独立文档与 JS 执行上下文 | 基座 `fetch` 子应用 HTML → 解析脚本与样式表 → 在 Proxy 沙箱里 `eval` 执行生命周期钩子 | 远程构建输出 `remoteEntry.js` 清单，宿主按需动态 `import('shop/Card')` 拉取远程组件模块 |
+| **JS / CSS 隔离度** | **物理级最强**（窗口、DOM、样式、Cookie/Storage 全隔离） | **中等**（JS 靠 Proxy 虚拟 `window`，CSS 靠 Shadow DOM 或作用域前缀） | **最弱**（共享同一 `window` 与文档流，靠规范与 CSS Modules 约束） |
+| **独立部署** | 天然支持 | 支持（子应用只需更新静态资源清单） | 支持（更新远程 `remoteEntry.js` 即生效，但需严守契约兼容） |
+| **核心代价** | 弹窗受限在框内、URL 同步与回退体验差、首屏冷启慢 | 沙箱拦截不了全局监听/定时器泄漏；Shadow DOM 会破坏挂到 `body` 的 UI 弹窗 | 共享依赖（`shared`）版本协商复杂；远程挂掉需做好 ErrorBoundary 降级 |
+
+### 关键选型直觉
+
+- **独立报表、BI 大盘、外部合作方嵌入**：直接用 **`iframe`**（最稳、零污染，别为了优雅硬上复杂框架）；
+- **多技术栈大中台门户（React + Vue 并存、整页级子应用切换）**：选 **qiankun**（或基于 WebComponent + iframe 混合沙箱的 Wujie）；
+- **同技术栈多应用复用业务组件/页面，又不想每次改一行都发 npm 包让 8 个仓库升级**：选 **Module Federation**（Webpack 5 / Rspack / Vite MF 插件均支持）。
+
+---
+
+## 3. 机制深挖：微前端的三道隔离生死关
+
+### 第一关：JS Proxy 沙箱的原理与「拦不住的死角」
+
+qiankun 的 `ProxySandbox` 核心思想极其巧妙：为每个子应用造一个空对象 `fakeWindow`，用 `new Proxy(fakeWindow, { get, set })` 拦截属性读写，然后把子应用脚本包裹在 `(function(window, self, globalThis){ /* 子应用代码 */ }).call(proxy, proxy, proxy, proxy)` 里执行：
+- **写操作**：`window.foo = 1` 写入的是子应用私有的 `fakeWindow`，绝不污染真实全局 `window`；
+- **读操作**：先查 `fakeWindow`，查不到再透传到真实 `window`（并对 `document`/`fetch`/`alert` 等原生函数绑定 `window` 上下文防 `Illegal invocation`）。
+
+⚠️ **但 Proxy 沙箱天然拦不住四类全局副作用（卸载不清理必出内存泄漏与幽灵请求）**：
+1. 直接在 `document` 或真实 `window` 上绑定的事件监听（`document.addEventListener('keydown', ...)`）；
+2. 未清理的定时器与长连接（`setInterval`、`WebSocket`、`EventSource`——用户切走了子应用，后台还在每 5 秒轮询接口！）；
+3. 篡改内置原型链（`Array.prototype.xxx = ...`）；
+4. 挂到 `document.body` 的第三方弹窗 DOM 与动态插入的 `<style>` 标签。
+
+**底线规矩**：每个子应用的 `unmount()` 钩子必须完整回收上述全部资源，并支持**独立运行（`pnpm dev` 不依赖基座就能起）**，否则本地开发联调会痛苦十倍。
+
+### 第二关：CSS 隔离的现实取舍
+
+- **Shadow DOM（`strictStyleIsolation: true`）**：隔离最彻底，但 Ant Design / Radix / Element Plus 的 Modal、Select、Tooltip 默认通过 Portal 挂到 `document.body` 上——直接逃出 Shadow DOM，导致样式全丢或层级错乱！
+- **工程最优解**：**CSS Modules / Tailwind 前缀（如 `tw-order-`）+ 禁用全局标签重置选择器（严禁子应用写 `* { ... }`、`body { ... }`）+ 构建期给样式自动加作用域属性选择器**，兼顾 95% 隔离度与 100% UI 库兼容性。
+
+### 第三关：路由协同与 Module Federation 单例协商
+
+1. **路由铁律**：基座独占顶层路径分发（如 `/order/*` → 订单子应用，`/crm/*` → CRM 子应用）；子应用路由器必须接收基座传入的 `basename`，严禁子应用越权直接 `window.history.pushState` 篡改其他子应用的路径。
+2. **Module Federation `shared.singleton` 命门**：
+   ```js
+   shared: {
+     react: { singleton: true, requiredVersion: '^19.0.0' },
+     'react-dom': { singleton: true, requiredVersion: '^19.0.0' },
+   }
+   ```
+   如果不设 `singleton: true`，宿主和远程各自加载一份 React，渲染远程组件瞬间爆 `Invalid hook call`；如果双方版本跨大版本不兼容（如 18 vs 19），还必须在构建/运行期明确告警降级，而不能默默崩溃。
+
+---
+
+## 4. 跨应用通信的三条铁律
+
+1. **尽量不通信，必须通信只传最小契约**：微前端的价值是解耦；如果你在主子应用间共享了一个庞大的 Redux Store，恭喜你，你只是把一个单体拆成了**分布式单体**（改个字段两边必须同时发版！）。
+2. **传「读取函数」或事件通道，不传静态快照**：基座下发 `props: { getToken: () => authStore.token, onLogout: () => ... }`，防止 Token 刷新后子应用手里握着过期字符串。
+3. **容错边界包裹**：基座挂载每个子应用或远程组件的外层都必须套 `<ErrorBoundary>` + 超时降级 UI，确保「子应用脚本 502 或渲染崩了，主应用导航与其他业务模块照常可用」。
+
+---
+
+## 5. 完整可运行 Demo：`demo-10-micro-frontend-sandbox.ts`
+
+下面的零依赖 TypeScript 脚本完整还原了微前端运行时最核心的三块基建并全部通过断言：**① 基于 `Proxy` 的多子应用 JS 沙箱（子应用 A 与子应用 B 各自写 `window.__APP_STATE__` 互不覆盖，且真实宿主 `hostWindow` 零污染）**、**② 子应用生命周期与泄漏审计器（模拟 `mount` 注册定时器/监听，检测 `unmount` 是否彻底回收，抓出泄漏的句柄）**、**③ Module Federation `shared` 单例协商引擎（同大版本复用高版本单实例，跨不兼容大版本在 `strictVersion: true` 时拒绝双份 React 隐患）**！
+
+保存为 `demo-10-micro-frontend-sandbox.ts`，直接运行：
 
 ```ts
-// 基座（主应用）
-import { registerMicroApps, start } from 'qiankun';
+// demo-10-micro-frontend-sandbox.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-10-micro-frontend-sandbox.ts
+// 直接运行（Node 22.18+/24）：node demo-10-micro-frontend-sandbox.ts
+import assert from 'node:assert/strict';
 
-registerMicroApps([
-  {
-    name: 'order',
-    entry: '//order.example.com/',
-    container: '#subapp',
-    activeRule: '/order',
-    props: { token: () => store.getState().token },   // 通信：传函数而非值
-  },
+// 1. Proxy JS 沙箱：隔离每个子应用的全局写操作，不污染真实宿主窗口
+interface MicroSandbox {
+  readonly appName: string;
+  readonly proxy: Record<string, unknown>;
+  activate(): void;
+  deactivate(): void;
+}
+
+function createProxySandbox(appName: string, rawHostWindow: Record<string, unknown>): MicroSandbox {
+  const fakeWindow: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  let active = false;
+
+  const proxy = new Proxy(fakeWindow, {
+    get(target, prop: string) {
+      if (prop in target) return target[prop];
+      return rawHostWindow[prop];
+    },
+    set(target, prop: string, value: unknown) {
+      if (active) {
+        target[prop] = value;
+      }
+      return true;
+    },
+    has(target, prop: string) {
+      return prop in target || prop in rawHostWindow;
+    },
+  });
+
+  return {
+    appName,
+    proxy,
+    activate() {
+      active = true;
+    },
+    deactivate() {
+      active = false;
+    },
+  };
+}
+
+// 2. 子应用副作用追踪与卸载泄漏审计器
+class ResourceTracker {
+  readonly #activeTimers = new Set<string>();
+  readonly #activeListeners = new Set<string>();
+
+  addTimer(id: string): void {
+    this.#activeTimers.add(id);
+  }
+  clearTimer(id: string): void {
+    this.#activeTimers.delete(id);
+  }
+  addListener(id: string): void {
+    this.#activeListeners.add(id);
+  }
+  removeListener(id: string): void {
+    this.#activeListeners.delete(id);
+  }
+
+  auditLeaks(): string[] {
+    const leaks: string[] = [];
+    for (const t of this.#activeTimers) leaks.push(`LEAKED_TIMER:${t}`);
+    for (const l of this.#activeListeners) leaks.push(`LEAKED_LISTENER:${l}`);
+    return leaks;
+  }
+}
+
+// 3. Module Federation shared 单例版本协商器
+interface SharedRequest {
+  readonly from: string;
+  readonly pkg: string;
+  readonly version: string; // major.minor.patch
+  readonly singleton: boolean;
+  readonly strictVersion: boolean;
+}
+
+function negotiateShared(
+  requests: readonly SharedRequest[],
+): { ok: true; selected: string; instanceCount: number } | { ok: false; error: string } {
+  const parsed = requests.map((r) => {
+    const parts = r.version.split('.').map(Number);
+    return { ...r, major: parts[0] ?? 0, minor: parts[1] ?? 0, patch: parts[2] ?? 0 };
+  });
+
+  const requireSingleton = parsed.some((p) => p.singleton);
+  if (!requireSingleton) {
+    // 未配 singleton：每个应用各自加载一份，产生双份 React 事故！
+    const unique = new Set(parsed.map((p) => p.version));
+    return { ok: true, selected: [...unique].join('+'), instanceCount: unique.size };
+  }
+
+  const majors = new Set(parsed.map((p) => p.major));
+  const strict = parsed.some((p) => p.strictVersion);
+  if (majors.size > 1 && strict) {
+    return {
+      ok: false,
+      error: `INCOMPATIBLE_SINGLETON_MAJOR: ${parsed.map((p) => `${p.from}@${p.version}`).join(' vs ')}`,
+    };
+  }
+
+  // 同大版本下挑选最高次/修订版本作为全局唯一实例
+  const highest = [...parsed].sort((a, b) => b.major - a.major || b.minor - a.minor || b.patch - a.patch)[0];
+  return { ok: true, selected: highest?.version ?? '0.0.0', instanceCount: 1 };
+}
+
+// --- 断言验证 ---
+// A. Proxy 沙箱隔离：子应用 A 与 B 各自修改 __ENV__，互不干扰且真实宿主干净
+const hostWindow: Record<string, unknown> = { hostBrand: 'NoteLabPortal' };
+const sandboxOrder = createProxySandbox('order', hostWindow);
+const sandboxCrm = createProxySandbox('crm', hostWindow);
+
+sandboxOrder.activate();
+sandboxCrm.activate();
+sandboxOrder.proxy['__APP_TOKEN__'] = 'order-secret';
+sandboxCrm.proxy['__APP_TOKEN__'] = 'crm-secret';
+
+assert.equal(sandboxOrder.proxy['__APP_TOKEN__'], 'order-secret');
+assert.equal(sandboxCrm.proxy['__APP_TOKEN__'], 'crm-secret');
+assert.equal(sandboxOrder.proxy['hostBrand'], 'NoteLabPortal'); // 能透传读取宿主公共属性
+assert.equal('__APP_TOKEN__' in hostWindow, false); // 宿主全局零污染！
+
+// B. 卸载泄漏检测：忘记清 timer 立刻报警，正确卸载后 0 泄漏
+const leakyTracker = new ResourceTracker();
+leakyTracker.addTimer('poll-order-status');
+leakyTracker.addListener('window:resize');
+leakyTracker.removeListener('window:resize'); // 忘了 clearTimer!
+assert.deepEqual(leakyTracker.auditLeaks(), ['LEAKED_TIMER:poll-order-status']);
+
+leakyTracker.clearTimer('poll-order-status');
+assert.deepEqual(leakyTracker.auditLeaks(), []);
+
+// C. Module Federation 单例协商：
+// C1) 漏设 singleton -> 打出 2 份 React（高危事故根源）
+const dualReact = negotiateShared([
+  { from: 'host', pkg: 'react', version: '19.0.0', singleton: false, strictVersion: false },
+  { from: 'remote-shop', pkg: 'react', version: '19.1.0', singleton: false, strictVersion: false },
 ]);
+assert.equal(dualReact.ok, true);
+if (dualReact.ok) assert.equal(dualReact.instanceCount, 2);
 
-start({ sandbox: { strictStyleIsolation: true } });    // Shadow DOM 样式隔离
-```
+// C2) 正确开启 singleton -> 同大版本自动收敛为 1 份最高版 19.1.0
+const singleReact = negotiateShared([
+  { from: 'host', pkg: 'react', version: '19.0.0', singleton: true, strictVersion: true },
+  { from: 'remote-shop', pkg: 'react', version: '19.1.0', singleton: true, strictVersion: true },
+]);
+assert.deepEqual(singleReact, { ok: true, selected: '19.1.0', instanceCount: 1 });
 
-子应用导出生命周期：
+// C3) 跨大版本（18 vs 19）+ strictVersion -> 拒绝隐式加载，提前报错暴露契约不兼容
+const majorMismatch = negotiateShared([
+  { from: 'host', pkg: 'react', version: '18.3.1', singleton: true, strictVersion: true },
+  { from: 'remote-shop', pkg: 'react', version: '19.0.0', singleton: true, strictVersion: true },
+]);
+assert.equal(majorMismatch.ok, false);
 
-```ts
-// 子应用入口
-export async function bootstrap() {}
-export async function mount(props) {
-  props.onGlobalStateChange((state) => { /* ... */ });
-  ReactDOM.createRoot(root).render(<App basename="/order" />);
-}
-export async function unmount(props) {
-  ReactDOM.unmountComponentAtNode(root);
-}
-```
-
-要点：
-
-- **`activeRule` 与子应用 `basename` 必须一致**，否则路由双重前缀；
-- `strictStyleIsolation: true` 用 Shadow DOM，隔离彻底但**弹窗挂到 body 会跑到 Shadow 外**（很多 UI 库默认 portal 到 body）；
-- 子应用要支持**独立运行**（`npm run dev` 单独起），否则开发调试极其痛苦。这是最容易被忽略的硬要求。
-
-### Module Federation：共享模块，而非隔离页面
-
-```js
-// 远程应用（remote）vite/webpack 侧
-new ModuleFederationPlugin({
-  name: 'shop',
-  filename: 'remoteEntry.js',
-  exposes: { './ProductCard': './src/ProductCard.tsx' },
-  shared: { react: { singleton: true }, 'react-dom': { singleton: true } },
-});
-```
-
-```js
-// 宿主（host）
-new ModuleFederationPlugin({
-  remotes: { shop: 'shop@https://shop.example.com/remoteEntry.js' },
-  shared: { react: { singleton: true } },
-});
-```
-
-```tsx
-const ProductCard = React.lazy(() => import('shop/ProductCard'));
-```
-
-它的思路完全不同：**不是"嵌入一个应用"，而是"跨应用共享模块"**。适合：多个独立部署的应用要复用组件/工具，又不想发 npm 包。
-
-`shared: { singleton: true }` 是命门：不设它，React 会加载两份，hooks 直接报 `Invalid hook call`。
-
----
-
-## 三道隔离难题
-
-### 1. CSS 隔离
-
-| 手段 | 隔离度 | 副作用 |
-| --- | --- | --- |
-| 命名空间前缀（`.order-app .btn`） | 弱 | 需要构建期改造，漏网之鱼常见 |
-| CSS Modules / scoped | 中 | 只保护自己的样式，挡不住全局样式污染 |
-| Shadow DOM | 强 | 弹窗/DOM 查询/第三方库兼容问题 |
-| iframe | 最强 | 体验代价 |
-
-实践建议：**前缀 + 子应用内不使用全局选择器（`body`、`*`）**，比 Shadow DOM 更实用。
-
-### 2. JS 全局污染
-
-qiankun 用 Proxy 沙箱拦截 `window` 的读写，但拦不住：
-
-- `document.addEventListener` 注册的全局监听（卸载要手动清）；
-- 定时器（`setInterval` 泄漏，子应用切走后还在打接口）；
-- 修改原型链（`Array.prototype.xxx`）；
-- CSS-in-JS 注入的 `<style>` 标签。
-
-**子应用的 `unmount` 必须做好清理**，这是微前端最常见的线上问题来源。
-
-### 3. 路由冲突
-
-- 基座负责顶层路由（`/order/*` → 子应用）；
-- 子应用内部用 `basename`；
-- 子应用**不要**操作 `history.pushState` 到基座外。
-
----
-
-## 通信设计：三条原则
-
-1. **单向**：基座下发给子应用（如 token、用户信息、主题），子应用通过事件上报，不要互相直接调用内部方法。
-2. **传函数不传值**：`props: { getToken: () => token }`，传值会导致子应用拿到过期快照。
-3. **共享状态用独立 store，不要共享实例**：微前端的意义是独立部署，共享一个 Redux 实例等于把两者重新耦合。
-
-```ts
-// 基座初始化全局状态
-import { initGlobalState } from 'qiankun';
-const actions = initGlobalState({ user: null, theme: 'light' });
-actions.onGlobalStateChange((state, prev) => { /* 基座自己也要监听 */ });
-// 子应用内：props.onGlobalStateChange + props.setGlobalState
+console.log('✅ demo-10-micro-frontend-sandbox 全部 3 组沙箱/泄漏/单例协商断言通过');
 ```
 
 ---
 
-## 性能代价（很多人没算过）
-
-| 问题 | 原因 | 处理 |
-| --- | --- | --- |
-| 首屏变慢 | 多个 `remoteEntry.js` + 各自 runtime | 预加载（`prefetch`）、共享依赖 |
-| 重复依赖 | 每个子应用都打一份 React/lodash | MF 的 `shared` 或 externals + CDN |
-| 切换闪烁 | 子应用样式/字体按需加载 | 关键样式预加载，容器给最小高度 |
-| 内存增长 | 子应用卸载未清理 | 生命周期清理 + 长驻页面监控 |
-
----
-
-## 常见坑
+## 6. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 子应用路由 404 | `activeRule` 与 `basename` 不一致 | 两者统一；子应用支持独立运行 |
-| 弹窗位置错乱 / 被遮挡 | Shadow DOM 隔离 + portal 到 body | 关掉 strict 隔离，改用前缀方案 |
-| `Invalid hook call` | React 被打了两份 | MF `shared.singleton`，或 externals |
-| 切走子应用后接口还在请求 | 定时器/监听未清理 | `unmount` 里清 timer、removeEventListener |
-| 生产环境加载 remote 失败 | 跨域 / 路径写死 localhost | remoteEntry 用同域或配 CORS，环境变量注入 |
-| 微前端后构建时间翻倍 | 每个子应用独立全量构建 | 共享构建缓存（turbo，见 11 篇） |
+| 打开微前端子应用刷新二级路径直接 404 或出现双重前缀 `/order/order/list` | 基座 `activeRule` 与子应用路由器 `basename` 不一致 | 两者严格统一前缀，且子应用通过环境变量区分独立运行与基座挂载时的 `basename` |
+| 开启 Shadow DOM 隔离后，Antd/Element 弹窗失去样式或定位错乱 | UI 库弹窗默认 Portal 挂载在 `document.body` 上，脱离了 Shadow DOM 作用域 | 关闭 Shadow DOM，改用「样式前缀 + CSS Modules + 禁止子应用写全局标签选择器」 |
+| 加载远程 Module Federation 组件立刻报 `Invalid hook call` | `shared` 未配置 `react: { singleton: true }` 导致两份 React 共存 | 为 `react`/`react-dom` 强制配 `singleton: true`，并确保远端版本在同一大版本内 |
+| 从子应用 A 切到子应用 B 后，Network 面板还在疯狂刷 A 的轮询接口 | 子应用 `unmount` 漏清 `setInterval`、全局事件监听或未取消 `AbortController` | 在 `unmount` 中显式清理所有定时器、监听与请求信号，并写自动化切换回归检查 |
+| 一个远程子应用发版出错，把整个主门户首页直接拖白屏 | 宿主没有对远程加载包裹 `<ErrorBoundary>` 和超时兜底 | 所有远程入口套独立错误边界与静态降级卡片，实现故障隔离 |
+| 5 人小团队上了微前端，发一个跨模块需求要提 3 个 PR、联调半天 | 用错架构工具，把简单业务拆成了分布式单体 | 小团队优先回退到单仓分层或 Monorepo，按组织规模演进 |
 
 ---
 
-## 什么时候不该用（清单）
+## 7. 验收清单
 
-- 只有 1–2 个团队改同一个页面 → 用**目录分层 + 代码分割**就够；
-- 只是想"技术栈升级" → 用**渐进式重构**（新页面用新栈，老页面逐步替换）；
-- 只是想让"构建快" → 用 **Monorepo + 构建缓存**（11 篇），比微前端简单一个量级；
-- 团队没有统一的部署与监控能力 → 微前端会把"独立部署"的痛苦放大 5 倍。
-
----
-
-## 验收清单
-
-- [ ] 能说清你的场景为什么**必须**微前端（而不是分层/分割能解决）
-- [ ] 能列出你选的方案在"CSS / JS / 路由"三方面的隔离手段
-- [ ] 子应用可以独立 `dev` 运行、独立部署
-- [ ] 子应用 `unmount` 清理了定时器、全局监听、注入的 style
-- [ ] 共享依赖（React）只有一份，能在产物里验证
-- [ ] 有一次"子应用崩了但主应用还能用"的故障演练记录
+- [ ] 能明确列出团队必须上微前端的至少 2 条组织级动因（排除"为了技术炫酷"）
+- [ ] 已书面明确 JS、CSS、路由三层隔离策略，并规避了 Shadow DOM 与 Portal 弹窗冲突
+- [ ] 每个子应用均支持**脱离基座独立 `pnpm dev` 运行与独立 CI 发布**
+- [ ] 每个子应用的 `unmount` 钩子已清理全部定时器、全局监听与异步请求，连续切换 10 次无内存与请求泄漏
+- [ ] 共享依赖（如 React）在运行时与产物中确认仅存在 1 份实例
+- [ ] 做过故障注入演练：强行断开某子应用 `remoteEntry.js`（返回 500），主应用壳与其他子应用照常可用
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-10-micro-frontend-sandbox.ts`
 
 ---
 
-## 练习
+## 8. 练习
 
-1. **对比隔离效果**：用 qiankun 起两个子应用，其中一个写 `* { box-sizing: content-box }`，观察另一个子应用是否受影响；再开 `strictStyleIsolation` 对比。
-   *自检*：能解释"为什么 Shadow DOM 能挡住，而前缀方案挡不住全局选择器"。
-2. **制造 React 双份**：MF 里去掉 `shared`，两个应用各自 import React，观察报错。
-   *自检*：能说出错误信息关键词（`Invalid hook call` / `two copies of React`）与根本原因。
-3. **写一份"不上微前端"的替代方案**：针对你手上的真实项目，用路由级代码分割 + 目录分层实现"两个团队不阻塞"，估算改造工作量。
-   *自检*：能对比两套方案的人月成本与长期维护成本。
+1. **做一次"反微前端"架构评审**：挑选你当前负责的一个中大型前端仓库，分别评估「目录分层 + 路由懒加载」「Monorepo」「微前端」三种方案的改造成本、发版效率与长期维护债。  
+   **自检**：能给出明确的决策矩阵，并说明在什么团队人数/发版频率阈值下才值得跨过微前端门槛。
+2. **演练一次子应用切换泄漏检测**：在 `demo-10-micro-frontend-sandbox.ts` 基础上扩展一个 `mount -> unmount` 生命周期调度器，模拟 5 次挂载卸载循环，验证未清理资源时能精准报出泄漏源。  
+   **自检**：正确实现 `unmount` 后 `auditLeaks()` 返回空数组，遗漏任一清理调用时断言立即捕获。
+3. **验证共享依赖单例约束**：在 `demo-10-micro-frontend-sandbox.ts` 中测试同一共享库 3 个远程应用分别请求 `19.0.1`、`19.2.0`、`19.1.5` 的结果。  
+   **自检**：开启 `singleton: true` 后最终全站仅加载 `19.2.0` 这 1 份实例。
+
+---
+
+## 小结
+
+微前端的精髓在于克制：**用最轻的方案换最大的组织解耦**——能 iframe 不沙箱，能单体分层不微前端；一旦上了微前端，就把「独立开发、卸载零泄漏、单例共享、错误边界隔离」四条护栏从第一天焊牢。下一篇看比微前端更适合绝大多数中小型团队的多包协同方案：Monorepo。

@@ -1,36 +1,44 @@
 ---
 title: '07 · Git Hooks 与提交规范'
 published: 2026-09-30T23:45:00+08:00
-description: '用 husky + lint-staged 把检查挂在提交流程上：只查暂存文件（大仓库也能 1 秒内出结果），commitlint 让提交信息可被机器解析，pre-push 放什么、不放什么，以及 CI 里为什么必须再跑一遍。'
+description: 'Husky 9 如何绕过 .git 不入库的限制并自动安装钩子，lint-staged 暂存区备份与原子检查机制，Commitlint + Conventional Commits 驱动自动 SemVer 与 Changelog，以及本地 Hook 与 CI 门禁的分工红线。'
 tags: [前端工程化, Husky, lint-staged, GitHooks, 质量门禁]
 category: 前端工程化学习路线
 draft: false
 ---
 
-## 靠"自觉"跑 lint，一定会失败
-
-规范写成文档的那天起就开始腐烂。因为**检查动作发生在"人记得的时候"**，而人一定会忘——尤其是赶工期的时候。
-
-Hook 的逻辑很简单：**把检查绑在你本来就要做的动作上**（commit / push），不给你"忘"的机会。
+> [!NOTE]
+> 凡是靠「**团队自觉记得跑 `pnpm lint`**」维持的规范，在上线前夜赶需求的那一刻一定会瞬间瓦解。Git Hooks 的工程哲学很简单：**把检查绑定在开发者本来就必须执行的 `git commit` / `git push` 动作上**；但同时必须牢记另一条铁律——**本地 Hook 买的是「秒级快反馈」，CI 才是不可绕过的「真门禁」。**
 
 ---
 
-## husky 9：三步接上
+## 1. 底层机制：为什么 `.git/hooks` 管不住团队，Husky 9 是怎么破局的？
+
+Git 原生在 `.git/hooks/` 下提供了十几个钩子脚本（`pre-commit`、`commit-msg`、`pre-push` 等），但 **`.git/` 目录永远不会被 Git 跟踪推送到远端**。新人 clone 下来 `.git/hooks/` 里全是 `.sample` 样例文件，一切约定形同虚设。
+
+Husky 9 的破局机制极其干净（核心原理不到 10 行代码）：
+1. 团队把真实钩子脚本放在受 Git 版本控制的 `.husky/` 目录下（如 `.husky/pre-commit`）；
+2. `package.json` 里配置 `"prepare": "husky"`；
+3. 当任何成员克隆仓库执行第一次 `pnpm install` 时，包管理器自动触发 `prepare` 生命周期脚本，Husky 只需执行一条 Git 原生配置命令：
+   ```bash
+   git config core.hooksPath .husky/_
+   ```
+   把 Git 找钩子的目录重定向到受版本控制的 `.husky/`！从此**零人工初始化成本**。
 
 ```bash
 pnpm add -D husky lint-staged @commitlint/cli @commitlint/config-conventional
-pnpm exec husky init          # 生成 .husky/pre-commit 并写入 prepare 脚本
+pnpm exec husky init
 ```
-
-`package.json` 里会自动加 `"prepare": "husky"`——这意味着 **clone 后第一次 `install` 就自动装好 hook**，不需要任何人手动执行（这是 husky 相比手工写 `.git/hooks` 的核心价值：`.git` 目录不进版本库）。
 
 ---
 
-## pre-commit：只查你改的东西
+## 2. `pre-commit` + `lint-staged`：大仓库也能 1 秒出结果的秘密
 
-如果 `pre-commit` 跑全量 lint，一个中型仓库每次提交要等 30 秒以上，人就会开始 `--no-verify`。
+如果你在 `.husky/pre-commit` 里直接写 `pnpm exec eslint .`，300 个文件的仓库每次提交都要等 25 秒——不到三天，全员都会练就手指肌肉记忆 `git commit -n`（`--no-verify`）直接绕过！
 
-`lint-staged` 解决的就是这个：**只把暂存区（staged）的文件喂给工具**。
+`lint-staged` 做了两件既快又安全的事：
+1. **只筛暂存区（Staged）文件**：通过 `git diff --cached --name-only --diff-filter=ACMR` 只把你本次真正准备提交的 1–5 个文件送去检查，耗时恒定在 1 秒左右；
+2. **保护工作区未暂存改动（Stashing Backup）**：如果你对同一个 `pay.ts` 用 `git add -p` 只暂存了前 10 行、后 10 行还没写完留在工作区，直接对磁盘文件跑 `eslint --fix` 会把你未暂存的草稿全弄乱！`lint-staged` 底层会先隐藏未暂存修改、只对暂存快照跑 fix 并自动 re-stage，最后把未暂存草稿原样还原，若检查失败则自动回滚备份。
 
 ```json
 // package.json
@@ -48,15 +56,15 @@ pnpm exec husky init          # 生成 .husky/pre-commit 并写入 prepare 脚�
 pnpm exec lint-staged
 ```
 
-三个细节决定成败：
-
-1. **`--max-warnings=0`**：只报 error 不报 warning 的配置下，warning 会无限堆积；这条让新代码零 warning。
-2. **`--fix` 后再 `git add`**：`lint-staged` 默认会把 fix 后的结果重新 add（不要自己写 `git add`，容易把无关文件带进去）。
-3. **顺序：先 lint 后 format**：lint 的修复可能改动格式，format 放最后才能保证终态稳定。
+> **顺序红线**：必须是 **`eslint --fix` 在前、`prettier --write` 在后**！因为 ESLint 自动修复可能插入/删除代码破坏换行，必须让 Prettier 最后统一收口格式化，才能保证提交进 Git 的终态与 CI 校验 100% 一致。使用 Biome 的仓库更简单，一条 `biome check --write --no-errors-on-unmatched` 一步到位。
 
 ---
 
-## commit-msg：让提交信息变成数据
+## 3. `commit-msg` + Conventional Commits：把提交历史变成结构化数据
+
+没有规范的提交日志长这样：`fix`、`update`、`改了一下`、`final2`——三个月后线上出故障做 `git bisect` 或写发版日志时完全抓瞎。
+
+采用 **Conventional Commits**（`<type>(<scope>)?: <subject>`）配合 `commitlint`：
 
 ```bash
 # .husky/commit-msg
@@ -68,143 +76,269 @@ pnpm exec commitlint --edit "$1"
 export default {
   extends: ['@commitlint/config-conventional'],
   rules: {
-    'scope-enum': [2, 'always', ['ui', 'api', 'build', 'deps', 'docs', 'ci', 'core']],
-    'subject-case': [0],          // 中文标题不受大小写限制
+    'type-enum': [2, 'always', ['feat', 'fix', 'refactor', 'perf', 'test', 'docs', 'build', 'ci', 'chore', 'revert']],
+    'scope-enum': [2, 'always', ['ui', 'api', 'auth', 'build', 'deps', 'docs', 'ci', 'core']],
+    'subject-case': [0], // 允许中文标题与专有名词大小写
     'header-max-length': [2, 'always', 100],
   },
 };
 ```
 
-格式与收益：
-
-```text
-<type>(<scope>): <subject>
-feat(auth): 支持手机号验证码登录
-fix(api): 修复分页参数透传丢失
-chore(deps): 升级 vite 到 5.4
-```
-
-机器可读带来的回报（都是自动的）：
-
-- **changelog**：`conventional-changelog` / `changesets` 直接按 type 分类生成；
-- **semver 判定**：`feat` → minor，`fix` → patch，`BREAKING CHANGE` → major；
-- **发布说明**：不用人肉从 200 个提交里挑"这次改了什么"。
-
-> 这一条对团队的价值被严重低估：**提交信息是唯一"免费"的变更档案**，写坏了半年后没人知道某行为什么改。
+**结构化提交带来的三大自动化红利**：
+- **自动 SemVer 定版**：只要自上次 tag 以来出现 `BREAKING CHANGE:` 或 `feat!:` → 升 **major**；出现 `feat` → 升 **minor**；仅含 `fix`/`perf` → 升 **patch**；只有 `docs`/`chore`/`test` → 不必发版；
+- **自动生成 CHANGELOG**：工具自动按 Features / Bug Fixes 分组汇总，过滤掉用户无感的 `chore`/`ci` 杂音；
+- **原子回滚能力**：坚持「**一个提交只做一件事**」，线上故障时 `git revert <sha>` 精准撤销单点变更，不会把同事的新功能一起回滚掉。
 
 ---
 
-## pre-push：放什么，不放什么
+## 4. `pre-commit`、`pre-push` 与 CI 三层防线的合理分工
 
-| 放在 pre-commit | 放在 pre-push | 不要放 |
-| --- | --- | --- |
-| lint（暂存文件） | `tsc --noEmit`（全量类型检查） | E2E（太慢，交 CI） |
-| format | 单元测试（跑得快的那部分） | 构建（本地构建 ≠ CI 构建） |
-| commitlint（commit-msg） | — | 任何需要网络的检查 |
+| 检查项 | `pre-commit`（目标 ≤ 2s） | `pre-push`（目标 ≤ 15s） | CI 流水线（最终真门禁） |
+| --- | --- | --- | --- |
+| 暂存文件 Lint + Format | ✅（`lint-staged`） | — | ✅ 全量 / PR 增量校验 |
+| 提交信息格式 | ✅（`commit-msg`） | — | ✅ PR Title / Commits 校验 |
+| 全局 TypeScript 类型检查 | ❌（单文件删上下文不准，全量太慢） | ✅（`tsc --noEmit`） | ✅ **必过阻断** |
+| 受影响的单元测试 | ❌ | ✅（`vitest run --changed`） | ✅ 全量单测 + 覆盖率 |
+| 完整生产构建 & E2E | ❌ | ❌（太慢且受本地脏环境干扰） | ✅ **必过阻断** |
 
 ```bash
 # .husky/pre-push
 pnpm exec tsc --noEmit
-pnpm exec vitest run --changed        # 只跑受影响的测试
+pnpm exec vitest run --changed
 ```
 
-`vitest run --changed` 依赖 git 改动分析，能把 3 分钟的测试压到 10 秒——**这是"愿不愿意保留这个 hook"的关键**。
+### 关于 `--no-verify`（绕过本地 Hook）的治理态度
+
+不要幻想用技术手段彻底锁死开发者本机（任何人都能 `git commit --no-verify` 或临时改 `.git/config`）。正确做法是两手抓：
+1. **优化速度与误报**：只要 `pre-commit` 稳定在 2 秒内且零误报，开发者几乎没有动力跳过；
+2. **CI 兜底 100% 复跑**：紧急 hotfix 允许本地临时 `--no-verify` 留存进度，但合并到 `main` 前必须过 CI 的全量 Lint + Typecheck + Test 闸门！
 
 ---
 
-## 允许跳过，但要留下痕迹
+## 5. 短生命周期分支与 PR 模板
 
-Hook 一定会被绕过（紧急修线上、工具本身坏了）。管理方式不是禁止，而是：
+不管团队选 Trunk-based（主干 + 短特性分支）还是 Release 分支，真正决定合并痛苦程度的指标只有一个：**特性分支存活时间不超过 3 天**。拖到两周以上的分支，合并冲突和回归风险呈指数级膨胀。
 
-- **`--no-verify` 只允许在 hotfix 分支使用**，PR 模板里有一栏"是否使用了 --no-verify，原因"；
-- **CI 里必须再跑一遍同样的检查**——因为 hook 是本地行为，绕过的成本为零；
-
-```yaml
-# CI 里这三步与本地 hook 一一对应，不可省
-- run: pnpm exec eslint . --max-warnings=0
-- run: pnpm exec tsc --noEmit
-- run: pnpm exec vitest run --coverage
-```
-
-**核心原则：本地 hook 是为了"快反馈"，CI 才是"真门禁"。** 只做前者等于没有门禁。
+把 `.github/pull_request_template.md` 入库，强制每次 PR 回答四个核心问题（改了什么、为什么、怎么验证、怎么回滚），能直接把 Review 返工率砍掉一半。
 
 ---
 
-## 提交粒度：一条规矩
+## 6. 完整可运行 Demo：`demo-07-git-hooks-gate.ts`
 
-**一个提交只做一件事，且能独立回滚。**
+下面的零依赖 TypeScript 脚本完整还原了一套本地 Hook + 提交规范自动化工具链，跑通 4 个核心闭环：**① `lint-staged` 暂存文件路由（只检查 staged 文件，忽略未暂存草稿与非匹配文件）**、**② Conventional Commits 校验器（拦截不合法 type、越界 scope、超长标题，支持中文 subject）**、**③ 基于提交列表自动计算 SemVer 版本跃迁（`patch`/`minor`/`major`/`none`）并生成过滤掉 `chore`/`ci` 的结构化 CHANGELOG**、**④ 验证本地 `--no-verify` 绕过后仍被 CI 终极门禁拦截**！
 
-反例（真实见过）：
+保存为 `demo-07-git-hooks-gate.ts`，直接运行：
 
-```text
-fix: 修了一些问题        ← 改了 14 个文件，混了 3 个需求 + 2 个格式全量
+```ts
+// demo-07-git-hooks-gate.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-07-git-hooks-gate.ts
+// 直接运行（Node 22.18+/24）：node demo-07-git-hooks-gate.ts
+import assert from 'node:assert/strict';
+
+// 1. 模拟 lint-staged 路由：严格按扩展名分流暂存文件，忽略未暂存文件
+interface StagedPlan {
+  readonly eslintAndPrettier: string[];
+  readonly stylelintAndPrettier: string[];
+  readonly prettierOnly: string[];
+}
+
+function planLintStaged(stagedFiles: readonly string[]): StagedPlan {
+  const plan: StagedPlan = { eslintAndPrettier: [], stylelintAndPrettier: [], prettierOnly: [] };
+  for (const f of stagedFiles) {
+    if (/\.(ts|tsx|js|jsx)$/.test(f)) plan.eslintAndPrettier.push(f);
+    else if (/\.(css|scss)$/.test(f)) plan.stylelintAndPrettier.push(f);
+    else if (/\.(json|md|yml|yaml)$/.test(f)) plan.prettierOnly.push(f);
+  }
+  return plan;
+}
+
+// 2. Conventional Commits 解析与校验器
+const ALLOWED_TYPES = new Set([
+  'feat',
+  'fix',
+  'refactor',
+  'perf',
+  'test',
+  'docs',
+  'build',
+  'ci',
+  'chore',
+  'revert',
+]);
+const ALLOWED_SCOPES = new Set(['ui', 'api', 'auth', 'build', 'deps', 'docs', 'ci', 'core']);
+
+interface ParsedCommit {
+  readonly type: string;
+  readonly scope: string | null;
+  readonly breaking: boolean;
+  readonly subject: string;
+}
+
+function parseConventionalCommit(rawMessage: string): { ok: true; commit: ParsedCommit } | { ok: false; error: string } {
+  const lines = rawMessage.trim().split(/\r?\n/);
+  const header = lines[0] ?? '';
+  if (header.length > 100) {
+    return { ok: false, error: `header exceeds 100 chars (${header.length})` };
+  }
+  const m = /^([a-z]+)(?:\(([a-z0-9-]+)\))?(!)?:\s+(.+)$/.exec(header);
+  if (!m) {
+    return { ok: false, error: 'must match "<type>(<scope>)?: <subject>"' };
+  }
+  const type = m[1] ?? '';
+  const scope = m[2] ?? null;
+  const bang = Boolean(m[3]);
+  const subject = (m[4] ?? '').trim();
+
+  if (!ALLOWED_TYPES.has(type)) return { ok: false, error: `unsupported type "${type}"` };
+  if (scope !== null && !ALLOWED_SCOPES.has(scope)) {
+    return { ok: false, error: `unsupported scope "${scope}"` };
+  }
+  if (subject.length === 0) return { ok: false, error: 'subject cannot be empty' };
+
+  const hasBreakingFooter = lines.slice(1).some((l) => l.startsWith('BREAKING CHANGE:'));
+  return { ok: true, commit: { type, scope, breaking: bang || hasBreakingFooter, subject } };
+}
+
+// 3. 自动 SemVer 推导 + 用户可见 CHANGELOG 生成
+type BumpKind = 'major' | 'minor' | 'patch' | 'none';
+
+function computeRelease(commits: readonly ParsedCommit[]): { bump: BumpKind; changelog: string } {
+  let bump: BumpKind = 'none';
+  const feats: string[] = [];
+  const fixes: string[] = [];
+  const breakingNotes: string[] = [];
+
+  for (const c of commits) {
+    const label = c.scope ? `**${c.scope}**: ${c.subject}` : c.subject;
+    if (c.breaking) {
+      bump = 'major';
+      breakingNotes.push(`- ${label}`);
+    } else if (c.type === 'feat') {
+      if (bump !== 'major') bump = 'minor';
+      feats.push(`- ${label}`);
+    } else if (c.type === 'fix' || c.type === 'perf') {
+      if (bump === 'none') bump = 'patch';
+      fixes.push(`- ${label}`);
+    }
+    // chore / ci / docs / test 不进入用户可见变更日志，也不触发发版
+  }
+
+  const sections: string[] = [];
+  if (breakingNotes.length > 0) sections.push(`### BREAKING CHANGES\n${breakingNotes.join('\n')}`);
+  if (feats.length > 0) sections.push(`### Features\n${feats.join('\n')}`);
+  if (fixes.length > 0) sections.push(`### Bug Fixes\n${fixes.join('\n')}`);
+  return { bump, changelog: sections.join('\n\n') };
+}
+
+// 4. 模拟本地 --no-verify 绕过与 CI 终极门禁兜底
+function evaluateMergeGate(opts: {
+  localHookSkipped: boolean;
+  ciLintPassed: boolean;
+  ciTypecheckPassed: boolean;
+  ciTestPassed: boolean;
+}): { mergeAllowed: boolean; auditNote: string } {
+  const ciAllGreen = opts.ciLintPassed && opts.ciTypecheckPassed && opts.ciTestPassed;
+  if (!ciAllGreen) {
+    return {
+      mergeAllowed: false,
+      auditNote: opts.localHookSkipped
+        ? 'Caught by CI: developer bypassed local hook with --no-verify'
+        : 'Blocked by CI gate',
+    };
+  }
+  return { mergeAllowed: true, auditNote: 'All CI gates green' };
+}
+
+// --- 断言验证 ---
+// A. lint-staged 分流验证
+const staged = planLintStaged(['src/auth/login.ts', 'src/ui/btn.scss', 'package.json', 'public/logo.png']);
+assert.deepEqual(staged, {
+  eslintAndPrettier: ['src/auth/login.ts'],
+  stylelintAndPrettier: ['src/ui/btn.scss'],
+  prettierOnly: ['package.json'],
+});
+
+// B. commitlint 校验：合法中文提交通过，乱写/越界 scope/超长标题拦截
+const ok1 = parseConventionalCommit('feat(auth): 支持手机号验证码登录');
+assert.equal(ok1.ok, true);
+const ok2 = parseConventionalCommit('fix(api)!: 统一错误响应结构\n\nBREAKING CHANGE: errorCode 改为字符串');
+assert.equal(ok2.ok, true);
+if (ok2.ok) assert.equal(ok2.commit.breaking, true);
+
+assert.equal(parseConventionalCommit('改了一下bug').ok, false);
+assert.equal(parseConventionalCommit('feat(unknown-scope): xxx').ok, false);
+assert.equal(parseConventionalCommit(`fix(core): ${'a'.repeat(100)}`).ok, false);
+
+// C. 自动 SemVer 与 CHANGELOG 生成（chore 不入用户日志）
+const cList: ParsedCommit[] = [
+  { type: 'feat', scope: 'auth', breaking: false, subject: '支持 Passkey 登录' },
+  { type: 'fix', scope: 'api', breaking: false, subject: '修复分页游标越界' },
+  { type: 'chore', scope: 'deps', breaking: false, subject: '升级 eslint 到 9.20' },
+];
+const minorRel = computeRelease(cList);
+assert.equal(minorRel.bump, 'minor');
+assert.ok(minorRel.changelog.includes('### Features'));
+assert.ok(minorRel.changelog.includes('### Bug Fixes'));
+assert.equal(minorRel.changelog.includes('升级 eslint'), false);
+
+const majorRel = computeRelease([
+  ...cList,
+  { type: 'feat', scope: 'core', breaking: true, subject: '移除旧版同步 API' },
+]);
+assert.equal(majorRel.bump, 'major');
+assert.ok(majorRel.changelog.includes('### BREAKING CHANGES'));
+
+// D. --no-verify 跳过本地钩子后，依然被 CI 终极门禁拦住
+const gate = evaluateMergeGate({
+  localHookSkipped: true,
+  ciLintPassed: false,
+  ciTypecheckPassed: true,
+  ciTestPassed: true,
+});
+assert.equal(gate.mergeAllowed, false);
+assert.match(gate.auditNote, /Caught by CI/);
+
+console.log('✅ demo-07-git-hooks-gate 全部 4 组钩子/提交/发版/门禁断言通过');
 ```
-
-后果：线上出问题要回滚，你分不清回滚的是哪个改动，只能整块回退，把别人的功能一起干掉。
-
-正例：`feat(task): 新增列表筛选` / `refactor(task): 抽出 queryKey 工厂` / `test(task): 补筛选的用例`——三个提交，每个都能单独回滚、单独 review。
 
 ---
 
-## 分支模型：小团队够用的那一种
-
-| 模型 | 适用 | 成本 |
-| --- | --- | --- |
-| **Trunk-based**（主干开发 + 短分支） | 大部分团队，尤其是持续部署 | 需要功能开关配合 |
-| Git Flow（develop/release/hotfix） | 有固定发版周期的传统团队 | 分支多，合并成本高 |
-| Release 分支 + 主干 | 移动端/H5 有灰度需求 | 中等 |
-
-关键不是选哪个模型，而是**分支生命周期 ≤ 3 天**。超过一周的分支，合并冲突的成本会指数上升。
-
-PR 模板（`.github/pull_request_template.md`）值得花 10 分钟写：
-
-```markdown
-## 改了什么
-<!-- 一句话 -->
-
-## 为什么
-<!-- 关联 issue -->
-
-## 怎么验证
-- [ ] 本地跑过 `pnpm typecheck && pnpm test`
-- [ ] 手动验证路径：___
-
-## 风险与回滚
-- 影响范围：
-- 回滚方式：
-```
-
----
-
-## 常见坑
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 新同事 clone 后 hook 不生效 | 没跑 `prepare`（用了 `--ignore-scripts`） | 手动 `pnpm exec husky`；CI 不依赖 hook |
-| 提交变慢到 30 秒 | pre-commit 跑了全量 lint / 全量测试 | 换 `lint-staged`；测试用 `--changed` |
-| Windows 下 hook 报找不到命令 | `.husky/*` 缺执行权限或用了 POSIX 语法 | `git update-index --chmod=+x`；脚本用 `pnpm exec` 而非裸命令 |
-| `--no-verify` 成了习惯 | 检查太慢或误报太多 | 先修误报，再谈纪律 |
-| commitlint 拦住了 merge commit | 合并信息不符合规范 | `git merge --no-ff -m "chore: merge ..."` 或对 merge 放行 |
-| 提交后 CI 还是红 | 本地只查了 staged，CI 查全量（含历史遗留） | 预期行为；用 06 篇的增量治理逐步清 |
+| 新成员 clone 并安装后，`git commit` 完全不触发钩子 | 安装时带了 `--ignore-scripts` 导致 `prepare: husky` 没跑，或 CI 镜像关闭了脚本 | 手动执行一次 `pnpm exec husky`，同时在 `git config core.hooksPath` 核验路径 |
+| 每次 `git commit` 要卡 30 秒以上，全员疯狂加 `--no-verify` | 在 `pre-commit` 里跑了全量 `eslint .` 或全量 `vitest run` | `pre-commit` 严格只跑 `lint-staged`；`tsc` 与 `vitest run --changed` 放到 `pre-push` |
+| Windows 成员提交报 `.husky/pre-commit: Permission denied` 或命令找不到 | 文件缺少可执行位，或使用了 Linux 专属 shell 语法/裸命令 | 执行 `git update-index --chmod=+x .husky/pre-commit`，钩子统一用 `pnpm exec` 调用本地二进制 |
+| `git merge` 或 `git revert` 时被 `commitlint` 无端拦住 | 默认规则校验了自动生成的 Merge 提交信息 | 在 `commitlint.config.js` 保留默认 `defaultIgnores: true`（自动放行 Merge/Revert/Fixup） |
+| `lint-staged` 里把 `prettier` 放前面、`eslint --fix` 放后面，结果提交完 CI 报格式错 | ESLint 自动修复破坏了刚排好的格式 | 永远保持「先 Lint `--fix`，后 Prettier `--write`」的执行顺序 |
+| 同事用 `--no-verify` 绕过本地钩子把报错代码合并进了 `main` | 只有本地钩子，没有配置 GitHub Branch Protection + CI 必过检查 | 在仓库分支保护中开启 Require status checks，CI 完整复跑 Lint + Typecheck + Test |
 
 ---
 
-## 验收清单
+## 8. 验收清单
 
-- [ ] `git clone && pnpm install` 后 hook 自动生效（无需任何手工步骤）
-- [ ] pre-commit 只检查暂存文件，提交耗时 < 2 秒
-- [ ] 故意写一个 lint 错误，`git commit` 被拦住且提示具体文件行号
-- [ ] 提交信息不合规范时被 commit-msg 拦住
-- [ ] CI 里跑的是与本地**同样**的检查（lint / typecheck / test）
-- [ ] PR 模板包含"怎么验证"和"回滚方式"
+- [ ] 新克隆仓库执行 `pnpm install` 后，`git config core.hooksPath` 自动指向 `.husky/_` 无需手工配置
+- [ ] `pre-commit` 通过 `lint-staged` 仅检查暂存文件，单文件提交耗时低于 2 秒
+- [ ] 故意暂存一条 Lint 错误执行 `git commit`，钩子阻断提交并指出具体行号
+- [ ] 提交 `git commit -m "update"` 被 `commit-msg` 拦截，提交 `feat(core): ...` 正常放行
+- [ ] `pre-push` 跑 `tsc --noEmit` 与受影响单测，E2E 与完整构建留给 CI
+- [ ] 仓库已配置 PR 模板与主干分支保护，CI 复跑与本地一致的全部门禁
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-07-git-hooks-gate.ts`
 
 ---
 
-## 练习
+## 9. 练习
 
-1. **量化 lint-staged 的收益**：在一个有 200+ 文件的仓库，分别跑 `eslint .` 和 `lint-staged`（改 1 个文件），记录耗时。
-   *自检*：能解释"检查范围从全量降到 1 个文件"是唯一原因（不是工具更快）。
-2. **制造一次绕过**：用 `git commit --no-verify` 提交一个带错误的文件，观察 CI 是否拦住。
-   *自检*：能说清"hook 是本地便利，CI 才是门禁"的分工。
-3. **写一条能自动生成的 changelog**：用 conventional commits 提交 3 次（feat/fix/chore），跑 `npx conventional-changelog -p angular -i CHANGELOG.md -s`，看生成结果。
-   *自检*：能说明为什么 `chore` 不该出现在用户可见的 changelog 里。
+1. **量化 `lint-staged` 加速收益**：在 200+ 文件仓库中只修改 1 个 `.ts` 文件并 `git add`，分别计时全量 `pnpm exec eslint .` 与 `pnpm exec lint-staged`。  
+   **自检**：记录两组准确耗时，并验证工作区里另 1 个未暂存的草稿文件没有被 `lint-staged` 误提交或破坏。
+2. **验证 `--no-verify` 兜底闭环**：在特性分支故意引入一个未使用变量，用 `git commit --no-verify` 强行提交并推送 PR，观察 CI 检查状态。  
+   **自检**：PR 页面对应 Lint / Typecheck 状态灯变红且合并按钮被分支保护禁用。
+3. **演练 Conventional Commits 自动生成发版记录**：连续提交 `feat`、`fix`、`chore` 三条规范提交，在本地用 `demo-07-git-hooks-gate.ts` 或 `conventional-changelog` 生成预览。  
+   **自检**：确认 `feat` 推升 minor、`chore` 被过滤不污染面向用户的变更日志。
+
+---
+
+## 小结
+
+本地 Git Hooks 是开发者的「安全带」（低摩擦、秒级提醒），CI 才是生产主干的「防撞墙」。下一篇正式进入 L3 交付层，搭一条并行、带缓存、可重入且绝不把失败产物推上线的高可靠 CI/CD 流水线。

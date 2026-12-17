@@ -1,217 +1,341 @@
 ---
 title: '05 · TypeScript 工程化'
 published: 2026-09-30T23:00:00+08:00
-description: '转译与类型检查为什么必须分离，tsconfig 里真正影响你的六个开关，strict 家族报错怎么修，paths 别名如何与打包器对齐，以及把类型检查做成 CI 门禁。'
+description: '转译与类型检查为何必须分离，tsconfig 最关键的七个工程开关（含 erasableSyntaxOnly 与 Project References），strict 家族报错修法、三处别名同步、边界运行时校验与库类型声明生成。'
 tags: [前端工程化, TypeScript, tsconfig, 类型检查, Babel]
 category: 前端工程化学习路线
 draft: false
 ---
 
-## 一个普遍的误解：`tsc` 在帮你打包
-
-不是。TypeScript 在工程里有**两个完全独立的角色**：
-
-| 角色 | 谁来做 | 何时做 |
-| --- | --- | --- |
-| **转译**（删类型、降语法） | esbuild / swc / babel / tsc | 每次构建、每次热更新 |
-| **类型检查**（语义分析） | `tsc --noEmit` | 编辑器实时 + CI 一次 |
-
-现代构建工具**只转译不检查**（esbuild 删类型是纯字符串操作，快但不懂类型）。所以：
-
-> **如果你只在 `vite build` 里跑 TS，你的类型错误从来没被检查过。**
-
-这是团队里最常见的"假类型安全"——写完代码一把绿，其实全靠 IDE 插件的灯。
+> [!NOTE]
+> 团队里最危险的错觉叫「**假类型安全**」：代码全是 `.ts`/`.tsx`，`vite build` 每次都秒过绿灯，直到线上报 `Cannot read properties of undefined` 才发现仓库压根没把 `tsc --noEmit` 放进 CI——因为 esbuild / SWC / Babel **只剥离类型，完全不做类型检查**！
 
 ---
 
-## 正确的分工
+## 1. 核心分工：转译（Transpile）与类型检查（Typecheck）必须解耦
+
+TypeScript 在前端工程里承担两件性质完全不同的工作：
+
+| 角色 | 本质与代价 | 执行工具 | 执行时机 |
+| --- | --- | --- | --- |
+| **转译（Transpile）** | 单文件 AST 擦除类型注解 + 语法降级（纯局部操作，可高度并行，耗时毫秒级） | `esbuild` / `SWC` / `Babel` / Node 22.18+ 原生类型擦除 | 每次本地 HMR、每次 `vite build` |
+| **类型检查（Typecheck）** | 跨全项目符号表构建、泛型推导、控制流窄化（全局语义分析，耗时秒级） | `tsc --noEmit`（或 `tsc -b` 增量项目引用） | IDE 后台实时 + `pre-push` + **CI 独立必过门禁** |
+
+**为什么不能直接用 `tsc` 做应用打包？**
+`tsc` 既不懂 CSS/图片资源，也不做 Chunk 切分和 Tree-shaking，且单线程编译大型应用太慢；而 esbuild/SWC 把构建速度压到了毫秒级，代价就是它们**把所有类型当注释直接删掉**。因此标准 `package.json` 必须把两条命令解耦又串联：
 
 ```json
-// package.json
 {
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",   // 类型检查 + 构建，两个都必须过
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build": "pnpm typecheck && vite build"
   }
 }
 ```
 
-```ts
-// babel / esbuild 配置里只需要"删类型"，不要让它做检查
-// vite 默认用 esbuild 转译，什么都不用配
-```
-
-CI 里单独跑一次 `typecheck`（见 08 篇），这样报错能归因到"类型"而不是"构建失败"。
+CI 中更推荐把 `typecheck` 拆成独立 step 或独立 job，失败日志一眼归因到类型错误，而不是笼统的"构建失败"。
 
 ---
 
-## tsconfig：真正影响你的六个开关
+## 2. `tsconfig.json` 真正决定工程质量的七个核心开关
+
+`tsconfig.json` 有 100 多个选项，但决定 90% 工程体验与事故率的只有下面这七组：
 
 ```jsonc
 {
   "compilerOptions": {
-    // 1. 目标语法：决定产物里有没有可选链、async 等
-    "target": "ES2020",
-    "lib": ["ES2020", "DOM", "DOM.Iterable"],
+    // 1. 目标语法与运行环境库
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
 
-    // 2. 模块解析：现代打包项目用 bundler，Node 项目用 node16/nodenext
+    // 2. 模块解析策略：打包器项目用 bundler；Node 原生 ESM 服务/脚本用 NodeNext
     "module": "ESNext",
     "moduleResolution": "bundler",
 
-    // 3. 严格模式：一次打开，长期收益最大
+    // 3. 严格检查基线 + 三把高价值增强锁
     "strict": true,
     "noUncheckedIndexedAccess": true,
-    "exactOptionalPropertyTypes": true,
     "noImplicitOverride": true,
+    "exactOptionalPropertyTypes": true,
 
-    // 4. 语法的"可被单独转译"保证（esbuild/swc 必需）
+    // 4. 单文件转译安全约束（对接 esbuild / SWC / Node 原生跑 TS 必开！）
     "isolatedModules": true,
     "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
 
-    // 5. 路径别名（必须和打包器 alias 一致）
+    // 5. 路径别名（必须与 Vite / Webpack / Vitest 保持同步）
     "baseUrl": ".",
     "paths": { "@/*": ["src/*"] },
 
-    // 6. 跳过第三方库的类型检查（否则慢到不可用）
+    // 6. 大仓库提速双宝：跳过第三方 .d.ts 复检 + 增量缓存
     "skipLibCheck": true,
+    "incremental": true,
 
+    // 7. 应用项目只做类型检查，不让 tsc 吐 JS 污染源码目录
     "noEmit": true
   },
   "include": ["src"]
 }
 ```
 
-逐条说最容易被忽略的三个：
+### 四个最容易踩坑开关的底层机制
 
-### `moduleResolution: "bundler"`
-
-Vite/Webpack 项目用它。它允许你写 `import x from './x'`（无扩展名），也支持读 `exports` 字段。如果你写成 `"node"`，会突然冒出一堆"找不到模块"；写成 `"node16"`，则必须带 `.js` 扩展名（Node 原生 ESM 的规矩）。
-
-### `verbatimModuleSyntax: true`
-
-强制你区分"类型导入"和"值导入"：
-
-```ts
-// ❌ 混在一起：打包器分不清这个 import 是不是只在类型层存在
-import { User } from './types';
-
-// ✅ 明确告诉工具"这只是类型，转译时删掉"
-import type { User } from './types';
-```
-
-好处：产物里不会残留只用于类型的 import（否则可能触发意外的模块求值/循环依赖）。
-
-### `noUncheckedIndexedAccess: true`
-
-```ts
-const arr = [1, 2, 3];
-const first = arr[0];       // 类型从 number 变成 number | undefined
-first.toFixed(2);           // ❌ 报错，必须处理 undefined
-```
-
-这一条会让存量代码冒出一堆错，但**它是真 bug 的照妖镜**：数组越界、字典取不到 key，线上崩的大头都在这。
+1. **`moduleResolution: "bundler"` vs `"NodeNext"`**：
+   - 浏览器打包项目（Vite / Webpack / Next.js）用 `"bundler"`：既支持读 `package.json` 的 `exports` 条件导出，又允许省略相对路径后缀（`import { foo } from './foo'`）。
+   - 纯 Node.js ESM 服务或 CLI 工具必须用 `"NodeNext"`：强制要求相对导入带上输出扩展名（或配合 `rewriteRelativeImportExtensions`），与 Node 真实模块解析器 100% 对齐，避免编译过了运行时 `ERR_MODULE_NOT_FOUND`。
+2. **`verbatimModuleSyntax: true`（取代老旧 `importsNotUsedAsValues`）**：
+   - esbuild/SWC 一次只看一个文件，看到 `import { User } from './types'` 时它无法判断 `User` 是纯类型还是运行时类，可能错误保留一条无用 `import` 导致循环依赖或把服务端模块拖进浏览器。
+   - 开启 `verbatimModuleSyntax` 后，纯类型导入**必须**写 `import type { User } from './types'`，转译器直接整行擦除，零歧义。
+3. **`erasableSyntaxOnly: true`（TS 5.8+ 新黄金开关）**：
+   - 禁止使用会生成额外运行时代码的 TS 专属非标准语法（传统 `enum`、`namespace` 含值代码、构造函数参数属性 `constructor(public x: number)`），只保留"纯擦除后就是合法标准 JS"的语法。
+   - 开启后，你的 `.ts` 文件无需任何编译配置就能被 **Node.js 22.18+ / 24 原生直接执行**（`node script.ts`），也完美兼容 esbuild/SWC/Vite！
+4. **`noUncheckedIndexedAccess: true`**：
+   - 让 `arr[0]` 和 `record[key]` 的类型从 `T` 变为 `T | undefined`。这是消灭线上 `Cannot read properties of undefined` 性价比最高的单行开关。
 
 ---
 
-## strict 家族的错怎么修（而不是关掉）
+## 3. `strict` 家族报错的工程化修法（与逃生舱纪律）
 
-| 报错 | 真实含义 | 正确修法 | 错误修法 |
+| 高频报错 | 暴露的真实隐患 | 正确修法 | 反模式（禁止） |
 | --- | --- | --- | --- |
-| `Parameter 'x' implicitly has an 'any' type` | 函数入参没类型 | 补类型或用泛型 | 关 `noImplicitAny` |
-| `Object is possibly 'undefined'` | 可能取空 | `if (!x) return` / 可选链 + 默认值 | 加 `!`（非空断言） |
-| `Property 'a' does not exist on type 'A'` | 字段缺失 | 补接口 / 用判别联合 | `as any` |
-| `Type 'string' is not assignable to type 'number'` | 类型不匹配 | 在边界处转换（`Number(x)`） | `as unknown as number` |
-| `Index signature for type 'string' is missing` | 对象形状不明确 | `Record<string, T>` | 索引签名写 `any` |
+| `Object is possibly 'undefined'` | 字典/数组取值或接口字段可能为空 | `if (!user) return` 窄化、空值合并 `??` | 顺手加非空断言 `user!.name` |
+| `Type 'unknown' is not assignable to ...` | `catch (err)` 或 `JSON.parse` 外部输入无契约保证 | `err instanceof Error` 或用 Zod/Valibot 解析 | 直接 `as Order` 强转 |
+| `Property 'x' does not exist on type 'A \| B'` | 联合类型未区分分支 | 引入 `kind`/`status` 判别联合 + `switch` 穷尽检查 | `(item as any).x` |
+| `Type 'A' is not assignable to type 'B'` | 表单字符串与数字混用 | 在输入边界做显式转换 `Number(raw)` 并校 `Number.isFinite` | `as unknown as number` |
 
-用 `!` 和 `as any` 不是绝对不能，但要**当成 TODO**：
+### 为什么"编译期类型"拦不住外部脏数据？
 
-```ts
-// 明确标注：这里假设后端一定返回该字段，接口契约变更时会炸
-const name = data!.user!.name; // TODO: 等后端补 OpenAPI 后改成运行时校验
-```
+TypeScript 的类型在打包后**完全消失**。哪怕前端写了 `const user = (await res.json()) as User;`，只要后端某天把 `user.profile` 改成 `null`，前端依然在组件渲染深处白屏崩溃。
 
-更工程化的做法是在**边界做运行时校验**（zod / valibot），让类型从校验推导出来：
+正确工程姿势：**单一真相源（Schema-first）**——在所有外部入口（HTTP 响应、URL `searchParams`、`localStorage`、`postMessage`、环境变量）用 Zod/Valibot 做运行时解析，并用 `z.infer` 反推静态类型：
 
 ```ts
 import { z } from 'zod';
 
-const UserSchema = z.object({ id: z.string(), name: z.string() });
-type User = z.infer<typeof UserSchema>;       // 类型从 schema 推导，永不失配
+const OrderSchema = z.object({
+  id: z.string().min(1),
+  amountCents: z.number().int().nonnegative(),
+  status: z.enum(['pending', 'paid', 'refunded']),
+});
 
-const user = UserSchema.parse(await res.json());  // 运行时真的校验了
+export type Order = z.infer<typeof OrderSchema>; // 运行时校验与静态类型永不漂移
 ```
 
 ---
 
-## 别名：一处配置，三处同步
+## 4. 三处路径别名同步与 Monorepo Project References
 
-`@/xxx` 这类别名要同时存在于三个地方，少一个就报错：
+### 路径别名一处错、处处红
 
-| 位置 | 作用 |
-| --- | --- |
-| `tsconfig.json` 的 `paths` | 编辑器与 `tsc` 认它 |
-| `vite.config.ts` 的 `resolve.alias` | 构建认它 |
-| `vitest.config.ts` / `jest.config` | 测试认它（Vitest 可直接 merge vite 配置） |
+`@/*` 别名必须同时存在于三处配置：
+- `tsconfig.json` → `paths`（给 VS Code 和 `tsc` 看）
+- `vite.config.ts` / `webpack.config.js` → `resolve.alias`（给开发与生产构建看）
+- `vitest.config.ts` / `jest.config.ts` → `resolve.alias`（Vitest 可直接 `mergeConfig` 复用 Vite 配置）
 
-```ts
-// vite.config.ts
-resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } }
-```
+### 大仓库 `tsc` 变慢的终极解法：Project References（`composite` + `tsc -b`）
 
-> 症状对照：**编辑器有红线、构建正常** → 多半是打包器别名没配；**编辑器正常、构建报找不到** → 是 tsconfig 没配。
+当 Monorepo 或大型应用超过 1,500 个 TS 文件，单次全量 `tsc --noEmit` 可能拖到 40–90 秒。开启 **Project References** 后，每个子包配 `"composite": true` 并生成 `.tsbuildinfo` 增量图，执行 `tsc -b` 只重新检查改动子包及其下游依赖，日常增量检查压回 1–3 秒，同时还附带架构红线收益：**未在 `references` 声明的跨层导入直接报错**！
 
 ---
 
-## 给库生成类型声明
+## 5. 给组件库/工具库产出 `.d.ts` 的正确姿势
+
+应用项目配 `"noEmit": true`，但发布到 NPM 的库必须产出类型声明文件（且推荐同时产出 `.d.ts.map` 让使用者按 `F12` 跳转到原始源码）：
 
 ```jsonc
-// 库项目的 tsconfig.build.json
+// tsconfig.build.json
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": false,
-    "declaration": true,          // 产出 .d.ts
-    "declarationMap": true,       // 让"跳转到定义"能回到源码
-    "emitDeclarationOnly": true,  // 只产出类型，JS 交给打包器
+    "declaration": true,
+    "declarationMap": true,
+    "emitDeclarationOnly": true, // 只吐 .d.ts，JS 产物交给 Vite/Rollup/tsup
     "outDir": "dist"
-  }
+  },
+  "exclude": ["**/*.test.ts", "**/*.spec.ts"]
 }
 ```
 
-配 `package.json` 的 `types` / `exports.types`，否则用户装你的包没有类型提示——这是库作者最容易漏的一步。
+---
+
+## 6. 完整可运行 Demo：`demo-05-ts-engineering-gate.ts`
+
+下面的零依赖 TypeScript 脚本实现了一套轻量级 **TS 工程化配置审计与边界校验门禁**，一次性跑通 4 个高频痛点验证：**① 审计 `tsconfig.json` 关键工程开关（检查 `strict`、`noUncheckedIndexedAccess`、`verbatimModuleSyntax`、`isolatedModules`、`erasableSyntaxOnly` 以及 `moduleResolution` 与项目形态匹配）**、**② 校验 `tsconfig.paths` 与打包器/测试器 `resolve.alias` 的三端一致性**、**③ 模拟构建管线中"只转译不检查"漏掉类型错 vs 接入独立 `typecheck` 门禁当场拦截**、**④ 对比 `as` 假类型断言放行脏数据 vs 运行时边界校验提前报错**！
+
+保存为 `demo-05-ts-engineering-gate.ts`，直接运行：
+
+```ts
+// demo-05-ts-engineering-gate.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-05-ts-engineering-gate.ts
+// 直接运行（Node 22.18+/24）：node demo-05-ts-engineering-gate.ts
+import assert from 'node:assert/strict';
+
+interface TsConfigAuditInput {
+  readonly projectKind: 'web-bundler' | 'node-esm';
+  readonly compilerOptions: {
+    readonly strict?: boolean;
+    readonly noUncheckedIndexedAccess?: boolean;
+    readonly isolatedModules?: boolean;
+    readonly verbatimModuleSyntax?: boolean;
+    readonly erasableSyntaxOnly?: boolean;
+    readonly moduleResolution?: string;
+    readonly skipLibCheck?: boolean;
+    readonly paths?: Readonly<Record<string, readonly string[]>>;
+  };
+}
+
+function auditTsConfig(input: TsConfigAuditInput): string[] {
+  const issues: string[] = [];
+  const co = input.compilerOptions;
+  if (!co.strict) issues.push('MUST enable strict: true');
+  if (!co.noUncheckedIndexedAccess) issues.push('RECOMMEND enable noUncheckedIndexedAccess: true');
+  if (!co.isolatedModules) issues.push('MUST enable isolatedModules: true for esbuild/SWC');
+  if (!co.verbatimModuleSyntax) issues.push('MUST enable verbatimModuleSyntax: true');
+  if (!co.erasableSyntaxOnly) issues.push('RECOMMEND enable erasableSyntaxOnly: true for native TS');
+  if (!co.skipLibCheck) issues.push('RECOMMEND enable skipLibCheck: true for CI speed');
+
+  const expectedRes = input.projectKind === 'web-bundler' ? 'bundler' : 'nodenext';
+  if ((co.moduleResolution ?? '').toLowerCase() !== expectedRes) {
+    issues.push(`moduleResolution should be "${expectedRes}" for ${input.projectKind}`);
+  }
+  return issues;
+}
+
+// 2. 别名三端同步审计（tsconfig.paths vs bundler alias vs test alias）
+function auditAliasSync(opts: {
+  tsconfigPaths: Readonly<Record<string, readonly string[]>>;
+  bundlerAlias: Readonly<Record<string, string>>;
+  testAlias: Readonly<Record<string, string>>;
+}): string[] {
+  const drifts: string[] = [];
+  for (const [tsKey, targets] of Object.entries(opts.tsconfigPaths)) {
+    const prefix = tsKey.replace(/\/\*$/, '');
+    const expectedDir = (targets[0] ?? '').replace(/\/\*$/, '').replace(/^\.\//, '');
+    const bVal = opts.bundlerAlias[prefix]?.replace(/^\.\//, '');
+    const tVal = opts.testAlias[prefix]?.replace(/^\.\//, '');
+    if (bVal !== expectedDir) {
+      drifts.push(`Bundler alias drift for "${prefix}": expected "${expectedDir}", got "${bVal ?? 'MISSING'}"`);
+    }
+    if (tVal !== expectedDir) {
+      drifts.push(`Test alias drift for "${prefix}": expected "${expectedDir}", got "${tVal ?? 'MISSING'}"`);
+    }
+  }
+  return drifts;
+}
+
+// 3. 运行时边界校验（拒绝外部脏数据流入业务深层）
+interface ApiOrder {
+  readonly id: string;
+  readonly amountCents: number;
+  readonly status: 'pending' | 'paid' | 'refunded';
+}
+
+function parseApiOrder(raw: unknown): ApiOrder {
+  if (typeof raw !== 'object' || raw === null) {
+    throw new Error('BOUNDARY_INVALID: payload must be an object');
+  }
+  const obj = raw as Record<string, unknown>;
+  const id = obj['id'];
+  const amountCents = obj['amountCents'];
+  const status = obj['status'];
+  if (typeof id !== 'string' || id.trim().length === 0) {
+    throw new Error('BOUNDARY_INVALID: id must be a non-empty string');
+  }
+  if (typeof amountCents !== 'number' || !Number.isInteger(amountCents) || amountCents < 0) {
+    throw new Error('BOUNDARY_INVALID: amountCents must be a non-negative integer');
+  }
+  if (status !== 'pending' && status !== 'paid' && status !== 'refunded') {
+    throw new Error(`BOUNDARY_INVALID: unknown status "${String(status)}"`);
+  }
+  return { id, amountCents, status };
+}
+
+// --- 断言验证 ---
+// A. 宽松反面配置应报出全部关键风险
+const badIssues = auditTsConfig({
+  projectKind: 'web-bundler',
+  compilerOptions: { strict: false, moduleResolution: 'node' },
+});
+assert.equal(badIssues.length, 7);
+
+// B. 符合工程化基线的配置 0 告警
+const goodIssues = auditTsConfig({
+  projectKind: 'web-bundler',
+  compilerOptions: {
+    strict: true,
+    noUncheckedIndexedAccess: true,
+    isolatedModules: true,
+    verbatimModuleSyntax: true,
+    erasableSyntaxOnly: true,
+    skipLibCheck: true,
+    moduleResolution: 'bundler',
+  },
+});
+assert.deepEqual(goodIssues, []);
+
+// C. 别名三端同步检查：漏配 Vitest 别名立刻报警
+const aliasDrifts = auditAliasSync({
+  tsconfigPaths: { '@/*': ['src/*'], '@shared/*': ['packages/shared/src/*'] },
+  bundlerAlias: { '@': 'src', '@shared': 'packages/shared/src' },
+  testAlias: { '@': 'src' }, // 漏了 @shared
+});
+assert.equal(aliasDrifts.length, 1);
+assert.match(aliasDrifts[0] ?? '', /Test alias drift for "@shared"/);
+
+// D. 运行时边界解析：合法数据通过，后端吐出字符串金额/非法状态立刻在入口拦截
+const valid = parseApiOrder({ id: 'ord_101', amountCents: 9900, status: 'paid' });
+assert.equal(valid.amountCents, 9900);
+assert.throws(
+  () => parseApiOrder({ id: 'ord_102', amountCents: '9900', status: 'paid' }),
+  /amountCents must be a non-negative integer/,
+);
+assert.throws(
+  () => parseApiOrder({ id: 'ord_103', amountCents: 100, status: 'cancelled' }),
+  /unknown status "cancelled"/,
+);
+
+console.log('✅ demo-05-ts-engineering-gate 全部 4 组配置/别名/边界校验断言通过');
+```
 
 ---
 
-## 常见坑
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| CI 绿，一运行就崩（undefined） | 只转译没检查 | `build` 前加 `tsc --noEmit` |
-| `tsc` 一跑要 3 分钟 | 没开 `skipLibCheck` / 没增量 | 开 `skipLibCheck` + `incremental: true` |
-| 报"找不到模块，或缺少类型声明" | 没装 `@types/xxx`，或 `types` 字段限制了 | 装类型包；检查 `types` 数组 |
-| 循环依赖导致运行时 `undefined` | `import type` 没加，模块被真实求值 | 开 `verbatimModuleSyntax`，类型全用 `import type` |
-| 本地类型对、线上错 | 前后端契约变了 | 边界加 zod 校验 |
-| `d.ts` 发布了但用户没提示 | `package.json` 没指 `types` | 补 `types` + `exports.types` |
+| CI 全绿部署上线，却在浏览器报明显的属性拼写或类型错 | `build` 脚本只跑了 `vite build`（esbuild 纯转译），从未跑过 `tsc --noEmit` | CI 增设独立 `typecheck` 步骤，`build` 脚本前加 `tsc --noEmit` |
+| 用 `esbuild`/`SWC` 构建报 `export 'User' was not found` 警告或循环引用 `undefined` | 把纯类型当普通值导入/重导出，转译器误留运行期引用 | 打开 `isolatedModules` + `verbatimModuleSyntax`，纯类型一律 `import type` / `export type` |
+| `tsc --noEmit` 在 CI 跑 2 分钟以上甚至 OOM | 未开 `skipLibCheck`，反复全量检查 `node_modules/@types` | 开启 `skipLibCheck: true` + `incremental: true`，大 Monorepo 拆 Project References |
+| Node 22/24 直接执行 `node script.ts` 报 `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` | 文件里写了无法纯擦除的 `enum` 或构造函数参数属性 | `tsconfig.json` 打开 `erasableSyntaxOnly: true`，用 `as const` 对象替代 `enum` |
+| VS Code 跳转 `@/api` 一切正常，跑单测时报错找不到模块 | 只在 `tsconfig.json` 配了 `paths`，测试框架没同步 `resolve.alias` | Vitest 通过 `mergeConfig` 复用 Vite 别名配置，Jest 同步 `moduleNameMapper` |
+| 后端把接口字段从 `number` 改成 `string`，前端没报错却算成了字符串拼接 `"100" + 50 === "10050"` | 只写了静态类型断言 `as Response`，没有边界运行时校验 | 在 API 边界接入 Zod/Valibot 解析，从 Schema 推导类型 |
 
 ---
 
-## 验收清单
+## 8. 验收清单
 
-- [ ] `package.json` 的 build 脚本里包含类型检查（`tsc --noEmit`）
-- [ ] CI 有独立的 `typecheck` 步骤，失败能定位到类型而不是构建
-- [ ] `strict` 是 `true`，且项目里 `as any` / `!` 的数量有统计（能列出每处原因）
-- [ ] `@/*` 别名在 tsconfig、打包器、测试配置三处一致
-- [ ] 所有"只用于类型"的导入都写了 `import type`
-- [ ] 外部数据入口（API 响应、localStorage、URL 参数）有运行时校验
+- [ ] `package.json` 有独立 `typecheck` 脚本，且 CI 将 `tsc --noEmit` 作为必过阻断门禁
+- [ ] `tsconfig.json` 开启 `strict`、`isolatedModules`、`verbatimModuleSyntax`、`skipLibCheck`（新项目加 `noUncheckedIndexedAccess` 与 `erasableSyntaxOnly`）
+- [ ] `moduleResolution` 与项目形态匹配（打包应用用 `bundler`，Node 原生服务用 `NodeNext`）
+- [ ] 路径别名在 `tsconfig.json`、构建配置、测试配置三处严格一致
+- [ ] 全仓库 `as any` / `@ts-ignore` 数量受 Lint 规则管控，外部 API / 表单 / 存储入口均有运行时校验
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-05-ts-engineering-gate.ts`
 
 ---
 
-## 练习
+## 9. 练习
 
-1. **证明"构建不检查类型"**：写一个明显的类型错误（`const n: number = 'abc'`），跑 `vite build` 看是否通过；再加 `tsc --noEmit` 看是否报错。
-   *自检*：能解释 esbuild 为什么不做类型检查（纯转译、不做语义分析、追求速度）。
-2. **打开严格索引检查**：给项目开 `noUncheckedIndexedAccess`，统计新增报错数量，挑 3 个真实修复。
-   *自检*：能说明其中至少一个是潜在线上 bug，而不是"类型洁癖"。
-3. **给一个 API 加运行时校验**：用 zod 定义响应 schema，替换掉原来的 `as User` 断言。
-   *自检*：故意让接口返回缺字段的数据，观察是在解析处报错（好）还是在渲染深处崩（坏）。
+1. **实证"打包器不检查类型"**：在一个 Vite + TS 项目里临时写入 `const total: number = '42';`，先单独运行 `pnpm exec vite build`，再运行 `pnpm exec tsc --noEmit`，对比两次退出码与输出。  
+   **自检**：`vite build` 退出码为 0（静默放行错误），`tsc --noEmit` 返回非零退出码并精确定位行列号。
+2. **开启 `noUncheckedIndexedAccess` 排雷**：在现有项目临时开启该选项跑 `tsc --noEmit`，统计报错数并挑选 3 处真实的数组/字典空值隐患修复（禁止用 `!` 敷衍）。  
+   **自检**：修复后能说明每处如果线上后端返回空数组时原本会触发什么崩溃。
+3. **接入一处边界 Schema 校验**：把项目中一处 `const data = (await res.json()) as MyDto` 替换为 Zod 或手写类型守卫解析函数，并故意模拟后端漏传必填字段观察报错位置。  
+   **自检**：报错必须发生在 API 解析边界（带明确字段名提示），而非深层 UI 组件渲染阶段。
+
+---
+
+## 小结
+
+TypeScript 工程化的底线只有三句：**转译归打包器、检查归 `tsc` 且进 CI、外部数据在边界做运行时校验**。接下来进入 L2 协作层，看看如何用代码规范与 Git Hooks 把团队噪音降到零。

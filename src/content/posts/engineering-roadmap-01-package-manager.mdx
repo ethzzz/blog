@@ -1,192 +1,388 @@
 ---
 title: '01 · 包管理器与依赖治理'
 published: 2026-09-30T19:00:00+08:00
-description: 'npm / yarn / pnpm 的安装策略差异，lockfile 为什么是团队生命线，语义化版本与 pin 的取舍，四类依赖的正确划分，以及 audit / overrides / dedupe 这套依赖治理手法。'
+description: 'npm / yarn / pnpm 的安装布局与内容寻址原理，lockfile 为什么是团队生命线，语义化版本与精确锁定的取舍，四类依赖的边界，以及 audit / overrides / corepack 依赖治理闭环。'
 tags: [前端工程化, npm, pnpm, lockfile, 语义化版本]
 category: 前端工程化学习路线
 draft: false
 ---
 
-## 一次"只在我机器上能跑"的事故
-
-新人提交代码时漏了 `package-lock.json`。第二天别人 `npm install`，装到 `lodash` 的一个新 patch，某个边界行为变了：本地正常，CI 红，白屏。
-
-排查花了两天。根因不是代码，是**依赖树不可复现**。这件事之后我们定了一条规矩：**锁不到版本的东西，不算代码**。
+> [!NOTE]
+> 新人提交代码时漏了 `pnpm-lock.yaml`，第二天同事 `install` 拉到了一个新 patch，某个边界行为悄然变化：本地全绿、CI 报红、线上白屏。排查两天后我们定了一条铁律：**锁不到精确版本与哈希的依赖，不算可交付代码。**
 
 ---
 
-## 包管理器到底干了三件事
+## 1. 包管理器底层干了哪三件事
 
-很多人把它当成"下载器"，其实它做的是：
+很多人把 `npm` / `pnpm` 当成"下载器"，其实它在 `install` 时串行完成了三个计算机科学级别的步骤：
 
-1. **解析依赖图**：把 `package.json` 里的版本范围，结合所有传递依赖的约束，解出一棵确定的树（这是 NP 难问题，最后靠 SAT 求解/回溯）。
-2. **决定 `node_modules` 布局**：扁平还是嵌套、硬链接还是复制——这决定了你会不会遇到"幽灵依赖"。
-3. **维护 lockfile**：把解出来的树记下来，供下次原样重放。
+1. **依赖图求解（Dependency Resolution）**：读取 `package.json` 的语义化版本范围（如 `^18.2.0`），结合所有传递依赖（transitive dependencies）的约束与 `peerDependencies` 约束，求出一棵无冲突的精确版本树（本质是带约束的 SAT 问题）。
+2. **磁盘布局物化（Materializing `node_modules`）**：把解出来的依赖树映射到文件系统，并配合 Node.js 的模块查找规则（从当前目录逐级向上扫 `node_modules`）保证每个包都能找到自己声明的依赖。
+3. **锁定快照与完整性校验（Lockfile + Integrity）**：把精确版本、解析关系以及每个 tarball 的 **Subresource Integrity（SHA-512）哈希**写入 lockfile，确保任何机器、任何时间重放出来的字节流完全一致。
 
-理解第 2 点是理解 pnpm 的关键。
+### 三种 `node_modules` 布局机制对比
 
-### 三种布局
-
-| 方案 | 布局 | 后果 |
+| 方案 | 物理布局机制 | 核心代价与风险 |
 | --- | --- | --- |
-| **npm（v3+）/ yarn v1** | 尽量扁平，冲突时嵌套 | 省空间，但**幽灵依赖**：没声明的包也能 `import` 到，因为被提升到顶层 |
-| **pnpm** | `node_modules/.pnpm` 里内容寻址存一份，顶层只放符号链接 | 严格：只有声明过的依赖才可见；磁盘占用小（同一版本全局一份） |
-| **yarn PnP** | 不要 `node_modules`，靠 `.pnp.cjs` 映射 | 最严格最快，但生态兼容成本高，工具链要适配 |
+| **npm v3+ / Yarn Classic（扁平提升）** | 尽量把所有传递依赖拍平提升（hoist）到根 `node_modules`，仅在版本冲突时嵌套 | **幽灵依赖（Phantom Dependency）**：你的代码 `import` 了从未在 `package.json` 声明的间接依赖竟然能跑；一旦上游升级删掉该间接依赖，你的线上立刻 `MODULE_NOT_FOUND`。此外还会产生**分身依赖（Doppelgangers）**——同一个包同一版本被重复复制多份，拖慢安装且破坏 `instanceof` / React Context 单例。 |
+| **pnpm（内容寻址 + 硬链接 + 符号链接）** | 全局 store（如 `~/.local/share/pnpm/store`）按文件内容哈希存唯一实体；项目 `node_modules/.pnpm/<pkg>@<ver>/node_modules/` 通过**硬链接**零拷贝指向全局 store；项目根 `node_modules/` **只创建 `package.json` 直接声明的软链接** | 彻底消灭幽灵依赖，磁盘占用降低 50%–80%，安装速度提升 2–4 倍。极少数历史遗留包自己引用了未声明的幽灵依赖，在严格模式下会报错（可用 `public-hoist-pattern` 或 `pnpm.packageExtensions` 精准打补丁，无需放弃严格模式）。 |
+| **Yarn Berry PnP（Plug'n'Play）** | 完全取消 `node_modules` 目录，生成 `.pnp.cjs` 内存映射表直接劫持 Node 的 `Module._resolveFilename` | 启动与安装速度极限，零磁盘重复；但原生不支持 ESM/旧工具链需要逐个适配（IDE、ESLint、Playwright 插件常需额外配置）。 |
 
-### 选型
+**机制拆解：pnpm 如何同时做到"不重复占空间"又"隔离 peer 依赖"？**
 
-| 维度 | npm | yarn 1 | pnpm |
-| --- | --- | --- | --- |
-| 安装速度 | 中 | 中 | **快**（硬链接复用） |
-| 磁盘 | 大 | 大 | **小**（跨项目共享 store） |
-| 严格性 | 松（幽灵依赖） | 松 | **严** |
-| Monorepo | workspace 够用 | workspace 老牌 | **workspace 最顺**（见 11 篇） |
-| 生态兼容 | 最好 | 好 | 好（少数包要 `node-linker=hoisted`） |
+- **硬链接（Hard Link）**：不同项目的 `node_modules/.pnpm/react@19.0.0/...` 指向磁盘上同一个 inode，文件系统不额外占空间；如果你在项目 A 误改了 `node_modules` 里某个文件，由于指向同一 inode，甚至会污染全局 store（所以绝不能直接手改 `node_modules`，需要改包请用 `pnpm patch`）。
+- **Peer 依赖后缀隔离**：假设 `pkg-a` 和 `pkg-b` 都声明了 `peerDependencies: { react: '*' }`，而 monorepo 里一个应用装了 React 18、另一个装了 React 19。pnpm 会在 `.pnpm/` 下生成两个独立的软链接视图目录：`pkg-a@1.0.0_react@18.3.1` 和 `pkg-a@1.0.0_react@19.0.0`，两者源码硬链接共享同一份文件，但各自的同级 `node_modules/react` 软链接分别指向不同版本——既省空间，又保证每个运行时上下文只看到唯一一份 React 实例。
 
-> 结论：**新项目直接 pnpm**，老项目别为了换而换。团队最重要的是"统一"，不是"最潮"。
+> **选型结论**：新项目与 Monorepo **默认首选 pnpm + Corepack**；已在平稳运行的存量 npm/yarn 项目不要为了追新强行迁移，**团队内统一包管理器比换工具更重要**。
 
 ---
 
-## lockfile：团队的生命线
+## 2. Lockfile 与 Corepack：把"环境可复现"焊死在仓库里
 
-lockfile 记录的是**完整依赖树 + 每个包的精确版本 + 完整性哈希（integrity）**。
+lockfile 记录的不是"大概版本"，而是**完整依赖有向图 + 精确版本号 + tarball 下载地址 + SHA-512 完整性摘要**。
 
-```bash
-# 有 lockfile 的正确装法（CI / 部署必用）
-npm ci                      # 严格按 lock 装，lock 与 package.json 不一致直接报错
-pnpm install --frozen-lockfile
-yarn install --frozen-lockfile
-```
+### `install` vs `ci` / `--frozen-lockfile` 行为对照
 
-`npm ci` 和 `npm install` 的区别值得背下来：
-
-| | `npm install` | `npm ci` |
+| 行为维度 | `npm install` / `pnpm install` | `npm ci` / `pnpm install --frozen-lockfile` |
 | --- | --- | --- |
-| 读 package.json 的版本范围 | 会 | 不会，只读 lock |
-| 会不会改 lockfile | **会**（可能悄悄升级） | 不会，不一致就报错 |
-| 装之前清 `node_modules` | 不清 | **清空重装** |
-| 速度 | 慢 | 快 |
-| 用在哪 | 本地开发加包 | CI、部署、任何需要可复现的地方 |
+| 是否重新解析 `package.json` 版本范围 | 会（可能静默拉入新 patch/minor） | **否**，严格按 lockfile 重放 |
+| `package.json` 与 lockfile 不一致时 | 静默改写 lockfile | **立刻非零退出报错** |
+| 安装前处理旧 `node_modules` | 增量覆盖（可能残留脏文件） | `npm ci` 清空重装；`pnpm` 严格对齐符号链接树 |
+| 适用场景 | 本地新增/升级依赖 | **CI、Docker 构建、生产发布**（强制必用） |
 
-### lockfile 冲突怎么解（实战）
+### 锁死包管理器自身版本：Corepack 与 `packageManager`
 
-两个人同时加依赖，`pnpm-lock.yaml` 必冲突。**不要手工合并**，正确做法：
-
-```bash
-git checkout --theirs pnpm-lock.yaml   # 随便取一份
-pnpm install                            # 让工具按合并后的 package.json 重算
-git add pnpm-lock.yaml
-```
-
-`package.json` 的冲突要人工看清楚（保留双方新增的依赖），lockfile 交给工具重生成。
-
----
-
-## 版本号：`^`、`~` 到底放开多少
+很多人提交了 `pnpm-lock.yaml`，却忘了锁 pnpm 本身的版本——结果同事 A 用 pnpm 8、同事 B 用 pnpm 9，每次 `install` 都把 lockfile 版本号（`lockfileVersion: '6.0'` vs `'9.0'`）来回刷爆。正确做法是在根 `package.json` 声明 `packageManager` 和 `engines`：
 
 ```json
 {
-  "lodash": "^4.17.21",   // >=4.17.21 <5.0.0   放开 minor + patch
-  "react": "~18.2.0",     // >=18.2.0 <18.3.0   只放开 patch
-  "vue": "3.4.21",        // 精确锁定
-  "axios": "*"            // 任意版本（等于放弃控制，别用）
+  "packageManager": "pnpm@10.6.0+sha512.xxxx",
+  "engines": {
+    "node": ">=22.14.0 <25.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "preinstall": "npx only-allow pnpm"
+  }
 }
 ```
 
-- **`^` 是默认也是最合理的**：minor 按语义化版本约定不应破坏 API。
-- **`~` 适合**：对 patch 也敏感的基础库（如某些编译工具）。
-- **精确版本适合**：构建工具链（`vite`、`typescript`、`eslint`）——它们的 minor 经常带行为变化，团队构建结果必须一致。
-- 无论写什么，**lockfile 都会锁死实际版本**；`^` 影响的是"有人删了 lock 重新装"或"`npm update` 时"的结果。
+并在仓库根放 `.npmrc` 强制执行引擎约束：
 
-> 有个反直觉的点：`^` 并不危险，**没有 lockfile 才危险**。
+```ini
+engine-strict=true
+auto-install-peers=true
+strict-peer-dependencies=false
+```
+
+### Lockfile 合并冲突的标准解法
+
+两位开发者在各自特性分支添加了新包，rebase 或 merge 时 `pnpm-lock.yaml` 必然冲突。**绝对不要手工编辑 YAML 解决 lockfile 冲突**（极易破坏缩进或遗漏传递依赖的 integrity 哈希），按以下三步处理：
+
+```bash
+# 1. 先人工仔细合并 package.json（确保双方新增的依赖都保留）
+# 2. 丢弃 lockfile 冲突标记，直接用某一方的旧版本作为基底
+git checkout --theirs pnpm-lock.yaml
+# 3. 让 pnpm 按合并后的 package.json 重新解算并校验完整图
+pnpm install
+# 4. 顺手跑一次构建或类型检查，确认无破坏性升级后提交
+git add package.json pnpm-lock.yaml
+```
 
 ---
 
-## 四类依赖，放错就是事故
+## 3. 语义化版本（SemVer）：`^`、`~` 与精确版本的工程取舍
 
-| 字段 | 含义 | 放错的后果 |
-| --- | --- | --- |
-| `dependencies` | 运行时真正需要 | 把构建工具放这里 → 生产镜像/产物变大 |
-| `devDependencies` | 只在开发、构建、测试时需要 | 把运行时库放这里 → 生产构建时找不到模块 |
-| `peerDependencies` | "由宿主项目提供"，我不打包 | 漏写 → 出现两份 React，hooks 报错 |
-| `optionalDependencies` | 装失败也能继续（平台相关二进制） | 放错 → CI 在别的平台直接挂 |
+SemVer 格式为 `MAJOR.MINOR.PATCH`（主版本.次版本.修订号），但在 `0.x.y` 阶段规则会收紧——这是无数人踩过的暗坑：
 
-`peerDependencies` 最容易踩。你写一个组件库，`react` 必须放 peer：
+| 写法 | `>= 1.0.0` 时的匹配区间 | `0.x.y` 时的匹配区间（注意收紧！） | 适用场景 |
+| --- | --- | --- | --- |
+| `^4.17.21` | `>=4.17.21 <5.0.0`（允许 minor + patch） | `^0.2.3` 等价于 `>=0.2.3 <0.3.0`（**只允许 patch**）；`^0.0.3` 等价于精确 `0.0.3` | 绝大多数稳定业务库（`react`、`zod`、`dayjs`），搭配 lockfile 既安全又便于去重 |
+| `~1.8.2` | `>=1.8.2 <1.9.0`（仅允许 patch） | `~0.2.3` 等价于 `>=0.2.3 <0.3.0` | 对次版本行为变更敏感的基础运行时或 CLI |
+| `5.8.2`（精确锁定） | 仅 `5.8.2` | 仅 `0.2.3` | **编译器、Linter、打包器、TypeScript**（`typescript`、`eslint`、`vite`——TS 的 minor 经常引入更严格的新报错！） |
+| `*` / `latest` | 任意版本 | 任意版本 | **生产严禁使用**，等同于把线上稳定性交给陌生人的下一次发版 |
+
+> **关键认知**：应用项目里 `^` 本身并不危险，**不提交 lockfile 或 CI 不用 `--frozen-lockfile` 才危险**。相反，如果你在**组件库 / NPM 包**里把依赖全写成精确版本（`1.2.3`），会导致宿主项目里同一库无法合并去重，打包产物瞬间膨胀出多份副本。
+
+---
+
+## 4. 四类依赖字段的职责边界（放错必出事故）
+
+| 字段 | 谁安装它？ | 是否随库打包？ | 放错的典型事故 |
+| --- | --- | --- | --- |
+| `dependencies` | 宿主安装你的包时**自动传递安装** | 应用构建会打包；库构建通常 external 或保留依赖 | 把 `eslint`、`@types/*` 放进 `dependencies` → 生产 Docker 镜像暴涨几百 MB；把 `react` 放进组件库 `dependencies` → 宿主出现**双份 React** 报 `Invalid hook call` |
+| `devDependencies` | 仅在当前仓库开发/测试/构建时安装，被他人作为依赖安装时**忽略** | 应用（如 Vite/Next.js SPA）打包时只要被源码 `import` 仍会打进产物，但服务端 Node 运行时执行 `NODE_ENV=production` 装包后会缺失 | 把服务端运行期需要的 `zod`、`pino` 误放 `devDependencies` → 本地正常、生产容器启动直接 `ERR_MODULE_NOT_FOUND` |
+| `peerDependencies` | 声明"必须由宿主项目提供兼容版本"，自己不私藏副本 | **绝不打进库产物**（配合构建器 `external`） | 组件库/插件漏配 `peerDependencies` → 宿主 React 19 与组件库私带的 React 18 共存，Context 取值永远为 `undefined` |
+| `optionalDependencies` | 装失败不中断整体安装（典型如按 CPU 架构分发原生二进制：`@esbuild/linux-x64`、`@swc/core-darwin-arm64`） | 按平台条件加载 | 把跨平台可选二进制误放 `dependencies` → macOS 开发正常、Linux CI 安装直接失败 |
+
+组件库声明 `peerDependencies` 的标准模板：
 
 ```json
 {
   "peerDependencies": {
-    "react": ">=18.0.0"
+    "react": "^18.2.0 || ^19.0.0",
+    "react-dom": "^18.2.0 || ^19.0.0"
   },
   "peerDependenciesMeta": {
-    "react": { "optional": false }
+    "react-dom": { "optional": false }
+  },
+  "devDependencies": {
+    "react": "19.0.0",
+    "react-dom": "19.0.0"
   }
 }
 ```
 
-如果写成 `dependencies`，用户项目里就会出现**两份 React**，表现是：`Invalid hook call` 或 context 读不到。
-
 ---
 
-## 依赖治理：装进来只是开始
+## 5. 依赖治理闭环：安全审计、幽灵排查与 `overrides` 止血
 
-```bash
-# 1) 安全审计（CI 里跑，出现 high/critical 就红）
-pnpm audit --audit-level high
+装进仓库只是依赖生命周期的第 1 天，缺乏持续治理的仓库半年后就会变成 CVE 漏洞温床和体积黑洞。工程化团队通常把治理固化为四道自动机制：
 
-# 2) 找出没用到的依赖
-npx depcheck
+1. **安全漏洞阻断与供应链防投毒**：
+   - CI 运行 `pnpm audit --audit-level=high` 拦截高危/严重漏洞（配合 `--prod` 聚焦生产运行依赖，避免被开发期工具的误报天天阻断发布）；
+   - 防恶意 `postinstall` 脚本投毒：pnpm v10 起默认阻止未知依赖执行生命周期脚本，只有显式列入 `pnpm.onlyBuiltDependencies`（如 `esbuild`、`sharp`）的包才允许运行构建脚本。
+2. **清理幽灵与死依赖**：使用 `knip`（比老牌 `depcheck` 更准确，原生支持 TS、Monorepo、Next.js/Vite 插件生态）定期扫描未使用的依赖、未导出的死文件与未声明的幽灵依赖。
+3. **版本收敛与紧急止血（`overrides`）**：当某个传递依赖（例如 `tar` 或 `semver`）爆出高危 CVE 而上游框架尚未发版时，通过 `pnpm.overrides`（npm 用 `overrides`，yarn 用 `resolutions`）强制覆写精确安全版本，并在注释或 PR 说明里记录跟踪 Issue——**`overrides` 是止血带不是永久石膏，上游修复后必须拆除**。
+4. **重复副本去重**：定期执行 `pnpm dedupe`（升级同范围内可合并的传递依赖），配合 `pnpm why <pkg>` 查清某个包为什么在依赖树里出现了多个版本。
 
-# 3) 强制统一传递依赖的版本（解决同一个包多副本）
-# package.json
+```json
 {
   "pnpm": {
-    "overrides": { "lodash": "4.17.21" }
+    "overrides": {
+      "lodash": "4.17.21",
+      "postcss@<8.4.31": ">=8.4.31"
+    },
+    "onlyBuiltDependencies": ["esbuild", "sharp"]
   }
 }
-# npm 用 "overrides"，yarn 用 "resolutions"
 ```
-
-什么时候该用 `overrides`：
-
-- 某个传递依赖有已知漏洞，上游还没发新版；
-- 同一个包在树里有 3 个版本，加起来 400KB（先确认不会破坏兼容）；
-- 修复 `peerDependencies` 冲突。
-
-什么时候**不该**用：只是为了"看着整齐"。override 是止血带，不是常规操作，用一次记一笔，等上游修好就删。
 
 ---
 
-## 常见坑
+## 6. 完整可运行 Demo：`demo-01-dep-governance.ts`
+
+下面的零依赖 TypeScript 脚本完整模拟了一个包管理器的依赖治理核心引擎，一次跑通 5 个生产场景：**① SemVer 区间求交与 `0.x` 收紧规则**、**② npm 扁平提升（放行幽灵依赖）vs pnpm 严格视图（当场拦截幽灵依赖）**、**③ 组件库误把 `react` 放进 `dependencies` 触发双份实例告警**、**④ `--frozen-lockfile` 漂移检测**、**⑤ `pnpm.overrides` 精准止血漏洞版本**。
+
+保存为 `demo-01-dep-governance.ts`，直接运行：
+
+```ts
+// demo-01-dep-governance.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-01-dep-governance.ts
+// 直接运行（Node 22.18+/24）：node demo-01-dep-governance.ts
+import assert from 'node:assert/strict';
+
+interface SemVer {
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+}
+
+function parseSemVer(raw: string): SemVer {
+  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(raw.trim());
+  if (!m) throw new Error(`Invalid SemVer: ${raw}`);
+  return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]) };
+}
+
+function compareSemVer(a: SemVer, b: SemVer): number {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  return a.patch - b.patch;
+}
+
+function satisfies(version: string, range: string): boolean {
+  const v = parseSemVer(version);
+  if (range.startsWith('^')) {
+    const base = parseSemVer(range.slice(1));
+    if (compareSemVer(v, base) < 0) return false;
+    // SemVer 关键规则：0.x 阶段 ^ 收紧到次版本；0.0.x 收紧到精确版本
+    if (base.major > 0) return v.major === base.major;
+    if (base.minor > 0) return v.major === 0 && v.minor === base.minor;
+    return v.major === 0 && v.minor === 0 && v.patch === base.patch;
+  }
+  if (range.startsWith('~')) {
+    const base = parseSemVer(range.slice(1));
+    return compareSemVer(v, base) >= 0 && v.major === base.major && v.minor === base.minor;
+  }
+  return compareSemVer(v, parseSemVer(range)) === 0;
+}
+
+interface PackageMeta {
+  readonly name: string;
+  readonly version: string;
+  readonly dependencies?: Readonly<Record<string, string>>;
+  readonly peerDependencies?: Readonly<Record<string, string>>;
+}
+
+interface ResolutionResult {
+  readonly direct: ReadonlyMap<string, string>;
+  readonly hoisted: ReadonlyMap<string, string>;
+  readonly allInstances: readonly { pkg: string; version: string; via: string }[];
+  readonly duplicateSingletons: readonly string[];
+}
+
+function resolveGraph(opts: {
+  rootDeps: Readonly<Record<string, string>>;
+  registry: readonly PackageMeta[];
+  overrides?: Readonly<Record<string, string>>;
+  singletons?: readonly string[];
+}): ResolutionResult {
+  const direct = new Map<string, string>();
+  const hoisted = new Map<string, string>();
+  const allInstances: { pkg: string; version: string; via: string }[] = [];
+
+  const pickBest = (name: string, rawRange: string): PackageMeta => {
+    const range = opts.overrides?.[name] ?? rawRange;
+    const matches = opts.registry
+      .filter((p) => p.name === name && satisfies(p.version, range))
+      .sort((a, b) => compareSemVer(parseSemVer(b.version), parseSemVer(a.version)));
+    const best = matches[0];
+    if (!best) throw new Error(`No version of ${name} satisfies ${range}`);
+    return best;
+  };
+
+  const visit = (name: string, range: string, via: string, isRoot: boolean): void => {
+    const picked = pickBest(name, range);
+    if (isRoot) direct.set(name, picked.version);
+    if (!hoisted.has(name)) hoisted.set(name, picked.version);
+    allInstances.push({ pkg: name, version: picked.version, via });
+    for (const [depName, depRange] of Object.entries(picked.dependencies ?? {})) {
+      visit(depName, depRange, `${name}@${picked.version}`, false);
+    }
+  };
+
+  for (const [name, range] of Object.entries(opts.rootDeps)) {
+    visit(name, range, 'root', true);
+  }
+
+  // 检测单例库（如 react）是否因误写进 dependencies 而出现多份不同版本实例
+  const duplicateSingletons: string[] = [];
+  for (const singleton of opts.singletons ?? ['react']) {
+    const versions = new Set(allInstances.filter((i) => i.pkg === singleton).map((i) => i.version));
+    if (versions.size > 1) {
+      duplicateSingletons.push(`${singleton}(${[...versions].sort().join(', ')})`);
+    }
+  }
+
+  return { direct, hoisted, allInstances, duplicateSingletons };
+}
+
+function canImport(
+  result: ResolutionResult,
+  pkgName: string,
+  mode: 'npm-hoisted' | 'pnpm-strict',
+): boolean {
+  return mode === 'pnpm-strict' ? result.direct.has(pkgName) : result.hoisted.has(pkgName);
+}
+
+function checkFrozenLockfile(
+  rootDeps: Readonly<Record<string, string>>,
+  lockfile: Readonly<Record<string, string>>,
+): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  for (const [pkg, range] of Object.entries(rootDeps)) {
+    const locked = lockfile[pkg];
+    if (!locked) {
+      errors.push(`Missing lock entry for ${pkg}`);
+    } else if (!satisfies(locked, range)) {
+      errors.push(`Lockfile drift: ${pkg}@${locked} does not satisfy ${range}`);
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+// --- 场景验证 ---
+// 1. SemVer ^ / ~ 与 0.x 收紧规则
+assert.equal(satisfies('4.18.0', '^4.17.21'), true);
+assert.equal(satisfies('5.0.0', '^4.17.21'), false);
+assert.equal(satisfies('0.3.0', '^0.2.3'), false); // 0.x 次版本视为不兼容！
+assert.equal(satisfies('0.2.9', '^0.2.3'), true);
+assert.equal(satisfies('1.9.0', '~1.8.2'), false);
+assert.equal(satisfies('1.8.9', '~1.8.2'), true);
+
+// 2. 构造模拟源：bad-ui-kit 误把 react@18 放进 dependencies，同时依赖 lodash 漏洞旧版
+const registry: PackageMeta[] = [
+  { name: 'react', version: '18.3.1' },
+  { name: 'react', version: '19.0.0' },
+  { name: 'lodash', version: '4.17.15' }, // 假设含已知漏洞
+  { name: 'lodash', version: '4.17.21' }, // 已修复安全版本
+  {
+    name: 'bad-ui-kit',
+    version: '1.0.0',
+    dependencies: { react: '^18.2.0', lodash: '4.17.15' },
+  },
+];
+
+const res1 = resolveGraph({
+  rootDeps: { react: '^19.0.0', 'bad-ui-kit': '^1.0.0' },
+  registry,
+});
+
+// 幽灵依赖对比：root 没声明 lodash，npm 扁平模式竟允许导入，pnpm 严格模式当场拦截
+assert.equal(canImport(res1, 'lodash', 'npm-hoisted'), true);
+assert.equal(canImport(res1, 'lodash', 'pnpm-strict'), false);
+
+// 双份 React 告警：root=19.0.0，bad-ui-kit 私有 dependencies=18.3.1
+assert.deepEqual(res1.duplicateSingletons, ['react(18.3.1, 19.0.0)']);
+
+// 3. 用 overrides 强制把传递依赖 lodash 止血升级到 4.17.21
+const res2 = resolveGraph({
+  rootDeps: { react: '^19.0.0', 'bad-ui-kit': '^1.0.0' },
+  registry,
+  overrides: { lodash: '4.17.21' },
+});
+assert.equal(res2.hoisted.get('lodash'), '4.17.21');
+
+// 4. --frozen-lockfile 校验：手改 package.json 却忘了更新 lockfile 时直接报漂移
+const driftCheck = checkFrozenLockfile(
+  { react: '^19.0.0', 'bad-ui-kit': '^2.0.0' },
+  { react: '19.0.0', 'bad-ui-kit': '1.0.0' },
+);
+assert.equal(driftCheck.ok, false);
+assert.match(driftCheck.errors[0] ?? '', /Lockfile drift/);
+
+console.log('✅ demo-01-dep-governance 全部 4 组治理断言通过');
+```
+
+---
+
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| CI 与本地装出不同版本 | 没提交 lockfile，或 CI 用了 `npm install` | 提交 lockfile；CI 用 `npm ci` / `--frozen-lockfile` |
-| `Cannot find module 'xxx'` 但 package.json 里有 | 幽灵依赖被移除后暴露真实缺失（换 pnpm 时常见） | 把真正用到的包显式声明 |
-| 换 pnpm 后某个包报错 | 它依赖了被提升的传递依赖 | 临时 `node-linker=hoisted`，长期应修包或提 issue |
-| 两份 React / Invalid hook call | 组件库把 react 放进了 `dependencies` | 改成 `peerDependencies` |
-| `npm ci` 报 lock 不同步 | 有人手改了 package.json 没重装 | 本地 `pnpm install` 重新生成 lock 再提交 |
-| 安装越来越慢 | store 在机械盘 / 网络问题 / 无缓存 | `pnpm config set store-dir` 到 SSD；CI 缓存 store |
+| 本地与 CI 装出不同版本导致构建失败或线上白屏 | 未提交 lockfile，或 CI 用了 `npm install` / `pnpm install`（未加冻结参数） | 提交唯一 lockfile；CI 强制用 `npm ci` / `pnpm install --frozen-lockfile` |
+| 迁移 pnpm 后业务代码报 `Cannot find module 'xxx'` | 之前依赖了 npm 提升出来的**幽灵依赖**，`package.json` 从未声明 | 在 `package.json` 显式补齐该依赖；第三方包自身漏声明则用 `pnpm.packageExtensions` 兜底 |
+| 团队每次 `pnpm install` 都把 `pnpm-lock.yaml` 整文件刷 diff | 成员本机 pnpm 主版本不一致（如 v8 与 v9 混用） | 根 `package.json` 写死 `packageManager` 并开启 Corepack，配合 `only-allow pnpm` |
+| React 报 `Invalid hook call` 或 Context 读不到值 | 组件库把 `react` 错放进了 `dependencies`，导致树内出现两份 React 实例 | 组件库将 `react`/`react-dom` 改为 `peerDependencies` + 构建 `external`；应用侧用 `pnpm why react` 排查 |
+| 合并 PR 时手解 `pnpm-lock.yaml` 冲突后 CI 报 `ERR_PNPM_LOCKFILE_BROKEN` | 人工编辑破坏了 lockfile 图结构或 integrity 哈希 | 只手解 `package.json`，随后 `git checkout --theirs pnpm-lock.yaml && pnpm install` 重算 |
+| `0.x` 依赖配了 `^0.14.0`，升级到 `0.15.0` 时却始终拉不到 | SemVer 规定 `0.x` 阶段 `^` 只放开 patch，不跨越 minor | 明确手动升级次版本号并阅读该库的 CHANGELOG |
+| 安装新依赖时莫名触发联网下载或可疑脚本执行 | 供应链恶意包利用 `postinstall` 钩子窃取环境变量 | 升级 pnpm v10+ 默认禁用构建脚本，仅在 `onlyBuiltDependencies` 放行白名单 |
 
 ---
 
-## 验收清单（做到这些算过）
+## 8. 验收清单
 
-- [ ] 仓库里有且只有一个 lockfile，且已入库
-- [ ] 删掉 `node_modules` 后 `pnpm install --frozen-lockfile` 能装成功
-- [ ] CI 用的是 `ci` / `--frozen-lockfile`，不是 `install`
-- [ ] 能说清你的项目里哪 3 个包应该用精确版本、为什么
-- [ ] 组件库/插件类项目里，`react`/`vue` 在 `peerDependencies` 而非 `dependencies`
-- [ ] `pnpm audit` 没有 high/critical（或每条都有处置记录）
-- [ ] `npx depcheck` 报出的未使用依赖已被清理
+- [ ] 仓库根有且仅有一个 lockfile（`pnpm-lock.yaml` / `package-lock.json`），且已受 Git 版本控制
+- [ ] `package.json` 已声明 `packageManager` 与 `engines`，删除 `node_modules` 后执行 `pnpm install --frozen-lockfile` 一次成功
+- [ ] CI 配置使用冻结安装命令（`--frozen-lockfile` / `npm ci`）且命中了 store 缓存
+- [ ] 构建工具链核心包（如 `typescript`、`vite`、`eslint`）的锁定策略团队达成一致，能解释为何应用与库的锁版本策略不同
+- [ ] 组件库/插件类项目的框架依赖均在 `peerDependencies` 中声明，用 `pnpm why react` 确认运行时只有单份实例
+- [ ] CI 或发版前已接入 `pnpm audit --prod --audit-level=high` 与 `knip` 死依赖检查
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-01-dep-governance.ts`
 
 ---
 
-## 练习
+## 9. 练习
 
-1. **观察布局差异**：同一个项目分别用 npm 和 pnpm 安装，对比 `node_modules` 顶层目录数量与 `du -sh` 结果，写出 pnpm 少在哪。
-   *自检*：能指出 `.pnpm` 目录里是内容寻址的实体，顶层只是符号链接。
-2. **制造一次 lockfile 事故**：删掉 lockfile，把某个 `^` 依赖的版本改到上一个 minor，`install` 后对比 `node_modules/<pkg>/package.json` 的 `version`。
-   *自检*：能说明"没有 lock 时 `^` 会把 minor 拉满"。
-3. **修一个幽灵依赖**：在 npm 项目里 `import` 一个没在 `package.json` 声明的传递依赖，跑通；然后改用 pnpm 安装，观察报错，并把该依赖显式声明。
-   *自检*：能解释"扁平化提升"和"为什么 pnpm 不允许"。
+1. **实测硬链接与严格布局**：对同一个中型项目分别用 `npm install` 和 `pnpm install` 安装，对比顶层 `node_modules` 目录项数、`du -sh node_modules` 体积，以及任意包在 `node_modules/.pnpm` 下的 inode 号（`ls -li`）。  
+   **自检**：能给出两组体积与顶层目录数量对比，并验证项目内文件与全局 store 文件共享同一个 inode 号。
+2. **定位并消灭一个幽灵依赖或双副本**：在现有项目运行 `pnpm why <某核心包>`（如 `react` 或 `postcss`）与 `npx knip`，找出至少 1 个未使用依赖或重复多版本依赖并完成治理。  
+   **自检**：清理后 `pnpm install --frozen-lockfile && pnpm build` 全绿，且 `pnpm why` 输出中无预期外的多余版本副本。
+3. **演练一次 lockfile 漂移与冲突恢复**：临时手改 `package.json` 中某依赖版本号（不跑 `install`），执行 `pnpm install --frozen-lockfile` 观察精准报错；再模拟分支冲突并用 `git checkout --theirs pnpm-lock.yaml && pnpm install` 恢复。  
+   **自检**：冻结安装必须在 3 秒内返回非零退出码并指出不匹配的包名，恢复后 `git diff pnpm-lock.yaml` 结构合法无冲突标记。
+
+---
+
+## 小结
+
+依赖治理的本质不是背命令，而是守住三条底线：**版本树可复现（lockfile + frozen 安装）、边界可验证（严格依赖视图 + 四类字段各归其位）、风险可收敛（audit + knip + overrides 止血）**。下一篇拆解所有构建工具共同的底层引擎：模块化与打包原理。

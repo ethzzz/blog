@@ -1,239 +1,315 @@
 ---
 title: '14 · 前端监控与可观测性'
 published: 2026-10-26T11:00:00+08:00
-description: '线上出问题时你在靠用户投诉吗：错误采集的四类入口、sourcemap 上传与版本对齐、Core Web Vitals 的 RUM 上报、埋点命名规范、告警阈值，以及别把用户输入采上来这条隐私红线。'
+description: '让线上故障在用户投诉前 10 分钟暴露：四类错误采集入口与捕获阶段细节、环形面包屑、hidden sourcemap 与 release 版本对齐、Core Web Vitals P75 RUM 上报、新指纹告警，以及 PII 隐私清洗红线。'
 tags: [前端工程化, 监控, 可观测性, Sentry, WebVitals, 告警]
 category: 前端工程化学习路线
 draft: false
 ---
 
-## 用户的报障方式：不报
-
-线上 500 的时候，**97% 的用户直接关页面**，只有极少数会在客服留言，还通常是"你们网站坏了"，没有 URL、没有时间、没有操作路径。
-
-所以可观测性要回答四个问题，缺一个就等于没监控：
-
-1. **有没有错**（错误率）
-2. **错在哪**（文件、行、调用栈、发生版本）
-3. **影响谁**（哪些用户、什么设备、什么网络）
-4. **什么时候开始的**（对应哪次发布）
+> [!NOTE]
+> 线上页面白屏或接口报 500 时，**超过 95% 的用户不会找客服投诉，只会默默关掉标签页离开**；而少数找来的反馈往往只有一句"你们网站打不开"。没有可观测性的上线等于蒙眼开高速——一套合格的前端监控必须秒级回答四个问题：**有没有错、错在哪一行、用户之前干了什么、是从哪一次发版开始的**。
 
 ---
 
-## 一、错误采集：四个入口缺一不可
+## 1. 错误采集：四个入口缺一不可（漏一个就少一半视野）
 
-```ts
-// src/monitor/errors.ts
-import { reportError } from './reporter';
+| 入口 | 捕获的故障类型 | 最高频漏采坑 |
+| --- | --- | --- |
+| **`window.addEventListener('error', fn, true)`** | ① 同步运行时错误（`e.error`）；② 静态资源 `<script>`/`<img>`/`<link>` 加载失败（404/CDN 故障） | **必须传第三参 `true`（捕获阶段）**！资源加载错误**不会冒泡**，用默认冒泡监听永远收不到 CDN 404！ |
+| **`window.addEventListener('unhandledrejection', fn)`** | 忘记 `catch` 的 `async/await` 与 `Promise.reject`（通常占现代 SPA 线上报错的 30%–40%） | `e.reason` 不一定是 `Error` 对象，可能是字符串或普通对象，必须做安全归一化 |
+| **React `<ErrorBoundary>` / Vue `errorHandler`** | 组件渲染阶段崩溃（防止整站白屏并上报 `componentStack` 组件树路径） | 仅兜底渲染却忘了在 `componentDidCatch` 里调用上报函数 |
+| **统一 HTTP 请求层拦截器** | 接口 4xx/5xx、网络超时、响应体 JSON 解析失败、慢接口（如超过 3s） | 上报请求自身如果失败也进拦截器 → 触发**无限死循环雪崩上报**（必须跳过监控上报域名自身！） |
 
-// 1. 同步运行时错误
-window.addEventListener('error', (e) => {
-  // 资源加载失败（img/script/link）也走这里，但没有 error 对象
-  const target = e.target as HTMLElement | null;
-  if (target && 'src' in target) {
-    reportError({
-      type: 'resource',
-      message: `资源加载失败: ${(target as HTMLImageElement).src}`,
-      tag: target.tagName,
-    });
-    return;
-  }
-  reportError({ type: 'runtime', message: e.message, stack: e.error?.stack });
-});
+### 为什么「环形面包屑（Breadcrumbs）」比报错堆栈本身还救命？
 
-// 2. 未处理的 Promise 拒绝（最容易被忽略，占线上错误的 30%+）
-window.addEventListener('unhandledrejection', (e) => {
-  const reason = e.reason;
-  reportError({
-    type: 'unhandledrejection',
-    message: typeof reason === 'string' ? reason : (reason?.message ?? 'unknown'),
-    stack: reason?.stack,
-  });
-});
-
-// 3. React 渲染错误（ErrorBoundary 兜住，但要顺手上报）
-class Boundary extends React.Component<{ children: React.ReactNode }, { failed: boolean }> {
-  state = { failed: false };
-  static getDerivedStateFromError() { return { failed: true }; }
-  componentDidCatch(error: Error, info: React.ErrorInfo) {
-    reportError({ type: 'react', message: error.message, stack: error.stack, extra: info.componentStack });
-  }
-  render() { return this.state.failed ? <ErrorFallback /> : this.props.children; }
-}
-
-// 4. 接口错误（在统一的请求层拦截，不要散落各处）
-```
-
-`window.addEventListener('error', handler, true)` 要用**捕获阶段**才能收到资源加载错误——这是最常见的"资源 404 监控不到"的原因。
-
-### 上报要带"面包屑"
-
-**只看堆栈查不出问题**。真正有用的是"用户做了什么导致它"：
-
-```ts
-// 维护一个环形缓冲，记录最近 20 个动作
-const breadcrumbs: Array<{ t: number; type: string; data: unknown }> = [];
-
-export function addBreadcrumb(type: string, data: unknown) {
-  breadcrumbs.push({ t: Date.now(), type, data });
-  if (breadcrumbs.length > 20) breadcrumbs.shift();
-}
-
-// 路由变化、点击关键按钮、发起的接口，都记一条
-```
-
-上报时把 `breadcrumbs` 一起带上。**没有面包屑的错误报告，90% 只能靠猜。**
+只看到 `TypeError: Cannot read properties of undefined (reading 'amount')` 往往根本复现不了。如果在内存里维护一个容量 20 条的**环形缓冲（Ring Buffer）**，记录用户崩溃前最后 20 个动作（路由跳转、点击按钮文案、API 请求路径与状态码），崩溃时随错误一并上报，90% 的诡异 Bug 一眼就能还原复现步骤！
 
 ---
 
-## 二、sourcemap：能不能定位到行，全看这一步
+## 2. Sourcemap 反解与 `release` 版本强对齐
 
-生产产物是压缩过的，`chunk-abc.js:1:48213` 毫无意义。两个前提：
+生产代码经过压缩混淆，`assets/index.9f2a1c.js:1:48213` 没有任何排障价值。反解还原必须同时满足三条硬条件：
 
-1. 构建时生成 map（**`hidden`**，不随产物公开）：
-   ```ts
-   build: { sourcemap: 'hidden' }
-   ```
-2. CI 里把 map 上传到监控平台，并带上**版本号**：
+1. **构建期生成 `hidden` sourcemap**：产物 JS 里不留 `//# sourceMappingURL=` 注释（防源码泄露），但本地/CI 产出 `.map` 文件；
+2. **CI 上传 `.map` 并绑定精确 `release`（推荐 Git Commit SHA）**：上传完成后立刻从部署包删除 `.map` 再同步 CDN；
+3. **浏览器 SDK 初始化时携带完全一致的 `release`**：由构建期或 `/config.js` 注入同一 SHA。**只要前端上报的 `release` 与上传 `.map` 的版本号差一个字符，堆栈反解立刻失效！**
 
 ```yaml
-- name: 上传 sourcemap
-  run: npx @sentry/cli sourcemaps upload --release "${{ github.sha }}" dist
+# CI 发布前上传 sourcemap，再物理删除 .map 防止传上公网 CDN
+- name: Upload Sourcemaps
+  run: npx @sentry/cli sourcemaps upload --release "${{ github.sha }}" ./dist
+- name: Strip .map before CDN deploy
+  run: find ./dist -name "*.map" -delete
 ```
-
-版本号必须与实际发布版本一致（用 commit sha 最稳）。**版本对不上 = map 白传**，报告的堆栈会退化成"未知文件"。
-
-⚠️ 不要把 `.map` 当静态资源发布到 CDN——它包含完整源码，等于开源。
 
 ---
 
-## 三、性能：Core Web Vitals 上报
+## 3. 性能可观测（RUM）：看 P75 而不是均值，区分导航类型
 
-```bash
-pnpm add web-vitals
-```
+本地跑一次 Lighthouse 只能测你自己的 M3 电脑 + 千兆光纤；真实用户在高铁弱网、老旧安卓机上的体验必须靠 **RUM（Real User Monitoring）** 采集 Core Web Vitals：
 
 ```ts
-// src/monitor/vitals.ts
 import { onCLS, onINP, onLCP, onTTFB, type Metric } from 'web-vitals';
 
-function send(metric: Metric) {
-  // 用 sendBeacon：页面关闭也能发出去，不阻塞卸载
-  navigator.sendBeacon(
-    '/api/rum',
-    JSON.stringify({
-      name: metric.name,        // LCP / INP / CLS / TTFB
-      value: metric.value,
-      rating: metric.rating,    // good / needs-improvement / poor
-      id: metric.id,
-      navType: performance.getEntriesByType('navigation')[0]?.type,
-    }),
-  );
+function reportVital(metric: Metric) {
+  const navEntry = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+  const payload = JSON.stringify({
+    release: window.__APP_CONFIG__?.release ?? 'unknown',
+    name: metric.name, // LCP / INP / CLS / TTFB
+    value: Math.round(metric.name === 'CLS' ? metric.value * 1000 : metric.value),
+    rating: metric.rating, // good | needs-improvement | poor
+    navType: navEntry?.type ?? 'navigate', // navigate / reload / back_forward
+    path: location.pathname, // 绝不带 query！
+  });
+  // 优先用 sendBeacon：页面关闭/跳转瞬间仍能可靠发出，不阻塞卸载！
+  if (navigator.sendBeacon) {
+    navigator.sendBeacon('/api/rum', payload);
+  }
 }
 
-onLCP(send);
-onINP(send);
-onCLS(send);
-onTTFB(send);
+onLCP(reportVital);
+onINP(reportVital);
+onCLS(reportVital);
+onTTFB(reportVital);
 ```
 
-三条实践：
-
-1. **用 `sendBeacon`**，不要 `fetch`——页面关闭时 fetch 会被取消；
-2. **区分 `navType`**（`navigate` / `reload` / `back_forward`）：回退缓存页面的 LCP 会异常好，混在一起看会误判；
-3. **看 P75 而不是均值**：均值被大量 fast 用户稀释，P75 才是"四分之三用户"的真实体验。
+- **看 P75（75 分位）而非平均值**：平均值会被大量高速内网用户和极少数 60 秒挂起页面严重扭曲，Google Core Web Vitals 统一以 P75 为准线；
+- **拆分 `navType`**：浏览器前进/后退命中 BFCache 时的 LCP 接近 0ms，如果和冷启动 `navigate` 混在一起统计，会严重掩盖真实首屏劣化。
 
 ---
 
-## 四、埋点：命名规范比工具重要
+## 4. 告警体系与 PII 隐私脱敏红线
 
-一个乱命名的事件系统，三个月后没人看得懂。最小规范：
+### 最值钱的一条告警不是"错误率"，而是「新错误指纹（New Issue）」
 
-```ts
-// evt_<对象>_<动作>，全小写蛇形
-track('evt_task_create', { source: 'list_page', has_template: false });
-```
-
-规则：
-
-- **动词用过去式/名词化**（`create` 而不是 `clicked_create_button`）——记录"发生了什么"，而不是"点了什么"；
-- **属性值必须可枚举**（`source: 'list_page' | 'detail_page'`），不要塞自由文本；
-- **不上报 PII**：手机号、邮箱、身份证、地址、聊天内容——一律不采。合规问题比数据缺失严重得多。
-
-```ts
-// 统一入口，天然防止乱传
-export function track(event: string, props: Record<string, string | number | boolean> = {}) {
-  navigator.sendBeacon('/api/track', JSON.stringify({ event, props, ts: Date.now() }));
-}
-```
-
----
-
-## 五、告警：只看"错误率"不够
-
-| 告警项 | 阈值示例 | 为什么 |
+| 告警类型 | 典型触发条件 | 价值与定位 |
 | --- | --- | --- |
-| JS 错误率 | 5 分钟内错误数 / PV > 1% | 抓大面积故障 |
-| **新错误类型** | 首次出现的 fingerprint | 发布引入的新 bug，最该立刻知道 |
-| 错误数突增 | 环比上小时 +200% | 抓慢启动的问题 |
-| LCP P75 | 连续 3 个 5 分钟窗口 > 2.5s | 抓性能回退 |
-| 接口 5xx | 单接口错误率 > 2% | 抓后端故障 |
+| **新错误指纹（P0/P1）** | 某次 `release` 上线后首次出现的新堆栈指纹（如 5 分钟内命中 3 个不同用户） | **最快发现灰度期新引入 Bug**——此时全站错误率可能只有 0.05%，远未触及 1% 阈值，但你 5 分钟就能精准拦截回滚！ |
+| **全站 JS 错误率突增（P0）** | 5 分钟窗口内错误 PV / 总 PV 超过 1%，或环比暴涨 200% | 捕获 CDN 故障、网关 502 等大面积瘫痪 |
+| **LCP / INP P75 劣化（P1）** | 连续 3 个 5 分钟窗口 LCP P75 超过 2,500ms | 捕获大包反弹或慢接口拖垮首屏 |
 
-**新错误类型告警**是最值钱的一条：它把"发布后 10 分钟发现"变成常态。
+### 隐私与合规红线（上报前强制在 SDK 边界清洗！）
 
-配套概念：
-
-- **SLO**：例如"99.9% 的请求不受 JS 错误影响"，即每月允许约 43 分钟不达标；
-- **错误预算**：SLO 用光了就冻结发布，先修稳定性。小团队不用上完整体系，但**心里要有这条线**。
+监控日志一旦把用户的密码、JWT、手机号、邮箱、搜索明文冲进了日志库，合规风险比一次宕机严重十倍！上报前必须经过统一脱敏管道：
+1. **丢弃 URL Query 或仅放行白名单参数**（防止 `?token=xxx&phone=138...` 泄露）；
+2. **正则抹除错误消息与面包屑里的 Email、手机号、Bearer Token**；
+3. **禁止对全站输入框开启明文录制**，Session Replay 默认全量 Mask 输入内容。
 
 ---
 
-## 六、隐私红线（先定，别事后补）
+## 5. 完整可运行 Demo：`demo-14-frontend-observability.ts`
 
-- 不采集**用户输入内容**（输入框、搜索词、聊天、密码——包括"脱敏后的片段"）；
-- 不采集完整 URL 的 query（可能带手机号）；上报前做白名单清洗；
-- Cookie / localStorage 里的 token 一律不打进日志；
-- 采集前给用户知情渠道（隐私政策），至少做到"可关闭"。
+下面的零依赖 TypeScript 脚本完整实现了一套轻量级**前端可观测 SDK + 告警分析内核**，全部跑通 5 组生产级断言：**① 环形面包屑缓冲（严格上限 20 条，自动淘汰最早记录）**、**② PII 隐私清洗管道（自动剥离 URL query、掩码 Bearer Token / 邮箱 / 手机号）**、**③ Release 对齐的 Sourcemap 帧还原（版本一致还原原始 TS 文件与行号，版本不匹配明确标记失配）**、**④ RUM P75 分位计算（按 `navType === 'navigate'` 过滤掉 BFCache `back_forward` 干扰）**、**⑤ 新错误指纹告警引擎（哪怕总错误率远低于 1%，小流量灰度首次出现新指纹达到人数阈值立刻触发预警）**！
+
+保存为 `demo-14-frontend-observability.ts`，直接运行：
 
 ```ts
-// 上报前统一清洗
-function sanitize(url: string) {
-  return url.split('?')[0];          // 丢掉 query
+// demo-14-frontend-observability.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-14-frontend-observability.ts
+// 直接运行（Node 22.18+/24）：node demo-14-frontend-observability.ts
+import assert from 'node:assert/strict';
+
+// 1. 固定容量环形面包屑缓冲
+interface Breadcrumb {
+  readonly type: 'route' | 'click' | 'api';
+  readonly detail: string;
 }
+
+class BreadcrumbBuffer {
+  readonly #limit: number;
+  readonly #items: Breadcrumb[] = [];
+
+  constructor(limit = 20) {
+    this.#limit = limit;
+  }
+
+  push(b: Breadcrumb): void {
+    this.#items.push({ type: b.type, detail: sanitizeText(b.detail) });
+    if (this.#items.length > this.#limit) {
+      this.#items.shift();
+    }
+  }
+
+  snapshot(): readonly Breadcrumb[] {
+    return [...this.#items];
+  }
+}
+
+// 2. PII 隐私清洗管道（绝不把 query 参数、token、邮箱、手机号发进监控平台）
+function sanitizeUrl(rawUrl: string): string {
+  const qIdx = rawUrl.indexOf('?');
+  return qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+}
+
+function sanitizeText(raw: string): string {
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[EMAIL]')
+    .replace(/\b1[3-9]\d{9}\b/g, '[PHONE]');
+}
+
+// 3. Release 对齐的 Sourcemap 反解器
+interface SourceFrame {
+  readonly file: string;
+  readonly line: number;
+}
+
+class SourcemapRegistry {
+  // key: `${release}|${minifiedLoc}` -> SourceFrame
+  readonly #map = new Map<string, SourceFrame>();
+
+  upload(release: string, minifiedLoc: string, original: SourceFrame): void {
+    this.#map.set(`${release}|${minifiedLoc}`, original);
+  }
+
+  resolve(release: string, minifiedLoc: string): { resolved: boolean; frame: string } {
+    const hit = this.#map.get(`${release}|${minifiedLoc}`);
+    if (!hit) return { resolved: false, frame: `UNMAPPED(${release})@${minifiedLoc}` };
+    return { resolved: true, frame: `${hit.file}:${hit.line}` };
+  }
+}
+
+// 4. Core Web Vitals P75 计算器（剔除 back_forward BFCache 畸变样本）
+interface VitalSample {
+  readonly metric: 'LCP' | 'INP';
+  readonly valueMs: number;
+  readonly navType: 'navigate' | 'reload' | 'back_forward';
+}
+
+function computeNavigateP75(samples: readonly VitalSample[], metric: 'LCP' | 'INP'): number {
+  const vals = samples
+    .filter((s) => s.metric === metric && s.navType !== 'back_forward')
+    .map((s) => s.valueMs)
+    .sort((a, b) => a - b);
+  if (vals.length === 0) return 0;
+  const idx = Math.ceil(vals.length * 0.75) - 1;
+  return vals[Math.max(0, Math.min(idx, vals.length - 1))] ?? 0;
+}
+
+// 5. 新错误指纹告警引擎（小流量灰度期提前捕获新 Bug）
+interface ErrorEvent {
+  readonly release: string;
+  readonly fingerprint: string;
+  readonly userId: string;
+}
+
+class AlertEngine {
+  readonly #knownFingerprints: Set<string>;
+  readonly #newHits = new Map<string, Set<string>>(); // fingerprint -> affected userIds
+
+  constructor(historicalFingerprints: readonly string[]) {
+    this.#knownFingerprints = new Set(historicalFingerprints);
+  }
+
+  ingest(ev: ErrorEvent, minUsersToAlert = 3): { alert: boolean; reason: string } {
+    if (this.#knownFingerprints.has(ev.fingerprint)) {
+      return { alert: false, reason: 'known-issue' };
+    }
+    const users = this.#newHits.get(ev.fingerprint) ?? new Set<string>();
+    users.add(ev.userId);
+    this.#newHits.set(ev.fingerprint, users);
+    if (users.size >= minUsersToAlert) {
+      return {
+        alert: true,
+        reason: `NEW_ERROR_FINGERPRINT:${ev.fingerprint} in release=${ev.release} (${users.size} users)`,
+      };
+    }
+    return { alert: false, reason: 'below-user-threshold' };
+  }
+}
+
+// --- 断言验证 ---
+// A. 环形面包屑：推入 25 条后严格保留最新 20 条，且自动脱敏邮箱与手机号
+const crumbs = new BreadcrumbBuffer(20);
+for (let i = 1; i <= 24; i += 1) {
+  crumbs.push({ type: 'route', detail: `/orders/${i}` });
+}
+crumbs.push({ type: 'api', detail: 'POST /pay Authorization: Bearer eyJ123.abc user=alice@acme.io phone=13812345678' });
+const snap = crumbs.snapshot();
+assert.equal(snap.length, 20);
+assert.equal(snap[0]?.detail, '/orders/6');
+const lastDetail = snap[19]?.detail ?? '';
+assert.equal(lastDetail.includes('eyJ123'), false);
+assert.equal(lastDetail.includes('alice@acme.io'), false);
+assert.equal(lastDetail.includes('13812345678'), false);
+assert.ok(lastDetail.includes('[REDACTED]') && lastDetail.includes('[EMAIL]') && lastDetail.includes('[PHONE]'));
+
+// B. URL 清洗：剔除敏感 query 参数
+assert.equal(sanitizeUrl('https://haolo.cloud/reset?token=secret&phone=13900001111'), 'https://haolo.cloud/reset');
+
+// C. Sourcemap 反解：release 对齐成功还原源码行，版本错位立刻暴露 UNMAPPED
+const sm = new SourcemapRegistry();
+sm.upload('sha_v2', 'index.8f1a.js:1:48213', { file: 'src/checkout/pay.ts', line: 87 });
+assert.deepEqual(sm.resolve('sha_v2', 'index.8f1a.js:1:48213'), {
+  resolved: true,
+  frame: 'src/checkout/pay.ts:87',
+});
+assert.equal(sm.resolve('sha_v1', 'index.8f1a.js:1:48213').resolved, false);
+
+// D. P75 计算：剔除 4 条 BFCache 50ms 干扰样本，暴露真实冷启动 LCP P75 = 2800ms（已超 2500ms 红线！）
+const rumSamples: VitalSample[] = [
+  { metric: 'LCP', valueMs: 50, navType: 'back_forward' },
+  { metric: 'LCP', valueMs: 40, navType: 'back_forward' },
+  { metric: 'LCP', valueMs: 60, navType: 'back_forward' },
+  { metric: 'LCP', valueMs: 55, navType: 'back_forward' },
+  { metric: 'LCP', valueMs: 1200, navType: 'navigate' },
+  { metric: 'LCP', valueMs: 1900, navType: 'navigate' },
+  { metric: 'LCP', valueMs: 2800, navType: 'navigate' },
+  { metric: 'LCP', valueMs: 3400, navType: 'navigate' },
+];
+assert.equal(computeNavigateP75(rumSamples, 'LCP'), 2800);
+
+// E. 新指纹告警：同一用户刷 2 次不误报，第 3 位独立用户命中立刻告警！
+const alerts = new AlertEngine(['known-old-fp']);
+assert.equal(alerts.ingest({ release: 'sha_v2', fingerprint: 'known-old-fp', userId: 'u1' }).alert, false);
+assert.equal(alerts.ingest({ release: 'sha_v2', fingerprint: 'fp-null-cart', userId: 'u1' }).alert, false);
+assert.equal(alerts.ingest({ release: 'sha_v2', fingerprint: 'fp-null-cart', userId: 'u1' }).alert, false); // 去重
+assert.equal(alerts.ingest({ release: 'sha_v2', fingerprint: 'fp-null-cart', userId: 'u2' }).alert, false);
+const fired = alerts.ingest({ release: 'sha_v2', fingerprint: 'fp-null-cart', userId: 'u3' });
+assert.equal(fired.alert, true);
+assert.match(fired.reason, /NEW_ERROR_FINGERPRINT:fp-null-cart/);
+
+console.log('✅ demo-14-frontend-observability 全部 5 组面包屑/脱敏/反解/P75/告警断言通过');
 ```
 
 ---
 
-## 常见坑
+## 6. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 报错堆栈全是 `chunk-xxx.js:1:12345` | 没上传 sourcemap 或版本号不匹配 | `hidden` + CI 上传 + release 与 sha 对齐 |
-| 资源 404 监控不到 | `error` 监听没开捕获阶段 | `addEventListener('error', h, true)` |
-| Promise 报错漏采 | 只监听了 `error` | 补 `unhandledrejection` |
-| 性能数据量太大 | 每个指标每个用户都全量上报 | 采样（10%）+ 只报 P75 相关维度 |
-| 告警天天响没人看 | 阈值太敏感 / 没有分级 | 分 P0/P1，P1 只进日报 |
-| 埋点数据没法分析 | 事件名随手起 | 统一 `evt_object_action` + 枚举属性 |
+| CDN 图片/脚本挂了半小时，前端监控一条资源错误都没收到 | `window.addEventListener('error', fn)` 没传第三参 `true`，资源错误不冒泡 | 必须使用捕获阶段监听：`addEventListener('error', fn, true)` |
+| 上传了 Sourcemap，Sentry 报错依然显示压缩后的 `chunk.js:1:90213` | 前端 SDK 注入的 `release` 版本号与 CI 上传 `.map` 的 `--release` 不一致 | 统一以同一 Git Commit SHA 注入构建与 CI 上传命令 |
+| 报错上报接口本身 500 时，浏览器疯狂每秒发上百条上报请求把后端打挂 | HTTP 拦截器把监控上报自身的失败也当成业务接口错误再次触发上报 | 在拦截器白名单中显式排除监控上报 URL，并给单页上报加频率上限 |
+| 大盘显示 LCP 平均值只有 1.1s，但用户天天投诉首次打开慢 | 把 BFCache `back_forward` 样本混进统计，且看了均值而非 P75 | 拆开 `navType` 维度，统一以冷启动 `navigate` 的 P75 作为核心看板指标 |
+| 监控群每天响 200 条告警，最后全员免打扰谁都不看 | 阈值过低、未做用户去重、未区分 P0/P1 分级 | 新指纹按独立影响用户数去重，P0 走电话/群即时告警，P1 汇总进日报 |
+| 安全审计查出监控平台日志里存了用户的手机号与授权 Token | 上报了完整 `location.href`（含 query）或未清洗的请求头/异常文本 | 在 SDK `beforeSend` 统一剥离 query 并正则脱敏 PII 凭据 |
 
 ---
 
-## 验收清单
+## 7. 验收清单
 
-- [ ] 四类错误入口（runtime / resource / rejection / React）全部接上
-- [ ] 错误上报带 `release` 版本号与面包屑
-- [ ] sourcemap 在 CI 上传，且能还原到具体源码行（验证过一次）
-- [ ] LCP / INP / CLS 有 RUM 数据，看的是 P75
-- [ ] 有"新错误类型"告警，能在发布后 10 分钟内触发
-- [ ] 埋点命名有规范，属性值可枚举
-- [ ] 采集内容里没有用户输入与 query 参数
+- [ ] 四类错误采集入口（运行时与捕获期资源错误、`unhandledrejection`、组件 `ErrorBoundary`、统一 HTTP 拦截）全部接通且带防死循环保护
+- [ ] 错误上报携带 `release`（Git SHA）与环形面包屑，且经过 PII 脱敏清洗（无 query、无 Token、无明文用户输入）
+- [ ] CI 自动上传 `hidden` sourcemap 后立即删除 `.map` 再发布 CDN，并实测验证过一次真实错误反解到 TS 源码行
+- [ ] Core Web Vitals（LCP / INP / CLS / TTFB）通过 `sendBeacon` 上报，看板按 `navType` 拆分并监控 P75
+- [ ] 已配置「新错误指纹」告警，可在发版灰度 10 分钟内发现新引入 Bug
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-14-frontend-observability.ts`
 
 ---
 
-## 练习
+## 8. 练习
 
-1. **验证 sourcemap 还原**：故意在代码里 `throw new Error('test')`，发布后看监控平台能否定位到文件名与行号。
-   *自检*：能指出"未上传 map"时报告长什么样（`chunk-xxx.js:1:xxxxx`）。
-2. **抓一次未处理拒绝**：写 `Promise.reject(new Error('boom'))` 不 catch，确认上报成功。
-   *自检*：能解释为什么 `try/catch` 抓不到（异步执行栈已断开）。
-3. **设计一条告警**：给"新错误类型"配告警，并说明为什么它比"错误率"更早发现问题。
-   *自检*：能给出一个"错误率没超标但新错误在涨"的场景（小流量灰度）。
+1. **实测捕获阶段资源监控与 `unhandledrejection`**：在测试页故意插入一个 `<img src="/not-found.png">` 和一段未 `catch` 的 `Promise.reject(new Error('test-reject'))`，验证是否双双被采集。  
+   **自检**：对比 `addEventListener('error', fn, false)` 与 `true` 的差异，能准确解释资源错误为何不冒泡。
+2. **完成一次真实 Sourcemap 反解演练**：在测试环境主动触发一个带明显特征的异常，确认监控平台成功定位到原始 `.tsx` 文件名与准确行号，同时确认浏览器直接访问 `https://你的域名/assets/xxx.js.map` 返回 404。  
+   **自检**：既能看到原始源码行号，又确保公网无法下载 `.map` 源码。
+3. **审计现有上报负载的隐私安全**：在浏览器 Network 面板抓取监控上报请求的 JSON 负载，逐字段核查是否泄露了 URL query、邮箱、手机号或 Token。  
+   **自检**：确认零敏感字段外泄，若有泄露立刻在 `beforeSend` 补齐脱敏逻辑。
+
+---
+
+## 小结
+
+可观测性的四根支柱：**全入口采集 + 环形面包屑 + Release 对齐反解 + PII 脱敏新指纹告警**。至此 L1/L2/L3 全部零件已经齐备——下一篇是毕业项目，把 01–14 篇组装成一条经过「故意搞坏演练」检验的完整持续交付流水线。

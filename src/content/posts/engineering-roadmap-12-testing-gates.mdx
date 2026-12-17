@@ -1,69 +1,41 @@
 ---
 title: '12 · 测试与质量门禁'
 published: 2026-10-26T09:00:00+08:00
-description: '测试不是"写不写"的问题，而是"哪一层测什么、测到什么程度"：Vitest 单测、组件交互测试、MSW 拦网络、Playwright 只测主干，以及覆盖率门禁怎么设才不会被当成摆设。'
+description: '测试不是"写不写"的道德问题，而是按 ROI 精准分层：Vitest 表驱动单测、Testing Library 行为测试、MSW 严格网络契约拦截、Playwright 主干 E2E、增量覆盖率门禁与 Flaky 零容忍治理。'
 tags: [前端工程化, 测试, Vitest, Playwright, 覆盖率, MSW]
 category: 前端工程化学习路线
 draft: false
 ---
 
-## 先破除两个极端
-
-**极端一：什么都测。** 给一个只有 `return a + b` 的工具函数写 6 个用例，覆盖率 100%，线上照样炸——因为炸的是"接口返回格式变了"。
-
-**极端二：不写测试。** 每次改动靠手点，回归靠运气，周五不敢发版。
-
-真相在中间：**测试的价值 = 它能拦住的那类 bug 的损失 × 发生概率 − 维护成本**。所以先问"我最近三个月线上出的事故是什么类型"，再决定测什么。
+> [!NOTE]
+> 前端测试常见两种失败极端：一种是「什么都不测」，每周五上线全靠祈祷；另一种是「为了 80% 全局覆盖率指标给 `return a + b` 写 10 个测试、测内部 state 细节」，结果每次重构 UI 测试碎一地、真正线上接口字段变了却一个都没拦住。**好测试的唯一判据是投入产出比：用最低的维护成本，拦住最高损失的线上故障。**
 
 ---
 
-## 测试的四层，各管一段
+## 1. 测试金字塔（奖杯模型）：四层各守一段，绝不越界
 
-| 层 | 测什么 | 工具 | 数量级 | 运行时间 |
+| 层级 | 测什么（核心价值） | 工具栈 | 推荐规模 | 耗时红线 |
 | --- | --- | --- | --- | --- |
-| **单元** | 纯函数、状态机、格式化、校验 | Vitest | 多（几十~几百） | < 5s |
-| **组件/集成** | 交互行为、条件渲染、表单校验 | Vitest + Testing Library + jsdom | 中（十几~几十） | < 30s |
-| **接口契约** | 前端对后端的假设（字段、错误码） | MSW（模拟）或真实后端 smoke | 少 | < 10s |
-| **E2E** | 用户主流程（登录→下单→支付） | Playwright | **极少（3–5 条）** | 1–3min |
+| **静态层（第 0 层）** | 语法错误、空值引用、悬空 Promise、类型失配 | TypeScript (`strict`) + ESLint / Biome | 全仓库 100% 覆盖 | 10–30s |
+| **单元测试（Unit）** | 有分支的纯业务规则：金额计算、权限矩阵、分页参数、状态机、日期格式化 | **Vitest**（表驱动 `it.each`） | 几十至数百条 | 低于 5s |
+| **组件与集成（Integration）** | **用户可见行为** + **三态（Loading / Empty / Error）** + 前后端 API 契约 | Vitest + Testing Library + **MSW** | 数十条关键表单/列表 | 低于 30s |
+| **端到端（E2E）** | 挂了就丢钱的**核心主干链路**（登录 → 下单 → 支付 / 核心 CRUD），跑在**生产构建产物**上 | **Playwright** | **克制在 3–8 条** | 1–3min |
 
-一条硬规矩：**E2E 只测"挂了就是灾难"的主干流程**。E2E 写多了必然 flaky，flaky 的测试比没有测试更糟——团队会学会"红了先重跑"。
+**为什么 E2E 必须克制在 3–8 条？**
+每增加 10 条 E2E，CI 耗时、环境抖动（Flaky）与维护成本就翻一倍。一旦测试集出现 5% 的随机偶发失败，工程师会在两周内养成「**CI 红了先点 Re-run**」的致命习惯——测试防线至此形同虚设！
 
 ---
 
-## Vitest：单测与组件测试
+## 2. Vitest 单元测试与组件行为测试：测行为，不测实现
 
-```bash
-pnpm add -D vitest @testing-library/react @testing-library/user-event jsdom @vitest/coverage-v8
-```
-
-```ts
-// vitest.config.ts
-import { defineConfig } from 'vitest/config';
-
-export default defineConfig({
-  test: {
-    environment: 'jsdom',
-    globals: true,
-    setupFiles: ['./test/setup.ts'],
-    coverage: {
-      provider: 'v8',
-      reporter: ['text', 'lcov'],
-      // 只统计业务代码，别把配置/类型文件算进来
-      include: ['src/**/*.{ts,tsx}'],
-      exclude: ['src/**/*.d.ts', 'src/main.tsx'],
-    },
-  },
-});
-```
-
-### 单测：只测"有分支的东西"
+### 单测：只测有分支、有边界的逻辑（表驱动写法）
 
 ```ts
 // src/lib/pagination.ts
 export function toPageParams(input: URLSearchParams, maxPage: number) {
-  const page = Number(input.get('page') ?? 1);
-  if (!Number.isFinite(page) || page < 1) return { page: 1, limit: 20 };
-  return { page: Math.min(page, maxPage), limit: 20 };
+  const raw = Number(input.get('page') ?? 1);
+  if (!Number.isFinite(raw) || raw < 1) return { page: 1, limit: 20 };
+  return { page: Math.min(Math.trunc(raw), maxPage), limit: 20 };
 }
 ```
 
@@ -76,195 +48,307 @@ describe('toPageParams', () => {
   it.each([
     ['空参数', '', 1],
     ['非法字符串', 'page=abc', 1],
-    ['负数', 'page=-3', 1],
-    ['超出上限', 'page=999', 50],
-    ['正常', 'page=3', 3],
-  ])('%s → page=%s 应为 %i', (_label, qs, expected) => {
+    ['负数越界', 'page=-3', 1],
+    ['小数截断', 'page=2.9', 2],
+    ['超过最大页', 'page=999', 50],
+    ['正常页码', 'page=3', 3],
+  ])('%s (%s) -> page=%i', (_label, qs, expected) => {
     expect(toPageParams(new URLSearchParams(qs), 50).page).toBe(expected);
   });
 });
 ```
 
-`it.each` 是表驱动写法：**把边界条件写成数据，而不是复制粘贴 5 个 it**。上面这 5 条里，`page=abc` 和 `page=-3` 就是我线上真踩过的（后端返回 400）。
+### 组件测试的三条防脆弱纪律
 
-### 组件测试：测行为，不测实现
-
-```tsx
-import { render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
-import { expect, it } from 'vitest';
-import { LoginForm } from './LoginForm';
-
-it('空提交时提示错误，焦点落到第一个错误字段', async () => {
-  const user = userEvent.setup();
-  render(<LoginForm onSubmit={() => {}} />);
-
-  await user.click(screen.getByRole('button', { name: '登录' }));
-
-  expect(screen.getByText('请输入手机号')).toBeInTheDocument();
-  // 断言"焦点在手机号输入框"——这是真实用户能感知的行为
-  expect(screen.getByLabelText('手机号')).toHaveFocus();
-});
-```
-
-三条纪律：
-
-1. **用 `getByRole` / `getByLabelText`，不用 `getByTestId`**：前者顺便验证了可访问性；
-2. **断言用户可见的结果**，不要断言"state 里 isError === true"（那是实现细节，重构就断）；
-3. **`userEvent` 而不是 `fireEvent`**：前者会模拟真实的点击/输入时序（focus、blur、输入法），能抓到 `fireEvent` 抓不到的 bug。
+1. **优先用无障碍角色与标签定位**（`getByRole('button', { name: '提交' })`、`getByLabelText('手机号')`），尽量不用 `getByTestId` 或 CSS 类名——既逼自己写出可访问的语义化 HTML，又不会因为改 Tailwind 样式把测试搞碎；
+2. **用 `userEvent` 替代 `fireEvent`**：`userEvent.type` / `userEvent.click` 会完整模拟真实浏览器的 `pointerdown → focus → keydown → input → blur` 事件链，能抓到禁用按钮或焦点管理上的真实 Bug；
+3. **断言屏幕可见结果，绝不断言内部 `useState` 或内部函数调用次数**：重构内部实现只要用户看到的交互不变，测试就应该全绿。
 
 ---
 
-## MSW：把网络变成可控输入
+## 3. MSW（Mock Service Worker）：把网络层变成零侵入的可控输入
 
-前端 bug 有一半是"后端返回了预期之外的数据"。MSW 在 Service Worker 层拦截请求，**不改业务代码**就能模拟：
+不要在测试里到处 `vi.mock('../api/client')`——把请求模块 mock 掉后，哪怕你把 URL 拼错了、请求头漏传了、JSON 解析炸了，测试照样全绿！
 
-```ts
-// test/msw.ts
-import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
-
-export const handlers = [
-  http.get('/api/tasks', ({ request }) => {
-    const url = new URL(request.url);
-    if (url.searchParams.get('status') === 'boom') {
-      return HttpResponse.json({ message: '服务端出错' }, { status: 500 });
-    }
-    return HttpResponse.json({ items: [{ id: 't1', title: '写测试' }], total: 1, hasNext: false });
-  }),
-];
-
-export const server = setupServer(...handlers);
-```
+**MSW 的底层优势**：它在标准网络边界（Node 侧拦截 `fetch`/`http`，浏览器侧用 Service Worker）拦截真实发出的 HTTP 请求，你的业务代码、序列化、错误分支、TanStack Query 缓存会**原封不动真实跑一遍**：
 
 ```ts
 // test/setup.ts
+import { http, HttpResponse } from 'msw';
+import { setupServer } from 'msw/node';
 import { afterAll, afterEach, beforeAll } from 'vitest';
-import { server } from './msw';
 
+export const server = setupServer(
+  http.get('/api/tasks', () => HttpResponse.json({ items: [{ id: 't1', title: '核对账单' }], total: 1 })),
+);
+
+// 核心防线：任何未显式注册 handler 的请求立刻报错，逼你把页面所有外部依赖声明干净！
 beforeAll(() => server.listen({ onUnhandledRequest: 'error' }));
 afterEach(() => server.resetHandlers());
 afterAll(() => server.close());
 ```
 
-`onUnhandledRequest: 'error'` 很关键：**任何没被 mock 的请求都报错**，逼你把"这个页面到底依赖哪些接口"列清楚。
-
-也可以用它测异常路径：
-
-```ts
-it('后端 500 时展示可重试的错误态', async () => {
-  server.use(http.get('/api/tasks', () => HttpResponse.json({}, { status: 500 })));
-  render(<TaskList />);
-  expect(await screen.findByText('加载失败')).toBeInTheDocument();
-  expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument();
-});
-```
-
-**错误态、空态、加载态** 是组件测试最该覆盖的三件事——它们恰是手点时最容易漏的。
+用 `server.use(...)` 在单条用例里临时覆写 500 故障、空列表或 300ms 延迟，把人工测试最爱遗漏的 **Loading 骨架屏、Empty 空态引导、Error 500 重试按钮** 三态一次锁死。
 
 ---
 
-## 覆盖率门禁：设"改动"而不是"全局"
+## 4. Playwright 生产态 E2E 与 Flaky 零容忍治理
 
-全局 80% 是反模式：老项目有 3 万行没测，为了达标要么写一堆废测试，要么改 `exclude` 骗自己。
-
-正确做法：**对本次改动的文件要求覆盖率**。
-
-```yaml
-# CI 里（Vitest 支持 --changed）
-- run: pnpm exec vitest run --changed --coverage
-```
-
-或者用 `coverage.thresholds.perFile` + 只对 `src/features/**` 生效：
-
-```ts
-coverage: {
-  thresholds: {
-    perFile: true,
-    lines: 70,
-    functions: 70,
-    branches: 60,
-  },
-}
-```
-
-再配一条团队纪律：**修 bug 必须先写一个能复现的测试**（红 → 修 → 绿）。这条比任何覆盖率数字都有效——它保证"同一个 bug 不会回来两次"。
-
----
-
-## Playwright：只写 3–5 条
-
-```ts
-// e2e/checkout.spec.ts
-import { expect, test } from '@playwright/test';
-
-test('从列表进入详情并提交表单', async ({ page }) => {
-  await page.goto('/tasks');
-  await page.getByRole('link', { name: '写测试' }).click();
-
-  await expect(page).toHaveURL(/\/tasks\/t1$/);
-  await page.getByLabel('标题').fill('改过的标题');
-  await page.getByRole('button', { name: '保存' }).click();
-
-  await expect(page.getByText('保存成功')).toBeVisible();
-});
-```
+### 测生产产物，不要测 Dev Server
 
 ```ts
 // playwright.config.ts
+import { defineConfig } from '@playwright/test';
+
 export default defineConfig({
-  retries: process.env.CI ? 1 : 0,     // 只重试 1 次，禁止靠重试掩盖 flaky
-  use: { baseURL: 'http://localhost:4173', trace: 'on-first-retry' },
-  webServer: { command: 'pnpm preview', port: 4173, reuseExistingServer: !process.env.CI },
+  retries: process.env.CI ? 1 : 0, // 最多重试 1 次供收集 trace，绝不允许 retries: 5 掩盖问题
+  use: {
+    baseURL: 'http://127.0.0.1:4173',
+    timezoneId: 'Asia/Shanghai',
+    locale: 'zh-CN',
+    viewport: { width: 1280, height: 800 },
+    trace: 'on-first-retry', // 失败自动保留完整时间轴录像、DOM 快照与 Network 日志！
+  },
+  // 先 build 再 preview：Dev 与生产构建在压缩、环境变量替换、水合时机上差异巨大！
+  webServer: {
+    command: 'pnpm build && pnpm preview --port 4173',
+    port: 4173,
+    reuseExistingServer: !process.env.CI,
+  },
 });
 ```
 
-跑之前必须 `build + preview`（**测生产产物，不测 dev server**）——dev 与 build 的行为差异（压缩、tree-shaking、环境变量替换）才是线上事故的高发区。
+### Flaky（偶发抖动）治理铁律
 
----
-
-## flaky 治理：不许"重跑就算过"
-
-| 症状 | 常见根因 | 处理 |
+| 偶发症状 | 真实根因 | 根治做法 |
 | --- | --- | --- |
-| 偶发超时 | 固定 `waitForTimeout` | 改成断言等待（`expect(...).toBeVisible()` 自带重试） |
-| 偶发元素找不到 | 动画未结束 / 异步渲染 | 用 `findBy*`（带轮询）而非 `getBy*` |
-| CI 挂本地过 | 时区 / 语言 / 视口差异 | 固定 `timezoneId`、`locale`、`viewport` |
-| 数据依赖顺序 | 测试间共享状态 | 每个用例独立 seed/cleanup |
-
-纪律：**同一个测试一周内 flaky 两次，直接标记 `test.fixme` 并建 issue**，不许留在主干上让所有人习惯性重跑。
+| 时好时坏的元素找不到 | 手写了 `page.waitForTimeout(500)` 盲等，CI 机器慢 200ms 就挂 | **严禁硬编码 `sleep`**，全部改用 Playwright Web-First 自动重试断言（`await expect(loc).toBeVisible()`） |
+| 本地绿、CI 红 | 本地与 CI 时区/语言/屏幕宽度不一致（如日期格式化差一天） | 在 `playwright.config.ts` 固定 `timezoneId`、`locale`、`viewport` |
+| 单跑过、并跑挂 | 多个测试用例共享了同一个账号或同一条数据库记录 | 每个用例创建独立测试租户/账号或使用唯一前缀隔离数据 |
+| 某条用例一周内随机失败 2 次以上 | 留着它只会毁掉全队对 CI 红灯的敬畏感 | **立刻隔离（`test.fixme` + 关联排障 Issue）**，修完再放回主干门禁 |
 
 ---
 
-## 常见坑
+## 5. 防作弊的覆盖率门禁与「Bug 必配回归测试」铁律
+
+不要给存量 5 万行老仓库定死"全局覆盖率 80%"——那只会催生大量无意义的快照测试和疯狂扩大的 `coverage.exclude`。真正有效的两道门禁是：
+
+1. **增量文件覆盖率门禁（Diff Coverage）**：只要求**本次 PR 新增/修改的业务文件**达到合理底线（例如语句 ≥ 75%、分支 ≥ 65%），存量历史债务不阻断当前交付；
+2. **修 Bug 必须先写一条红的复现测试（Red → Fix → Green）**：这是性价比最高的工程纪律——保证历史上踩过的每一个生产坑，永远不可能在三个月后的重构里悄悄复活！
+
+---
+
+## 6. 完整可运行 Demo：`demo-12-testing-gate-engine.ts`
+
+下面的零依赖 TypeScript 脚本用纯标准库实现了四大测试工程核心机制并全部跑通断言：**① 表驱动边界测试执行器（实测 `toPageParams` 的 6 组极端边界）**、**② 迷你 MSW 严格网络拦截器（支持按用例 `use()` 覆盖 500/空态、`resetHandlers()` 还原、以及 `onUnhandledRequest: 'error'` 拦住未声明接口）**、**③ 增量 Diff 覆盖率门禁（放行存量未改低覆盖老文件，严格拦截本次改动覆盖不达标的新代码）**、**④ Flaky 抖动隔离审计器（7 天内抖动达到 2 次自动标记隔离）**！
+
+保存为 `demo-12-testing-gate-engine.ts`，直接运行：
+
+```ts
+// demo-12-testing-gate-engine.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-12-testing-gate-engine.ts
+// 直接运行（Node 22.18+/24）：node demo-12-testing-gate-engine.ts
+import assert from 'node:assert/strict';
+
+// 1. 被测纯逻辑：分页参数标准化（含非法/负数/小数/超限边界）
+function toPageParams(query: string, maxPage: number): { page: number; limit: number } {
+  const sp = new URLSearchParams(query);
+  const raw = Number(sp.get('page') ?? 1);
+  if (!Number.isFinite(raw) || raw < 1) return { page: 1, limit: 20 };
+  return { page: Math.min(Math.trunc(raw), maxPage), limit: 20 };
+}
+
+// 2. 迷你 MSW 严格拦截器（支持单测覆盖、重置与 onUnhandledRequest: 'error'）
+interface MockResponse {
+  readonly status: number;
+  readonly body: unknown;
+}
+type RouteHandler = (url: string) => MockResponse;
+
+class MiniMswServer {
+  readonly #defaults = new Map<string, RouteHandler>();
+  readonly #overrides = new Map<string, RouteHandler>();
+
+  constructor(initial: Readonly<Record<string, RouteHandler>>) {
+    for (const [k, v] of Object.entries(initial)) this.#defaults.set(k, v);
+  }
+
+  use(path: string, handler: RouteHandler): void {
+    this.#overrides.set(path, handler);
+  }
+
+  resetHandlers(): void {
+    this.#overrides.clear();
+  }
+
+  fetch(path: string): MockResponse {
+    const handler = this.#overrides.get(path) ?? this.#defaults.get(path);
+    if (!handler) {
+      throw new Error(`MSW_UNHANDLED_REQUEST: ${path}`);
+    }
+    return handler(path);
+  }
+}
+
+// 模拟一个依赖 API 的列表视图状态推导（验证正常 / 空态 / 500 错误态）
+function resolveTaskView(server: MiniMswServer): { state: 'ready' | 'empty' | 'error'; count: number } {
+  const res = server.fetch('/api/tasks');
+  if (res.status >= 500) return { state: 'error', count: 0 };
+  const body = res.body as { items: unknown[] };
+  if (body.items.length === 0) return { state: 'empty', count: 0 };
+  return { state: 'ready', count: body.items.length };
+}
+
+// 3. 增量 Diff 覆盖率门禁（只考核本次 PR 修改文件，不被老债绑架）
+interface FileCoverage {
+  readonly file: string;
+  readonly linePct: number;
+  readonly branchPct: number;
+}
+
+function checkDiffCoverage(opts: {
+  allCoverage: readonly FileCoverage[];
+  changedFiles: readonly string[];
+  minLinePct: number;
+  minBranchPct: number;
+}): { pass: boolean; failures: string[] } {
+  const changed = new Set(opts.changedFiles);
+  const failures: string[] = [];
+  for (const fc of opts.allCoverage) {
+    if (!changed.has(fc.file)) continue;
+    if (fc.linePct < opts.minLinePct || fc.branchPct < opts.minBranchPct) {
+      failures.push(
+        `${fc.file}: lines=${fc.linePct}% (min ${opts.minLinePct}%), branches=${fc.branchPct}% (min ${opts.minBranchPct}%)`,
+      );
+    }
+  }
+  return { pass: failures.length === 0, failures };
+}
+
+// 4. Flaky 隔离裁判器（7 天窗口内失败-重跑通过 >= 2 次 -> 自动隔离）
+interface TestRunEvent {
+  readonly testId: string;
+  readonly dayAgo: number;
+  readonly passedOnRetry: boolean; // true 表示首次失败、重试才过（典型 flaky）
+}
+
+function findTestsToQuarantine(events: readonly TestRunEvent[]): string[] {
+  const flakeCounts = new Map<string, number>();
+  for (const e of events) {
+    if (e.dayAgo <= 7 && e.passedOnRetry) {
+      flakeCounts.set(e.testId, (flakeCounts.get(e.testId) ?? 0) + 1);
+    }
+  }
+  return [...flakeCounts.entries()]
+    .filter(([, count]) => count >= 2)
+    .map(([id]) => id)
+    .sort();
+}
+
+// --- 断言验证 ---
+// A. 表驱动边界测试全部通过
+const pageCases: readonly [string, number][] = [
+  ['', 1],
+  ['page=abc', 1],
+  ['page=-5', 1],
+  ['page=2.8', 2],
+  ['page=999', 50],
+  ['page=7', 7],
+];
+for (const [qs, expected] of pageCases) {
+  assert.equal(toPageParams(qs, 50).page, expected);
+}
+
+// B. MSW 拦截三态验证 + onUnhandledRequest 严格报错
+const msw = new MiniMswServer({
+  '/api/tasks': () => ({ status: 200, body: { items: [{ id: '1' }, { id: '2' }] } }),
+});
+assert.deepEqual(resolveTaskView(msw), { state: 'ready', count: 2 });
+
+msw.use('/api/tasks', () => ({ status: 200, body: { items: [] } }));
+assert.deepEqual(resolveTaskView(msw), { state: 'empty', count: 0 });
+
+msw.use('/api/tasks', () => ({ status: 500, body: { error: 'DB_DOWN' } }));
+assert.deepEqual(resolveTaskView(msw), { state: 'error', count: 0 });
+
+msw.resetHandlers();
+assert.deepEqual(resolveTaskView(msw), { state: 'ready', count: 2 });
+assert.throws(() => msw.fetch('/api/unregistered'), /MSW_UNHANDLED_REQUEST/);
+
+// C. 增量覆盖率门禁：老文件 15% 不阻断，但本次改动文件未达标立刻阻断
+const allCov: FileCoverage[] = [
+  { file: 'src/legacy/old-report.ts', linePct: 15, branchPct: 10 }, // 未改动老文件
+  { file: 'src/features/checkout/price.ts', linePct: 88, branchPct: 75 },
+  { file: 'src/features/checkout/coupon.ts', linePct: 52, branchPct: 40 },
+];
+assert.equal(
+  checkDiffCoverage({
+    allCoverage: allCov,
+    changedFiles: ['src/features/checkout/price.ts'],
+    minLinePct: 75,
+    minBranchPct: 65,
+  }).pass,
+  true,
+);
+const diffFail = checkDiffCoverage({
+  allCoverage: allCov,
+  changedFiles: ['src/features/checkout/price.ts', 'src/features/checkout/coupon.ts'],
+  minLinePct: 75,
+  minBranchPct: 65,
+});
+assert.equal(diffFail.pass, false);
+assert.match(diffFail.failures[0] ?? '', /coupon\.ts/);
+
+// D. Flaky 隔离裁判：7 天内抖动 2 次的 checkout 进隔离，10 天前旧记录不计入
+const quarantined = findTestsToQuarantine([
+  { testId: 'e2e/checkout.spec.ts', dayAgo: 1, passedOnRetry: true },
+  { testId: 'e2e/checkout.spec.ts', dayAgo: 4, passedOnRetry: true },
+  { testId: 'e2e/login.spec.ts', dayAgo: 2, passedOnRetry: true },
+  { testId: 'e2e/login.spec.ts', dayAgo: 12, passedOnRetry: true }, // 超过 7 天窗口
+]);
+assert.deepEqual(quarantined, ['e2e/checkout.spec.ts']);
+
+console.log('✅ demo-12-testing-gate-engine 全部 4 组边界/MSW/增量覆盖率/Flaky 断言通过');
+```
+
+---
+
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 组件测试报 `not wrapped in act(...)` | 异步更新没被等待 | 用 `await screen.findBy...` 或 `await waitFor(...)` |
-| 测试里 `fetch` 真的发请求了 | MSW 没启动或被 `resetHandlers` 清掉 | 检查 `setupFiles` 与 handler 注册顺序 |
-| 覆盖率很高但线上照样崩 | 测的都是纯函数，接口契约没测 | 补 MSW 契约测试 + 1 条 E2E 主干 |
-| CI 测试慢到 10 分钟 | 单元和 E2E 混在一起跑 | 拆 job：单测 < 1min 先跑，E2E 后跑 |
-| 测试改动频繁 | 断言了实现细节（内部 state、class 名） | 改成断言用户可见文本/角色 |
+| 组件测试控制台刷屏 `not wrapped in act(...)` 警告 | 触发异步状态更新后直接用同步断言退出，未等待 UI 稳定 | 使用 `await screen.findBy...` 或 `await waitFor(...)` 等待异步呈现完成 |
+| 改了一行样式类名，20 个组件测试全挂了 | 测试里用 `container.querySelector('.btn-primary')` 或全量 Snapshot 耦合了实现细节 | 改用 `getByRole` / `getByLabelText` / `getByText` 断言用户可见行为 |
+| 单元测试覆盖率 90%，上线后接口字段改名依然直接白屏 | 用 `vi.mock` 绕过了请求与响应解析层，没测真实网络契约 | 改用 MSW（`onUnhandledRequest: 'error'`）+ 边界 Zod 校验 + 3–5 条生产态 E2E |
+| Playwright E2E 本地全绿、CI 随机超时失败 | 写了 `waitForTimeout` 硬等待，或 CI 与本地时区/视口不同 | 消灭所有硬编码 `sleep`，改 Web-First 自动重试断言并锁定 `timezoneId`/`viewport` |
+| 团队每天点 3 次 Re-run 等 CI 碰运气变绿 | 放任 Flaky 测试长期留在主干门禁里 | 落地「7 天内抖动 2 次立刻 `test.fixme` 隔离并建单修复」的硬纪律 |
+| CI 跑一次测试要 12 分钟 | 单元测试、组件测试和 Playwright E2E 串在同一个 Job 里跑 | 拆并行 Job：单测 + 组件测 30 秒先出反馈，Playwright 在构建完成后独立跑 |
 
 ---
 
-## 验收清单
+## 8. 验收清单
 
-- [ ] 有 `test` 脚本，本地 5 秒内跑完单测
-- [ ] 关键工具函数（分页、校验、格式化）有表驱动用例，含边界值
-- [ ] 至少 3 个组件覆盖了 loading / empty / error 三态
-- [ ] 用 MSW 模拟后端，且 `onUnhandledRequest: 'error'`
-- [ ] 覆盖率门禁针对"改动文件"，而不是全项目一刀切
-- [ ] 有 3–5 条 E2E 覆盖主干，跑的是 `preview`（生产产物）
-- [ ] 团队约定：修 bug 先写复现测试
+- [ ] 单测与组件测试通过 Vitest 能在 15 秒内跑完，核心工具函数均有表驱动边界用例
+- [ ] 核心交互组件均覆盖了 Loading、Empty、Error（500）三态，且通过 `getByRole`/`userEvent` 编写
+- [ ] 网络模拟统一采用 MSW 且开启 `onUnhandledRequest: 'error'`
+- [ ] 覆盖率门禁针对本次 PR 改动文件，不搞存量一刀切作弊
+- [ ] 具备 3–5 条覆盖核心主干的 Playwright E2E，运行在 `build + preview` 生产产物上并开启 `trace: 'on-first-retry'`
+- [ ] 团队固化了「修 Bug 先写复现红测」与「Flaky 及时隔离」两项纪律
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-12-testing-gate-engine.ts`
 
 ---
 
-## 练习
+## 9. 练习
 
-1. **给一个函数补边界用例**：找你自己项目里的日期/金额格式化函数，用 `it.each` 补 5 条边界（空、非法、负数、超大、时区）。
-   *自检*：至少能写出 1 条当前实现会挂的用例。
-2. **测出三态**：给一个列表组件写 3 个用例（加载中、空、接口 500），全部用 MSW 控制。
-   *自检*：能说明"为什么这三个状态最值得测"（手点时最容易漏）。
-3. **制造一次 flaky**：把一个 `await screen.findByText(...)` 换成 `getByText(...)` 并在前面加 `setTimeout` 0ms，观察偶发失败。
-   *自检*：能解释 `findBy*` 的轮询机制，以及为什么它比 `sleep` 可靠。
+1. **用表驱动补齐真实边界**：挑一个项目里的金额/分页/权限判断纯函数，用 `it.each` 补写至少 6 组极端边界用例（空值、非法字符、负数、小数、上限、正常值）。  
+   **自检**：至少发现并修复 1 处原实现未兜住的异常输入（或证明原实现全覆盖）。
+2. **用 MSW 锁死组件三态**：为一个列表页组件补写 3 条测试（正常渲染、空数组引导、500 报错含重试按钮），并确认 `onUnhandledRequest: 'error'` 在漏配接口时会精准报错。  
+   **自检**：临时注释掉一个 handler 后测试立刻因未处理请求而失败。
+3. **验证 E2E 生产态抓虫**：配置 Playwright `webServer` 指向 `pnpm build && pnpm preview`，打开 `trace: 'on-first-retry'` 并故意让一条断言失败，用 `npx playwright show-trace` 打开生成的 trace 压缩包。  
+   **自检**：能在 Trace Viewer 里清晰看到失败瞬间的 DOM 快照、控制台日志与 Network 请求详情。
+
+---
+
+## 小结
+
+测试工程的成熟标志不是"覆盖率数字多漂亮"，而是**改完代码敢在周五下午一键合并发版**。下一篇把最后一公里打通：环境配置、原子发布、灰度放量与秒级回滚。

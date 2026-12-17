@@ -1,227 +1,397 @@
 ---
 title: '02 · 模块化与打包原理'
 published: 2026-09-30T20:00:00+08:00
-description: 'ESM 与 CJS 的本质差异与互操作坑，打包器如何构建依赖图并产出 chunk，tree-shaking 生效的五个条件，code splitting 的三种切法，以及 sourcemap 怎么选。'
+description: 'ESM 与 CJS 的静态/动态求值差异与双包危机，打包器构建依赖图与产出 chunk 的四步流水线，tree-shaking 生效的五个硬条件，code splitting 三种切法，以及 sourcemap 安全选型。'
 tags: [前端工程化, 打包, 依赖图, tree-shaking, sourcemap]
 category: 前端工程化学习路线
 draft: false
 ---
 
-## 为什么先学原理，再学工具
-
-Webpack 和 Vite 的配置项加起来有几百个，但**核心流程只有四步**：解析入口 → 构建依赖图 → 转换模块 → 生成 chunk。把这四步想清楚，配置项就不再是"抄来的咒语"，而是"我在第几步做了什么"。
-
-这篇讲的是所有打包器共享的底层模型。03（Webpack）和 04（Vite）只是同一套模型的不同实现策略。
+> [!NOTE]
+> Webpack、Rollup、Vite、Rspack 的配置项加起来有几百个，但**所有现代打包器共享同一套四步骨架**：路径解析（Resolve）→ 模块转译（Load & Transform）→ 依赖图构建与优化（Module Graph & Tree-shaking）→ Chunk 切分与落盘（Chunking & Emit）。把这套模型吃透，后面看任何配置都不再是背咒语。
 
 ---
 
-## 一、ESM 与 CJS：不是新旧，是两种求值模型
+## 1. ESM 与 CJS：不是"新与旧"，是两种截然不同的求值模型
 
-| | ESM（`import`/`export`） | CJS（`require`/`module.exports`） |
+理解一切打包优化（尤其是 Tree-shaking 与循环依赖）的起点，是认清 **ES Modules（ESM）** 与 **CommonJS（CJS）** 在模块加载阶段的分水岭：
+
+| 机制维度 | ESM（`import` / `export`） | CJS（`require` / `module.exports`） |
 | --- | --- | --- |
-| 求值时机 | **静态解析**，先建立依赖关系再执行 | **运行时**，执行到 `require` 才去加载 |
-| 依赖是否可分析 | 是（构建期就知道导入什么） | 否（可以是 `require(someVar)`） |
-| 导出绑定 | **活绑定**（值变了导入方也能看到新值） | 值的拷贝（`module.exports` 是对象属性） |
-| 顶层 await | 支持 | 不支持 |
-| 循环依赖 | 靠活绑定能部分工作 | 容易拿到 `undefined` |
-| 加载 | 异步 | 同步 |
+| **依赖关系确定时机** | **编译/解析期（静态）**：引擎在执行任何一行代码之前，先扫描所有 `import`/`export` 建立完整模块图 | **运行期（动态）**：代码真正执行到 `require(expr)` 时才同步读取并求值 |
+| **路径是否可静态分析** | 必须是字符串字面量（动态路径只能走返回 Promise 的 `import()`） | 可以任意拼接（`require('./locales/' + lang)`），打包器无法在构建期穷举 |
+| **导出语义** | **只读活绑定（Live Binding）**：导入方持有指向导出模块内存槽位的引用，源模块修改变量后导入方立刻看到最新值 | **值拷贝快照**：`const { count } = require('./c')` 拿到的是导出当下对象的属性浅拷贝，后续源模块改变量不会同步 |
+| **循环依赖表现** | 只要不在顶层立刻求值未初始化的 `let`/`const`（TDZ），靠活绑定可稳定共享引用 | 容易拿到半初始化的空对象 `{}` 或 `undefined` |
+| **Tree-shaking 能力** | **原生支持**（静态图直接标记每个具名导出是否被引用） | **基本失效**（`module.exports` 是运行时可变对象，打包器不敢贸然删除属性） |
 
-这条"静态 vs 运行时"的差异，**直接决定 tree-shaking 能不能做**：只有在打包期就能确定"谁导入了什么"，才能安全地把没用到的代码删掉。
+### 工程实战中最高频的四类互操作坑
 
-### 互操作的四类坑（实战必踩）
-
-1. **默认导出被包了一层**
-   CJS 模块 `module.exports = fn`，在 ESM 里 `import fn from 'x'` 拿到的是 `fn`，但 `import * as ns from 'x'` 里的 `ns.default` 才是它。打包器会插 `__esModule` 标记来兼容，混用久了必然乱。
-
-2. **`require` 不能同步加载 ESM**
-   `require('some-esm')` 在 Node 里会抛错（Node 22 起有实验性 `require(esm)`，但浏览器打包场景仍按兼容层处理）。反过来 ESM 可以 `import` CJS。
-
-3. **活绑定 vs 值拷贝**
-   ```js
-   // counter.cjs
-   let count = 0;
-   module.exports = { count, inc: () => count++ };
-   ```
-   引入方 `const { count } = require('./counter.cjs')` 永远是 0——拿到的是快照，不是变量。
-
-4. **同一模块被解析成两份**
-   一个包同时提供 `main`（CJS）和 `module`/`exports`（ESM），如果一部分依赖走 CJS 入口、一部分走 ESM 入口，打出来就是**两份代码 + 两份模块级状态**。React 的 "Invalid hook call" 有一半是这么来的。
-
-> 实践建议：**新代码全用 ESM**；引入 CJS 包时只在入口处 `import` 一次，别在不同文件混用 `require`。
-
-### `exports` 字段：现代包的入口声明
+1. **默认导出双层包装（`default.default`）**：CJS 模块写 `module.exports = fn`（没有 `__esModule: true` 标记），经过不同转译器（Babel / tsc / esbuild / Rollup）处理 `import fn from 'pkg'` 时，有的给 `fn`，有的给 `{ default: fn }`。
+2. **双包危机（Dual Package Hazard）**：一个 npm 包同时提供 CJS（`require`）和 ESM（`import`）两套产物，如果同一应用里包 A 用 `require('state-lib')`、包 B 用 `import 'state-lib'`，Node 或打包器会加载**两份独立的模块实例**，导致模块顶层的单例缓存、Context、事件总线彻底分裂！
+3. **`exports` 字段的封装边界**：现代包通过 `package.json` 的 `exports` 声明条件导出，**凡未写入 `exports` 的子路径一律禁止外部导入**（哪怕磁盘上确实有那个文件）。这保护了库作者可以安全重构内部目录，不再被下游深路径 `import 'lib/dist/internal/foo'` 锁死。
 
 ```json
 {
-  "name": "my-lib",
+  "name": "@acme/kit",
+  "type": "module",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs",
       "require": "./dist/index.cjs"
     },
-    "./utils": {
-      "types": "./dist/utils.d.ts",
-      "import": "./dist/utils.mjs"
+    "./date": {
+      "types": "./dist/date.d.ts",
+      "import": "./dist/date.mjs"
     }
   }
 }
 ```
 
-有 `exports` 后，**没列出的路径一律不可访问**（比 `main` + 文件系统查找更严格）。这是好设计：包的内部实现不再被外部随手 import。
+> 注意：`exports` 内的条件键是**按书写顺序匹配的**——`"types"` 必须永远放在 `"import"` / `"require"` **之前**，否则 TypeScript 命中前面的条件后就会跳过类型定义（详见第 16 篇）。
 
 ---
 
-## 二、打包器的四步流程
+## 2. 打包器的四步内核流水线
 
 ```text
-entry（入口）
-  → resolve（解析：node_modules 查找、别名、扩展名补全）
-  → load（加载源码）
-  → transform（loader / plugin：TS→JS、CSS 提取、资源处理）
-  → 构建依赖图（每个模块的 imports 变成图的边）
-  → chunk 划分（入口切分 / 动态 import / 手动分组）
-  → 优化（tree-shaking、压缩、scope hoisting）
-  → emit（写文件 + sourcemap）
+Entry 入口模块
+  ├─ 1. Resolve   解析路径：内置模块 → 相对路径/补后缀 → 别名 alias → node_modules + package.json exports
+  ├─ 2. Transform 读文件并转译：TS/JSX → JS、Sass/CSS → 模块、图片/字体 → URL 或 DataURL
+  ├─ 3. Graph     解析 AST 的 import/export，递归建出有向依赖图（Module Graph）
+  └─ 4. Bundle    在图上做三件事：
+                    ├─ 剪枝（Tree-shaking + DCE 死代码消除）
+                    ├─ 切图（Code Splitting：入口 / 动态 import() / manualChunks）
+                    └─ 合图与落盘（Scope Hoisting + 压缩 + contenthash + Sourcemap）
 ```
 
-**依赖图**是整个体系的核心：每个节点是一个模块，边是 import 关系。所有"优化"本质上都是**在这张图上做取舍**：
+**机制拆解：为什么 Scope Hoisting（作用域提升）能让包更小更快？**
 
-- 删节点 = tree-shaking（删没用到的导出）
-- 拆子图 = code splitting（把一部分子图单独成 chunk）
-- 合并子图 = vendor chunk（把同类的第三方包合并，减少请求数）
+- 早期打包器为每个模块套一层 `__webpack_require__` 函数闭包，1,000 个小模块就是 1,000 个函数声明和运行期查找表，既占体积又拖慢 V8 解析速度；
+- 现代 Rollup 与 Webpack 生产模式（`ModuleConcatenationPlugin`）在发现模块是纯 ESM 且无动态引用时，会把多个模块直接**拍平合并进同一个函数作用域**（仅对重名变量自动加后缀重命名），零包装函数开销、Gzip 压缩率更高。
 
-### 解析顺序（`import 'foo'` 怎么找到文件）
+### 模块解析排错口诀
 
-```text
-1. 是否核心模块（node:fs）
-2. 是否绝对/相对路径 → 补扩展名 .js/.ts/.jsx...，或读目录的 package.json main/exports
-3. 是否路径别名（@/ → src/，tsconfig paths 或打包器 alias）
-4. node_modules 逐层向上查找
-5. 命中的包按其 exports/main/module 字段选入口
-```
-
-排错口诀：**找不到模块，先看第 3 步（别名），再看第 5 步（包的 exports 是否暴露了那个路径）**。
+遇到 `Cannot find module` 或 `Failed to resolve import`，按以下顺序 30 秒必定位：
+1. **看路径别名**：是不是只配了 `tsconfig.json` 的 `paths`，忘了同步给 Vite/Webpack 的 `resolve.alias`？
+2. **看扩展名与 `exports`**：目标包的 `package.json` 里有没有声明 `exports`？你导入的子路径在不在白名单里？
+3. **看条件环境**：是不是在浏览器构建里误引入了仅含 `"node"` 条件或引用 `node:fs` 的服务端包？
 
 ---
 
-## 三、Tree-shaking：五个条件缺一不可
+## 3. Tree-shaking 生效的五个硬条件（缺一不可）
 
-很多人以为"用 ESM 就能 tree-shake"，结果打了 800KB 进去。真正的条件是：
+很多团队把 `lodash` 换了 ESM，结果产物还是纹丝不动。Tree-shaking 不是一个开关，而是**五道门同时打开**才能触发的编译期剪枝：
 
-1. **必须是 ESM**：依赖是 CJS 就基本没戏（打包器无法静态判断导出）。
-2. **包的 `sideEffects` 声明正确**：
-   ```json
-   { "sideEffects": false }
-   ```
-   如果你的包有副作用（比如 `import './polyfill'` 会改全局），却声明 `false`，**副作用会被误删**；反之不声明，打包器只能保守保留。
-   ```json
-   { "sideEffects": ["*.css", "./src/register.ts"] }
-   ```
-3. **导入是可静态分析的**：`import { a } from 'x'` 可以；`import * as x` 后动态取属性、`require` 拼字符串都不行。
-4. **没有"顶层副作用污染"**：模块顶层执行了 `window.x = 1`、注册了全局监听，打包器就不敢删。
-5. **压缩器能做 DCE（死代码消除）**：产物要经过 terser/esbuild 的 minify，未使用的导出和分支才会被真正删掉。
-
-```js
-// ❌ 这一行会让整个 lodash 进来（CJS + 无法静态分析）
-import _ from 'lodash';
-_.chunk(list, 3);
-
-// ✅ 按路径导入
-import chunk from 'lodash/chunk';
-```
-
-验证手法：`npx source-map-explorer dist/assets/*.js`（详见 09 篇），直接看哪个模块占了最大面积。
+1. **模块语法必须是静态 ESM**：包括你的源码和第三方依赖本身（例如用 `lodash-es` 替代 CJS 版 `lodash`，且不要让 Babel 把 ESM 提前降级成 `commonjs`——即 `@babel/preset-env` 必须配 `modules: false`）。
+2. **正确声明 `sideEffects`**：如果一个包没声明 `"sideEffects": false`，即便你只 `import { Button } from 'ui-lib'`，打包器也必须去检查 `ui-lib/index.js` 里所有被 `re-export` 的文件顶层有没有修改全局变量或注入样式，往往被迫整包保留！
+   - 若包含全局 CSS 或 polyfill，必须用白名单数组：`"sideEffects": ["*.css", "*.scss", "./src/polyfill.ts"]`，绝不能粗暴写 `false` 把全局样式摇没。
+3. **禁止破坏静态分析的导入写法**：`import * as icons from './icons'; const Comp = icons[name];` 会让打包器认为整个命名空间对象都在运行期被动态索引，所有图标全部打进首屏！
+4. **模块顶层无副作用（或显式标注 `/*#__PURE__*/`）**：如果在顶层调用了工厂函数 `export const client = createClient()`，打包器不知道 `createClient()` 内部有没有改 `window` 或发网络请求，所以即使没人导入 `client` 也不敢删。库作者在确认无副作用的顶层调用前加上 `/*#__PURE__*/` 注释，才能让压缩器放心裁剪。
+5. **开启生产压缩的 DCE（Dead Code Elimination）**：Tree-shaking 第一阶段只是把未被引用的导出标记为"不再导出"（unused harmony export），真正把函数体从产物中物理删掉的是 Terser / esbuild / SWC 的压缩阶段。
 
 ---
 
-## 四、Code splitting：三种切法
+## 4. Code Splitting 与长缓存的数学本质
 
-| 切法 | 做法 | 适用 |
+把 1.2MB 的整包拆成多个 chunk，同时服务两个目标：**① 降低首屏解析/执行阻塞（只下载当前路由需要的代码）**；**② 提升浏览器长缓存命中率（改一行业务代码，不让 400KB 的稳定依赖缓存一起失效）**。
+
+| 切分策略 | 触发机制 | 典型适用场景 |
 | --- | --- | --- |
-| **入口切分** | 多个 `entry` | MPA、独立后台 |
-| **动态导入** | `import('./heavy')` | 路由级、弹窗/编辑器等交互后加载 |
-| **手动分组** | `manualChunks` / `splitVendorChunkPlugin` | 把稳定的第三方包拆出来，利用长缓存 |
+| **入口切分（Entry Points）** | 配置多个 `entry` | MPA 多页应用、独立嵌入的微应用或 Web Worker |
+| **动态导入（Dynamic `import()`）** | 打包器遇到 `import('./ChartModal')` 自动将该子图拆为异步 chunk | 路由级懒加载、重型富文本/图表弹窗、仅管理员可见的功能模块 |
+| **手动/规则分组（`manualChunks` / `splitChunks`）** | 按模块路径把极少变动的基础框架单独抽成独立 chunk | `react` / `react-dom`、`echarts`、跨多个异步路由复用的公共组件 |
 
-```js
-// 路由级动态导入（React Router / Vue Router 都支持）
-const Detail = lazy(() => import('./pages/Detail'));
+### 为什么 `contenthash` + 独立 Runtime 是长缓存的生命线
 
-// Vite：把大而稳定的依赖单独成 chunk
-export default {
-  build: {
-    rollupOptions: {
-      output: {
-        manualChunks: {
-          react: ['react', 'react-dom'],
-          charts: ['echarts'],
-        },
+- **反例（无独立 runtime 且不拆 vendor）**：把 `react` 和 `App.tsx` 打成 `app.a1b2c3.js`。哪怕你只改了首页一个标点符号，`app` 的内容哈希就变了，全部老用户必须重新下载整份 React；
+- **正例**：拆出 `vendor-react.<hash>.js`、`app.<hash>.js` 和独立的小 `runtime.<hash>.js`（或仅在 `index.html` 引用入口 chunk）。修改业务代码时，`vendor-react` 的内容字节完全不变，哈希保持恒定，搭配 CDN 的 `Cache-Control: public, max-age=31536000, immutable`，老用户复访零下载！
+
+> **拆分粒度红线**：不要把 200 个小包拆成 200 个几 KB 的碎片 chunk——HTTP/2 虽然支持多路复用，但每个 chunk 仍有独立的模块链接与 Gzip 字典失效代价（压缩率下降 15%–30%）。经验目标：**首屏关键 JS ≤ 3–4 个请求，单个业务/公共 chunk 控制在 50KB–250KB（未压缩）**。
+
+---
+
+## 5. Sourcemap 选型与源码防泄露底线
+
+Sourcemap 的底层核心是一张 **VLQ（Variable-Length Quantity）编码的行列映射表**，记录压缩后 `dist/app.js` 第 1 行第 18,432 列对应源码 `src/orders/pay.ts` 第 47 行第 12 列。
+
+| 类型 | 产物中留 `//# sourceMappingURL`？ | 是否生成 `.map` 文件？ | 推荐环境与理由 |
+| --- | --- | --- | --- |
+| `eval-cheap-module-source-map` | 内嵌 eval | 否 | **本地开发（Webpack）**：重建极快，报错能还原到 TS/JSX 原始行号 |
+| `hidden-source-map`（Vite：`sourcemap: 'hidden'`） | **不写入注释** | **是** | **生产环境唯一推荐**：把 `.map` 在 CI 阶段上传至 Sentry/自建错误平台后，**立刻从 CDN 发布目录删除 `.map`**！线上报错可精准反解到源码行，同时公网用户完全无法下载你的源码 |
+| `source-map` | 写入注释 | 是 | 仅限开源项目或内网调试；若误传公网 CDN，任何人打开 DevTools 就能一字不差拷走全部 TypeScript 源码 |
+| `false` | 否 | 否 | 绝不推荐用于生产——线上报 `Cannot read properties of undefined (reading 'id') at app.8f2a.js:1:94210` 只能盲猜 |
+
+---
+
+## 6. 完整可运行 Demo：`demo-02-mini-bundler.ts`
+
+下面的零依赖 TypeScript 脚本手写了一个迷你打包器核心，完整跑通 4 个关键机制并做断言验证：**① 静态 ESM 依赖图遍历与 Tree-shaking（剔除未使用的具名导出与纯无副作用模块）**、**② 遇到 `sideEffects` 白名单（如 `global.css`）保留副作用模块、遇到 CJS 模块保守放弃裁剪**、**③ 基于动态 `import()` 与 `manualChunks` 切分首屏/异步/Vendor Chunk**、**④ 修改一行业务代码后验证 `vendor` Chunk 的 `contenthash` 纹丝不动（证明长缓存生效）**！
+
+保存为 `demo-02-mini-bundler.ts`，直接运行：
+
+```ts
+// demo-02-mini-bundler.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-02-mini-bundler.ts
+// 直接运行（Node 22.18+/24）：node demo-02-mini-bundler.ts
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+
+interface ModuleDef {
+  readonly id: string;
+  readonly format: 'esm' | 'cjs';
+  readonly sideEffectFree: boolean;
+  readonly exports: Readonly<Record<string, string>>; // exportName -> source code
+  readonly staticImports?: readonly { from: string; names: readonly string[] }[];
+  readonly dynamicImports?: readonly string[];
+}
+
+interface EmittedChunk {
+  readonly name: string;
+  readonly fileName: string;
+  readonly hash: string;
+  readonly isAsync: boolean;
+  readonly includedSymbols: readonly string[];
+}
+
+function shortHash(content: string): string {
+  return crypto.createHash('sha256').update(content).digest('hex').slice(0, 8);
+}
+
+function bundle(opts: {
+  entry: string;
+  modules: Readonly<Record<string, ModuleDef>>;
+  manualChunks?: Readonly<Record<string, readonly string[]>>;
+}): ReadonlyMap<string, EmittedChunk> {
+  // 1. 构建静态可达导出集合（Tree-shaking 核心）
+  const usedExports = new Map<string, Set<string>>();
+  const reachableModules = new Set<string>();
+  const asyncEntries = new Set<string>();
+
+  const markExport = (modId: string, exportName: string): void => {
+    const mod = opts.modules[modId];
+    if (!mod) throw new Error(`Cannot resolve module: ${modId}`);
+    reachableModules.add(modId);
+
+    let set = usedExports.get(modId);
+    if (!set) {
+      set = new Set<string>();
+      usedExports.set(modId, set);
+    }
+
+    // CJS 无法静态分析：只要被引用，整份模块所有导出全部保守保留
+    if (mod.format === 'cjs') {
+      for (const k of Object.keys(mod.exports)) set.add(k);
+    } else if (exportName === '*') {
+      for (const k of Object.keys(mod.exports)) set.add(k);
+    } else if (exportName in mod.exports) {
+      set.add(exportName);
+    }
+
+    // 递归追踪静态依赖
+    for (const imp of mod.staticImports ?? []) {
+      const target = opts.modules[imp.from];
+      if (!target) throw new Error(`Cannot resolve ${imp.from} from ${modId}`);
+      if (imp.names.length === 0) {
+        // 副作用导入（如 import './global.css'）：仅当非 sideEffectFree 时保留
+        if (!target.sideEffectFree) {
+          reachableModules.add(imp.from);
+          markExport(imp.from, '*');
+        }
+      } else {
+        for (const n of imp.names) markExport(imp.from, n);
+      }
+    }
+
+    // 收集动态 import() 作为独立异步 chunk 入口
+    for (const dyn of mod.dynamicImports ?? []) {
+      asyncEntries.add(dyn);
+    }
+  };
+
+  markExport(opts.entry, 'default');
+  for (const dyn of asyncEntries) {
+    markExport(dyn, 'default');
+  }
+
+  // 2. Chunk 归属划分：manualChunks > 异步动态入口 > 默认 main
+  const manualLookup = new Map<string, string>();
+  for (const [chunkName, modIds] of Object.entries(opts.manualChunks ?? {})) {
+    for (const id of modIds) manualLookup.set(id, chunkName);
+  }
+
+  const buckets = new Map<string, { isAsync: boolean; symbols: string[]; codeParts: string[] }>();
+  const addToBucket = (chunkName: string, isAsync: boolean, sym: string, code: string) => {
+    let b = buckets.get(chunkName);
+    if (!b) {
+      b = { isAsync, symbols: [], codeParts: [] };
+      buckets.set(chunkName, b);
+    }
+    b.symbols.push(sym);
+    b.codeParts.push(code);
+  };
+
+  for (const modId of [...reachableModules].sort()) {
+    const mod = opts.modules[modId];
+    if (!mod) continue;
+    const isAsync = asyncEntries.has(modId);
+    const chunkName = manualLookup.get(modId) ?? (isAsync ? `async-${modId}` : 'main');
+    const kept = [...(usedExports.get(modId) ?? [])].sort();
+    for (const sym of kept) {
+      const code = mod.exports[sym] ?? '';
+      addToBucket(chunkName, isAsync, `${modId}#${sym}`, code);
+    }
+  }
+
+  // 3. 计算各 chunk 的 contenthash 并产出
+  const result = new Map<string, EmittedChunk>();
+  for (const [name, b] of buckets.entries()) {
+    const payload = b.codeParts.join('\n');
+    const hash = shortHash(payload);
+    result.set(name, {
+      name,
+      fileName: `${name}.${hash}.js`,
+      hash,
+      isAsync: b.isAsync,
+      includedSymbols: b.symbols,
+    });
+  }
+  return result;
+}
+
+// --- 场景验证 ---
+function createModules(appBanner: string): Record<string, ModuleDef> {
+  return {
+    app: {
+      id: 'app',
+      format: 'esm',
+      sideEffectFree: false,
+      exports: { default: `console.log(${JSON.stringify(appBanner)}, add(1, 2));` },
+      staticImports: [
+        { from: 'math-esm', names: ['add'] }, // 只用 add，未用 multiply -> 应被摇掉
+        { from: 'legacy-cjs', names: ['format'] }, // CJS 依赖 -> 整包被迫保留
+        { from: 'global.css', names: [] }, // 有副作用的 CSS -> 必须保留
+        { from: 'unused-pure', names: [] }, // 无副作用空导入 -> 应被摇掉
+        { from: 'react', names: ['createElement'] },
+      ],
+      dynamicImports: ['chart-modal'],
+    },
+    'math-esm': {
+      id: 'math-esm',
+      format: 'esm',
+      sideEffectFree: true,
+      exports: {
+        add: 'const add = (a, b) => a + b;',
+        multiply: 'const multiply = (a, b) => a * b;',
       },
     },
-  },
-};
+    'legacy-cjs': {
+      id: 'legacy-cjs',
+      format: 'cjs',
+      sideEffectFree: false,
+      exports: {
+        format: 'exports.format = (v) => String(v);',
+        heavyUnusedHelper: 'exports.heavyUnusedHelper = () => "500KB_DEAD_WEIGHT";',
+      },
+    },
+    'global.css': {
+      id: 'global.css',
+      format: 'esm',
+      sideEffectFree: false,
+      exports: { default: '/* inject :root styles */' },
+    },
+    'unused-pure': {
+      id: 'unused-pure',
+      format: 'esm',
+      sideEffectFree: true,
+      exports: { default: 'const noop = () => {};' },
+    },
+    react: {
+      id: 'react',
+      format: 'esm',
+      sideEffectFree: true,
+      exports: { createElement: 'const createElement = () => ({});' },
+    },
+    'chart-modal': {
+      id: 'chart-modal',
+      format: 'esm',
+      sideEffectFree: true,
+      exports: { default: 'export default function ChartModal() {}' },
+    },
+  };
+}
+
+const build1 = bundle({
+  entry: 'app',
+  modules: createModules('v1'),
+  manualChunks: { 'vendor-react': ['react'] },
+});
+
+const main1 = build1.get('main');
+const vendor1 = build1.get('vendor-react');
+const chart1 = build1.get('async-chart-modal');
+assert.ok(main1 && vendor1 && chart1);
+
+// 1) ESM tree-shaking 成功删掉 math-esm#multiply 和 unused-pure
+assert.equal(main1.includedSymbols.includes('math-esm#add'), true);
+assert.equal(main1.includedSymbols.includes('math-esm#multiply'), false);
+assert.equal(main1.includedSymbols.includes('unused-pure#default'), false);
+// 2) 有副作用的 global.css 被保留；CJS 模块无法摇树，未用导出仍被打进来了
+assert.equal(main1.includedSymbols.includes('global.css#default'), true);
+assert.equal(main1.includedSymbols.includes('legacy-cjs#heavyUnusedHelper'), true);
+// 3) 动态 import() 拆成异步 chunk
+assert.equal(chart1.isAsync, true);
+
+// 4) 仅修改业务代码（v1 -> v2）：main 的 contenthash 改变，vendor-react 与 async chunk 哈希完全不变！
+const build2 = bundle({
+  entry: 'app',
+  modules: createModules('v2'),
+  manualChunks: { 'vendor-react': ['react'] },
+});
+assert.notEqual(build2.get('main')?.hash, main1.hash);
+assert.equal(build2.get('vendor-react')?.hash, vendor1.hash);
+assert.equal(build2.get('async-chart-modal')?.hash, chart1.hash);
+
+console.log('✅ demo-02-mini-bundler 全部 4 组打包/摇树/长缓存断言通过');
 ```
-
-取舍原则：
-
-- **拆得太碎**：HTTP/1.1 下请求数变多，反而慢；HTTP/2 下影响小，但仍有解析开销。
-- **拆得太粗**：改一行业务代码，整个 vendor chunk 的 hash 变化，用户缓存全失效。
-- 经验值：单 chunk ≤ 250KB（未压缩），首屏关键路径 ≤ 3 个 JS 请求。
 
 ---
 
-## 五、Sourcemap：选错类型等于白做
-
-| 类型 | 体积 | 能定位到 | 用在哪 |
-| --- | --- | --- | --- |
-| `false` | 0 | 不能 | 绝不要（线上报错你就瞎了） |
-| `source-map` | 最大 | 原始行列 | 生产环境上传给监控平台（不外发） |
-| `hidden-source-map` | 大 | 原始行列 | **生产推荐**：生成 map，但不在产物里留引用注释 |
-| `inline` | 更大（base64 进 JS） | 原始行列 | 只用于库开发调试 |
-| `cheap-module-source-map` | 小 | 到行不到列 | 开发环境（快） |
-| `eval-*` | 小 | 到行 | 开发环境热更新最快，但报错栈里全是 eval |
-
-生产推荐组合：
-
-```js
-// Vite
-export default { build: { sourcemap: 'hidden' } };
-// 然后把 dist/**/*.map 上传到 Sentry/自建平台，不随 CDN 发布
-```
-
-> 记住一条：**sourcemap 不上 CDN**。它包含完整源码，等于把源码公开了。
-
----
-
-## 常见坑
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 打包后体积没降 | 依赖是 CJS，或 `sideEffects` 没声明 | 换 ESM 版本；给包加 `sideEffects: false` |
-| 删掉 `sideEffects` 后样式丢了 | 把有副作用的 CSS 导入标记成无副作用 | 用数组形式列出 `*.css` |
-| 生产报错指到 `chunk-xxx.js:1:12345` | 没生成 sourcemap 或没上传 | `hidden` 生成 + 上传监控平台 |
-| 本地 dev 正常，打包后 `undefined` | CJS/ESM 混用导致双份模块或活绑定误解 | 统一 ESM；检查 `exports` 字段 |
-| 改一行，缓存全失效 | 第三方包和业务代码打进同一个 chunk | `manualChunks` 拆 vendor |
-| `Cannot find module '@/xxx'` | 别名只配了 tsconfig，没配打包器 | 两边都配（Vite 的 `resolve.alias`、Webpack 的 `resolve.alias`） |
+| 明明写了具名导入 `import { debounce } from 'lodash'`，整包 70KB 全打进来了 | `lodash` 是 CJS 格式，静态分析失效 | 改用 ESM 版的 `lodash-es` 或按子路径导入 `lodash/debounce` |
+| 给项目 `package.json` 加上 `"sideEffects": false` 后，生产环境全局样式全丢了 | `import './styles/reset.css'` 被当成无副作用空导入直接摇掉 | 改为白名单数组：`"sideEffects": ["*.css", "*.scss", "*.less"]` |
+| 生产环境排查报错，在浏览器 DevTools 直接看到完整 TS 源码 | 生产配了 `sourcemap: true` 并把 `.map` 一起传上了公网 CDN | 改为 `hidden-source-map` / `sourcemap: 'hidden'`，上传监控平台后删除 CDN 目录的 `.map` |
+| 同一应用里 Context 报错或单例状态分裂成两份 | 双包危机（不同依赖分别走了某库的 CJS 和 ESM 入口） | 检查包的 `exports` 字段与打包器 `resolve.dedupe` / `resolve.alias` 强制收敛为单一入口 |
+| 只改了一行业务文案，部署后所有用户重新下载了 400KB 的 vendor chunk | 未拆分 `manualChunks`/`splitChunks`，或缺少 `runtimeChunk: 'single'` 导致哈希串联污染 | 拆出稳定框架 vendor + 独立 runtime，并统一使用 `contenthash` |
+| TypeScript 编译通过，构建时报 `Cannot find module '@/utils'` | 别名只在 `tsconfig.json` 的 `paths` 里配了，打包器不读 `paths` | 在 Vite/Webpack 的 `resolve.alias` 中保持与 `tsconfig.json` 同步 |
 
 ---
 
-## 验收清单
+## 8. 验收清单
 
-- [ ] 能用一句话说清 ESM 和 CJS 的本质差别，并举例说明"活绑定"
-- [ ] 知道自己项目里哪些依赖是 CJS，它们是否影响了 tree-shaking
-- [ ] 能在浏览器 Network 面板指出首屏加载了哪几个 chunk，各多大
-- [ ] 项目里的 `sideEffects` 声明与实际副作用一致
-- [ ] 生产环境生成了 sourcemap 且**没有**随产物公开发布
-- [ ] 能解释"为什么改一行业务代码不该让 vendor chunk 的 hash 变化"
+- [ ] 能用三句话讲清 ESM 与 CJS 在求值时机、活绑定与 Tree-shaking 上的本质差异
+- [ ] 能检查项目里前 5 大依赖是否提供 ESM 入口，并识别拖垮摇树的 CJS 依赖
+- [ ] 项目的 `sideEffects` 声明与真实副作用文件（CSS/polyfill）严格对齐，不会误删样式
+- [ ] 能在浏览器 Network 面板指出首屏关键 JS chunk 清单、是否拆出独立 vendor，以及异步路由是否真正懒加载
+- [ ] 确认生产构建生成了 `hidden` sourcemap，且公网 CDN 上 `curl https://你的域名/assets/xxx.js.map` 返回 404
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-02-mini-bundler.ts`
 
 ---
 
-## 练习
+## 9. 练习
 
-1. **验证 tree-shaking**：写 `import _ from 'lodash'` 只用 `chunk()`，构建后看产物大小；再改成 `import chunk from 'lodash/chunk'`，对比两次体积差。
-   *自检*：能给出两个具体数字，并说明差异来自"整包引入 vs 单函数 + 其依赖"。
-2. **制造一次双份模块**：在同一个项目里，一处用 `require('some-lib')`、一处用 `import ... from 'some-lib'`，构建后搜索该库的特征字符串出现次数。
-   *自检*：能说明为什么会打两份、以及为什么这会导致"状态不同步"。
-3. **拆 vendor**：给项目加 `manualChunks` 把 react 单独拆出，改一行业务代码后重新构建，对比 chunk 文件名 hash 变化。
-   *自检*：业务 chunk hash 变、vendor hash 不变，能解释"长缓存"的原理。
+1. **量化 CJS vs ESM 摇树差距**：在一个 Vite 或 Webpack 项目里分别用 `import _ from 'lodash'` 和 `import { chunk } from 'lodash-es'` 只调用一次 `chunk()`，记录两次构建的 JS 产物 gzip 体积。  
+   **自检**：能给出前后两组准确 KB 数值，并指出产物里为何前者保留了整包函数而后者只保留了十余行实现。
+2. **验证 `contenthash` 长缓存稳定性**：构建一次记录 `dist/assets/` 下所有文件名，仅修改一个页面文案后再次构建并对比文件名差异。  
+   **自检**：仅改动的业务 chunk 与入口文件哈希变化，独立的框架 vendor chunk 文件名保持逐字节不变。
+3. **验证 `exports` 封装与 `hidden` sourcemap**：打开 `dist/` 下任一生产 JS 产物末尾确认不含 `//# sourceMappingURL=` 注释，同时确认 `.map` 文件确实生成在本地构建目录中。  
+   **自检**：`grep -r "sourceMappingURL" dist/assets/*.js` 输出为空，且 `find dist -name "*.map"` 能列出对应映射文件。
+
+---
+
+## 小结
+
+打包器的一切配置都在操作一张图：**让 ESM 静态可分析（能摇树）、把副作用边界标清（不误删）、按变更频率切 Chunk（稳缓存）、把 Sourcemap 藏进监控后台（可排障不泄密）**。接下来两篇分别看这套模型在 Webpack 5 与 Vite 里的落地实现。
