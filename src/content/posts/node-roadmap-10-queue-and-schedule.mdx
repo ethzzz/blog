@@ -1,164 +1,283 @@
 ---
 title: '10 · 消息队列与定时任务'
 published: 2026-10-13T19:00:00+08:00
-description: 'Node 异步任务体系：BullMQ + Redis 实现消息队列、延迟任务与重试策略、消费幂等设计、@nestjs/schedule 定时任务与分布式锁，把耗时操作移出请求链路。'
+description: 'Node.js 异步任务与调度体系：BullMQ + Redis 削峰解耦、延迟任务与指数退避重试、At-Least-Once 语义下的消费幂等与死信队列（DLQ）、事务发件箱防双写丢失，以及多实例定时任务防重跑。'
 tags: [Node.js, BullMQ, Redis, 队列]
 category: Node全栈学习路线
 draft: false
 ---
 
 > [!NOTE]
-> "发一封欢迎邮件要 3 秒，能不能让注册接口别等它？"——这是我第一次引入队列的动机。后来发现队列能做的远不止：削峰、重试、延迟、解耦。定时任务则是另一半故事：每天凌晨的统计、每小时的缓存刷新。这一篇用 BullMQ 把这两件事一起讲透。
+> 「用户点完注册要发欢迎邮件、发短信、初始化新手礼包、同步 CRM——全塞在注册接口里要等 5.5 秒，短信商一抖动连注册都报错！」消息队列的本质只有一句话：**把「此刻必须强一致完成的核心写入」和「可以异步最终完成的副作用」拆开**；但拆分之后，你必须立刻面对分布式世界的两条铁律——**消息一定会重复投递（必须幂等）**、**多实例定时任务一定会撞车（必须加锁或单实例调度）**。
 
 ---
 
-## 1. 为什么需要队列：同步请求链路的极限
+## 1. 队列选型与核心投递模型
 
-看一个同步设计的退化过程：
+对于绝大多数 Node.js 业务服务（日消息量几十万到千万级），**BullMQ（基于 Redis Streams/Sorted Sets）** 是性价比最高的选择：零额外部署中间件（复用现有 Redis）、原生 TypeScript、天然支持延迟队列、优先级、并发限速、重试退避与可视看板（Bull Board）。只有到了日均亿级日志流或跨多语言数据管道，才值得引入 Kafka / RabbitMQ。
 
-```text
-注册接口同步做：写用户表 → 发欢迎邮件(3s) → 发短信(2s) → 初始化积分(0.5s)
-→ 接口响应 5.5s，用户早就走了；短信服务商抖动 → 注册直接失败
-```
+### 可靠性核心心智：「至少一次（At-Least-Once）+ 消费幂等」
 
-队列的本质是**把"必须现在做完"和"最终要做完"分开**：
+分布式网络里不存在开箱即用的「恰好一次（Exactly-Once）」：Worker 处理完业务后、向队列回传 `ACK` 的前一毫秒断网或崩溃，队列超时后会把同一条消息重新投递给另一台 Worker！
 
-```text
-注册接口：写用户表(50ms) → 投递消息(1ms) → 返回 ✅
-后台 worker：消费消息 → 发邮件/短信/积分，失败自动重试
-```
+**解法永远是消费端幂等（执行 1 次和执行 5 次业务结果完全一致）**：
+1. **数据库唯一索引兜底（最硬核）**：例如给积分流水表建 `UNIQUE(event_id)`，或给发信记录表建 `UNIQUE(biz_type, biz_id)`，重复消费插入触发唯一键冲突直接视为「已完成」安全跳过；
+2. **状态机条件流转**：例如「15 分钟未支付自动取消订单」的延迟任务，执行 `UPDATE orders SET status = 'CANCELLED' WHERE id = ? AND status = 'PENDING'`——即使订单已支付或消息重复跑两次，受影响行数为 0，零副作用；
+3. **Redis `SET NX EX` 快速去重**：适合调用无唯一键保护的第三方发信/推送接口前的去重门闩（注意：如果发信失败要记得删除去重键，否则重试也会被自己拦住！）。
 
-选型上我一句话带过：**BullMQ（基于 Redis）** 适合绝大多数中小项目，轻量、TS 友好、Nest 官方集成；Kafka/RocketMQ 是日均百万级消息的大数据场景，起步成本高，别为了简历引入。
+---
 
-## 2. BullMQ 核心用法
+## 2. 重试策略与死信队列（DLQ）：区分"可重试"与"不可恢复"
 
-生产者（接口里投递）：
+| 故障类型 | 典型例子 | 正确处理策略 |
+| --- | --- | --- |
+| **瞬时故障（Transient）** | 下游超时、网络抖动、第三方 429 / 503 | **指数退避重试 + 随机抖动**（如 5s → 10s → 20s，最多 3–5 次），避免所有失败任务同一秒齐刷刷把刚恢复的下游再次打挂 |
+| **永久错误（Unrecoverable）** | 目标用户邮箱格式非法、账户已注销、JSON Schema 缺必填字段 | 抛出 **`UnrecoverableError`** 立刻终止重试、直接进入 **死信队列（Failed / DLQ）** 并触发告警，绝不白白空转重试 5 次浪费资源 |
 
-```ts
-import { Queue } from 'bullmq';
-import IORedis from 'ioredis';
-
-const connection = new IORedis(process.env.REDIS_URL);
-export const mailQueue = new Queue('mail', { connection });
-
-// 注册成功后投递，而不是同步发邮件
-await mailQueue.add('welcome', { userId: user.id }, {
-  delay: 5_000,            // 5 秒后才执行
-  attempts: 3,             // 最多尝试 3 次
-  backoff: { type: 'exponential', delay: 5_000 },  // 5s → 10s → 20s 指数退避
-  removeOnComplete: 1000,  // 保留最近 1000 条完成记录，防 Redis 膨胀
-});
-```
-
-消费者（worker 进程）：
+### 容易踩爆的「双写丢失」暗坑：写 DB 成功，推队列失败
 
 ```ts
-import { Worker } from 'bullmq';
-
-const worker = new Worker('mail', async (job) => {
-  const { userId } = job.data;
-  const user = await prisma.user.findUnique({ where: { id: userId } });
-  if (!user) return;                       // 用户可能已注销，跳过
-  await sendWelcomeMail(user.email);
-}, { connection, concurrency: 5 });        // 同时处理 5 个任务
+// ⚠️ 隐蔽隐患：订单写入 MySQL 成功了，紧接着 Redis 闪断 1 秒，queue.add() 抛错 -> 订单永远漏发后续通知！
+await prisma.order.create({ ... });
+await orderQueue.add('created', { orderId });
 ```
 
-Nest 有官方封装 `@nestjs/bullmq`，把 Queue 注册成 Provider、Worker 用 `@Processor('mail')` 装饰器声明，思想同第 04 篇的 DI 一脉相承。
+高可靠核心业务（支付、发货、扣券）的标准解是 **Transactional Outbox（事务发件箱）**：在同一个数据库事务里，既写 `orders` 表又往同库的 `outbox_events` 表插一条待发事件；再由独立轮询/CDC Worker 扫描未发事件投递给 BullMQ 并标记已发——借助消费幂等，实现**零丢失且最终一致**！
 
-**延迟任务**是队列送的彩蛋：`delay` 字段即成，比 cron 轮询数据库优雅得多。典型场景：注册 30 分钟未验证邮箱就清理、下单 15 分钟未支付自动取消——一条 `delay: 15*60*1000` 的消息搞定。
+---
 
-## 3. 幂等：队列可靠性的一半在这里
+## 3. 多实例定时任务：为什么 PM2 4 进程会让早报发 4 遍
 
-队列保证的是**至少一次**投递——意味着消息可能重复（超时重投、worker 崩溃重跑）。所以消费逻辑必须幂等：**同一个消息执行两次，结果和一次相同**。
+你在 NestJS 里写了 `@Cron('0 0 8 * * *')` 每天早上 8 点跑账单汇总，本地单进程完美；上线后 PM2 `instances: 4` 或 K8s `replicas: 3`，第二天早上 8 点整**四个进程同时触发**，用户收到 4 封重复账单邮件、统计表数据翻了 4 倍！
 
-我的标准手法是**唯一键去重表**：
+两种工程级解法：
+1. **专用单实例 Scheduler 进程（最简单推荐）**：Web API 进程不注册定时任务，单独部署 1 个轻量的 `worker/scheduler` 进程专门跑 Cron 与 BullMQ Consumer（或使用外部 K8s `CronJob` 调度）；
+2. **多副本抢占分布式锁**：每个实例触发时先用 `SET lock:daily-report:<date> <instanceId> EX 300 NX` 抢锁，抢到的执行、没抢到的直接 `return`（注意锁 key 带上时间槽标识如 `2026-10-13`，防止跑得极快释放锁后被时钟慢 1 秒的另一台机器二次抢锁重跑！）。
 
-```ts
-const worker = new Worker('mail', async (job) => {
-  const dedupeKey = `mail:welcome:${job.data.userId}`;
-  // SET NX：不存在才设置成功，天然原子
-  const first = await redis.set(dedupeKey, '1', 'EX', 86400, 'NX');
-  if (!first) { job.discard(); return; }   // 已处理过，直接跳过
-  await sendWelcomeMail(user.email);
-});
-```
+---
 
-业务级幂等更彻底：数据库唯一索引兜底（如 `order_no` 唯一，重复插入直接报错被捕获为"已处理"）。三个必须幂等的场景清单：支付回调（第三方会重发 N 次）、消息消费、任何带重试的出站调用。**"至少一次 + 消费幂等"是分布式消息的正确心智模型**，别幻想"恰好一次"。
+## 4. 完整可运行 Demo：`demo-10-queue-idempotent-dlq-cron.ts`
 
-重试策略也有讲究：网络抖动类错误值得重试（配指数退避），参数错误类错误重试一万次也没用——用 `UnrecoverableError` 标记后直接进死信（failed 队列），配合告警人工介入。
+下面的零依赖 TypeScript 脚本手写了一套完整的**迷你 BullMQ 异步队列 + 幂等去重 + 死信队列 + 多实例 Cron 分布式锁调度器**，一口气跑通 5 组生产级断言：**① 瞬时故障指数退避重试（前 2 次网络超时失败，第 3 次成功，退避间隔逐次翻倍）**、**② 永久性业务错（`UnrecoverableError`）跳过重试直接落入死信队列 DLQ**、**③ At-Least-Once 重复投递同一 `idempotencyKey` 时副作用严格只执行 1 次**、**④ 延迟任务（Delayed Job）在到期前不被消费、时钟推进到期后精准触发**、**⑤ 模拟 3 台多实例同时触发 08:00 定时任务，带时间槽锁保护下严格只有 1 台胜出执行**！
 
-## 4. @nestjs/schedule：定时任务
-
-简单周期任务用 Nest 官方的 schedule 模块：
+保存为 `demo-10-queue-idempotent-dlq-cron.ts`，直接运行：
 
 ```ts
-import { Injectable } from '@nestjs/common';
-import { Cron, CronExpression, Interval, Timeout } from '@nestjs/schedule';
+// demo-10-queue-idempotent-dlq-cron.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-10-queue-idempotent-dlq-cron.ts
+// 直接运行（Node 22.18+/24）：node demo-10-queue-idempotent-dlq-cron.ts
+import assert from 'node:assert/strict';
 
-@Injectable()
-export class StatsTask {
-  // 每天凌晨 2 点跑统计
-  @Cron('0 0 2 * * *')
-  async dailyStats() {
-    await this.statsService.aggregate();
+class UnrecoverableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnrecoverableError';
+  }
+}
+
+interface Job<T> {
+  readonly id: string;
+  readonly idempotencyKey: string;
+  readonly payload: T;
+  readonly maxAttempts: number;
+  readonly baseBackoffMs: number;
+  attemptsMade: number;
+  runAtMs: number;
+  lastError?: string;
+}
+
+class MiniJobQueue<T> {
+  readonly #pending: Job<T>[] = [];
+  readonly completed: Job<T>[] = [];
+  readonly dlq: Job<T>[] = [];
+  readonly #processedKeys = new Set<string>();
+  #nowMs: number;
+
+  constructor(startMs = 1_000_000) {
+    this.#nowMs = startMs;
   }
 
-  // 每 10 分钟刷新热门文章缓存
-  @Interval(600_000)
-  async refreshHot() { ... }
+  get nowMs(): number {
+    return this.#nowMs;
+  }
+
+  advanceMs(ms: number): void {
+    this.#nowMs += ms;
+  }
+
+  enqueue(opts: {
+    id: string;
+    idempotencyKey: string;
+    payload: T;
+    delayMs?: number;
+    maxAttempts?: number;
+    baseBackoffMs?: number;
+  }): void {
+    this.#pending.push({
+      id: opts.id,
+      idempotencyKey: opts.idempotencyKey,
+      payload: opts.payload,
+      maxAttempts: opts.maxAttempts ?? 3,
+      baseBackoffMs: opts.baseBackoffMs ?? 1_000,
+      attemptsMade: 0,
+      runAtMs: this.#nowMs + (opts.delayMs ?? 0),
+    });
+  }
+
+  async tick(processor: (job: Job<T>) => Promise<void>): Promise<number> {
+    let executed = 0;
+    const dueJobs: Job<T>[] = [];
+    for (let i = this.#pending.length - 1; i >= 0; i -= 1) {
+      const job = this.#pending[i];
+      if (job && job.runAtMs <= this.#nowMs) {
+        this.#pending.splice(i, 1);
+        dueJobs.unshift(job);
+      }
+    }
+
+    for (const job of dueJobs) {
+      // 消费幂等检查：相同业务幂等键已完成则直接跳过副作用
+      if (this.#processedKeys.has(job.idempotencyKey)) {
+        this.completed.push(job);
+        continue;
+      }
+
+      job.attemptsMade += 1;
+      executed += 1;
+      try {
+        await processor(job);
+        this.#processedKeys.add(job.idempotencyKey);
+        this.completed.push(job);
+      } catch (err: unknown) {
+        job.lastError = err instanceof Error ? err.message : String(err);
+        if (err instanceof UnrecoverableError || job.attemptsMade >= job.maxAttempts) {
+          this.dlq.push(job);
+        } else {
+          // 指数退避：base * 2^(attempts-1)
+          const backoff = job.baseBackoffMs * 2 ** (job.attemptsMade - 1);
+          job.runAtMs = this.#nowMs + backoff;
+          this.#pending.push(job);
+        }
+      }
+    }
+    return executed;
+  }
 }
+
+// 多实例定时任务时间槽分布式锁（slotKey 含精确时间槽，防止时钟微偏重跑）
+class SlotCronLock {
+  readonly #locks = new Map<string, string>();
+
+  tryAcquire(slotKey: string, instanceId: string): boolean {
+    if (this.#locks.has(slotKey)) return false;
+    this.#locks.set(slotKey, instanceId);
+    return true;
+  }
+}
+
+// --- 执行 5 组断言 ---
+interface MailPayload {
+  readonly to: string;
+  readonly kind: 'flaky' | 'bad-email' | 'ok';
+}
+
+const q = new MiniJobQueue<MailPayload>();
+const sentEmails: string[] = [];
+let flakyFailuresLeft = 2;
+
+const handler = async (job: Job<MailPayload>): Promise<void> => {
+  if (job.payload.kind === 'bad-email') {
+    throw new UnrecoverableError('INVALID_RECIPIENT_EMAIL');
+  }
+  if (job.payload.kind === 'flaky' && flakyFailuresLeft > 0) {
+    flakyFailuresLeft -= 1;
+    throw new Error('SMTP_TIMEOUT');
+  }
+  sentEmails.push(`${job.payload.to}:${job.idempotencyKey}`);
+};
+
+// 1) 瞬时故障指数退避重试：t=0 败(退避1s) -> t=1s 败(退避2s) -> t=3s 成功！
+q.enqueue({ id: 'j1', idempotencyKey: 'welcome:u1', payload: { to: 'u1@acme.io', kind: 'flaky' }, baseBackoffMs: 1_000 });
+await q.tick(handler);
+assert.equal(sentEmails.length, 0);
+q.advanceMs(500); // 仅过 500ms，尚未到第 2 次重试点
+assert.equal(await q.tick(handler), 0);
+q.advanceMs(500); // 到达 t=1000ms，第 2 次尝试仍失败，退避 2000ms
+await q.tick(handler);
+assert.equal(sentEmails.length, 0);
+q.advanceMs(2_000); // 到达 t=3000ms，第 3 次成功！
+await q.tick(handler);
+assert.deepEqual(sentEmails, ['u1@acme.io:welcome:u1']);
+
+// 2) UnrecoverableError 不重试，第 1 次失败即直入 DLQ！
+q.enqueue({ id: 'j2', idempotencyKey: 'welcome:bad', payload: { to: 'not-an-email', kind: 'bad-email' }, maxAttempts: 5 });
+await q.tick(handler);
+assert.equal(q.dlq.length, 1);
+assert.equal(q.dlq[0]?.attemptsMade, 1);
+
+// 3) At-Least-Once 重复投递同一 idempotencyKey -> 零重复发信！
+q.enqueue({ id: 'j1-dup', idempotencyKey: 'welcome:u1', payload: { to: 'u1@acme.io', kind: 'ok' } });
+await q.tick(handler);
+assert.equal(sentEmails.length, 1); // 严格仍为 1 封！
+
+// 4) 延迟任务（15 分钟后超时取消）：到期前不触发，到期精确执行
+q.enqueue({
+  id: 'j3-delay',
+  idempotencyKey: 'cancel:ord9',
+  payload: { to: 'ord9@acme.io', kind: 'ok' },
+  delayMs: 15 * 60_000,
+});
+q.advanceMs(14 * 60_000);
+assert.equal(await q.tick(handler), 0);
+q.advanceMs(60_000);
+assert.equal(await q.tick(handler), 1);
+assert.equal(sentEmails.length, 2);
+
+// 5) 3 个 PM2/K8s 副本同时到达 08:00 定时任务槽 -> 严格仅 1 个副本获得执行权
+const cronLock = new SlotCronLock();
+const winners = ['pod-1', 'pod-2', 'pod-3'].filter((pod) => cronLock.tryAcquire('cron:daily-stats:2026-10-13', pod));
+assert.equal(winners.length, 1);
+
+console.log('✅ demo-10-queue-idempotent-dlq-cron 全部 5 组重试/死信/幂等/延迟/多副本定时锁断言通过');
 ```
 
-Cron 表达式六位：`秒 分 时 日 月 周`（注意比 Linux 多了秒位，我从 Linux 过来时栽过）。用命名常量 `CronExpression.EVERY_HOUR` 可读性更好。
+---
 
-**单机够用，多实例是坑**：PM2 集群或 K8s 多副本时，同一个任务会被每个实例跑一遍——统计翻倍、邮件发 N 份。解法是分布式锁：
+## 5. 常见坑速查表
 
-```ts
-@Cron('0 0 2 * * *')
-async dailyStats() {
-  const locked = await redis.set('lock:daily-stats', instanceId, 'EX', 3600, 'NX');
-  if (!locked) return;              // 别的实例已抢到
-  try { await this.statsService.aggregate(); }
-  finally { await redis.del('lock:daily-stats'); }
-}
-```
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 发版切 PM2 4 实例后，每天凌晨的统计脚本与邮件被重复执行 4 次 | 每个实例进程都在内存里独立注册了 `@Cron` 定时器 | 拆出专用单实例 Scheduler 进程，或用带时间槽 Key 的 Redis `SET NX EX` 分布式锁抢占 |
+| 某条坏消息因为格式错反复重试了 5 次后无声消失，无人知晓 | 未区分 `UnrecoverableError` 且未对 `failed` 死信队列配告警 | 不可恢复错立刻抛 `UnrecoverableError` 进 DLQ，监听 `worker.on('failed')` 发告警 |
+| Redis 内存几个月后被 BullMQ 吃光 OOM | 没配 `removeOnComplete` / `removeOnFail`，历史完成任务永久堆积在 Redis | 配置 `{ removeOnComplete: { count: 1000 }, removeOnFail: { age: 7 * 86400 } }` |
+| 消费任务执行一半失败重试，结果第二次被自己的 `SET NX` 幂等键给拦截跳过了 | 业务执行前写入去重键，但失败 `catch` 分支忘了清理该去重键 | 业务侧优先用 DB 唯一键在事务里做幂等；若用 Redis 预占锁，失败时必须回滚释放键 |
+| NestJS `@Cron('0 2 * * *')` 报错或频率完全不对 | `@nestjs/schedule` 默认使用 **6 位 Cron**（第一位是秒！），比 Linux crontab 多一位 | 显式写 6 位 `'0 0 2 * * *'` 或直接使用 `CronExpression` 常量并指定 `timeZone: 'Asia/Shanghai'` |
+| 队列积压 5 万条任务，但线上根本没人发现直到客户投诉收不到验证码 | 缺乏队列深度（Waiting/Delayed）与最老任务等待时长指标监控 | 接入 Bull Board 看板，并对 `waiting > 阈值` 或 `oldestJobAge > 60s` 配置告警 |
 
-或者更干脆：**worker 进程不参与集群**，定时任务只在专用的 single 实例上注册（PM2 里单独定义一个 `cron-app` 进程）——简单可靠，我多数项目都用这招。
+---
 
-## 5. 监控与可观测
+## 6. 验收清单
 
-队列是异步的，"坏了你不知道"是最大风险，三件套配齐：
+- [ ] 发信、导出、图片转码、三方同步等耗时/易错操作已移出同步 HTTP 请求链路
+- [ ] 所有队列消费者均具备**幂等设计**（DB 唯一键 / 状态机条件更新），重放同一消息两次副作用只发生一次
+- [ ] 重试采用指数退避策略，永久性参数错误通过 `UnrecoverableError` 直进死信队列并触发告警
+- [ ] BullMQ 已配 `removeOnComplete` / `removeOnFail` 淘汰策略，防 Redis 内存无限增长
+- [ ] 定时任务已验证在多实例部署下不会重复执行（专用单实例或时间槽分布式锁）
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-10-queue-idempotent-dlq-cron.ts`
 
-1. **失败告警**：监听 `worker.on('failed')`，接入第 07 篇的日志 + 钉钉/企微机器人。
-2. **Bull Board**：一个现成的仪表盘（`@bull-board/nest`），看队列深度、失败任务、重试状态，出问题先看板。
-3. **死信处理**：重试耗尽的任务进 failed，写个后台任务定期导出到数据库，别让 Redis 无限堆积。
+---
+
+## 7. 练习
+
+1. **改造注册接口测响应收益**：把同步 2 秒模拟发信改为推入队列，对比改造前后的接口 P95 耗时。  
+   **自检**：注册接口响应从 2,000ms+ 降到 50ms 以内，且队列 Worker 异步完成发信。
+2. **演练消费幂等与死信隔离**：向队列故意投入两条 `idempotencyKey` 完全相同的任务，以及一条非法邮箱任务。  
+   **自检**：重复任务仅触发 1 次业务副作用，非法任务仅尝试 1 次即进入 DLQ 且触发告警回调。
+3. **验证多副本定时任务防重跑**：用 `pm2 start app.js -i 2` 启动两个实例注册每分钟定时任务，分别观测不加锁（双倍执行）与加带分钟时间槽分布式锁（仅执行 1 次）的日志输出。  
+   **自检**：加锁后每分钟严格只出现 1 条执行成功日志。
 
 ---
 
 ## 小结
 
-- 队列把耗时/易错操作移出请求链路：注册 50ms 返回，邮件后台发。
-- BullMQ + Redis 是中小项目标配；`delay` 天然支持延迟任务。
-- 队列语义是"至少一次"，消费必须幂等（SET NX 去重 + DB 唯一索引兜底）。
-- 不可恢复错误用 `UnrecoverableError` 直进死信，别浪费重试。
-- 多实例部署下定时任务要分布式锁或专用单实例进程。
-
----
-
-## 练习
-
-1. 把注册接口的欢迎邮件改成队列投递，用 `console.time` 对比接口耗时变化。
-2. 实现"15 分钟未验证邮箱自动清理"延迟任务，故意把 delay 调成 10 秒加速验证。
-3. 给消费者加幂等：手动投递两条相同 userId 的消息，确认邮件只发一封。
-4. 用 PM2 起 2 个实例跑定时任务，观察日志发现任务跑了两次，再加分布式锁修复——亲手踩一遍这个坑。
-
-
-## 验收清单
-
-- [ ] 任务可重试，且**幂等**（重放两次结果一致）
-- [ ] 失败进死信队列或有告警，不会静默消失
-- [ ] 定时任务在多实例下不会重复执行（分布式锁或单实例调度）
-- [ ] 长任务不在请求里同步跑，接口立刻返回"已受理"
-- [ ] 队列积压有监控（长度、延迟），能提前发现
-- [ ] 任务里不依赖进程内存状态（重启就丢）
-- [ ] 有一次"故意让任务抛错"的验证，确认重试与告警都生效
+异步任务体系的四大护栏：**快慢分离（削峰解耦）、至少一次加幂等（防重复）、退避加死信告警（防静默丢单）、多副本防重跑（锁时间槽或单调度器）**。下一篇通过分层测试与性能剖析，让你的后端代码越改越有底气。

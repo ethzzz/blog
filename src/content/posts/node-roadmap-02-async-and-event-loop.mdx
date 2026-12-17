@@ -1,104 +1,76 @@
 ---
 title: '02 · 异步编程与事件循环'
 published: 2026-10-13T11:00:00+08:00
-description: 'Node 异步编程核心：Promise 与 async/await 模式、libuv 事件循环六阶段、微任务宏任务顺序、Stream 流处理与 worker_threads 多线程，前端高阶必补的一课。'
+description: 'Node.js 高并发真相：libuv 事件循环六阶段与微任务清空时机、为何单线程能扛万级 I/O 却会被 50ms 同步计算拖垮、Stream 背压与 pipeline 防 FD 泄漏、AbortController 超时取消，以及 worker_threads 逃生通道。'
 tags: [Node.js, 事件循环, Stream, 异步]
 category: Node全栈学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 前端也有 Promise 和事件循环，所以很多前端觉得"异步我熟"。但在 Node 里，事件循环直接决定**一个进程扛多少并发**，Stream 决定**内存会不会爆**。我在生产环境见过三次事故：一次是同步 CPU 计算卡死整个服务，两次是没用 Stream 读大文件把内存打满。这一篇值得你慢读。
+> 前端也天天写 `async/await` 和事件循环，所以很多前端觉得「异步我早就熟透了」。但在服务端，事件循环直接决定**一台机器能扛 50 并发还是 5,000 并发**，Stream 背压直接决定**半夜两点会不会 OOM 重启**。线上最常见的三类 Node 事故——接口集体毛刺超时、内存锯齿状爆涨、文件句柄耗尽（`EMFILE`）——根因全部藏在这一篇里。
 
 ---
 
-## 1. Promise/async：Node 里的四种异步形态
+## 1. 异步编排四纪律：消灭隐形串行与内存泄漏
 
-Node 的异步 API 经历了四代演化，你现在还能在代码里见到所有形态：
+| 场景 | 错误写法 | 正确工程姿势 |
+| --- | --- | --- |
+| **多个无依赖 I/O** | 连续三个 `await`（耗时 = `t1 + t2 + t3`） | `await Promise.all([a(), b(), c()])`（耗时 = `max(t1, t2, t3)`） |
+| **弱依赖聚合（如文章 + 广告 + 推荐）** | `Promise.all`（广告挂了拖垮整页 500） | `await Promise.allSettled([...])`，逐项降级 |
+| **大数组并发查库/调第三方 API** | `Promise.all(ids.map(fetchItem))`（瞬间打 10,000 并发把下游和连接池打挂） | **并发度受控池（Concurrency Limit，如并发 5–10）** |
+| **慢上游防拖死** | 裸 `await fetch(url)` 无限期挂起 | 必传 **`signal: AbortSignal.timeout(3000)`** 强制超时取消 |
 
-```js
-// 1. 回调（Error-first Callback）：老代码识别特征
-fs.readFile('a.txt', (err, data) => { if (err) throw err; });
+---
 
-// 2. Promise：现代基础
-fs.promises.readFile('a.txt');
+## 2. libuv 事件循环：单线程扛高并发的底层机制
 
-// 3. async/await：日常主力，本质是 Promise 语法糖
-async function read() {
-  const data = await fs.promises.readFile('a.txt', 'utf-8');
-  return data;
-}
-
-// 4. 事件驱动 EventEmitter：Node 的骨架模式
-server.on('request', (req, res) => { /* ... */ });
-```
-
-写 async 代码我总结三条纪律，每条都是坑里爬出来的：
-
-**纪律一：串行 await 能并行就并行。** 十年前我接手过一个初始化逻辑，三个互不依赖的查询被串行 await，接口慢了 400ms：
-
-```js
-// ❌ 串行：总耗时 = a + b + c
-const user = await getUser();
-const posts = await getPosts();
-const tags = await getTags();
-
-// ✅ 并行：总耗时 = max(a, b, c)
-const [user, posts, tags] = await Promise.all([getUser(), getPosts(), getTags()]);
-```
-
-**纪律二：`Promise.all` 一败俱败，容错场景用 `allSettled`。** 拉取"文章 + 推荐 + 广告"，广告接口挂了不该连累整页：
-
-```js
-const results = await Promise.allSettled([getPosts(), getRec(), getAds()]);
-const ok = results.filter(r => r.status === 'fulfilled').map(r => r.value);
-```
-
-**纪律三：async 函数里的错误必须接住。** Express 里忘了 catch，一个 rejected Promise 就是未处理异常，可能直接打挂进程。兜底手法见第 03、08 篇。
-
-## 2. libuv 与事件循环：Node 并发的真相
-
-面试必问，实战有用的部分我讲透。Node 是**单线程执行 JS**，但并发能力来自 libuv 的事件循环 + 线程池：
+Node 进程由三股力量协作：**V8 主线程（执行你的 JS）** + **操作系统内核异步多路复用（Linux `epoll` / macOS `kqueue` / Windows `IOCP`，负责海量网络 Socket）** + **libuv 线程池（`UV_THREADPOOL_SIZE` 默认 4 线程，负责磁盘文件 I/O、DNS `lookup`、`crypto.scrypt`/`pbkdf2`、zlib 压缩）**。
 
 ```text
-   ┌───────────────────────────┐
-┌─>│ timers（setTimeout/setInterval）│
-│  └─────────────┬─────────────┘
-│  ┌─────────────┴─────────────┐
-│  │ pending callbacks（系统级回调）│
-│  └─────────────┬─────────────┘
-│  ┌─────────────┴─────────────┐
-│  │ poll（取新 I/O 事件，阻塞等待）│  ← 大部分 I/O 回调在这
-│  └─────────────┬─────────────┘
-│  ┌─────────────┴─────────────┐
-│  │ check（setImmediate）      │
-│  └─────────────┬─────────────┘
-└── nextTick队列 / 微任务队列在【每个阶段切换后】清空
+   ┌──────────────────────────────────────────┐
+┌─▶│ 1. timers          setTimeout / setInterval 到期回调 │
+│  └────────────────────┬─────────────────────┘
+│  ┌────────────────────▼─────────────────────┐
+│  │ 2. pending         系统级延后 I/O 回调（如 TCP 错误） │
+│  └────────────────────┬─────────────────────┘
+│  ┌────────────────────▼─────────────────────┐
+│  │ 3. poll            拉取新网络/文件 I/O 回调（无事则阻塞等）│
+│  └────────────────────┬─────────────────────┘
+│  ┌────────────────────▼─────────────────────┐
+│  │ 4. check           setImmediate 回调                 │
+│  └────────────────────┬─────────────────────┘
+│  ┌────────────────────▼─────────────────────┐
+└──│ 5. close callbacks socket.on('close') 清理回调        │
+   └──────────────────────────────────────────┘
+   ⚡ 每条回调执行完毕 / 阶段切换间隙：
+      立即清空「process.nextTick 队列」→ 再清空「Promise 微任务队列」！
 ```
 
-关键结论三条：
+### 三条决定线上性能的硬结论
 
-1. **微任务（Promise.then、queueMicrotask）在每两个阶段之间清空**，`process.nextTick` 优先级最高。这解释了经典面试题：`setTimeout(fn,0)`、`Promise.resolve().then(fn)`、`setImmediate(fn)` 的执行顺序——同步代码 → nextTick → 微任务 → timers → check。
-2. **CPU 密集代码会阻塞一切**。循环算 5 秒哈希，期间所有请求、所有定时器全部排队——这就是单线程的代价。解法见本篇第 4 节。
-3. **文件 IO 和 DNS 查询走 libuv 线程池**（默认 4 线程），网络 IO 走操作系统 epoll/kqueue。所以 Node 能用单线程扛上万并发连接，靠的是操作系统，不是魔法。
+1. **`process.nextTick` 优先级高于 `Promise.then`**：切忌递归调用 `process.nextTick`——它会无限霸占微任务阶段，把 `poll` 阶段的 I/O 彻底饿死（Event Loop Starvation）！需要让出主线程给 I/O 时，必须用 `setImmediate`。
+2. **`setTimeout(fn, 0)` vs `setImmediate(fn)` 的顺序玄学**：
+   - 在顶层主模块里两者顺序**不确定**（取决于进程启动到进入 `timers` 阶段有没有跨过 1ms）；
+   - 在**一个 I/O 回调内部**（位于 `poll` 阶段），下一个阶段必然是 `check`，因此 **`setImmediate` 100% 永远先于 `setTimeout(fn, 0)` 执行**！
+3. **事件循环延迟（Event Loop Lag）是 Node 最核心的健康指标**：只要某条请求里同步跑了 200ms 的大 JSON 解析、复杂正则回溯（ReDoS）或同步加密，**整个进程 200ms 内拒绝响应其它所有 1,000 个在线用户的任何请求**！生产可用 `perf_hooks` 的 `monitorEventLoopDelay()` 实时监控 P99 延迟（健康水位应低于 20ms）。
 
-我用一张表对比容易混淆的"并发"与"并行"：
+---
 
-| 概念 | 含义 | Node 中的实现 |
-| --- | --- | --- |
-| 并发 | 交替处理多个任务 | 事件循环单线程调度 I/O |
-| 并行 | 同时执行多个任务 | 线程池（I/O）+ worker_threads（CPU） |
+## 3. Stream 与背压（Backpressure）：内存恒定的护城河
 
-## 3. Stream：处理大数据的正确姿势
+假设你要把一个 1.5GB 的日志文件压缩后发给客户端或写盘：
+- **`fs.readFile` 写法**：先向 OS 申请 1.5GB 内存把整个文件全塞进 Buffer，再来 2 个并发请求进程立刻 `FATAL ERROR: Reached heap limit` OOM 崩溃；
+- **`Stream` 分块流式写法**：每次只读默认 64KB（`highWaterMark`）的一小块，边读、边压缩、边写盘，**无论文件是 10MB 还是 100GB，内存峰值始终稳定在十几 MB**！
 
-前端几乎碰不到流，后端天天用。问题场景：读一个 2GB 的日志文件做统计，`readFile` 会先申请 2GB 内存。Stream 的思路是**分块处理，内存恒定**：
+### 为什么永远用 `stream/promises` 的 `pipeline()`，彻底淘汰老旧 `.pipe()`？
 
-```js
+```ts
 import fs from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 
-// 读取 → 压缩 → 写入，三个流串起来，内存占用只有几 MB
+// ✅ 现代标准：自动传递背压 + 任一环节报错自动销毁所有流并释放文件描述符（防 EMFILE 泄漏！）
 await pipeline(
   fs.createReadStream('access.log'),
   createGzip(),
@@ -106,66 +78,208 @@ await pipeline(
 );
 ```
 
-四种流类型：**Readable**（读，如 `createReadStream`）、**Writable**（写，如 HTTP 的 `res`）、**Duplex**（双向，如 TCP socket）、**Transform**（读进改出，如 `createGzip`）。
+- **老写法 `src.pipe(gzip).pipe(dst)` 的两大暗坑**：① 错误不会向下游传递，你必须给链上每一个流单独挂 `.on('error')` 否则直接抛未捕获异常；② 如果下游客户端中途断开连接（`dst` 关闭），上游 `src` 不会被 `.pipe()` 自动关闭，导致文件描述符（FD）持续泄漏直到进程报 `EMFILE: too many open files`！
+- **背压（Backpressure）机理**：读盘速度（500MB/s）远快于慢速公网发送速度（2MB/s）。如果上游傻傻拼命往 `res.write(chunk)` 塞数据，发不出去的块全堆在内存缓冲队列里直到 OOM。当下游内部缓冲超过 `highWaterMark` 时，`writable.write()` 返回 `false`；`pipeline` 自动调用上游 `readable.pause()` 踩刹车，等下游发完腾出空间触发 `drain` 事件后再 `readable.resume()` 恢复读取。
 
-`pipeline` 是我强烈推荐的组合方式，它替代了老的 `.pipe()`——**老写法出错时不关闭流，会泄漏文件描述符**，`pipeline` 自动做错误传播和资源清理。
+---
 
-流自带的**背压**（backpressure）机制也值得知道：写端消费不过来时，读端自动暂停，防止内存堆积。用 `pipeline` 就自动获得了背压处理，手写 `write` 循环才需要自己监听 `drain` 事件。
+## 4. `worker_threads` 与 libuv 线程池：CPU 密集型的逃生门
 
-## 4. worker_threads：CPU 密集的逃生通道
+遇到图像缩放、PDF 渲染、大型 Excel 解析、高强度密码哈希、复杂报表聚合这类 CPU 密集任务，按两条线解耦：
 
-单线程打满的典型场景：图片处理、大 JSON 解析、bcrypt 哈希、报表计算。解法是把 CPU 活扔给工作线程：
+1. **先用异步原生 C++ 绑定（走 libuv 线程池）**：例如 `crypto.scrypt`（异步版）会自动卸载到 libuv 线程池，**绝不要在接口里调 `crypto.scryptSync` / `bcrypt.hashSync`**！若机器为 8 核且并发磁盘/加密密集，启动前可适当调大 `UV_THREADPOOL_SIZE=8`（上限 1024，通常设为 CPU 核数即可）。
+2. **纯 JS CPU 重计算交给 `worker_threads` 线程池**：
+   - 每个 `Worker` 有独立 V8 Isolate 与事件循环，启动成本约 30–50ms，**切忌每个 HTTP 请求 `new Worker()`**——高并发下光是创建销毁线程就能把内存吃光！生产一律使用成熟线程池（如 `piscina`）复用固定数量的常驻 Worker；
+   - 传递大型二进制缓冲（如 20MB 图片 `ArrayBuffer`）时，通过 `worker.postMessage(buf, [buf])` 移交所有权（Zero-copy Transferable），避免结构化克隆带来的双倍内存拷贝。
 
-```js
-// worker.js —— 子线程里跑重活
-import { parentPort } from 'node:worker_threads';
-parentPort.on('message', (num) => {
-  let sum = 0;
-  for (let i = 0; i < num; i++) sum += i;   // 假设是个重计算
-  parentPort.postMessage(sum);
+---
+
+## 5. 完整可运行 Demo：`demo-02-eventloop-stream-backpressure.ts`
+
+下面的零依赖 TypeScript 脚本完全调用 Node.js 真实底层模块（`node:stream`、`node:stream/promises`、`node:zlib`），实测跑通 5 组核心机制断言：**① I/O 回调内精确验证 `nextTick` → `Promise` 微任务 → `setImmediate` → `setTimeout(0)` 执行次序**、**② 并发度受控批处理池（10 个任务限并发 3，验证实际最大在途并发严格 ≤ 3 且顺序保真）**、**③ `AbortController` + `AbortSignal.timeout` 真实中止慢任务**、**④ 真实 `pipeline(Readable -> Transform -> Gzip -> Gunzip -> Writable)` 流式压缩解压与背压闭环**、**⑤ 注入流中途异常验证 `pipeline` 自动拒绝并销毁上游流（零句柄泄漏）**！
+
+保存为 `demo-02-eventloop-stream-backpressure.ts`，直接运行：
+
+```ts
+// demo-02-eventloop-stream-backpressure.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-02-eventloop-stream-backpressure.ts
+// 直接运行（Node 22.18+/24）：node demo-02-eventloop-stream-backpressure.ts
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { Readable, Transform, Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createGunzip, createGzip } from 'node:zlib';
+
+// 1. 验证 I/O 回调（poll 阶段）内：sync -> nextTick -> microtask -> setImmediate -> setTimeout(0)
+async function verifyIoPhaseOrder(): Promise<string[]> {
+  return new Promise((resolve, reject) => {
+    fs.stat(process.execPath, (err) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      const order: string[] = [];
+      let doneTimers = 0;
+      const finishIfDone = () => {
+        doneTimers += 1;
+        if (doneTimers === 2) resolve(order);
+      };
+
+      setTimeout(() => {
+        order.push('timeout-0');
+        finishIfDone();
+      }, 0);
+      setImmediate(() => {
+        order.push('immediate');
+        finishIfDone();
+      });
+      queueMicrotask(() => order.push('microtask'));
+      process.nextTick(() => order.push('nextTick'));
+      order.push('sync');
+    });
+  });
+}
+
+// 2. 并发度受控池（防止 Promise.all(10000 项) 瞬间打爆数据库/下游）
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+
+  async function runner(): Promise<void> {
+    while (nextIdx < items.length) {
+      const i = nextIdx;
+      nextIdx += 1;
+      const item = items[i] as T;
+      results[i] = await worker(item, i);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => runner());
+  await Promise.all(workers);
+  return results;
+}
+
+// 3. 可取消异步任务（配合 AbortSignal.timeout 防止慢上游永久挂起）
+function delayWithSignal(ms: number, signal: AbortSignal): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve('completed');
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+// --- 执行全部断言 ---
+// A. libuv I/O 回调内事件循环阶段顺序
+const phaseOrder = await verifyIoPhaseOrder();
+assert.deepEqual(phaseOrder, ['sync', 'nextTick', 'microtask', 'immediate', 'timeout-0']);
+
+// B. 并发度控制池：10 个任务限并发 3，验证峰值并发绝不超过 3 且输出严格有序
+let inFlight = 0;
+let peakInFlight = 0;
+const doubled = await mapWithConcurrency([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 3, async (n) => {
+  inFlight += 1;
+  peakInFlight = Math.max(peakInFlight, inFlight);
+  await new Promise((r) => setTimeout(r, 8));
+  inFlight -= 1;
+  return n * 2;
+});
+assert.equal(peakInFlight, 3);
+assert.deepEqual(doubled, [2, 4, 6, 8, 10, 12, 14, 16, 18, 20]);
+
+// C. AbortSignal.timeout 精准超时取消
+await assert.rejects(
+  () => delayWithSignal(500, AbortSignal.timeout(25)),
+  (err: unknown) => err instanceof Error && err.name === 'TimeoutError',
+);
+
+// D. 真实 Stream pipeline：大写 Transform -> Gzip -> Gunzip 端到端流式处理
+const sourceLines = Array.from({ length: 200 }, (_, i) => `line-${i}: hello-backpressure\n`);
+const chunks: Buffer[] = [];
+const upperTransform = new Transform({
+  transform(chunk: Buffer, _enc, cb) {
+    cb(null, Buffer.from(chunk.toString('utf8').toUpperCase(), 'utf8'));
+  },
+});
+const collector = new Writable({
+  highWaterMark: 256, // 故意设小水位验证背压协同
+  write(chunk: Buffer, _enc, cb) {
+    chunks.push(chunk);
+    cb();
+  },
 });
 
-// main.js —— 主线程只管派发，事件循环不被阻塞
-import { Worker } from 'node:worker_threads';
-const worker = new Worker('./worker.js');
-worker.postMessage(1e9);
-worker.on('message', (sum) => console.log('结果:', sum));
+await pipeline(Readable.from(sourceLines), upperTransform, createGzip(), createGunzip(), collector);
+const output = Buffer.concat(chunks).toString('utf8');
+assert.equal(output, sourceLines.join('').toUpperCase());
+
+// E. pipeline 故障传播与自动销毁上游流（零句柄泄漏）
+let sourceDestroyed = false;
+const guardedSource = Readable.from(['a', 'b', 'c']);
+guardedSource.on('close', () => {
+  sourceDestroyed = true;
+});
+const failingSink = new Writable({
+  write(_chunk, _enc, cb) {
+    cb(new Error('DISK_FULL'));
+  },
+});
+await assert.rejects(() => pipeline(guardedSource, failingSink), /DISK_FULL/);
+assert.equal(sourceDestroyed, true);
+
+console.log('✅ demo-02-eventloop-stream-backpressure 全部 5 组事件循环/并发池/超时/流背压断言通过');
 ```
 
-三个工程要点：
+---
 
-- **Worker 有启动成本**（几十 ms 级别），频繁小任务别每次 new，用线程池（`piscina` 库）。
-- **传数据默认是拷贝**，大对象用 `Transferable`（ArrayBuffer）转移所有权避免复制。
-- **worker_threads 之间不共享 JS 对象**，要共享内存用 `SharedArrayBuffer`——多数业务用不到，知道即可。
+## 6. 常见坑速查表
 
-我在项目里的判定口诀：**I/O 慢 → 优化查询或上缓存；CPU 慢 → 上 worker 或换算法**。在事件循环里 inline 写重计算，永远是错的。
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 某一个复杂报表接口一被调用，同进程里健康检查 `/health` 都跟着超时 2 秒 | 主线程执行了同步 CPU 密集计算（同步加密、超大 JSON、回溯正则）阻塞了事件循环 | 加密改用异步版（`crypto.scrypt`），纯 JS 重计算卸载到 `piscina` / `worker_threads` 线程池 |
+| 导出 500MB CSV 时服务直接 OOM 崩溃退出 | 先用 `JSON.stringify` 或数组拼出全量字符串再 `res.end()`，内存峰值飙到数 GB | 改为流式 `pipeline(dbCursorStream, csvTransform, res)`，内存恒定在几十 MB |
+| 服务运行几天后突然报错 `EMFILE: too many open files` | 用老式 `.pipe()` 处理流，客户端中途断开或报错时上游文件流未被销毁 | 全部改用 `node:stream/promises` 的 `pipeline()`，自动销毁链上全部流 |
+| 批处理脚本写 `await Promise.all(users.map(sendEmail))`，直接把数据库连接池和 SMTP 打挂 | 无限制并发瞬间发出几千个在途请求 | 使用并发度受控池（如本文 `mapWithConcurrency` 或 `p-limit`）限制并发数 |
+| 递归调用 `process.nextTick` 做后台任务拆分，结果接口完全卡死不响应 | `nextTick` 队列表现为微任务前插，无限自产会饿死 `poll` 阶段 I/O | 分片让出主线程一律改用 `setImmediate` |
+| 调第三方接口偶发永久卡住，拖干连接资源 | `fetch` 未配置超时信号 | 强制传入 `signal: AbortSignal.timeout(5000)` 并在 `catch` 中做降级 |
+
+---
+
+## 7. 验收清单
+
+- [ ] 能画出 libuv 事件循环核心阶段顺序，并准确说出 `process.nextTick`、微任务、`setImmediate` 与 `setTimeout(0)` 在 I/O 回调内的执行次序
+- [ ] 能区分「高并发 I/O（单线程事件循环 + 内核 epoll）」与「CPU 密集阻塞（必须卸载到线程池或 `worker_threads`）」
+- [ ] 无依赖并发 I/O 使用 `Promise.all` / `allSettled`，批量任务配有并发上限控制
+- [ ] 所有外部网络请求均带有 `AbortSignal.timeout` 超时保护
+- [ ] 大文件读写与导出统一使用 `stream/promises` 的 `pipeline()`，零老式 `.pipe()` 裸链
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-02-eventloop-stream-backpressure.ts`
+
+---
+
+## 8. 练习
+
+1. **实测事件循环延迟阻塞**：在本地起一个简单 HTTP 服务，在 `/slow` 路由里放一段 500ms 同步 `while` 循环，并发请求 `/slow` 与 `/ping`，记录 `/ping` 的响应延迟；再将重计算挪到 `worker_threads` 复测。  
+   **自检**：阻塞版 `/ping` 延迟超过 500ms；卸载到 `worker_threads` 后 `/ping` 延迟恢复到 5ms 以内。
+2. **对比 `readFile` vs `pipeline` 内存峰值**：生成一个 100MB 临时文本文件，分别用 `fs.readFile` + `zlib.gzipSync` 和 `pipeline(createReadStream, createGzip, createWriteStream)` 压缩，打印 `process.memoryUsage().rss`。  
+   **自检**：给出两次真实 RSS 峰值（MB），`pipeline` 版应显著低于 `readFile` 版。
+3. **验证 `Promise.allSettled` 降级与超时取消**：构造 3 个异步数据源（1 个正常 20ms、1 个抛错、1 个挂起 5 秒配 `AbortSignal.timeout(100)`），验证聚合函数在 120ms 内返回正常数据与两条降级标记。  
+   **自检**：总耗时低于 150ms，既不因单项失败抛出异常，也不被 5 秒慢接口拖死。
 
 ---
 
 ## 小结
 
-- 异步四形态：回调（遗产）→ Promise → async/await（主力）→ EventEmitter（骨架）。
-- 独立 I/O 用 `Promise.all` 并行；容错聚合用 `allSettled`；async 错误必须接住。
-- 事件循环六阶段，微任务在阶段间清空；CPU 密集会阻塞整个进程。
-- 大文件/大数据一律 `pipeline` + Stream，内存恒定还自带背压。
-- CPU 密集任务用 `worker_threads`（或 piscina 线程池）逃出主线程。
-
----
-
-## 练习
-
-1. 不运行代码，写出这段的输出顺序：同步 log、`process.nextTick`、`Promise.then`、`setTimeout(0)`、`setImmediate`，再用 `node -e` 验证。
-2. 把你项目里某处串行 `await` 改成 `Promise.all`，用 `console.time` 对比耗时。
-3. 写脚本对比 `readFile` 和 `createReadStream` 读取一个 100MB 文件时的内存占用（`process.memoryUsage().heapUsed`），亲眼看一次差距。
-4. 写一个 worker 计算 `fib(40)`，主线程同时响应 HTTP 请求，验证主线程是否仍然流畅。
-
-
-## 验收清单
-
-- [ ] 能画出事件循环一轮的顺序（timers → pending → poll → check → close），并说清微任务在哪清空
-- [ ] 能解释 `await` 之后的代码为什么在微任务里执行
-- [ ] 用 `setTimeout(fn, 0)` 与 `setImmediate` 写过对照实验，能解释输出顺序
-- [ ] 写过一段同步阻塞代码，实测它把并发请求卡住了多少毫秒
-- [ ] 用 `AbortController` 取消过一个真实请求（含超时）
-- [ ] 用 `worker_threads` 跑过 CPU 密集任务，主线程仍然响应
-- [ ] 知道 `Promise.all` 与 `allSettled` 各自适合什么场景
+驾驭 Node.js 性能只需要守住三条铁律：**不阻塞事件循环（重 CPU 扔给线程池/Worker）、不透支堆内存（大数据全走 `pipeline` 背压流）、不裸奔等外部（全配并发上限与 `AbortSignal.timeout`）**。下一篇基于原生 `http` 亲手搭起中间件洋葱模型，彻底看穿 Express、Koa 与 NestJS 的底层共同骨架。

@@ -1,183 +1,310 @@
 ---
 title: '08 · 校验与错误处理'
 published: 2026-10-13T17:00:00+08:00
-description: 'Node 服务端校验与错误处理体系：class-validator 与 DTO 白名单校验、统一错误码设计、Nest 全局异常过滤器、错误传播策略，让接口边界固若金汤。'
+description: 'Node.js 服务端输入城墙与错误出口闭环：白名单 DTO 校验防 Mass Assignment 与 DoS、Zod 与 class-validator 选型、结构化错误码与字段级错误契约、全局异常过滤器分层脱敏与日志分流。'
 tags: [Node.js, class-validator, DTO, 异常处理]
 category: Node全栈学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 前端也有表单校验，但服务端校验的意义完全不同：**前端口是体验，后端口是城墙**。curl 一敲，你精心做的前端校验形同虚设。我入职第一周就目睹了同行没有校验 `pageSize`，有人传了个 `99999999` 把数据库拖垮。这一篇讲"入口校验 + 错误出口"的完整闭环。
+> 前端表单校验是为了**用户体验**，后端接口校验则是**保命城墙**——任何人都可以在终端用一行 `curl` 绕过你的浏览器 UI，往接口里塞 `role: "admin"`、`pageSize: 99999999`、`amount: -100` 或者 `__proto__` 污染负载。同时，TypeScript 的 `interface` 在编译后**会被彻底擦除**，运行期唯一的防线只能是严格的运行时 Schema/DTO 校验器。
 
 ---
 
-## 1. 信任边界：一切输入都是恶意的
+## 1. 入口校验四道防线：默认一切外部输入皆恶意
 
-服务端的输入口比你想的多：URL 参数、query、body、header、cookie、文件。每个入口都假设攻击者会传：超长字符串、负数、深度嵌套对象、`__proto__`、类型混淆。
+服务端需要设防的入口不止 JSON Body，还包括 **URL Params、Query String、HTTP Headers、Cookie、上传文件元信息**：
 
-校验三原则：
+1. **严格白名单（Whitelist）防批量赋值越权（Mass Assignment）**：
+   - 假设修改个人资料接口接收 `req.body` 直接传给 `prisma.user.update({ data: req.body })`，攻击者在 JSON 里顺手多加一个 `"role": "ADMIN"` 或 `"balance": 999999`，直接完成提权！
+   - 解法：校验器强制只保留 DTO/Schema 明确声明的字段——Nest `ValidationPipe` 开 `whitelist: true`（推荐再开 `forbidNonWhitelisted: true` 直接 400 拒收），Zod 默认剥离未知键或调用 `.strict()` 拒绝未知键！
+2. **显式上下界防应用层 DoS**：
+   - 分页 `pageSize` 必设上限（如 `1..100`），数组长度必设上限（如单次批量删除 `max(50)`），字符串必设长度上限（如标题 `max(200)`、正文 `max(50000)`），否则一个 `pageSize=1e8` 就能把数据库内存直接打挂。
+3. **防原型污染（Prototype Pollution）**：拒绝输入对象中的 `__proto__`、`constructor`、`prototype` 键。
+4. **字段级错误定位**：校验失败返回 `400` / `422` 时，不要只吐一句笼统的 `"参数错误"`，而是附带 `fieldErrors: [{ field: 'pageSize', message: '不能超过 100' }]`，前端表单可以直接精准高亮到对应输入框！
 
-1. **白名单思维**：只接受你明确定义的字段，多余的一律丢弃或报错（防 mass assignment——用户在 body 里偷偷塞 `role: "admin"` 就提权的经典漏洞）。
-2. **服务端为准**：前端校验全部当不存在，服务端独立完整校验。
-3. **fail fast**：校验失败立即 400，别让脏数据走进 Service。
+### `class-validator`（Nest 默认）vs `Zod`（全栈共享首选）
 
-## 2. class-validator + DTO：声明式校验
+| 维度 | `class-validator` + `ValidationPipe` | `Zod`（配合 `nestjs-zod` 或 Express/Koa） |
+| --- | --- | --- |
+| **优势** | 与 NestJS Swagger（`@nestjs/swagger`）及装饰器体系原生无缝集成 | **纯函数组合、零装饰器开销、同一份 Schema 可直接由 Monorepo 前后端共享**（`z.infer` 自动推类型） |
+| **关键配置** | 必开 `{ whitelist: true, forbidNonWhitelisted: true, transform: true }` | 外部请求统一用 `.strict()` 或显式 `safeParse()`，数值 Query 用 `z.coerce.number()` |
 
-Nest 的标准组合：每个接口定义 DTO 类，用装饰器声明规则，ValidationPipe 统一执行：
+---
 
-```ts
-import { IsString, IsInt, Min, Max, Length, IsOptional, IsIn, IsEmail } from 'class-validator';
+## 2. 统一错误契约与五位业务错误码分层
 
-export class CreatePostDto {
-  @IsString()
-  @Length(1, 255, { message: '标题长度 1-255 字符' })
-  title!: string;
-
-  @IsString()
-  @Length(1, 50000)
-  content!: string;
-
-  @IsIn([0, 1], { message: '状态只能是 0 或 1' })
-  status!: 0 | 1;
-
-  @IsOptional()
-  @IsArray()
-  @IsString({ each: true })
-  tags?: string[];
-}
-
-export class ListPostQueryDto {
-  @IsInt() @Min(1) @Max(100)        // ⚠️ 不加 Max，pageSize=1e8 就是 DoS
-  pageSize!: number;
-
-  @IsInt() @Min(1)
-  page!: number;
-}
-```
-
-```ts
-// main.ts 全局启用管道
-app.useGlobalPipes(new ValidationPipe({
-  whitelist: true,          // 剥离 DTO 未定义的字段（防 mass assignment）
-  forbidNonWhitelisted: true, // 或选择报错而不是静默剥离，更严格
-  transform: true,          // 按 DTO 类型自动转换（query 里的 "5" → number 5）
-}));
-```
-
-`whitelist: true` 是我最强推的开关——没有它，`{ title, content, role: "admin" }` 里的 role 会被原样传进 Service。还有个高级玩法值得知道：`class-transformer` 支持嵌套校验（`@ValidateNested()` + `@Type(() => AddressDto)`），处理嵌套对象时别漏了。
-
-一个前端视角的共鸣：DTO 就是"请求体的 interface"，只不过 interface 是编译期的，class-validator 是运行时的——**TS 类型在运行时会被擦除，运行时防线必须靠校验器**。这是我见过 TS 老手最常犯的认知错误。
-
-## 3. 错误码设计：别让前端猜
-
-接口出错的响应必须结构化。我的模板：
+前端最痛恨的后端接口：成功返 `{ data }`、参数错返 `{ err: "..." }`、网关错返 `{ message: "..." }`、框架 404 返 HTML。**全站所有异常出口必须收敛为唯一 JSON 结构**：
 
 ```json
 {
   "code": 40001,
-  "message": "标题长度 1-255 字符",
-  "traceId": "a1b2c3"
+  "message": "请求参数校验失败",
+  "errors": [
+    { "field": "pageSize", "message": "必须在 1 到 100 之间" }
+  ],
+  "traceId": "8f2a9c10-4b3e-4d5a-9e12-1a2b3c4d5e6f"
 }
 ```
 
-错误码分层设计（我的十年习惯：**5 位 = HTTP 状态码前两位 + 业务序号**）：
-
-| 错误码 | HTTP 状态 | 含义 | 前端应对 |
+| 业务码段 | 对应 HTTP 状态 | 典型语义 | 服务端日志级别 |
 | --- | --- | --- | --- |
-| 40001 | 400 | 参数校验失败 | 表单标红提示 |
-| 40101 | 401 | 未登录 / token 过期 | 跳登录页 |
-| 40301 | 403 | 无权限 | 提示无权限 |
-| 40401 | 404 | 资源不存在 | 显示空态 |
-| 42901 | 429 | 请求过频 | 限流提示 |
-| 50001 | 500 | 服务器内部错误 | 兜底提示 + 上报 traceId |
+| `40001–40099` | `400 Bad Request` | 参数校验失败、非法字段、JSON 语法错误 | `warn` |
+| `40101–40199` | `401 Unauthorized` | 未登录、Access Token 过期或无效 | `warn` |
+| `40301–40399` | `403 Forbidden` | 已登录但缺 RBAC 权限或非资源所有者 | `warn` |
+| `40401–40499` | `404 Not Found` | 资源不存在（或多租户防枚举伪装） | `warn` |
+| `40901–40999` | `409 Conflict` | 唯一键冲突（邮箱已注册）、乐观锁版本冲突 | `warn` |
+| `42901` | `429 Too Many Requests` | 触发限流 | `warn` |
+| `50001` | `500 Internal Server Error` | **未预期的程序缺陷或数据库/第三方崩溃** | **`error`（记完整堆栈 + 触发告警）** |
 
-为什么 HTTP 状态码之外还要业务码：状态码粗粒度（400 下有十几种业务错误），业务码让前端可以精准分支处理，而 traceId 让用户报障时你能立刻定位。
+---
 
-## 4. 全局异常过滤器：错误的统一出口
+## 3. 全局异常过滤器（Exception Filter）：错误只许有一个出口
 
-Nest 自带 `HttpException` 家族，业务代码抛出、框架捕获：
+### 职责铁律：Service 抛语义异常，Filter 翻译 HTTP 响应
+
+- **Service 层绝不碰 `res.status(400).json(...)`**：遇到业务拒绝直接 `throw new BizException(40901, '该邮箱已被注册')`（或框架内置 `NotFoundException`），保证同一个 Service 既能被 HTTP Controller 调用，也能被 MQ 消费者和单元测试复用；
+- **数据库原生错误在边界翻译**：捕获 Prisma `P2002`（唯一索引冲突）或 MySQL `ER_DUP_ENTRY` 翻译为 `409 Conflict`，不要把 `Duplicate entry 'ada@acme.io' for key 'users.email'` 这种数据库表结构原文直接吐给前端！
+- **500 脱敏安全红线**：凡是不属于 `BizException` / `HttpException` 的未知异常，**响应体绝不能携带 `err.stack` 或内部 SQL / 文件路径**——响应里只给统一文案 `"服务器内部错误"` + `traceId`，完整堆栈仅写入服务端 `error` 级结构化日志！
+
+---
+
+## 4. 完整可运行 Demo：`demo-08-dto-whitelist-exception-filter.ts`
+
+下面的零依赖 TypeScript 脚本完整实现了一套**严格白名单 DTO 校验管道 + 统一异常过滤器 + 4xx/5xx 日志分流器**，一次性跑通 5 组边界与安全断言：**① Mass Assignment 攻击防御（传入多余字段 `role: 'ADMIN'` 或 `__proto__` 立刻 400 拦截）**、**② DoS 上限拦截（`pageSize: 99999999` 与超长标题精准返回字段级 `errors` 数组）**、**③ 合法输入自动做类型转换与 `trim` 清洗**、**④ 已知 `BizException`（409 冲突）透出精确业务码并只打 `warn` 日志不惊动告警**、**⑤ 未知程序异常（含敏感 DB 路径/堆栈）被全局 Filter 兜底转化为脱敏 500 响应 + `traceId`，完整堆栈写入 `error` 日志**！
+
+保存为 `demo-08-dto-whitelist-exception-filter.ts`，直接运行：
 
 ```ts
-throw new NotFoundException(`文章 ${id} 不存在`);
-throw new ForbiddenException('无权删除他人文章');
+// demo-08-dto-whitelist-exception-filter.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-08-dto-whitelist-exception-filter.ts
+// 直接运行（Node 22.18+/24）：node demo-08-dto-whitelist-exception-filter.ts
+import assert from 'node:assert/strict';
 
-// 自定义业务异常：带错误码
-export class BizException extends HttpException {
-  constructor(code: number, message: string) {
-    super({ code, message }, Math.floor(code / 1000));
+interface FieldError {
+  readonly field: string;
+  readonly message: string;
+}
+
+class BizException extends Error {
+  readonly statusCode: number;
+  readonly bizCode: number;
+  readonly fieldErrors: readonly FieldError[];
+
+  constructor(statusCode: number, bizCode: number, message: string, fieldErrors: readonly FieldError[] = []) {
+    super(message);
+    this.statusCode = statusCode;
+    this.bizCode = bizCode;
+    this.fieldErrors = fieldErrors;
   }
 }
-// 用法：throw new BizException(40001, '标题长度 1-255 字符')
-```
 
-真正的主力是**全局异常过滤器**，兜住所有没被 catch 的错误：
+// 1. 严格白名单 DTO 校验器（forbidNonWhitelisted + 防原型污染 + 上下界 + 类型转换）
+interface CreatePostInput {
+  readonly title: string;
+  readonly status: 0 | 1;
+  readonly pageSize: number;
+}
 
-```ts
-@Catch()
-export class AllExceptionsFilter implements ExceptionFilter {
-  catch(exception: unknown, host: ArgumentsHost) {
-    const ctx = host.switchToHttp();
-    const res = ctx.getResponse<Response>();
+const ALLOWED_KEYS = new Set(['title', 'status', 'pageSize']);
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-    if (exception instanceof HttpException) {
-      // 已知业务错误：原样透出（校验失败、404 等）
-      const body = exception.getResponse();
-      return res.status(exception.getStatus()).json({
-        code: typeof body === 'object' ? body.code : exception.getStatus() * 100,
-        message: typeof body === 'object' ? body.message : exception.message,
-        traceId: getTraceId(),
-      });
+function validateCreatePostDto(raw: unknown): CreatePostInput {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new BizException(400, 40001, '请求体必须是 JSON 对象');
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const errors: FieldError[] = [];
+
+  // 检查未知字段与原型污染键（彻底堵死 Mass Assignment 如 role: "ADMIN"！）
+  for (const key of Object.keys(obj)) {
+    if (FORBIDDEN_PROTO_KEYS.has(key)) {
+      errors.push({ field: key, message: '禁止包含原型污染键' });
+    } else if (!ALLOWED_KEYS.has(key)) {
+      errors.push({ field: key, message: `不允许的未知字段 "${key}"` });
     }
-    // 未知错误：绝不泄露堆栈给客户端！
-    getLogger().error({ err: exception }, '未捕获异常');
-    return res.status(500).json({ code: 50001, message: '服务器开小差了', traceId: getTraceId() });
+  }
+
+  const rawTitle = obj['title'];
+  const title = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+  if (title.length < 1 || title.length > 200) {
+    errors.push({ field: 'title', message: '标题长度必须为 1–200 字符' });
+  }
+
+  const statusNum = Number(obj['status']);
+  if (statusNum !== 0 && statusNum !== 1) {
+    errors.push({ field: 'status', message: 'status 只能是 0 或 1' });
+  }
+
+  const pageSize = Number(obj['pageSize'] ?? 20);
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
+    errors.push({ field: 'pageSize', message: 'pageSize 必须是 1–100 之间的整数' });
+  }
+
+  if (errors.length > 0) {
+    throw new BizException(400, 40001, '参数校验失败', errors);
+  }
+
+  return { title, status: statusNum as 0 | 1, pageSize };
+}
+
+// 2. 全局异常过滤器（统一响应契约 + 500 脱敏 + 4xx/5xx 日志分流）
+interface HttpErrorResponse {
+  readonly status: number;
+  readonly body: {
+    readonly code: number;
+    readonly message: string;
+    readonly errors?: readonly FieldError[];
+    readonly traceId: string;
+  };
+}
+
+interface FilterLog {
+  readonly level: 'warn' | 'error';
+  readonly traceId: string;
+  readonly detail: string;
+}
+
+function handleWithGlobalFilter(
+  traceId: string,
+  handler: () => unknown,
+  logs: FilterLog[],
+): { status: number; body: unknown } {
+  try {
+    return { status: 200, body: handler() };
+  } catch (err: unknown) {
+    if (err instanceof BizException) {
+      // 4xx 预期业务拒绝 -> 仅打 warn，不触发线上 P0 告警
+      logs.push({ level: 'warn', traceId, detail: `${err.bizCode}: ${err.message}` });
+      const res: HttpErrorResponse = {
+        status: err.statusCode,
+        body: {
+          code: err.bizCode,
+          message: err.message,
+          ...(err.fieldErrors.length > 0 ? { errors: err.fieldErrors } : {}),
+          traceId,
+        },
+      };
+      return res;
+    }
+
+    // 5xx 未预期崩溃 -> 完整堆栈仅进服务端 error 日志，客户端严格脱敏！
+    const stackOrMsg = err instanceof Error ? (err.stack ?? err.message) : String(err);
+    logs.push({ level: 'error', traceId, detail: stackOrMsg });
+    return {
+      status: 500,
+      body: {
+        code: 50001,
+        message: '服务器内部错误，请稍后重试',
+        traceId,
+      },
+    };
   }
 }
-// main.ts: app.useGlobalFilters(new AllExceptionsFilter());
+
+// --- 执行 5 组断言 ---
+const logs: FilterLog[] = [];
+
+// 1) 合法负载（含字符串数字自动转型与首尾去空格）-> 200 通过
+const ok = handleWithGlobalFilter(
+  'tr-1',
+  () => validateCreatePostDto({ title: '  Node 校验实战  ', status: '1', pageSize: '50' }),
+  logs,
+);
+assert.equal(ok.status, 200);
+assert.deepEqual(ok.body, { title: 'Node 校验实战', status: 1, pageSize: 50 });
+
+// 2) Mass Assignment 越权注入 role:"ADMIN" + DoS pageSize:99999999 -> 400 且返回精确字段错误数组
+const attack = handleWithGlobalFilter(
+  'tr-2',
+  () => validateCreatePostDto({ title: 'hi', status: 1, pageSize: 99_999_999, role: 'ADMIN' }),
+  logs,
+);
+assert.equal(attack.status, 400);
+const attackBody = attack.body as { code: number; errors: FieldError[]; traceId: string };
+assert.equal(attackBody.code, 40001);
+assert.equal(attackBody.traceId, 'tr-2');
+assert.ok(attackBody.errors.some((e) => e.field === 'role'));
+assert.ok(attackBody.errors.some((e) => e.field === 'pageSize'));
+assert.equal(logs[0]?.level, 'warn'); // 400 仅打 warn！
+
+// 3) 业务异常（409 邮箱冲突）-> 精确透出 40901，日志仍为 warn
+const conflict = handleWithGlobalFilter(
+  'tr-3',
+  () => {
+    throw new BizException(409, 40901, '该邮箱已被注册');
+  },
+  logs,
+);
+assert.equal(conflict.status, 409);
+assert.equal((conflict.body as { code: number }).code, 40901);
+assert.equal(logs[1]?.level, 'warn');
+
+// 4) 未知 500 崩溃（含数据库密码和源码路径）-> 响应体严格脱敏，服务端 error 日志完整保留堆栈！
+const crash = handleWithGlobalFilter(
+  'tr-4',
+  () => {
+    throw new Error('ECONNREFUSED mysql://root:topsecret@10.0.0.5:3306/prod');
+  },
+  logs,
+);
+assert.equal(crash.status, 500);
+const crashJson = JSON.stringify(crash.body);
+assert.equal(crashJson.includes('topsecret'), false);
+assert.equal(crashJson.includes('10.0.0.5'), false);
+assert.ok(crashJson.includes('50001') && crashJson.includes('tr-4'));
+assert.equal(logs[2]?.level, 'error');
+assert.ok(logs[2]?.detail.includes('ECONNREFUSED'));
+
+// 5) 原型污染键检测（通过 JSON.parse 构造真实含 __proto__ 自有属性的对象）
+const protoPayload = JSON.parse('{"title":"ok","status":1,"__proto__":{"isAdmin":true}}') as unknown;
+const protoBlocked = handleWithGlobalFilter('tr-5', () => validateCreatePostDto(protoPayload), logs);
+assert.equal(protoBlocked.status, 400);
+assert.ok((protoBlocked.body as { errors: FieldError[] }).errors.some((e) => e.field === '__proto__'));
+
+console.log('✅ demo-08-dto-whitelist-exception-filter 全部 5 组白名单/DoS/错误契约/脱敏断言通过');
 ```
 
-**安全红线：500 响应绝不带堆栈**。默认 Express 会把 stack 打给客户端，等于把内部结构告诉攻击者。堆栈只进日志，配合上一篇的 traceId，日志里能查到全部细节。
+---
 
-错误传播纪律也统一一下：**Service 层抛异常（表达"什么错了"），Filter 层翻译成 HTTP 响应（表达"怎么告诉客户端"）**。我 review 过最痛苦的代码是 Service 里到处 `res.status(500).json(...)`——层次全乱了，测试也没法写。
+## 5. 常见坑速查表
 
-## 5. 完整链路串一遍
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 接口接收 JSON 后直接传给 ORM `update`，被测试同学塞 `role: "ADMIN"` 成功提权 | 未启用白名单过滤（Mass Assignment 漏洞） | `ValidationPipe` 强制开启 `whitelist: true, forbidNonWhitelisted: true`（或 Zod `.strict()`） |
+| 传 `?pageSize=10000000` 直接把 Node 和数据库内存双双打爆 | 只校验了 `@IsInt()` 没限制最大值 `@Max(100)` | 所有分页大小、批量数组长度、字符串长度一律显式设定上限 |
+| 线上报 500 时，前端 Network 面板里赫然暴露了服务器绝对路径和 SQL 语句 | 未挂载全局异常过滤器，框架默认把原始 `err.stack` 吐给了客户端 | 配置全局 `AllExceptionsFilter`，未知错误一律返回脱敏文案 + `traceId`，堆栈仅入服务端 `error` 日志 |
+| 写了个 `CreateUserDto`，但给 Query 参数传 `?page=2` 收到报错 `page must be a number` | HTTP Query 永远是字符串，未开启类型转换 | `ValidationPipe` 开 `transform: true` 配合 `@Type(() => Number)`，或 Zod 用 `z.coerce.number()` |
+| 数据库唯一索引冲突（邮箱重复）直接返回了 500 而不是友好的 409 | 未在异常过滤器或仓储边界翻译 ORM 唯一键错误码（如 Prisma `P2002`） | 在全局 Filter 识别已知数据库约束错误码，统一映射为 `409 Conflict` |
+| Service 里混写了 `res.status(400).json(...)`，复用或写单测时完全解耦不了 | 业务层与 HTTP 传输层职责混杂 | 铁律：Service 只抛语义异常（`BizException`），HTTP 状态码与 JSON 拼装全归全局 Filter |
 
-一个 POST `/posts` 请求的守卫链：
+---
 
-```text
-请求 → Guard（鉴权）→ ValidationPipe（DTO 校验，失败抛 40001）
-     → Controller（翻译参数）→ Service（业务，抛 BizException/NotFound）
-     → 全部异常汇入 Filter → 统一 { code, message, traceId } → 响应
-```
+## 6. 验收清单
 
-每一个环节都只做一件事，错误只有一个出口。这套结构建好之后，新增接口的成本是"写一个 DTO + 一个方法"，安全和错误处理全部自动继承——这就是工程化的复利。
+- [ ] 所有外部入参（Body / Query / Params）均通过白名单 DTO/Schema 校验，多余字段被剥离或 400 拒绝
+- [ ] 分页、批量数组与文本字段均设有明确长度/数量上限，防止应用层 DoS
+- [ ] 全站错误响应结构统一为 `{ code, message, errors?, traceId }`，字段校验错误可定位到具体字段名
+- [ ] 500 未知异常响应绝不泄露堆栈、SQL 或内部路径，完整错误仅写入服务端 `error` 日志
+- [ ] 4xx 业务拒绝仅记 `warn` 不触发告警，5xx 故障记 `error` 并可按 `traceId` 关联上下文
+- [ ] Service 层零直接操作 `res.status()` 代码，全部通过抛异常汇入全局过滤器
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-08-dto-whitelist-exception-filter.ts`
+
+---
+
+## 7. 练习
+
+1. **用 `curl` 暴力测试你的接口边界**：绕过前端页面，直接用 `curl -X POST` 分别传入 `{ "role": "admin" }`、`pageSize=999999`、以及超大 2MB 文本，记录响应状态码与响应体。  
+   **自检**：三次请求必须分别被白名单校验（400）、上下界校验（400）和 Body 限额（413）拦在 Service 之外。
+2. **验证 500 脱敏与 `traceId` 闭环**：在测试环境故意触发一个未捕获异常（如 `JSON.parse('{bad')`），对照浏览器看到的响应体和服务端控制台日志。  
+   **自检**：响应体仅含脱敏提示与 `traceId`（零堆栈），服务端 `error` 日志包含完整堆栈与同一个 `traceId`。
+3. **补齐数据库约束错误翻译**：在 `demo-08-dto-whitelist-exception-filter.ts` 的全局过滤器中新增对模拟错误 `{ code: 'P2002', meta: { target: ['email'] } }` 的识别，将其自动翻译为 `409 Conflict`（业务码 `40901`）。  
+   **自检**：抛该错误时不再返回 500，也不打 `error` 日志，而是返回结构化 409 与 `warn` 日志。
 
 ---
 
 ## 小结
 
-- 服务端校验是城墙不是体验：白名单、服务端为准、fail fast。
-- class-validator + DTO + `whitelist: true` 防 mass assignment；`@Max` 限制 pageSize 防 DoS。
-- 错误码 5 位分层（HTTP 前缀 + 业务序号），响应固定 `{ code, message, traceId }`。
-- 全局 Filter 是唯一错误出口；500 绝不泄露堆栈；Service 抛错、Filter 翻译。
-
----
-
-## 练习
-
-1. 给文章接口补齐 CreatePostDto 和 ListPostQueryDto，故意传 `pageSize=99999999` 验证被 400 拦截。
-2. 开启 `whitelist: true`，在 body 里塞 `role: "admin"` 创建文章，确认响应里没有该字段且没进 Service。
-3. 实现 BizException 和全局 Filter，抛一个业务错误，验证响应带 code 和 traceId。
-4. 用 curl 不带任何前端直接打你的接口，把你传出的所有 400/422 响应收集成"错误响应文档"——这就是给前端同事的对接文档。
-
-
-## 验收清单
-
-- [ ] 所有 DTO 都有校验，未知字段被剥离（`whitelist: true`）
-- [ ] 错误响应体结构统一：`statusCode` / `message` / `errors` / `requestId`
-- [ ] 4xx 与 5xx 分开：业务拒绝不打 error 级日志、不触发告警
-- [ ] 字段级错误能定位到具体字段（前端能直接映射到输入框）
-- [ ] 全局异常过滤器兜住未捕获错误，且不把堆栈返回给客户端
-- [ ] 输入有长度与大小上限（防超长字符串与深嵌套 JSON）
-- [ ] 有一次"故意让接口报 500"的验证，确认响应体与日志都符合预期
+接口边界的黄金法则就两句：**入口做严格白名单城墙（把一切非法输入挡在 Service 之外），出口走唯一异常过滤器（业务码清晰、500 严脱敏、日志分清 4xx 与 5xx）**。接下来进入 L3 生产实战篇：大文件流式上传、消息队列幂等、自动化测试、生产部署压测与 Redis 并发控制。

@@ -1,199 +1,343 @@
 ---
 title: '04 · NestJS 入门：IoC 与依赖注入'
 published: 2026-10-13T13:00:00+08:00
-description: 'NestJS 核心概念拆解：手写迷你 IoC 容器理解依赖注入原理、Module/Controller/Provider 三大件、装饰器机制、Scope 作用域与循环依赖处理。'
+description: '彻底拆解 NestJS 架构地基：IoC 控制反转与 DI 依赖注入原理、手写支持模块封装/三种 Scope/循环检测的迷你容器、Controller/Provider/Module 职责边界，以及用 AsyncLocalStorage 取代高开销 REQUEST Scope。'
 tags: [Node.js, NestJS, IoC, 装饰器]
 category: Node全栈学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 第一次看 Nest 代码我最大的感受是"装神弄鬼"：类上面挂一堆装饰器，构造函数里塞几个参数就能用，数据从哪来的完全不知道。直到我手写了一个 60 行的 IoC 容器，一切豁然开朗。这篇我们就这么干——先手写再上框架，保证你不是背 API 而是真懂。
+> 很多前端第一次打开 NestJS 项目会觉得它「太像 Java Spring，啰嗦又神秘」：类上挂满 `@Module`、`@Controller`、`@Injectable`，构造函数里只写了个类型参数，实例竟然凭空出现了。其实只要亲手写出一个 100 行的迷你 IoC 容器，所有魔法都会瞬间变成清澈透明的普通 TypeScript 代码。
 
 ---
 
-## 1. 为什么需要 IoC：从一个痛点说起
+## 1. 为什么三人以上团队必须上 IoC（控制反转）
 
-不用框架的典型代码长这样：
+不用容器时，业务代码很快会腐烂成这样：
 
 ```ts
-class PostService {
-  private db: MySQLClient;
-  private cache: RedisClient;
-  constructor() {
-    // 每个类都自己 new 依赖：耦合 + 重复 + 难测试
-    this.db = new MySQLClient({ host: 'localhost', ... });
-    this.cache = new RedisClient();
+class OrderService {
+  // ❌ 三重死结：到处重复建连接池 + 换底层实现改 30 个文件 + 单元测试根本没法注入 Mock！
+  private db = new PostgresClient(process.env.DATABASE_URL!);
+  private mailer = new SmtpMailer();
+}
+```
+
+**IoC（Inversion of Control）** 把「谁来创建依赖」的控制权反转过来：**类只声明自己需要什么契约（Token / 接口），绝不自己 `new` 底层资源；由框架容器在启动阶段统一拓扑解析、实例化并注入（Dependency Injection）**。带来的直接工程收益：
+1. **全局共享重资源**：数据库连接池、Redis 客户端默认单例（Singleton），全进程只建一份；
+2. **零侵入切换实现**：测试环境把 `PaymentGateway` Token 的 `useClass` 换成 `FakePaymentGateway`（`useValue`），业务代码一行不动；
+3. **强制模块边界**：没在 `Module.exports` 显式暴露的内部 Service，其它模块想偷用直接启动报错，防止团队代码长成互相乱引的意大利面条。
+
+---
+
+## 2. NestJS 三大件与请求生命周期全图
+
+| 核心构件 | 唯一职责 | 严禁越界的行为 |
+| --- | --- | --- |
+| **`@Controller()`** | **HTTP 协议翻译官**：解析路由/Query/Body、调用 Service、返回状态码与 DTO | **严禁在 Controller 里直接写 SQL、事务或复杂业务判断**（会导致逻辑无法被队列/定时任务复用，也难做单测） |
+| **`@Injectable()`（Provider / Service）** | **核心业务与领域能力**：事务编排、权限校验、调用仓储与第三方服务 | 不应直接耦合 Express/Fastify 的原始 `res.json()` 对象 |
+| **`@Module()`** | **依赖边界与封装单元**：声明 `imports`（依赖谁）、`controllers`、`providers`、`exports`（对外暴露什么） | 滥用 `@Global()`——除了配置、日志、数据库这类真正全站基础设施，业务模块一律显式 `imports` |
+
+### 一个 HTTP 请求进入 NestJS 的完整管线顺序
+
+```text
+HTTP 请求
+  ─▶ 1. Middleware（日志、解析、绑定 AsyncLocalStorage 链路上下文）
+  ─▶ 2. Guards（认证与 RBAC 权限守卫：返回 false 直接 403）
+  ─▶ 3. Interceptors 去程（洋葱前半段：计时、缓存命中短路）
+  ─▶ 4. Pipes（参数转换 ParseIntPipe + DTO 校验 ValidationPipe）
+  ─▶ 5. Controller ──▶ Service（真正执行业务逻辑）
+  ─▶ 6. Interceptors 回程（洋葱后半段：统一包装响应体、记录耗时）
+  ─▶ 7. Exception Filters（兜住上述任意阶段抛出的异常，转为标准错误契约）
+```
+
+> 看到没？结合第 03 篇的洋葱模型，NestJS 只是把一整条中间件链按职责**切成了 6 个有固定执行顺序的专用插槽**，让每个新人不用猜「鉴权该放校验前面还是后面」。
+
+---
+
+## 3. 装饰器元数据机制与 TypeScript 演进现状
+
+NestJS 启动时之所以知道 `constructor(private readonly posts: PostService)` 要注入 `PostService`，底层靠的是 `tsconfig.json` 中的两项编译选项：
+
+```json
+{
+  "compilerOptions": {
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true
   }
 }
 ```
 
-三个致命问题：**每个类自己造连接**（该共享的没共享）；**想换 MySQL 为 PostgreSQL 要改所有类**；**单测没法把 db 换成 mock**。
+开启后，TypeScript 编译器会自动给带装饰器的类生成一条 `Reflect.metadata("design:paramtypes", [PostService])` 元数据；容器启动时读取该数组即可完成按类自动装配。
 
-IoC（控制反转）的解法是倒过来：**类不自己创建依赖，而是声明"我需要什么"，由外部容器统一创建并注入**：
+⚠️ **接口（`interface`）无法直接作为注入 Token！**
+因为 TypeScript 接口在编译成 JS 后会被彻底擦除，运行时根本不存在。因此依赖抽象接口时，必须使用字符串或 `Symbol` 作为自定义 Token，配合 `@Inject(PAYMENT_TOKEN)` 与 `{ provide: PAYMENT_TOKEN, useClass: StripeGateway }` 显式绑定！
+
+---
+
+## 4. Provider 三种 Scope 与 `AsyncLocalStorage` 性能秘籍
+
+| Scope 类型 | 实例化时机 | 性能影响与踩坑警示 |
+| --- | --- | --- |
+| **`Scope.DEFAULT`（默认单例）** | 应用启动时全局创建 **1 次** | 性能最优！⚠️ **绝对禁止在单例 Service 的 `this.currentUser` 实例属性上暂存请求态数据**，否则并发请求 A 和 B 会瞬间互相串号覆盖！ |
+| **`Scope.TRANSIENT`（瞬态）** | 每次被别的类注入时各建 1 个独立新实例 | 适合有独立内部状态的工具类（如独立缓冲器） |
+| **`Scope.REQUEST`（请求级）** | **每个 HTTP 请求都重新实例化它自己以及依赖它的整棵上游调用树**（包括 Controller！） | **隐蔽性能杀手**：只要底层一个 `TenantService` 设成 `REQUEST` 作用域，依赖它的 `OrderService`、`OrderController` 会被动全部传染成每个请求重建一次，高并发下 GC 压力与延迟直接飙升 20%–40%！ |
+
+**资深工程解法**：99% 需要「在深层 Service 随时拿到当前 `requestId` / `tenantId` / `userId`」的场景，**不要用 `Scope.REQUEST`**！保持所有 Service 为高性能单例，改用 Node.js 原生 **`AsyncLocalStorage`**（`node:async_hooks`）在入口中间件绑定当前异步上下文，整条请求链路上的任意深层异步函数零传参、零内存污染地精准读取当前请求上下文！
+
+### 循环依赖（Circular Dependency）的处理原则
+
+当 `UserModule` 依赖 `OrderModule`、`OrderModule` 又反向依赖 `UserModule` 时，容器初始化会陷入死循环。Nest 虽然提供了 `forwardRef(() => OrderService)` 救急，但工程铁律是：**出现循环依赖就是领域边界划错的警报**——优先把双方共同依赖的查询下沉到第三层 `Shared` 模块，或改用事件总线（EventEmitter）单向解耦。
+
+---
+
+## 5. 完整可运行 Demo：`demo-04-mini-nestjs-ioc.ts`
+
+下面的零依赖 TypeScript 脚本手写了一个**生产级精度的迷你 NestJS IoC 容器 + `AsyncLocalStorage` 上下文追踪引擎**，一次性跑通 6 组核心机制断言：**① 单例（DEFAULT）共享与瞬态（TRANSIENT）隔离**、**② 模块封装边界（未 `exports` 的私有 Provider 禁止跨模块注入，显式 `exports` + `imports` 后放行）**、**③ 循环依赖检测（`A -> B -> A` 精准抛出 `CIRCULAR_DEPENDENCY`）**、**④ 测试期 `useValue` 零侵入替换真实数据库依赖**、**⑤ 并发请求下用 `AsyncLocalStorage` 在单例 Service 中实现 100% 隔离的 `tenantId` / `traceId` 透传（彻底告别 `Scope.REQUEST` 性能损耗与实例属性串号）**！
+
+保存为 `demo-04-mini-nestjs-ioc.ts`，直接运行：
 
 ```ts
-class PostService {
-  constructor(
-    private db: Database,      // 只要接口，不管实现
-    private cache: Cache,
-  ) {}
-}
-// 容器负责：new Database → new Cache → new PostService(db, cache)
-```
+// demo-04-mini-nestjs-ioc.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-04-mini-nestjs-ioc.ts
+// 直接运行（Node 22.18+/24）：node demo-04-mini-nestjs-ioc.ts
+import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
-"依赖注入（DI）"是 IoC 的实现手段。收益立现：单例共享、换实现只改一处、测试时注入 mock。
-
-## 2. 手写迷你容器：60 行看穿原理
-
-```ts
 type Token = string;
-const registry = new Map<Token, { cls: any; instance?: any; deps: Token[] }>();
+type Scope = 'DEFAULT' | 'TRANSIENT';
 
-function Injectable(token: string) {
-  return (cls: any) => {
-    // 记录这个类的依赖：从构造函数参数类型读出来
-    registry.set(token, { cls, deps: cls.$deps ?? [] });
-  };
+interface ProviderDef<T = unknown> {
+  readonly provide: Token;
+  readonly scope?: Scope;
+  readonly deps?: readonly Token[];
+  readonly useFactory?: (...args: unknown[]) => T;
+  readonly useValue?: T;
 }
 
-function resolve(token: Token): any {
-  const entry = registry.get(token)!;
-  if (entry.instance) return entry.instance;           // ① 单例：有缓存直接用
-  const args = entry.deps.map(resolve);                 // ② 递归解析所有依赖
-  entry.instance = new entry.cls(...args);              // ③ 创建并缓存
-  return entry.instance;
+interface ModuleDef {
+  readonly name: string;
+  readonly imports?: readonly ModuleDef[];
+  readonly providers: readonly ProviderDef[];
+  readonly exports?: readonly Token[];
 }
 
-// —— 使用 ——
-@Injectable('db')
-class Db { query(sql: string) { return `${sql} from db`; } }
+class MiniNestContainer {
+  readonly #modules = new Map<string, ModuleDef>();
+  readonly #singletons = new Map<string, unknown>(); // key: `${moduleName}::${token}`
 
-@Injectable('postService')
-class PostService { static $deps = ['db']; constructor(private db: any) {} }
+  registerModule(mod: ModuleDef): void {
+    if (this.#modules.has(mod.name)) return;
+    this.#modules.set(mod.name, mod);
+    for (const imp of mod.imports ?? []) {
+      this.registerModule(imp);
+    }
+  }
 
-const svc = resolve('postService') as PostService;
-```
+  // 测试期覆盖某模块内的 Provider（等价于 Test.createTestingModule().overrideProvider().useValue()）
+  overrideProvider(moduleName: string, token: Token, value: unknown): void {
+    this.#singletons.set(`${moduleName}::${token}`, value);
+  }
 
-容器做的事就三步：**注册（记录类和依赖）→ 解析（递归把依赖树铺开）→ 缓存（单例）**。Nest 的 IoC 容器是它的豪华版：用装饰器元数据（`reflect-metadata`）自动收集依赖，而不是手写 `$deps`；token 支持类本身；还加了循环依赖检测和模块隔离。原理一模一样。
+  resolve<T>(moduleName: string, token: Token, stack: readonly string[] = []): T {
+    const mod = this.#modules.get(moduleName);
+    if (!mod) throw new Error(`UNKNOWN_MODULE: ${moduleName}`);
 
-## 3. 三大件：Module / Controller / Provider
+    // 1. 先在本模块自身 providers 查找
+    const localDef = mod.providers.find((p) => p.provide === token);
+    if (localDef) {
+      return this.#instantiate<T>(mod.name, localDef, stack);
+    }
 
-Nest 用装饰器把"注册"变成声明式：
+    // 2. 否则只能在显式 imports 的模块中查找其 exports 暴露的 token（严格封装边界！）
+    for (const imp of mod.imports ?? []) {
+      const exported = new Set(imp.exports ?? []);
+      if (exported.has(token)) {
+        return this.resolve<T>(imp.name, token, stack);
+      }
+    }
 
-```ts
-// Provider：可被注入的东西（Service 是最常见的 Provider）
-@Injectable()
-export class PostService {
-  constructor(private readonly prisma: PrismaService) {}
-  async findAll() { return this.prisma.post.findMany(); }
-}
+    throw new Error(`CANNOT_RESOLVE_DEPENDENCY: "${token}" is not provided or exported to module "${moduleName}"`);
+  }
 
-// Controller：处理 HTTP，只做参数解析和调用 Service，不写业务
-@Controller('posts')
-export class PostController {
-  constructor(private readonly postService: PostService) {}
-  @Get()
-  findAll() { return this.postService.findAll(); }
-  @Get(':id')
-  findOne(@Param('id', ParseIntPipe) id: number) {
-    return this.postService.findOne(id);
+  #instantiate<T>(moduleName: string, def: ProviderDef, stack: readonly string[]): T {
+    const key = `${moduleName}::${def.provide}`;
+    if (stack.includes(key)) {
+      throw new Error(`CIRCULAR_DEPENDENCY: ${[...stack, key].join(' -> ')}`);
+    }
+
+    const scope: Scope = def.scope ?? 'DEFAULT';
+    if (scope === 'DEFAULT' && this.#singletons.has(key)) {
+      return this.#singletons.get(key) as T;
+    }
+
+    let instance: unknown;
+    if ('useValue' in def && def.useValue !== undefined) {
+      instance = def.useValue;
+    } else if (def.useFactory) {
+      const nextStack = [...stack, key];
+      const resolvedDeps = (def.deps ?? []).map((depToken) => this.resolve(moduleName, depToken, nextStack));
+      instance = def.useFactory(...resolvedDeps);
+    } else {
+      throw new Error(`INVALID_PROVIDER: ${key}`);
+    }
+
+    if (scope === 'DEFAULT') {
+      this.#singletons.set(key, instance);
+    }
+    return instance as T;
   }
 }
 
-// Module：组织单元，声明"这个模块有哪些组件、导入谁、导出什么"
-@Module({
-  controllers: [PostController],
-  providers: [PostService, PrismaService],
-  exports: [PostService],      // 别的模块要用 PostService 就从这里导出
-})
-export class PostModule {}
-```
-
-三条我踩过的铁律：
-
-- **Controller 保持薄**。我 code review 时看到 Controller 里写查询逻辑一律打回——业务全在 Service，Controller 只做"翻译 HTTP"。
-- **模块间访问靠 imports/exports**。`PostService` 想在 `CommentModule` 用，必须 `PostModule.exports` 它，然后 `CommentModule.imports: [PostModule]`。报 "Nest can't resolve dependencies" 十有八九是忘了这步。
-- **全局模块慎用**。`@Global()` 省事但会让依赖关系不可见，只给数据库连接这类真正全局的东西用。
-
-## 4. 装饰器：Nest 的魔法从哪来
-
-Nest 重度使用装饰器，值得花两分钟弄懂语法。装饰器本质是**一个接收目标并可以改造它的函数**：
-
-```ts
-function Log(target: any, key: string, desc: PropertyDescriptor) {
-  const original = desc.value;
-  desc.value = function (...args: any[]) {
-    console.log(`调用 ${key}，参数:`, args);
-    return original.apply(this, args);
-  };
+// --- 结合 AsyncLocalStorage 在单例 Service 内做零串号并发上下文隔离 ---
+interface RequestContext {
+  readonly traceId: string;
+  readonly tenantId: string;
 }
-class Calc {
-  @Log
-  add(a: number, b: number) { return a + b; }
+const als = new AsyncLocalStorage<RequestContext>();
+
+interface DbClient {
+  query(sql: string): string;
 }
+
+const DbModule: ModuleDef = {
+  name: 'DbModule',
+  providers: [
+    { provide: 'DB_SECRET', useValue: 'internal-only-dsn' }, // 未 exports -> 外部模块不可见！
+    {
+      provide: 'DB_CLIENT',
+      deps: ['DB_SECRET'],
+      useFactory: (dsn) => ({
+        query: (sql: string) => `[${String(dsn)}] ${sql}`,
+      }),
+    },
+    {
+      provide: 'CORRELATION_COUNTER',
+      scope: 'TRANSIENT',
+      useFactory: () => ({ id: Math.random() }),
+    },
+  ],
+  exports: ['DB_CLIENT', 'CORRELATION_COUNTER'],
+};
+
+const OrderModule: ModuleDef = {
+  name: 'OrderModule',
+  imports: [DbModule],
+  providers: [
+    {
+      provide: 'ORDER_SERVICE',
+      deps: ['DB_CLIENT'],
+      useFactory: (db) => {
+        const client = db as DbClient;
+        return {
+          async listOrders() {
+            await new Promise((r) => setTimeout(r, 10)); // 模拟异步 I/O 切换
+            const ctx = als.getStore();
+            if (!ctx) throw new Error('MISSING_REQUEST_CONTEXT');
+            return {
+              traceId: ctx.traceId,
+              sql: client.query(`SELECT * FROM orders WHERE tenant_id='${ctx.tenantId}'`),
+            };
+          },
+        };
+      },
+    },
+  ],
+};
+
+// --- 断言验证 ---
+const container = new MiniNestContainer();
+container.registerModule(OrderModule);
+
+// 1) 单例共享 vs 瞬态每次新建
+const db1 = container.resolve<DbClient>('OrderModule', 'DB_CLIENT');
+const db2 = container.resolve<DbClient>('OrderModule', 'DB_CLIENT');
+assert.equal(db1, db2);
+
+const t1 = container.resolve<{ id: number }>('OrderModule', 'CORRELATION_COUNTER');
+const t2 = container.resolve<{ id: number }>('OrderModule', 'CORRELATION_COUNTER');
+assert.notEqual(t1, t2);
+
+// 2) 模块封装红线：DbModule 未 export DB_SECRET -> OrderModule 禁止偷取！
+assert.throws(() => container.resolve('OrderModule', 'DB_SECRET'), /CANNOT_RESOLVE_DEPENDENCY/);
+
+// 3) 并发请求通过 AsyncLocalStorage 在单例 OrderService 里零串号执行
+const orderSvc = container.resolve<{ listOrders(): Promise<{ traceId: string; sql: string }> }>(
+  'OrderModule',
+  'ORDER_SERVICE',
+);
+const [rA, rB] = await Promise.all([
+  als.run({ traceId: 'tr-A', tenantId: 'acme' }, () => orderSvc.listOrders()),
+  als.run({ traceId: 'tr-B', tenantId: 'beta' }, () => orderSvc.listOrders()),
+]);
+assert.equal(rA.traceId, 'tr-A');
+assert.ok(rA.sql.includes("tenant_id='acme'"));
+assert.equal(rB.traceId, 'tr-B');
+assert.ok(rB.sql.includes("tenant_id='beta'"));
+
+// 4) 单测零侵入覆盖 Provider（Mock 掉真实 DB）
+const testContainer = new MiniNestContainer();
+testContainer.registerModule(OrderModule);
+testContainer.overrideProvider('DbModule', 'DB_CLIENT', { query: () => 'MOCKED_RESULT' });
+const mockedSvc = testContainer.resolve<{ listOrders(): Promise<{ traceId: string; sql: string }> }>(
+  'OrderModule',
+  'ORDER_SERVICE',
+);
+const mockedRes = await als.run({ traceId: 'tr-test', tenantId: 't1' }, () => mockedSvc.listOrders());
+assert.equal(mockedRes.sql, 'MOCKED_RESULT');
+
+// 5) 循环依赖检测：A -> B -> A 立刻拦截
+const CycleModule: ModuleDef = {
+  name: 'CycleModule',
+  providers: [
+    { provide: 'A', deps: ['B'], useFactory: (b) => ({ b }) },
+    { provide: 'B', deps: ['A'], useFactory: (a) => ({ a }) },
+  ],
+};
+container.registerModule(CycleModule);
+assert.throws(() => container.resolve('CycleModule', 'A'), /CIRCULAR_DEPENDENCY/);
+
+console.log('✅ demo-04-mini-nestjs-ioc 全部 5 组 IoC/封装/ALS隔离/Mock/循环检测断言通过');
 ```
 
-Nest 的关键是 **`Reflect.defineMetadata` 把元数据存在类上**，容器启动时读元数据建依赖图。还有一个前端也有体感的用法——**参数装饰器**：
+---
 
-```ts
-@Get(':id')
-findOne(@Param('id') id: string) { /* id 自动从 URL 提取 */ }
-```
+## 6. 常见坑速查表
 
-`@Param('id')` 就是"从请求对象取值注入参数"的语法糖。你写的每个 Controller 方法，参数全是被各种装饰器喂进来的。
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 启动报 `Nest can't resolve dependencies of the XService (?)` | 依赖的 Provider 所在模块没写进 `exports`，或当前模块忘了 `imports` 该模块，或出现了循环依赖 | 核对上游 `exports` + 当前 `imports`；检查是否有循环导入 |
+| 线上偶发用户 A 看到了用户 B 的订单数据 | 在默认单例 Service 里把用户信息挂在了 `this.currentUser = ...` 实例属性上 | 单例 Service 保持**无状态**；请求级上下文通过参数显式传递或 `AsyncLocalStorage` 隔离 |
+| 给一个底层公共 Service 加了 `Scope.REQUEST` 后接口 QPS 跌了 30% | `REQUEST` 作用域会向上传染整棵依赖树，每个请求反复创建销毁大量对象 | 改回默认单例 `Scope.DEFAULT`，用 `AsyncLocalStorage`（如 `nestjs-cls`）承接请求上下文 |
+| 用 TypeScript `interface IRepo` 作为构造函数注入参数，启动报错找不到依赖 | 接口在编译成 JS 后彻底擦除，元数据拿不到运行时类 | 改用 `Symbol` / 字符串 Token + `@Inject(TOKEN)` + `{ provide: TOKEN, useClass }` |
+| 两个业务模块互相 `forwardRef` 一大堆，代码越改越乱 | 领域边界划分不清，强行把双向依赖盖住了 | 抽出共享只读查询服务到独立底层模块，或改用领域事件（EventEmitter）单向通知 |
+| 单元测试一个 Service 时不得不连真实 MySQL 才能跑通 | Service 内部直接 `new PrismaClient()` 而不是通过构造函数注入 | 彻底收归构造函数 DI 注入，测试时通过 `overrideProvider().useValue(mock)` 秒级单测 |
 
-启用装饰器需要 `tsconfig.json` 里 `"experimentalDecorators": true, "emitDecoratorMetadata": true`（Nest CLI 脚手架已配好）。提醒：TypeScript 5.0 后有新标准装饰器，但 Nest 目前仍依赖旧版实验性装饰器，照脚手架配置来就行。
+---
 
-## 5. Scope 与循环依赖：进阶必知
+## 7. 验收清单
 
-**Scope**：默认所有 Provider 是单例（Scope.DEFAULT），整个进程共享一个实例，这也意味着**不能把请求级数据存在 service 的实例属性上**（会被并发请求互相覆盖）。需要请求级隔离时：
+- [ ] 能用三句话讲清 IoC（控制反转）与 DI（依赖注入）的关系，以及容器启动三步（注册 → 递归解析 → 作用域缓存）
+- [ ] 能画出 NestJS 请求经过 Middleware → Guard → Interceptor → Pipe → Controller → Service → ExceptionFilter 的完整顺序
+- [ ] 严格遵守「Controller 只翻译 HTTP、业务逻辑全部在 Service、模块间只通过 `imports`/`exports` 通信」
+- [ ] 理解单例 Service 严禁存放请求态属性，并知道何时用 `AsyncLocalStorage` 替代 `Scope.REQUEST`
+- [ ] 会使用 `useValue` / `useClass` 对接口 Token 进行测试替身替换
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-04-mini-nestjs-ioc.ts`
 
-```ts
-@Injectable({ scope: Scope.REQUEST })
-export class TenantService {}
-```
+---
 
-但 REQUEST scope 有代价——每个请求都重新实例化整棵依赖子树，性能敏感的地方别乱用。我的实践：请求上下文（如租户 ID、trace ID）用 `AsyncLocalStorage` 传，而不是 REQUEST scope，第 07 篇日志链路会用到。
+## 8. 练习
 
-**循环依赖**：A 依赖 B、B 依赖 A，容器解析时死锁。Nest 官方给的前进/后退引用：
-
-```ts
-// a.service.ts
-@Injectable()
-export class AService {
-  constructor(@Inject(forwardRef(() => BService)) private b: BService) {}
-}
-```
-
-但我的态度是：**循环依赖出现即设计警报**，宁可抽一个共同的 `SharedService` 或事件解耦（第 10 篇的 Event），也别用 forwardRef 掩盖问题。
+1. **给迷你容器补齐请求生命周期钩子**：在 `demo-04-mini-nestjs-ioc.ts` 上给 `MiniNestContainer` 增加 `onModuleDestroy()` 优雅停机钩子，验证按与启动相反的顺序释放数据库连接池。  
+   **自检**：调用 `close()` 时先销毁 `OrderModule`、最后销毁 `DbModule`。
+2. **实证单例属性串号事故**：在并发两个 `Promise.all` 请求中故意把 `tenantId` 挂在单例 Service 的 `this.tenantId` 上并 `await` 10ms，观察第一个请求读到的数据。  
+   **自检**：清晰复现请求 A 读到请求 B 的 `tenantId`（串号），随后切回 `AsyncLocalStorage` 验证 100% 隔离。
+3. **拆解一次循环依赖**：构造 `OrderService` 调 `UserService`、同时 `UserService` 又调 `OrderService` 的场景，不用 `forwardRef`，改用抽离公共读服务或发布事件的方式彻底解开环路。  
+   **自检**：模块依赖图变成严格 DAG，容器启动零循环报错。
 
 ---
 
 ## 小结
 
-- IoC 解决三大痛点：重复创建、硬耦合、难测试；DI 是实现手段。
-- 容器原理 60 行：注册 → 递归解析 → 单例缓存，Nest 只是豪华版。
-- 三大件分工：Module 组织、Controller 翻译 HTTP、Provider 写业务；跨模块访问靠 imports/exports。
-- 装饰器 = 可改造目标的函数 + reflect-metadata 存元数据。
-- 默认单例，别在 service 实例属性上存请求态；循环依赖优先重构而不是 forwardRef。
-
----
-
-## 练习
-
-1. 把本文的迷你容器抄一遍并跑通，然后扩展：支持 `resolve` 时打印依赖树（模拟 Nest 的启动日志）。
-2. 用 Nest CLI（`npx @nestjs/cli new demo`）生成项目，通读 `app.module.ts`，对照本文找出三大件。
-3. 故意制造一次循环依赖，观察报错信息，再用 forwardRef 修复，最后用"抽公共模块"重构掉。
-4. 写一个 `@Timing` 方法装饰器打印 Service 方法耗时，思考它和第 03 篇计时中间件的区别（一个管 HTTP 层，一个管方法层）。
-
-
-## 验收清单
-
-- [ ] 能解释 provider 的三种 scope（单例/请求/瞬态）以及各自的性能代价
-- [ ] 用构造函数注入写过一个服务，并说清它和手动 `new` 的差别（可替换、可测试）
-- [ ] 用 `useClass` / `useValue` 在测试里替换过依赖
-- [ ] 遇到过循环依赖，用 `forwardRef` 或重构解开过
-- [ ] 知道模块的 `exports` / `imports` 关系，能画出自己项目的依赖方向
-- [ ] 用模块边界拆过一个功能（一个模块只暴露必要的 provider）
-- [ ] 能解释为什么"控制器不写业务逻辑"（可测试性、复用、职责）
+NestJS 的全部「魔法」归根结底就两件事：**用 IoC 容器管好对象的生命周期与依赖边界，用分层插槽管好请求从进来到出去的秩序**。下一篇把真实数据接进来：数据库集成、Prisma/TypeORM 选型、连接池、事务边界与 N+1 治理。

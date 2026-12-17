@@ -1,166 +1,303 @@
 ---
 title: '09 · 文件上传与大文件处理'
 published: 2026-10-13T18:00:00+08:00
-description: 'Node 文件上传全链路：multer 处理 multipart 表单、文件类型与大小校验、流式写入防内存爆炸、OSS 直传与预签名 URL，图片服务从 0 到可用。'
+description: 'Node.js 文件上传安全与大文件架构：multipart 流式解析与字节上限、Magic Bytes 文件头防伪装、服务端 UUID 重命名、边流式传输边算 SHA-256 去重，以及对象存储预签名 URL 直传与延迟清理。'
 tags: [Node.js, multer, OSS, 上传]
 category: Node全栈学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 文件上传是我见过的"新手翻车重灾区"：内存被打爆的（没做大小限制）、目录穿越漏洞的（文件名直接用用户传的）、磁盘被塞满的（没清理策略）。这一篇把"图片上传"这个博客 API 的必备功能做对——从 multer 到流式处理再到 OSS 直传。
+> 文件上传是服务端安全与稳定性双重翻车重灾区：不限制大小会被 10GB 垃圾流瞬间打爆内存或磁盘；轻信客户端 `mimetype` 和后缀名会被塞进伪装成 `.jpg` 的 HTML/脚本引发存储型 XSS；直接用 `originalname` 落盘会撞上 `../../` 目录穿越。这一篇从「四道上传防线」讲到「大文件流式哈希」和「OSS 预签名直传」。
 
 ---
 
-## 1. multipart 表单：上传的本质
+## 1. Multipart 表单解析与四道安全防线
 
-文件上传用的是 `multipart/form-data` 编码——一个 body 里混着普通字段和二进制文件块，用 boundary 分隔。`express.json()` 解析不了它，需要 multer（底层是 busboy 流式解析器）：
+浏览器上传文件走 `multipart/form-data`，普通 `express.json()` 无法解析，需要流式解析器（`multer` / `busboy` / `@fastify/multipart`）。上线前四道防线缺一不可：
 
-```ts
-import multer from 'multer';
+| 防线 | 拦截的真实攻击 | 正确落地方式 |
+| --- | --- | --- |
+| **1. 字节上限（流式截断）** | 传 5GB 恶意文件打爆内存或磁盘 | 解析器层配置 `limits: { fileSize: 5 * 1024 * 1024, files: 1 }`，Nginx 侧同步配 `client_max_body_size 10m` |
+| **2. Magic Bytes 真实文件头校验** | 把 `evil.html` 或 `shell.php` 改名为 `cat.jpg` 并伪造 `Content-Type: image/jpeg` | **绝不信任扩展名和请求头 `mimetype`！** 读文件前 12 字节 Magic Bytes（如 PNG 为 `89 50 4E 47`、JPEG 为 `FF D8 FF`、WebP 为 `RIFF....WEBP`）白名单放行 |
+| **3. 服务端重新命名** | 文件名含 `../../app.js`、空字节 `\0` 或中文编码乱码 | 彻底丢弃用户 `originalname`（仅可作展示标题存 DB），存储键一律用 `prefix/userId/YYYYMM/uuid.ext`（后缀由 Magic Bytes 反推，不取用户输入！） |
+| **4. 隔离域名 + 不可执行访问** | 用户上传 SVG/HTML 同域直出导致窃取本站 Cookie（存储型 XSS） | 静态文件绝不放可脚本执行目录，优先挂**独立静态域名**；非白名单图片强制下发 `Content-Disposition: attachment` 与 `X-Content-Type-Options: nosniff` |
 
-const upload = multer({
-  dest: 'uploads/',                    // 最简形态：临时目录
-  limits: { fileSize: 5 * 1024 * 1024 },  // ⚠️ 必配：5MB 上限，防内存/磁盘打爆
-});
+---
 
-@Post('avatar')
-@UseInterceptors(FileInterceptor('file'))
-upload(@UploadedFile() file: Express.Multer.File) {
-  // file: { originalname, mimetype, size, buffer/path }
-}
-```
+## 2. 大文件流式处理：边收、边算 SHA-256、边落盘
 
-第一课就是 `limits.fileSize`。没有它， multer 默认无限——用户传一个 10GB 文件，Node 进程内存（buffer 模式）或磁盘立刻遭殃。这是我给所有新项目 checklist 的第一条。
-
-## 2. 四道防线：文件校验的正确姿势
-
-只限制大小远远不够，我总结四道防线，缺一道都有事故案例：
-
-**第一道：大小限制**（上面已配）。
-
-**第二道：类型校验——不要信扩展名和 mimetype**。它们都来自客户端，随便改。正确做法是读文件头（magic bytes）：
+处理几十 MB 到数 GB 的大文件时，**严禁 `multer.memoryStorage()` 或 `fs.readFile()` 一把载入内存**。正确姿势是全程流式 `pipeline()`：数据块每流过 64KB，在同一个 `Transform` 通道里顺手喂给 `crypto.createHash('sha256')` 并计数校验上限，最后落盘——**一次遍历完成「限流 + 校验 + 算哈希秒传 + 落盘」，内存恒定在几 MB！**
 
 ```ts
-import { fileTypeFromFile } from 'file-type';
-
-const type = await fileTypeFromFile(file.path);   // 读文件头判断真实类型
-const ALLOW = new Set(['image/jpeg', 'image/png', 'image/webp']);
-if (!type || !ALLOW.has(type.mime)) {
-  await fsPromises.unlink(file.path);             // 立刻删掉恶意文件
-  throw new BizException(40002, '仅支持 jpg/png/webp');
-}
-```
-
-真实案例：有人上传 `shell.php` 改名 `cat.jpg`，如果服务器目录可执行或直接提供下载链接带 Content-Type 推断，就是攻击入口。
-
-**第三道：文件名重写**。`originalname` 绝不直接用作存储文件名——它可能带 `../`（目录穿越）或特殊字符。标准做法：
-
-```ts
-import path from 'node:path';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 
-const ext = path.extname(file.originalname).slice(0, 8);  // 限制长度防怪后缀
-const key = crypto.randomUUID() + ext;                     // 服务端生成文件名
-```
-
-**第四道：存储位置与访问方式**。上传目录放 Web 根之外或明确不可执行；对外访问走单独的静态域名/CDN，响应头固定 `Content-Type` 并加 `Content-Disposition: attachment`（不可信类型时），杜绝浏览器把上传内容当 HTML 执行（存储型 XSS）。
-
-## 3. 流式处理：大文件不进内存
-
-multer 两种模式，选择直接决定内存模型：
-
-```ts
-// 模式 A：buffer（默认 dest 或 memoryStorage）——整个文件进内存，适合 <10MB
-// 模式 B：diskStorage——multer 边收边写磁盘，内存恒定
-const upload = multer({
-  storage: multer.diskStorage({
-    destination: (req, file, cb) => cb(null, 'uploads/tmp'),
-    filename: (req, file, cb) => cb(null, crypto.randomUUID()),
-  }),
-  limits: { fileSize: 200 * 1024 * 1024 },   // 大文件场景
-});
-```
-
-如果还要二次加工（转码、压缩），别读整个文件再处理——用第 02 篇的 Stream：
-
-```ts
-// 边读边算：例如生成文件哈希做秒传/去重
-import { createHash } from 'node:crypto';
-const hash = createHash('sha256');
+const hasher = crypto.createHash('sha256');
 await pipeline(
-  fs.createReadStream(file.path),
+  fs.createReadStream(tmpFilePath),
   async function* (source) {
     for await (const chunk of source) {
-      hash.update(chunk);
+      hasher.update(chunk);
       yield chunk;
     }
   },
-  fs.createWriteStream(finalPath),
+  fs.createWriteStream(finalFilePath),
 );
-const sha256 = hash.digest('hex');
+const sha256 = hasher.digest('hex'); // 查库已有相同 sha256 可直接秒传去重！
 ```
 
-200MB 视频转码这种重 CPU 活，记得回到第 02 篇的 worker_threads，别堵主线程。
+---
 
-## 4. OSS 直传：生产环境的主流方案
+## 3. 生产主流架构：对象存储（S3 / OSS / COS）预签名直传
 
-自建磁盘存储的三大痛：磁盘有限、没有 CDN、服务器迁移要搬文件。生产环境标准答案是对象存储（阿里云 OSS / 腾讯云 COS / S3）。而**直传**是其中最有价值的架构——文件不经过你的 Node 服务器：
+当文件流量上来后，把文件先传到你的 Node 服务器、再由 Node 转传到 OSS 存在双重浪费：**双倍公网带宽计费 + 占满 Node 连接与磁盘**。生产级标配是**客户端预签名直传**：
 
 ```text
-传统链路：浏览器 → Node（内存/磁盘）→ OSS   ← 服务器带宽和内存双重承压
-直传链路：浏览器 → Node 要签名 → 浏览器 → OSS 直接上传 → 回调通知 Node
+1. 浏览器向 Node 发起 POST /api/uploads/presign（仅传文件名、声明大小、用途）
+2. Node 鉴权 + 校验配额 -> 生成限定路径前缀、限定 Content-Type、限定大小区间、10 分钟过期的预签名 URL
+3. 浏览器直接 HTTP PUT 文件二进制流 -> 对象存储 OSS / S3（完全绕过 Node 进程！）
+4. 上传完成后（由 OSS 签名回调或前端确认接口）-> Node 核验对象存在性与真实元信息，入库绑定业务记录
 ```
 
-服务端只需要签发预签名 URL：
+### 预签名 URL 必须锁死的四项约束
+
+1. **锁死对象 Key 前缀**：服务端生成 `uploads/u_<userId>/<uuid>.webp`，绝不允许前端指定任意 Key（否则用户 A 可覆盖用户 B 的头像）；
+2. **锁死 HTTP 方法与 `Content-Type`**；
+3. **短时效过期**（5–10 分钟）；
+4. **孤儿文件清理生命周期**：用户拿到预签名直传成功后却关掉页面没点「保存」，会产生无人引用的孤儿文件——通过对象存储 Lifecycle 规则（如临时前缀 `tmp/` 24 小时自动淘汰）或 T+1 异步清理队列回收，避免存储账单无限膨胀。
+
+---
+
+## 4. 完整可运行 Demo：`demo-09-upload-magic-stream-presign.ts`
+
+下面的零依赖 TypeScript 脚本用 Node 原生 `node:crypto`、`node:stream`、`node:stream/promises` 完整跑通 4 组上传安全与大文件处理断言：**① Magic Bytes 文件头识别器（精准放行真 PNG/JPEG/WebP，拦截改名伪装成 `.jpg` 的 HTML/SVG/PHP 恶意脚本）**、**② 流式限额 + 实时 SHA-256 哈希计算管道（正常文件流式算出准确指纹，超过字节上限在中途立刻中断流防爆内存）**、**③ 服务端强制重命名 Key 生成器（彻底免疫 `../../etc/passwd` 原始文件名）**、**④ 预签名直传 URL 签发与服务端验签（验证合法 PUT 放行、篡改 Key/大小、或过期 URL 全部被拒绝）**！
+
+保存为 `demo-09-upload-magic-stream-presign.ts`，直接运行：
 
 ```ts
-import OSS from 'ali-oss';
-const client = new OSS({ ...config });
+// demo-09-upload-magic-stream-presign.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-09-upload-magic-stream-presign.ts
+// 直接运行（Node 22.18+/24）：node demo-09-upload-magic-stream-presign.ts
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { Readable, Transform, Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
-async function signUpload(filename: string, userId: number) {
-  const key = `avatar/${userId}/${crypto.randomUUID()}`;
-  const url = client.signatureUrl(key, {
-    method: 'PUT',
-    expires: 600,                        // 10 分钟内有效
-    'content-type': 'image/jpeg',
-  });
-  return { uploadUrl: url, key };        // 前端拿 uploadUrl 直接 PUT
+// 1. Magic Bytes 真实文件类型识别（绝不轻信扩展名或客户端 Content-Type）
+interface DetectedImage {
+  readonly mime: 'image/png' | 'image/jpeg' | 'image/webp';
+  readonly ext: '.png' | '.jpg' | '.webp';
 }
+
+function detectImageByMagicBytes(buf: Buffer): DetectedImage | null {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { mime: 'image/png', ext: '.png' };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mime: 'image/jpeg', ext: '.jpg' };
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { mime: 'image/webp', ext: '.webp' };
+  }
+  return null;
+}
+
+// 2. 边流式传输、边校验字节上限、边验 Magic Bytes、边算 SHA-256
+async function ingestImageStream(opts: {
+  source: Readable;
+  maxBytes: number;
+  userId: string;
+}): Promise<{ storageKey: string; mime: string; bytes: number; sha256: string }> {
+  const hash = crypto.createHash('sha256');
+  let bytes = 0;
+  let headerBuf: Buffer = Buffer.alloc(0);
+  const state: { detected: DetectedImage | null } = { detected: null };
+
+  const inspector = new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      bytes += chunk.byteLength;
+      if (bytes > opts.maxBytes) {
+        cb(new Error(`FILE_TOO_LARGE: limit=${opts.maxBytes}`));
+        return;
+      }
+      if (!state.detected) {
+        headerBuf = Buffer.concat([headerBuf, chunk]);
+        if (headerBuf.byteLength >= 12) {
+          state.detected = detectImageByMagicBytes(headerBuf);
+          if (!state.detected) {
+            cb(new Error('UNSUPPORTED_MAGIC_BYTES'));
+            return;
+          }
+        }
+      }
+      hash.update(chunk);
+      cb(null, chunk);
+    },
+    flush(cb) {
+      if (!state.detected) {
+        state.detected = detectImageByMagicBytes(headerBuf);
+        if (!state.detected) {
+          cb(new Error('UNSUPPORTED_MAGIC_BYTES'));
+          return;
+        }
+      }
+      cb();
+    },
+  });
+
+  const blackholeSink = new Writable({
+    write(_chunk, _enc, cb) {
+      cb();
+    },
+  });
+
+  await pipeline(opts.source, inspector, blackholeSink);
+  const finalDetected = state.detected;
+  if (!finalDetected) throw new Error('UNSUPPORTED_MAGIC_BYTES');
+
+  // 服务端完全掌控存储键与后缀，用户传的 originalname 绝不参与路径拼接！
+  const safeUser = opts.userId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const storageKey = `uploads/${safeUser}/${crypto.randomUUID()}${finalDetected.ext}`;
+  return { storageKey, mime: finalDetected.mime, bytes, sha256: hash.digest('hex') };
+}
+
+// 3. 对象存储预签名直传 URL 签发与验签
+interface PresignParams {
+  readonly key: string;
+  readonly contentType: string;
+  readonly maxBytes: number;
+  readonly expiresAtSec: number;
+}
+
+function signPresignedPutUrl(params: PresignParams, secret: string): string {
+  const canonical = `PUT\n${params.key}\n${params.contentType}\n${params.maxBytes}\n${params.expiresAtSec}`;
+  const sig = crypto.createHmac('sha256', secret).update(canonical).digest('hex');
+  const qs = new URLSearchParams({
+    ct: params.contentType,
+    max: String(params.maxBytes),
+    exp: String(params.expiresAtSec),
+    sig,
+  });
+  return `https://oss.haolo.cloud/${params.key}?${qs.toString()}`;
+}
+
+function verifyPresignedPutUrl(
+  rawUrl: string,
+  actualContentType: string,
+  actualBytes: number,
+  nowSec: number,
+  secret: string,
+): { ok: true; key: string } | { ok: false; reason: string } {
+  const u = new URL(rawUrl);
+  const key = u.pathname.replace(/^\//, '');
+  const ct = u.searchParams.get('ct') ?? '';
+  const max = Number(u.searchParams.get('max') ?? '0');
+  const exp = Number(u.searchParams.get('exp') ?? '0');
+  const sig = u.searchParams.get('sig') ?? '';
+
+  if (nowSec > exp) return { ok: false, reason: 'URL_EXPIRED' };
+  const canonical = `PUT\n${key}\n${ct}\n${max}\n${exp}`;
+  const expected = crypto.createHmac('sha256', secret).update(canonical).digest();
+  const actual = Buffer.from(sig, 'hex');
+  if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) {
+    return { ok: false, reason: 'SIGNATURE_TAMPERED' };
+  }
+  if (actualContentType !== ct) return { ok: false, reason: 'CONTENT_TYPE_MISMATCH' };
+  if (actualBytes > max) return { ok: false, reason: 'SIZE_EXCEEDED' };
+  return { ok: true, key };
+}
+
+// --- 执行 4 组断言 ---
+// 1) 真实 PNG 字节流：流式通过校验、算出精确 SHA-256、生成安全 UUID Key
+const fakePng = Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  Buffer.from('png-body-payload-0123456789'),
+]);
+const pngRes = await ingestImageStream({
+  source: Readable.from([fakePng.subarray(0, 6), fakePng.subarray(6)]),
+  maxBytes: 1024,
+  userId: 'u_42',
+});
+assert.equal(pngRes.mime, 'image/png');
+assert.equal(pngRes.bytes, fakePng.byteLength);
+assert.match(pngRes.storageKey, /^uploads\/u_42\/[0-9a-f-]+\.png$/);
+assert.equal(pngRes.sha256, crypto.createHash('sha256').update(fakePng).digest('hex'));
+
+// 2) 伪装成 .jpg 的恶意 HTML/PHP 文件 -> Magic Bytes 当场拦截！
+const disguisedHtml = Buffer.from('<html><script>alert(1)</script></html>');
+await assert.rejects(
+  () => ingestImageStream({ source: Readable.from([disguisedHtml]), maxBytes: 1024, userId: 'u_42' }),
+  /UNSUPPORTED_MAGIC_BYTES/,
+);
+
+// 3) 超大流式文件（超过 64 字节上限）-> 流中途立即中止，绝不读完全文！
+const oversizedPng = Buffer.concat([fakePng, Buffer.alloc(200, 0x41)]);
+await assert.rejects(
+  () => ingestImageStream({ source: Readable.from([oversizedPng]), maxBytes: 64, userId: 'u_42' }),
+  /FILE_TOO_LARGE/,
+);
+
+// 4) 预签名直传 URL 验签：正常放行、篡改路径拦截、过期拦截、超大小拦截
+const ossSecret = 'oss-signing-secret-key-32-chars-minimum';
+const nowSec = 1_750_000_000;
+const signedUrl = signPresignedPutUrl(
+  { key: 'uploads/u_42/avatar.webp', contentType: 'image/webp', maxBytes: 5_000_000, expiresAtSec: nowSec + 600 },
+  ossSecret,
+);
+assert.deepEqual(verifyPresignedPutUrl(signedUrl, 'image/webp', 120_000, nowSec + 10, ossSecret), {
+  ok: true,
+  key: 'uploads/u_42/avatar.webp',
+});
+assert.equal(verifyPresignedPutUrl(signedUrl, 'image/webp', 120_000, nowSec + 601, ossSecret).ok, false);
+assert.equal(verifyPresignedPutUrl(signedUrl, 'text/html', 120_000, nowSec + 10, ossSecret).ok, false);
+assert.equal(verifyPresignedPutUrl(signedUrl.replace('u_42', 'u_99'), 'image/webp', 100, nowSec + 10, ossSecret).ok, false);
+
+console.log('✅ demo-09-upload-magic-stream-presign 全部 4 组 MagicBytes/流限额/预签名断言通过');
 ```
 
-收益立竿见影：**服务器带宽零占用、内存零占用、支持大文件分片**。我的实战清单：签名 URL 要限定目录前缀（防越权覆盖他人文件）、限定 method 和 content-type、设置短过期；文件可访问性靠后端入库登记（key → 业务对象），而不是猜 URL。前端工程师对这套流程会很有共鸣——它本质就是把"上传"这个重活从服务端卸载到云端，和"构建产物直接传 CDN"一个思路。
+---
 
-## 5. 收尾：清理与生命周期
+## 5. 常见坑速查表
 
-上传功能的最后一块拼图是清理：临时文件（multer 的中间产物）处理完立即删；用户删文章时，其图片进入"待删除"状态，配合第 10 篇的延迟队列 T+1 真正清理（防止误删恢复）；磁盘监控告警（85% 水位）。没有清理的上传功能，就是一颗定时炸弹——我接手过一个项目磁盘 100% 后整个服务写入失败，排查到 uploads 目录 300GB 无人认领。
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 上传一个 500MB 视频，Node 进程瞬间 OOM 崩溃 | 用了 `multer.memoryStorage()` 或 `fs.readFile` 把整文件塞进堆内存 | 中转改用流式 `diskStorage` / `busboy` `pipeline`；大文件一律上 OSS/S3 预签名分片直传 |
+| 攻击者上传改名为 `avatar.jpg` 的 HTML/SVG，访问时执行了恶意 JS 偷走 Cookie | 只校验了后缀名或客户端 `Content-Type`，且与主站同域直出 | 服务端校验 Magic Bytes 文件头；静态附件放独立隔离域名并配 `X-Content-Type-Options: nosniff` |
+| Nginx 直接返回 `413 Request Entity Too Large`，请求压根没进 Node | Nginx 默认 `client_max_body_size` 仅 1MB | 在上传接口对应 `location` 按需放宽 `client_max_body_size`，并与 Node 层上限对齐 |
+| 上传带中文或 `../` 的文件名导致乱码或覆盖上级目录文件 | 直接拿客户端 `file.originalname` 拼磁盘路径 | 存储路径一律由服务端生成 UUID + 由 Magic Bytes 反推的安全后缀 |
+| 上线半年后服务器磁盘 100% 写满崩溃 | 上传中途失败的临时文件与已删业务记录对应的附件从未清理 | `try/finally` 清理临时文件，业务删附件走 T+1 延迟队列或 OSS Lifecycle 自动过期 |
+| 前端直传 OSS 时，恶意用户把别人目录的文件覆盖掉了 | 预签名只签了整个 Bucket 写权限或信任前端传入的 `key` | 预签名 URL 严格锁定服务端生成的 `uploads/<userId>/<uuid>` 精确 Key 与 `Content-Type` |
+
+---
+
+## 6. 验收清单
+
+- [ ] 上传入口与 Nginx 反代均设置了明确的文件大小与文件数量上限
+- [ ] 文件类型校验基于服务端读取的 **Magic Bytes（文件头）**，而非后缀名或客户端 `mimetype`
+- [ ] 存储文件名全部由服务端随机生成，与用户原始文件名彻底隔离
+- [ ] 大文件采用流式 `pipeline` 处理（边流式传输边算哈希/限额）或对象存储预签名直传，内存不随文件大小线性增长
+- [ ] 具备临时文件清理与孤儿文件生命周期回收机制，私有附件访问须经过鉴权（临时签名读 URL）
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-09-upload-magic-stream-presign.ts`
+
+---
+
+## 7. 练习
+
+1. **实测伪造文件拦截**：准备一个普通文本文件改名为 `fake.jpg`，分别测试仅检查后缀名与使用 `demo-09-upload-magic-stream-presign.ts`（Magic Bytes）的结果。  
+   **自检**：后缀校验错误放行，Magic Bytes 准确抛出 `UNSUPPORTED_MAGIC_BYTES`。
+2. **搭建本地 MinIO 演练预签名直传**：用 Docker 起一个本地 MinIO，实现「后端签发 5 分钟有效 PUT URL → 前端 `fetch(url, { method: 'PUT', body: file })` 直传」。  
+   **自检**：浏览器 Network 面板确认文件二进制流量直接发往 MinIO 端口，Node 进程内存零波动。
+3. **验证预签名篡改防御**：在 `demo-09-upload-magic-stream-presign.ts` 中尝试把签名 URL 的 `max` 查询参数从 `5000000` 改成 `99999999`。  
+   **自检**：验签立即返回 `SIGNATURE_TAMPERED`，证明客户端无法绕过服务端签发的体积上限。
 
 ---
 
 ## 小结
 
-- `limits.fileSize` 必配，multer diskStorage 模式内存恒定。
-- 校验四道防线：大小、magic bytes 类型、服务端重命名、存储不可执行。
-- 大文件处理全链路 Stream，重 CPU 加工进 worker。
-- OSS 直传（预签名 URL）让文件绕过服务器，签名限定前缀/方法/过期。
-- 临时文件即用即删，删除业务文件走延迟队列，防误删也防堆积。
-
----
-
-## 练习
-
-1. 实现头像上传接口：5MB 限制 + magic bytes 校验 + UUID 重命名，用 curl 上传一个改名为 .jpg 的 .txt 文件验证拦截。
-2. 写脚本生成一个 50MB 文件，分别用 buffer 模式和 diskStorage 模式上传，观察 `process.memoryUsage().rss` 差异。
-3. 用阿里云 OSS 或 MinIO（本地 Docker 一行起）实现预签名直传，抓包确认文件流量没有经过你的 Node 进程。
-4. 给上传记录设计"软删除 + 延迟清理"：删除接口只标记，思考在第 10 篇学完队列后如何实现 T+1 清理。
-
-
-## 验收清单
-
-- [ ] 上传限制类型与大小，且校验的是**内容**（magic number）而不只是扩展名
-- [ ] 文件名随机化保存，不使用用户提供的原始文件名
-- [ ] 大文件用流式处理，内存占用不随文件大小增长
-- [ ] 上传目录不在可执行/可解析路径下，或直接传对象存储
-- [ ] 有清理策略（临时文件、过期未引用文件）
-- [ ] 下载/预览做了鉴权，不是裸静态目录
-- [ ] 上传进度或失败重试有明确反馈
+文件上传的稳健架构可以压缩成四句：**流式控大小、文件头验真身、服务端定名字、大文件走直传加清理**。下一篇把注册发信、附件 T+1 清理、订单超时取消这些异步长任务交由消息队列与定时任务可靠接管。

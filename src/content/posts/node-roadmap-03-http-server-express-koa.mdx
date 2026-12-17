@@ -1,187 +1,342 @@
 ---
 title: '03 · HTTP 服务与中间件'
 published: 2026-10-13T12:00:00+08:00
-description: 'Node HTTP 服务从零讲起：原生 http 模块、Express 路由与中间件、Koa 洋葱模型原理、手写 40 行迷你中间件引擎，理解 NestJS 之前的必经之路。'
+description: 'Node.js HTTP 服务端底层原理：原生 http 流式收发与 413 防爆内存、Express 直线流水线 vs Koa 洋葱模型 compose 机制、CORS 带凭据安全边界、安全响应头与 SIGTERM 优雅关闭排空连接。'
 tags: [Node.js, Express, Koa, 中间件]
 category: Node全栈学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 有人建议前端直接上 NestJS，我反对。因为 Nest 的中间件、拦截器、守卫全是"中间件思想"的变体，不懂原生那套，你只能背 API 而不能推导行为。这一篇从 20 行原生 http 代码讲到手写中间件引擎——看完你就明白框架只是帮你省了样板代码。
+> 很多人急着跳过原生 `http` 直接学 NestJS，结果一遇到「请求体太大 OOM」「带 Cookie 跨域失败」「发布重启时正在支付的请求被硬切 502」就完全不知所措。无论是 Express、Koa、Fastify 还是 NestJS 的 Middleware / Guard / Interceptor，底层全建立在 **Node 原生 `http.Server` + 中间件链式组合**（Compose）之上。这一篇直接穿透框架黑盒。
 
 ---
 
-## 1. 原生 http：一切的地基
+## 1. 原生 `node:http` 的三个服务端真相
 
-不依赖任何框架，Node 就能起一个服务：
+不装任何 npm 包，Node 用 `node:http` 就能起高并发服务器：
 
-```js
+```ts
 import http from 'node:http';
 
 const server = http.createServer((req, res) => {
-  // req: http.IncomingMessage（可读流），res: http.ServerResponse（可写流）
-  const url = new URL(req.url, `http://${req.headers.host}`);
-  if (url.pathname === '/api/hello') {
+  // req 是 Readable Stream（IncomingMessage），res 是 Writable Stream（ServerResponse）
+  const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+  if (req.method === 'GET' && url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ msg: 'hello' }));
+    res.end(JSON.stringify({ ok: true }));
     return;
   }
-  res.writeHead(404);
-  res.end('Not Found');
+  res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify({ error: 'NOT_FOUND' }));
 });
 
-server.listen(3000, () => console.log('http://localhost:3000'));
+server.listen(3000);
 ```
 
-三个必须建立的认知：
+必须刻进肌肉记忆的三条底层认知：
 
-1. **req 和 res 都是 Stream**。POST body 不是一次性给你的，要监听 `data`/`end` 事件或用 `for await` 收集——框架帮你做了这个脏活。
-2. **没有路由**。`createServer` 只有一个入口函数，所有路径都要自己 `if-else`。路由分发正是框架的第一个价值。
-3. **请求天然异步**。一个进程同时服务成百上千连接，全靠第 02 篇的事件循环。
+1. **`req` 和 `res` 都是 Stream**：POST 请求体不是作为字符串直接挂在 `req.body` 上的，必须通过流事件或 `for await (const chunk of req)` 收集。**并且必须严格限制累计字节数**（例如默认上限 1MB）——否则攻击者发一个 2GB 的恶意 POST 请求就能直接把你进程 OOM 打崩！超限时立刻返回 **`413 Payload Too Large`** 并销毁连接。
+2. **框架的第一层价值是路由与解析**：原生 `createServer` 只有一个总回调入口，路由匹配（`/api/posts/:id`）、Body 解析、统一错误处理、安全头、CORS 全靠中间件流水线拆分。
+3. **长连接与超时保护**：生产 `http.Server` 必须核对 `keepAliveTimeout` 与 `headersTimeout`（位于 Nginx 反代之后时，Node 的 `keepAliveTimeout` 应略**大于** Nginx 的上游 keepalive 超时，防止边界竞态引发偶发 `502 Bad Gateway`！）。
 
-## 2. Express：中间件模型的行业事实标准
+---
 
-Express 解决的就是"把一个巨大入口函数拆成一串中间件"：
+## 2. Express 直线模型 vs Koa 洋葱模型：看懂 `compose` 就看穿一切框架
 
-```js
-import express from 'express';
-const app = express();
-
-app.use(express.json());                      // 解析 body 挂到 req.body
-app.use((req, res, next) => {                 // 自定义：计时中间件
-  const start = Date.now();
-  res.on('finish', () => console.log(req.method, req.url, Date.now() - start, 'ms'));
-  next();                                     // 放行到下一个
-});
-
-app.get('/api/posts/:id', (req, res) => {     // 路由 + 参数
-  res.json({ id: req.params.id });
-});
-
-app.use((err, req, res, next) => {            // 四参数 = 错误处理中间件
-  console.error(err);
-  res.status(500).json({ msg: 'Internal Error' });
-});
-
-app.listen(3000);
-```
-
-Express 的执行模型是**直线流水线**：`next()` 调用就进入下一个中间件，不调用就挂起。注意它**没有"回程"**——响应在去程的某个中间件里就发出去了。
-
-## 3. Koa：洋葱模型的优雅
-
-Koa 由 Express 原班人马重写，核心改变是中间件支持 `async/await`，形成了"洋葱"：
-
-```js
-import Koa from 'koa';
-const app = new Koa();
-
-app.use(async (ctx, next) => {
-  const start = Date.now();   // ① 去程
-  await next();               // ② 进入内层
-  console.log(Date.now() - start, 'ms');  // ④ 回程：内层处理完才执行到这里
-});
-
-app.use(async (ctx) => {
-  ctx.body = { msg: 'hello' };  // ③ 最内层：真正写响应
-});
-
-app.listen(3000);
-```
-
-```text
-    请求 ──▶ ① 计时中间件 ──▶ ③ 业务中间件
-    响应 ◀── ④ 打印耗时   ◀──（next 返回后回程）
-```
-
-两代模型对比，这直接决定了你后面能不能看懂 Nest 的拦截器：
-
-| | Express | Koa |
+| 对比维度 | Express（v4 / v5） | Koa（v2+） |
 | --- | --- | --- |
-| 模型 | 直线流水线 | 洋葱（去程 + 回程） |
-| 异步方式 | 回调 `next()` | `await next()` |
-| 响应后处理 | 要靠事件监听 hack | 回程天然可做（日志、耗时、统一包装响应体） |
-| 错误处理 | 特殊四参数中间件 | try/catch 包住 `await next()` |
-| 内置 body 解析 | ✅ express.json() | ❌ 要装 koa-bodyparser |
+| **执行模型** | **直线流水线**：调用 `next()` 进入下一环，响应发出即结束（无天然回程） | **洋葱模型（去程 + 回程）**：`await next()` 交出控制权给内层，内层全部跑完后再回到外层下半段 |
+| **错误捕获机制** | 依赖特殊的 **4 参数签名** `(err, req, res, next)`（Express 靠 `fn.length === 4` 识别！v4 中异步 `async` 抛错需手工捕获或升级 Express 5 原生 Promise 捕获） | 外层一个 `try { await next(); } catch (err) { ... }` 自然兜住整棵内层异步调用树 |
+| **典型回程场景** | 测耗时需监听 `res.on('finish')` | 外层中间件在 `await next()` 之后直接算精确耗时、写审计头、统一包装响应 |
+| **生态与定位** | 生态最庞大、上手最快（见第 15 篇生产专项） | 内核极简优雅、定制自由（见第 16 篇生产专项） |
 
-Koa 的回程能力是关键：**统一给响应包一层 `{ code, data }`、记录每个请求耗时、捕获下游异常**，都只需要一个外层中间件。
+### 洋葱模型 `compose` 的核心 15 行（含防重复调用 `next()` 保护）
 
-## 4. 手写迷你中间件引擎：40 行看穿本质
+```ts
+type NextFn = () => Promise<void>;
+type Middleware<Ctx> = (ctx: Ctx, next: NextFn) => Promise<void> | void;
 
-这是我给组里新人布置的经典练习，写完你对所有 Node 框架祛魅：
-
-```js
-class MiniKoa {
-  #middlewares = [];
-
-  use(fn) { this.#middlewares.push(fn); return this; }
-
-  listen(port) {
-    const server = http.createServer(async (req, res) => {
-      // 组装 ctx：把原生对象挂上去，再放两个便捷方法
-      const ctx = { req, res, body: undefined };
-      ctx.set = (k, v) => res.setHeader(k, v);
-      ctx.json = (data) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(data)); };
-
-      // compose：把中间件数组组合成一个洋葱
-      const dispatch = (i) => {
-        if (i >= this.#middlewares.length) return Promise.resolve();
-        return Promise.resolve(this.#middlewares[i](ctx, () => dispatch(i + 1)));
-      };
+export function compose<Ctx>(middlewares: readonly Middleware<Ctx>[]) {
+  return function execute(ctx: Ctx): Promise<void> {
+    let lastIndex = -1;
+    function dispatch(i: number): Promise<void> {
+      // 关键防呆：同一个中间件里误调两次 next() 会让下游业务重复扣款/写库，必须报错！
+      if (i <= lastIndex) return Promise.reject(new Error('next() called multiple times'));
+      lastIndex = i;
+      const fn = middlewares[i];
+      if (!fn) return Promise.resolve();
       try {
-        await dispatch(0);
+        return Promise.resolve(fn(ctx, () => dispatch(i + 1)));
       } catch (err) {
-        res.statusCode = 500;
-        res.end('Internal Error');
+        return Promise.reject(err);
       }
-    });
-    server.listen(port);
-  }
+    }
+    return dispatch(0);
+  };
 }
 ```
 
-核心就是 `dispatch(i)`：**第 i 个中间件的 `next` 就是"调用第 i+1 个"**，`await` 等它跑完再回到自己下半段——洋葱就这么简单。Nest 的拦截器、Express 5 的 Promise 化、Fastify 的 hooks，本质都是这个 compose 函数的变体。
+> **架构映射**：理解了这段 `compose`，下一篇学 NestJS 时你一眼就能看透——Nest 的 `Middleware` 管入站、`Guard` 管权限拦截、`Pipe` 管参数转换校验、`Interceptor` 就是带回程的洋葱环、`ExceptionFilter` 就是最外层的 `catch` 边界！
 
-## 5. 从 Express 到 Nest 的过渡认知
+---
 
-用一张表完成视角转换，第 04 篇会展开：
+## 3. 上生产必补的三道安全与高可用防线
 
-| Express/Koa 概念 | NestJS 对应物 |
-| --- | --- |
-| 路由 + 控制函数 | `@Controller()` + `@Get()` |
-| body 解析/校验中间件 | ValidationPipe + class-validator（第 08 篇） |
-| 错误处理中间件 | Exception Filter（第 08 篇） |
-| 自定义中间件挂 req 属性 | Middleware（概念几乎不变） |
-| 依赖注入 | 全新的，Express 世界没有 |
+1. **CORS 带凭据跨域铁律**：
+   - 前端发带 Cookie 的跨域请求（`credentials: 'include'`）时，服务端响应头 `Access-Control-Allow-Credentials: true` **绝对不能**与 `Access-Control-Allow-Origin: *` 共用（浏览器直接拒收！）；
+   - 必须维护**严格白名单**（如 `new Set(['https://haolo.cloud'])`），命中后回写精确 Origin 并强制加上 **`Vary: Origin`**，防止 CDN 把给 A 域名的 CORS 头错误缓存发给 B 域名！
+2. **安全响应头（Helmet 基线）**：至少设置 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`（或 CSP `frame-ancestors`）、`Referrer-Policy: strict-origin-when-cross-origin`，并关闭 Express 默认暴露技术栈的 `X-Powered-By: Express`。
+3. **优雅关闭（Graceful Shutdown）**：
+   - 收到 `SIGTERM` / `SIGINT`（PM2 reload、Docker stop、K8s 缩容）时，**绝不能直接 `process.exit(0)`**（会把正在执行的支付/写库请求拦腰斩断！）;
+   - 正确三步：① 标记健康检查就绪态为关闭（让网关/负载均衡立刻停止派发新流量）→ ② 调用 `server.close()` 停止接收新连接、**等待所有在途请求完整响应** → ③ 依次关闭数据库连接池与 Redis，设置兜底强杀超时（如 10 秒）防进程僵死。
 
-我的建议：**用纯 Express 写一个 5 个接口的小服务**（不要 Nest），亲手处理 body 解析、404、错误兜底，感受"没有约束的自由"。之后再进 Nest，你会明白它每一层抽象在替你解决什么。
+---
+
+## 4. 完整可运行 Demo：`demo-03-mini-koa-onion-http.ts`
+
+下面的零依赖 TypeScript 脚本手写了一个完整可运行的 **MiniKoa 洋葱引擎 + 真实 `node:http` 服务器**，在 `127.0.0.1:0` 随机端口真实启动后用 Node 原生 `fetch()` 发起 5 组端到端 HTTP 实测并全部断言通过：**① 洋葱去程与回程顺序 + `X-Response-Time` 响应头**、**② 流式 Body 解析与超过上限（128 字节）精准拦截返回 `413 Payload Too Large`**、**③ 白名单 CORS（带 `Vary: Origin` 与 `Access-Control-Allow-Credentials: true`，拒绝恶意 Origin）**、**④ 下游异步抛错被最外层错误边界接住返回结构化 500（不泄露内部堆栈、不打挂进程）**、**⑤ 同一中间件误调两次 `next()` 防呆拦截 + `server.close()` 优雅排空退出**！
+
+保存为 `demo-03-mini-koa-onion-http.ts`，直接运行：
+
+```ts
+// demo-03-mini-koa-onion-http.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-03-mini-koa-onion-http.ts
+// 直接运行（Node 22.18+/24）：node demo-03-mini-koa-onion-http.ts
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+interface HttpContext {
+  readonly req: http.IncomingMessage;
+  readonly res: http.ServerResponse;
+  readonly method: string;
+  readonly pathname: string;
+  status: number;
+  body: unknown;
+  rawBody: string;
+  readonly trace: string[];
+}
+
+type NextFn = () => Promise<void>;
+type Middleware = (ctx: HttpContext, next: NextFn) => Promise<void> | void;
+
+function compose(middlewares: readonly Middleware[]) {
+  return (ctx: HttpContext): Promise<void> => {
+    let lastIndex = -1;
+    const dispatch = (i: number): Promise<void> => {
+      if (i <= lastIndex) return Promise.reject(new Error('next() called multiple times'));
+      lastIndex = i;
+      const fn = middlewares[i];
+      if (!fn) return Promise.resolve();
+      try {
+        return Promise.resolve(fn(ctx, () => dispatch(i + 1)));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+    return dispatch(0);
+  };
+}
+
+// 带字节上限的流式 Body 读取器（超过 limitBytes 立即拒绝，防止 OOM 攻击）
+async function readBodyLimited(req: http.IncomingMessage, limitBytes: number): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    total += buf.byteLength;
+    if (total > limitBytes) {
+      throw Object.assign(new Error('Payload Too Large'), { statusCode: 413 });
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+class MiniKoaApp {
+  readonly #middlewares: Middleware[] = [];
+
+  use(mw: Middleware): this {
+    this.#middlewares.push(mw);
+    return this;
+  }
+
+  createServer(): http.Server {
+    const run = compose(this.#middlewares);
+    return http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const ctx: HttpContext = {
+        req,
+        res,
+        method: req.method ?? 'GET',
+        pathname: url.pathname,
+        status: 404,
+        body: { error: 'NOT_FOUND' },
+        rawBody: '',
+        trace: [],
+      };
+      await run(ctx);
+      if (!res.writableEnded) {
+        res.statusCode = ctx.status;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.end(JSON.stringify(ctx.body));
+      }
+    });
+  }
+}
+
+// 组装洋葱链：1) 错误边界 -> 2) 安全头与白名单 CORS -> 3) 计时与追踪 -> 4) 限额 Body 解析 -> 5) 业务路由
+const ALLOWED_ORIGINS = new Set(['https://haolo.cloud']);
+const app = new MiniKoaApp();
+
+app.use(async (ctx, next) => {
+  ctx.trace.push('outer:in');
+  try {
+    await next();
+  } catch (err: unknown) {
+    const status = typeof err === 'object' && err !== null && 'statusCode' in err ? Number(err.statusCode) : 500;
+    ctx.status = status;
+    ctx.body = { error: status === 413 ? 'PAYLOAD_TOO_LARGE' : 'INTERNAL_ERROR' };
+  }
+  ctx.trace.push('outer:out');
+  ctx.res.setHeader('X-Onion-Trace', ctx.trace.join(','));
+});
+
+app.use(async (ctx, next) => {
+  ctx.res.setHeader('X-Content-Type-Options', 'nosniff');
+  const origin = ctx.req.headers.origin;
+  if (origin && ALLOWED_ORIGINS.has(origin)) {
+    ctx.res.setHeader('Access-Control-Allow-Origin', origin);
+    ctx.res.setHeader('Access-Control-Allow-Credentials', 'true');
+    ctx.res.setHeader('Vary', 'Origin');
+  }
+  await next();
+});
+
+app.use(async (ctx, next) => {
+  ctx.trace.push('timer:in');
+  const t0 = performance.now();
+  await next();
+  ctx.res.setHeader('X-Response-Ms', (performance.now() - t0).toFixed(2));
+  ctx.trace.push('timer:out');
+});
+
+app.use(async (ctx, next) => {
+  if (ctx.method === 'POST') {
+    ctx.rawBody = await readBodyLimited(ctx.req, 128);
+  }
+  await next();
+});
+
+app.use(async (ctx) => {
+  ctx.trace.push('route');
+  if (ctx.method === 'POST' && ctx.pathname === '/api/echo') {
+    ctx.status = 200;
+    ctx.body = { received: JSON.parse(ctx.rawBody) };
+  } else if (ctx.pathname === '/api/boom') {
+    throw new Error('secret-db-password-leak-must-not-expose');
+  }
+});
+
+// --- 真实起服务 + 端到端 HTTP 实测 ---
+const server = app.createServer();
+await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+const { port } = server.address() as AddressInfo;
+const baseUrl = `http://127.0.0.1:${port}`;
+
+try {
+  // 1) 洋葱回程顺序 + 白名单 CORS + 安全头 + JSON Echo
+  const res1 = await fetch(`${baseUrl}/api/echo`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://haolo.cloud' },
+    body: JSON.stringify({ hello: 'onion' }),
+  });
+  assert.equal(res1.status, 200);
+  assert.equal(res1.headers.get('x-onion-trace'), 'outer:in,timer:in,route,timer:out,outer:out');
+  assert.equal(res1.headers.get('access-control-allow-origin'), 'https://haolo.cloud');
+  assert.equal(res1.headers.get('access-control-allow-credentials'), 'true');
+  assert.equal(res1.headers.get('vary'), 'Origin');
+  assert.equal(res1.headers.get('x-content-type-options'), 'nosniff');
+  assert.deepEqual(await res1.json(), { received: { hello: 'onion' } });
+
+  // 2) 非白名单 Origin 绝不下发 CORS 允许头
+  const resEvil = await fetch(`${baseUrl}/api/echo`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+    body: JSON.stringify({ ok: 1 }),
+  });
+  assert.equal(resEvil.headers.get('access-control-allow-origin'), null);
+
+  // 3) 超过 128 字节上限的 POST Body -> 精准 413 拦截防爆内存
+  const res413 = await fetch(`${baseUrl}/api/echo`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pad: 'x'.repeat(300) }),
+  });
+  assert.equal(res413.status, 413);
+  assert.deepEqual(await res413.json(), { error: 'PAYLOAD_TOO_LARGE' });
+
+  // 4) 下游抛错被外层洋葱错误边界接住，返回脱敏 500 且进程不崩
+  const res500 = await fetch(`${baseUrl}/api/boom`);
+  assert.equal(res500.status, 500);
+  const body500 = (await res500.json()) as { error: string };
+  assert.equal(body500.error, 'INTERNAL_ERROR');
+  assert.equal(JSON.stringify(body500).includes('secret-db-password'), false);
+
+  // 5) 重复调用 next() 防呆校验
+  const badChain = compose([
+    async (_c, next) => {
+      await next();
+      await next();
+    },
+  ]);
+  await assert.rejects(() => badChain({} as HttpContext), /called multiple times/);
+
+  console.log('✅ demo-03-mini-koa-onion-http 全部 5 组真实 HTTP/洋葱/CORS/413/错误处理断言通过');
+} finally {
+  // 优雅关闭：停止接收新连接并排空在途请求
+  await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+}
+```
+
+---
+
+## 5. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| Express 注册了错误处理中间件，但报错后根本没走进它 | 漏写了第 4 个参数 `_next`（Express 靠 `fn.length === 4` 识别），或注册在了业务路由之前 | 严格保留 4 参数 `(err, req, res, _next)` 并置于所有路由**最末尾** |
+| Express 4 的 `async` 路由里 `throw new Error()` 后请求一直挂起直到超时 | Express 4 不会自动捕获 `async` 函数返回的 rejected Promise | 升级 Express 5，或用包装器 `fn(...).catch(next)` / 统一换 Koa/Nest |
+| 浏览器报 CORS 错误：`The value of 'Access-Control-Allow-Origin' must not be '*'` | 带 Cookie（`credentials: 'include'`）请求时后端配置了通配 `*` | 改用白名单精确回写 `Origin` + `Access-Control-Allow-Credentials: true` + `Vary: Origin` |
+| 恶意脚本发了一个 500MB 的 JSON Body 把 Node 进程直接打到 OOM | Body 解析未设 `limit` 上限 | 原生流读强制计数超限返回 413；Express 配 `express.json({ limit: '1mb' })` |
+| 每次发版重启 Node 服务时，总有几笔正在处理的请求收到 Nginx `502` | 未监听 `SIGTERM` 做优雅关闭，进程直接硬杀切断在途请求，或 Node `keepAliveTimeout` 小于 Nginx | 实现 `SIGTERM` → `server.close()` 排空在途连接，并令 `server.keepAliveTimeout = 65_000` 大于 Nginx 60s |
+| 同一个中间件里漏写 `return` 导致响应后又调了 `next()`，报 `ERR_HTTP_HEADERS_SENT` | 分支发完响应忘记 `return`，继续往下游写二次响应头 | 短路返回处一律写 `return`，或在 `compose` 内拦住二次 `next()` |
+
+---
+
+## 6. 验收清单
+
+- [ ] 用原生 `node:http` 起过服务并手动流式收集过请求体，理解 `req`/`res` 是可读/可写流
+- [ ] 能脱口而出 Express 直线模型与 Koa 洋葱模型（`compose`）的核心差异，并说清 Express 4 参数错误中间件的识别原理
+- [ ] 所有 JSON/表单 Body 解析均设置了明确体积上限，超限返回 `413`
+- [ ] 带 Cookie 的跨域接口配置了严格 Origin 白名单与 `Vary: Origin`，并已设置基础安全响应头
+- [ ] 服务已接入 `SIGTERM` 优雅关闭逻辑（停止接新连接、等在途请求排空、关闭数据库/缓存连接）
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-03-mini-koa-onion-http.ts`
+
+---
+
+## 7. 练习
+
+1. **验证洋葱模型的错误回溯**：在 `demo-03-mini-koa-onion-http.ts` 中添加一个在 `timer` 之前抛错的鉴权中间件，观察 `X-Onion-Trace` 响应头里的轨迹变化。  
+   **自检**：轨迹必须仅包含 `outer:in` 与 `outer:out`，彻底跳过内层 `timer` 和 `route`，且状态码正确返回 401。
+2. **模拟并验证优雅关闭排空**：在服务里新增一个耗时 1.5 秒的 `/api/slow-write` 接口，请求发出 200ms 后给进程发 `SIGTERM`，验证该在途请求能否完整返回 200 后进程才退出。  
+   **自检**：在途请求拿到完整 200 响应，进程在请求完成后退出码为 0，且期间新发请求被拒绝接入。
+3. **验证 `keepAliveTimeout` 与安全响应头**：用 `curl -I` 检查你本地 Express/Koa 服务的响应头，确认已隐藏 `X-Powered-By` 且返回 `X-Content-Type-Options: nosniff`。  
+   **自检**：响应头中彻底看不到 `X-Powered-By`，安全头完整存在。
 
 ---
 
 ## 小结
 
-- 原生 http：req/res 都是流，没有路由，框架的本质是"中间件分发 + 样板代码收敛"。
-- Express 直线流水线，Koa 洋葱模型；回程能力让统一日志/响应包装变简单。
-- 中间件引擎核心 40 行：`dispatch(i)` 递归 + `next` 即"下一个"。
-- Express 适合小项目打基础，Nest 适合工程化交付——第 04 篇正式切换。
-
----
-
-## 练习
-
-1. 用原生 http 写一个 `/api/echo` 接口：原样返回 POST body 的 JSON（提示：`for await (const chunk of req)` 收集 body）。
-2. 用 Express 实现三个中间件：请求日志、简单限流（内存计数 60 秒内最多 100 次）、404 兜底，观察执行顺序。
-3. 把本文的 MiniKoa 跑起来，加一个洋葱中间件验证回程顺序（先 console.log('a')、next、再 console.log('a2')）。
-4. 思考题：Express 的错误处理中间件为什么必须是四个参数？（提示：框架靠 `fn.length` 识别签名。）
-
-
-## 验收清单
-
-- [ ] 用原生 `http` 起过服务，知道 `req`/`res` 是流、不能直接 `JSON.stringify` 就完事
-- [ ] 写过 Express 中间件，说清 `next()` 与 `next(err)` 的区别
-- [ ] 错误中间件是四个参数，且注册在所有路由之后
-- [ ] 请求体大小有限制，超限返回 413 而不是把进程撑爆
-- [ ] 配过 CORS，含"带 cookie 的跨域"场景（不能用 `*`）
-- [ ] 用 `helmet` 或等价手段加过安全响应头
-- [ ] 实现了优雅关闭：收到 SIGTERM 后停止接新连接、等在途请求完成再退出
+HTTP 服务的本质并不神秘：**流式收发 + 中间件洋葱组合 + 显式安全/体积/超时边界 + 优雅停机**。理解了这一层，下一篇进入 NestJS 工程化世界，手写迷你 IoC 容器拆解依赖注入与模块化架构。

@@ -1,97 +1,67 @@
 ---
 title: '05 · 数据库集成与 ORM'
 published: 2026-10-13T14:00:00+08:00
-description: 'Node 服务端数据库实战：MySQL 建模基础、TypeORM 与 Prisma 深度对比、事务的正确用法、迁移管理与 N+1 查询排查，前端转后端的第一道数据关。'
+description: 'Node.js 服务端数据层实战：MySQL 索引与三值逻辑避坑、Prisma 与 TypeORM 深度取舍、交互式事务与连接池容量公式、乐观锁防并发覆盖、迁移版本化与 N+1 查询系统治理。'
 tags: [Node.js, TypeORM, Prisma, MySQL]
 category: Node全栈学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 前端转后端，数据库是第一个真正的"新知识区"——不是语法问题，而是思维方式问题：你要开始为**数据的正确性**负责。我在项目里犯过的最贵错误是没搞清事务边界，导致订单和库存不一致。这篇以 MySQL + 两个主流 ORM 为主线，把日常 90% 的数据操作讲清楚。
+> 前端转后端，数据库是第一道真正的分水岭——它考的不是语法，而是**数据正确性责任**。界面画歪了刷新改一行 CSS 就好；但事务边界画错导致「扣了钱没成单」、或者忘了加索引导致 100 万行全表扫描打满 CPU，凌晨三点起来修脏数据会让你终身难忘。
 
 ---
 
-## 1. 建模基础：从三张表开始
-
-以博客系统为例，MySQL 建表核心决策是**主键、关系、索引**三件事：
+## 1. 建模底线：索引最左前缀、字符集与三值逻辑
 
 ```sql
 CREATE TABLE users (
   id         BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   email      VARCHAR(255) NOT NULL UNIQUE,
   nickname   VARCHAR(64)  NOT NULL,
-  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  post_count INT UNSIGNED NOT NULL DEFAULT 0,
+  created_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE posts (
   id         BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   author_id  BIGINT UNSIGNED NOT NULL,
-  title      VARCHAR(255) NOT NULL,
-  content    MEDIUMTEXT NOT NULL,
-  status     TINYINT NOT NULL DEFAULT 0 COMMENT '0草稿 1发布',
-  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  CONSTRAINT fk_posts_author FOREIGN KEY (author_id) REFERENCES users(id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- 查询热点：按作者查文章列表
-CREATE INDEX idx_posts_author ON posts(author_id, created_at);
+  title      VARCHAR(255)    NOT NULL,
+  content    MEDIUMTEXT      NOT NULL,
+  status     TINYINT         NOT NULL DEFAULT 0 COMMENT '0草稿 1发布',
+  version    INT UNSIGNED    NOT NULL DEFAULT 1 COMMENT '乐观锁版本号',
+  deleted_at DATETIME        NULL DEFAULT NULL,
+  created_at DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_posts_author_created (author_id, created_at DESC)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
-前端最容易忽视的三条军规：
+### 四条必须提前焊死的建表铁律
 
-1. **每个查询条件想一遍索引**。`WHERE author_id` 的查询没有索引就是全表扫描。联合索引遵循最左前缀：`(author_id, created_at)` 能同时服务"某作者的文章"和"某作者按时间排序"。
-2. **字符串永远 utf8mb4**。utf8 存不了 emoji，用户昵称带个 🐮 就报错——我踩过。
-3. **字段定死 NOT NULL + 默认值**。NULL 参与比较是三值逻辑，`WHERE status != 1` 查不出 status 为 NULL 的行，多少人栽在这。
+1. **联合索引遵循最左前缀原则**：`INDEX (author_id, created_at DESC)` 能同时加速 `WHERE author_id = ?` 和 `WHERE author_id = ? ORDER BY created_at DESC`，但单独查 `WHERE created_at > ?` 无法命中该索引。上线前对高频 SQL 跑 `EXPLAIN`，确认 `type` 不出现 `ALL`（全表扫描）。
+2. **字符集永远 `utf8mb4`**：MySQL 历史遗留的 `utf8` 实际是 `utf8mb3`（最多 3 字节），用户昵称或评论里带一个 Emoji（4 字节）直接 `Incorrect string value` 报错。
+3. **业务枚举/状态列一律 `NOT NULL DEFAULT ...`**：SQL 中 `NULL` 参与任何比较（`NULL != 1`、`NULL = NULL`）结果都是 `UNKNOWN`（三值逻辑），`WHERE status != 1` 会静默漏掉所有 `status IS NULL` 的行！
+4. **外键与级联删除克制使用**：金融、订单、审计表严禁 `ON DELETE CASCADE`（误删一个用户把历史财务账单全连带删空），统一采用**软删除**（`deleted_at`）并在仓储层统一过滤。
 
-## 2. TypeORM vs Prisma：怎么选
+---
 
-两个都是主流，风格截然不同：
+## 2. Prisma vs TypeORM vs Drizzle：怎么选不后悔
 
-| 维度 | TypeORM | Prisma |
-| --- | --- | --- |
-| 心智模型 | Active Record / Data Mapper，"装饰器类 = 表" | 独立 schema 文件 → 自动生成客户端 |
-| 类型安全 | 中，查询结果类型有时要手标 | 强，查询与生成类型完全对齐 |
-| 迁移 | 手写迁移文件（`generate` 辅助） | `migrate dev` 自动 diff 生成 SQL |
-| 查询写法 | QueryBuilder，接近 SQL | 链式 include/select，声明式 |
-| 复杂 SQL | QueryBuilder 能写 | 用 `$queryRaw` 兜底 |
-| 学习曲线 | 概念多（Repository/EntityManager） | 相对平缓，schema 即文档 |
+| 维度 | Prisma | Drizzle ORM | TypeORM |
+| --- | --- | --- | --- |
+| **心智模型** | `schema.prisma` 单一真相源 → 生成强类型 Client | 纯 TypeScript Schema，贴近原生 SQL 零黑盒 | 类似 Java Hibernate 的装饰器 Entity + Repository |
+| **类型安全** | 极强（连 `select`/`include` 返回形状自动推导） | 极强（纯 TS 编译期推导，无需生成步） | 中等（QueryBuilder 聚合常需手动断言） |
+| **迁移工具** | `prisma migrate dev/deploy` 开箱即用最省心 | `drizzle-kit` 轻量清晰 | `migration:generate` 偶发误判需人工复核 |
+| **选型建议** | **绝大多数 TS / NestJS 团队首选** | 追求极致性能、边缘计算或爱写 SQL 的团队 | 存量老项目或熟悉 JPA/Hibernate 的团队 |
 
-我的结论：**新项目、TS 重度团队选 Prisma**（类型体验好、迁移省心、文档清晰）；**老项目、需要精细控制 SQL、团队已有 Hibernate/JPA 背景（Java 转 Node）选 TypeORM**。两者我都在生产用过，差异没到"选错就完蛋"的程度，但新人上手速度 Prisma 明显快。
+---
 
-Prisma 的日常写法感受一下：
+## 3. 事务边界、乐观锁与连接池数学公式
 
-```prisma
-// schema.prisma —— schema 即事实来源
-model Post {
-  id        BigInt   @id @default(autoincrement())
-  authorId  BigInt
-  author    User     @relation(fields: [authorId], references: [id])
-  title     String   @db.VarChar(255)
-  status    Int      @default(0)
-  createdAt DateTime @default(now()) @map("created_at")
-
-  @@index([authorId, createdAt])
-  @@map("posts")
-}
-```
+### 事务的三条生死铁律
 
 ```ts
-await prisma.post.create({ data: { authorId: 1n, title: 'hello', status: 1 } });
-const list = await prisma.post.findMany({
-  where: { authorId: 1n, status: 1 },
-  orderBy: { createdAt: 'desc' },
-  take: 20,
-  include: { author: { select: { nickname: true } } },  // 关联一次查出，避免 N+1
-});
-```
-
-## 3. 事务：一致性是底线
-
-典型场景：发表文章要"写 posts 表 + 更新 users 表的文章计数"，两步必须同生共死：
-
-```ts
-// Prisma 交互式事务：回调里所有操作同一连接，任一抛错全部回滚
+// Prisma 交互式事务：写文章 + 递增作者计数同生共死
 await prisma.$transaction(async (tx) => {
   const post = await tx.post.create({
     data: { authorId: userId, title, content, status: 1 },
@@ -104,69 +74,270 @@ await prisma.$transaction(async (tx) => {
 });
 ```
 
-三条血泪纪律：
+1. **绝不在数据库事务内调用外部 HTTP / 发邮件 / 传 OSS**：外部接口抖动 3 秒，你的数据库连接与行锁就被白白占用 3 秒！10 个并发进来就能瞬间把整个连接池拖死。外部副作用必须移到事务提交**之后**，或通过**事务发件箱**（Transactional Outbox）写入同库任务表再异步派发。
+2. **「先查后改」并发覆盖必须用原子更新或乐观锁**：
+   - 扣库存/改余额这种数值变更，直接写原子条件 SQL：`UPDATE sku SET stock = stock - 1 WHERE id = ? AND stock >= 1`，检查 `affectedRows === 1`；
+   - 复杂业务状态机（如订单/工单审批），加 `version` 字段做**乐观锁**（`UPDATE orders SET status = 'PAID', version = version + 1 WHERE id = ? AND version = ?`），若受影响行数为 0 说明已被并发修改，立刻返回 `409 Conflict` 而不是静默覆盖！
+3. **连接池大小算清全局账（防止 `Too many connections`）**：
+   - 关键公式：**`总占用连接数 = Node 实例数 × 单实例 connection_limit + 后台脚本/迁移预留`**，必须严格小于数据库 `max_connections` 的 80%！
+   - 例如 MySQL `max_connections = 150`，PM2 起 4 个 Node 实例 + 2 个 Worker 进程，单实例 `connection_limit` 设 `15`（总计 90，留足余量）；绝不能拍脑袋给每个实例开 `50` 连接。
 
-1. **事务里不要调外部服务**。发 HTTP 请求、发消息队列都别放进事务——事务持锁期间等一个 3 秒的外部接口，数据库连接池会被拖垮。要发就发到事务外或用第 10 篇的事件/队列做最终一致。
-2. **控制事务粒度**。只包住真正需要原子性的几条语句，别把整个 Service 方法一锅炖。
-3. **注意隔离级别**。MySQL 默认 REPEATABLE READ，够用；涉及"先查再写"防并发的场景（如秒杀扣库存）要用 `SELECT ... FOR UPDATE` 行锁或乐观锁版本号，而不是盲目加隔离级别。
+---
 
-## 4. 迁移：别再手动改表
+## 4. 迁移管理与 N+1 查询系统治理
 
-我的黑历史：早期项目直接在测试库手动 `ALTER TABLE`，上线时对不上，手写 SQL 漏了索引，服务起来就 500。**数据库结构必须进版本控制**，Prisma 流程：
+### 迁移纪律（严禁手连生产库 `ALTER TABLE`）
 
-```bash
-npx prisma migrate dev --name add-posts    # 开发：对比 schema 生成迁移 SQL 并执行
-npx prisma migrate deploy                  # 生产：按序执行未应用的迁移，不碰 schema
-```
+- 开发环境：`npx prisma migrate dev --name add_post_version` 生成带时间戳的确定性 SQL 迁移文件并随代码 PR 一起审查；
+- 生产发布：CI/部署脚本只执行 **`npx prisma migrate deploy`**（严禁在生产跑 `migrate dev` 或 `db push`！）；
+- 高危表结构变更遵循 **Expand & Contract**（先加可空新列 → 双写回填 → 切读 → 最后再删旧列），且大表加索引优先 `ALGORITHM=INPLACE, LOCK=NONE` 避免长时间锁表停服。
 
-原则：迁移文件和代码一起提交、一起 review；生产只跑 `migrate deploy`；紧急修数据用可回滚的迁移而不是直接连库改。**"改了 schema 忘了迁移"是团队协作里最常见的数据事故来源**。
-
-## 5. N+1 查询：性能问题的头号惯犯
-
-列表页查出 20 篇文章，然后每篇再查一次作者——1 + 20 次查询。ORM 不会自动救你：
+### N+1 查询：服务端慢接口的头号惯犯
 
 ```ts
-// ❌ N+1：先查文章，再循环查作者
+// ❌ N+1：查出 20 篇文章，再循环查 20 次作者 = 21 次数据库往返！
 const posts = await prisma.post.findMany({ take: 20 });
 for (const p of posts) {
   p.author = await prisma.user.findUnique({ where: { id: p.authorId } });
 }
 
-// ✅ include 一次关联查出，Prisma 自动拼 JOIN 或批量 IN 查询
+// ✅ 批量加载：1 条查文章 + 1 条 WHERE id IN (...) 查作者 = 恒定 2 条 SQL！
 const posts = await prisma.post.findMany({
   take: 20,
-  include: { author: true },
+  include: { author: { select: { id: true, nickname: true } } },
 });
 ```
 
-排查手段：Prisma 开 `log: ['query']`（TypeORM 用 `logging: true`）打印真实 SQL，接口响应慢时先数一数打了多少条 SQL——**90% 的慢接口是 N+1 或缺索引**，这句话我在组里说过无数遍。还有一层防御：给 Prisma 单独写个薄封装层（Repository），查询集中管理，方便统一加缓存和日志。
+排查手段：开发环境打开 ORM 查询日志（Prisma `log: ['query']`），只要看到一个列表接口控制台刷出十几条结构一模一样的 `SELECT ... WHERE id = ?`，100% 是 N+1。
+
+---
+
+## 5. 完整可运行 Demo：`demo-05-tx-nplus1-pool-guard.ts`
+
+下面的零依赖 TypeScript 脚本构建了一个可观测内存数据库引擎，实测跑通 4 组核心数据层断言：**① 交互式事务原子回滚（写文章成功但更新用户计数失败时，文章表精确回滚无脏记录）**、**② 乐观锁 `version` 并发防覆盖（两个并发请求读到同一 `version=1`，先提交者成功升到 `version=2`，后提交者命中 `OPTIMISTIC_LOCK_CONFLICT` 绝不静默覆盖）**、**③ N+1 量化实测（20 篇文章逐条查作者耗 21 次查询 vs 批量 `IN` 查询恒定 2 次）**、**④ 连接池容量校验公式（多实例 × 单池大小超数据库 80% 安全水位立刻报错预警）**！
+
+保存为 `demo-05-tx-nplus1-pool-guard.ts`，直接运行：
+
+```ts
+// demo-05-tx-nplus1-pool-guard.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-05-tx-nplus1-pool-guard.ts
+// 直接运行（Node 22.18+/24）：node demo-05-tx-nplus1-pool-guard.ts
+import assert from 'node:assert/strict';
+
+interface UserRow {
+  readonly id: number;
+  readonly nickname: string;
+  postCount: number;
+}
+
+interface PostRow {
+  readonly id: number;
+  readonly authorId: number;
+  title: string;
+  version: number;
+}
+
+interface DbSnapshot {
+  users: Map<number, UserRow>;
+  posts: Map<number, PostRow>;
+}
+
+class MiniDatabase {
+  #state: DbSnapshot = { users: new Map(), posts: new Map() };
+  #nextPostId = 1;
+  queryCount = 0;
+
+  seedUser(id: number, nickname: string): void {
+    this.#state.users.set(id, { id, nickname, postCount: 0 });
+  }
+
+  resetQueryCount(): void {
+    this.queryCount = 0;
+  }
+
+  findUserById(id: number): UserRow | undefined {
+    this.queryCount += 1;
+    const u = this.#state.users.get(id);
+    return u ? { ...u } : undefined;
+  }
+
+  findUsersByIds(ids: readonly number[]): Map<number, UserRow> {
+    this.queryCount += 1; // 单条 SELECT ... WHERE id IN (...)
+    const out = new Map<number, UserRow>();
+    for (const id of new Set(ids)) {
+      const u = this.#state.users.get(id);
+      if (u) out.set(id, { ...u });
+    }
+    return out;
+  }
+
+  listPosts(limit: number): PostRow[] {
+    this.queryCount += 1;
+    return [...this.#state.posts.values()].slice(0, limit).map((p) => ({ ...p }));
+  }
+
+  createPost(authorId: number, title: string): PostRow {
+    this.queryCount += 1;
+    const row: PostRow = { id: this.#nextPostId, authorId, title, version: 1 };
+    this.#nextPostId += 1;
+    this.#state.posts.set(row.id, row);
+    return { ...row };
+  }
+
+  incrementUserPostCount(userId: number): void {
+    this.queryCount += 1;
+    const u = this.#state.users.get(userId);
+    if (!u) throw new Error(`USER_NOT_FOUND:${userId}`);
+    u.postCount += 1;
+  }
+
+  // 乐观锁更新：仅当数据库当前 version === expectedVersion 时才更新并递增 version
+  updatePostTitleOptimistic(id: number, expectedVersion: number, newTitle: string): PostRow {
+    this.queryCount += 1;
+    const row = this.#state.posts.get(id);
+    if (!row) throw new Error(`POST_NOT_FOUND:${id}`);
+    if (row.version !== expectedVersion) {
+      throw new Error(`OPTIMISTIC_LOCK_CONFLICT: expected v${expectedVersion}, actual v${row.version}`);
+    }
+    row.title = newTitle;
+    row.version += 1;
+    return { ...row };
+  }
+
+  // 交互式事务：执行前拍快照，回调抛错自动完整回滚！
+  async transaction<T>(fn: (tx: MiniDatabase) => Promise<T>): Promise<T> {
+    const backup: DbSnapshot = {
+      users: new Map([...this.#state.users.entries()].map(([k, v]) => [k, { ...v }])),
+      posts: new Map([...this.#state.posts.entries()].map(([k, v]) => [k, { ...v }])),
+    };
+    const prevSeq = this.#nextPostId;
+    try {
+      return await fn(this);
+    } catch (err) {
+      this.#state = backup;
+      this.#nextPostId = prevSeq;
+      throw err;
+    }
+  }
+}
+
+// 连接池容量安全检查器（防多实例总连接数打爆数据库 max_connections）
+function validatePoolSizing(opts: {
+  dbMaxConnections: number;
+  nodeInstances: number;
+  poolSizePerInstance: number;
+  reservedOpsConnections: number;
+}): { ok: boolean; totalRequested: number; safeCeiling: number } {
+  const safeCeiling = Math.floor(opts.dbMaxConnections * 0.8);
+  const totalRequested = opts.nodeInstances * opts.poolSizePerInstance + opts.reservedOpsConnections;
+  return { ok: totalRequested <= safeCeiling, totalRequested, safeCeiling };
+}
+
+// --- 断言验证 ---
+const db = new MiniDatabase();
+db.seedUser(1, 'Ada');
+db.seedUser(2, 'Linus');
+
+// 1) 事务原子性：正常提交同时写 post + 计数+1；异常时整笔回滚零脏数据
+const created = await db.transaction(async (tx) => {
+  const p = tx.createPost(1, '事务第一篇');
+  tx.incrementUserPostCount(1);
+  return p;
+});
+assert.equal(db.findUserById(1)?.postCount, 1);
+
+await assert.rejects(
+  () =>
+    db.transaction(async (tx) => {
+      tx.createPost(1, '半途失败的文章（绝不能留在库里！）');
+      tx.incrementUserPostCount(999); // 不存在的用户触发报错
+    }),
+  /USER_NOT_FOUND:999/,
+);
+assert.equal(db.listPosts(100).length, 1); // 确认失败文章已被彻底回滚！
+
+// 2) 乐观锁防并发覆盖：两个编辑同时读到 version=1
+const editorA = db.listPosts(10)[0];
+const editorB = db.listPosts(10)[0];
+assert.ok(editorA && editorB);
+
+const afterA = db.updatePostTitleOptimistic(editorA.id, editorA.version, '编辑 A 的标题');
+assert.equal(afterA.version, 2);
+// 编辑 B 仍拿着过期的 version=1 提交 -> 精准抛冲突，绝不覆盖 A 的成果！
+assert.throws(
+  () => db.updatePostTitleOptimistic(editorB.id, editorB.version, '编辑 B 的标题'),
+  /OPTIMISTIC_LOCK_CONFLICT/,
+);
+assert.equal(db.listPosts(10)[0]?.title, '编辑 A 的标题');
+
+// 3) N+1 量化对比：造足 20 篇文章，对比循环查作者(21条) vs 批量 IN(2条)
+for (let i = 2; i <= 20; i += 1) {
+  db.createPost(i % 2 === 0 ? 2 : 1, `Post #${i}`);
+}
+db.resetQueryCount();
+const naivePosts = db.listPosts(20);
+const naiveJoined = naivePosts.map((p) => ({ ...p, author: db.findUserById(p.authorId)?.nickname }));
+assert.equal(naiveJoined.length, 20);
+assert.equal(db.queryCount, 21); // 1 + 20 = 21 次查询！
+
+db.resetQueryCount();
+const batchPosts = db.listPosts(20);
+const authorsMap = db.findUsersByIds(batchPosts.map((p) => p.authorId));
+const batchJoined = batchPosts.map((p) => ({ ...p, author: authorsMap.get(p.authorId)?.nickname }));
+assert.equal(batchJoined.length, 20);
+assert.equal(db.queryCount, 2); // 仅 2 次查询（1 条主查 + 1 条 WHERE id IN (...)）！
+
+// 4) 连接池容量公式检查：4 实例 × 40 连接 = 160 > 120 安全线 -> 报警；调回 20 -> 通过
+assert.equal(
+  validatePoolSizing({ dbMaxConnections: 150, nodeInstances: 4, poolSizePerInstance: 40, reservedOpsConnections: 10 }).ok,
+  false,
+);
+assert.equal(
+  validatePoolSizing({ dbMaxConnections: 150, nodeInstances: 4, poolSizePerInstance: 20, reservedOpsConnections: 10 }).ok,
+  true,
+);
+
+console.log('✅ demo-05-tx-nplus1-pool-guard 全部 4 组事务/乐观锁/N+1/连接池断言通过');
+```
+
+---
+
+## 6. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 接口一到高峰期就报 `Too many connections` 或获取连接超时 | PM2 多进程或微服务扩容后，`实例数 × connection_limit` 超过了 MySQL `max_connections` | 按公式重算单实例连接上限（总和低于 80%），严禁在事务里放外部 HTTP 调用 |
+| 列表接口数据量不大，但数据库 QPS 飙升、接口慢到 800ms | 循环里逐条查关联表触发 **N+1 查询** | 开启 ORM `query` 日志数 SQL 条数，改用 `include` / DataLoader / 批量 `IN` 查询 |
+| 两个用户同时修改同一张工单，先保存的改动凭空消失（Lost Update） | 普通先查后改 `UPDATE` 没有任何并发版本控制 | 加 `version` 字段实现乐观锁（冲突返 409），数值增减改用原子条件 `UPDATE` |
+| 查询 `WHERE status != 1` 漏掉了一批本该查出来的老数据 | `status` 字段允许 `NULL`，SQL 三值逻辑使 `NULL != 1` 判定为 UNKNOWN | 枚举/状态字段一律 `NOT NULL DEFAULT 0` |
+| 上线后报错找不到列或索引缺失，但本地一切正常 | 开发直接在测试库手工 `ALTER TABLE`，忘了提交迁移脚本或生产没跑 `migrate deploy` | 禁止手工改表；所有变更走版本化迁移脚本并在发布流水线自动执行 `migrate deploy` |
+| 生产删了一条关联父记录，把关联财务明细全清空了 | 建表外键误配 `ON DELETE CASCADE` | 核心业务禁用级联硬删，改用 `deleted_at` 软删并在仓储层统一收口 |
+
+---
+
+## 7. 验收清单
+
+- [ ] 核心表使用 `utf8mb4`、关键状态列 `NOT NULL DEFAULT`，高频查询已建联合索引并跑过 `EXPLAIN` 无全表扫描
+- [ ] 所有结构变更通过版本化迁移脚本入库，生产只执行 `migrate deploy`
+- [ ] 已核算 `实例数 × 单实例连接池上限 + 预留 < 数据库上限 × 0.8`
+- [ ] 多表原子写入已用交互式事务包裹，且事务回调内部零外部网络请求
+- [ ] 并发更新场景使用原子条件更新或 `version` 乐观锁，不会发生静默覆盖
+- [ ] 已开启开发环境 SQL 日志排查并消灭列表页 N+1 查询
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-05-tx-nplus1-pool-guard.ts`
+
+---
+
+## 8. 练习
+
+1. **用 `EXPLAIN` 实测联合索引最左前缀**：在本地 MySQL 建表插入 10 万条测试数据，分别对 `WHERE author_id = 1 ORDER BY created_at DESC` 与 `WHERE created_at > '2026-01-01'` 跑 `EXPLAIN`。  
+   **自检**：前者 `key` 列命中联合索引且无 `Using filesort`，后者退化为 `ALL` 全表扫描。
+2. **定位并优化一处真实 N+1**：在博客列表接口故意循环查每篇文章的作者与评论数，统计一次请求的 SQL 条数，再用 `include` + `_count` 重构复测。  
+   **自检**：SQL 条数从 `1 + 2N` 降为常数级（2–3 条）。
+3. **验证乐观锁冲突返回 409**：在 `demo-05-tx-nplus1-pool-guard.ts` 基础上扩展一个批量重试函数，当捕获 `OPTIMISTIC_LOCK_CONFLICT` 时重新读取最新版本再试一次（最多 3 次）。  
+   **自检**：并发两个写请求最终都能安全落盘且版本号递增到 3，无任何数据丢失。
 
 ---
 
 ## 小结
 
-- 建三件事：索引覆盖查询条件、utf8mb4 防 emoji、NOT NULL 防三值逻辑。
-- 新项目选 Prisma（类型安全 + 迁移省心），需精细 SQL 控制选 TypeORM。
-- 事务只包原子操作，外部调用出事务；并发写用行锁/乐观锁。
-- 迁移文件进 git，生产只 `migrate deploy`，杜绝手动改表。
-- N+1 是慢接口头号原因，用 include 批量解决，开 query 日志排查。
-
----
-
-## 练习
-
-1. 用 Docker 起一个 MySQL（`docker run -d -p 3306:3306 -e MYSQL_ROOT_PASSWORD=dev mysql:8`），第 05 篇起你的博客项目就靠它。
-2. 为博客设计 comments 表（含外键和索引），用 Prisma schema 表达并执行第一次 `migrate dev`。
-3. 故意构造 N+1（循环查询 10 篇文章的作者），开 query 日志数 SQL 条数，再用 include 优化对比。
-4. 给"关注用户"操作写一个事务：同时写 follow 表和双方计数，思考若其中一步失败会发生什么。
-
-
-## 验收清单
-
-- [ ] 用 Prisma 或 TypeORM 建过模型，且迁移脚本入库、可重放
-- [ ] 连接池大小与实例数匹配（实例数 × 池大小 < 数据库上限）
-- [ ] 用事务包过"必须原子"的几条写，且事务里不含外部 HTTP 请求
-- [ ] 修过一个 N+1，并记录了改前/改后的 SQL 条数
-- [ ] 软删与审计有统一入口，不散落在各处
-- [ ] 关键查询有索引，`EXPLAIN` 里没有全表扫描
-- [ ] 迁移在生产副本上先跑过一遍，知道怎么回滚
+数据层的工程素养可以浓缩为四句话：**建表防坑（索引/`utf8mb4`/`NOT NULL`）、事务短小（外部调用出事务）、并发加锁（原子更新/乐观锁）、性能看日志（消灭 N+1 与算清连接池）**。下一篇守住服务端的另一条生命线：认证、权限与纵深安全防御。

@@ -1,167 +1,314 @@
 ---
 title: '06 · 认证与安全'
 published: 2026-10-13T15:00:00+08:00
-description: 'Node 服务端安全实战：JWT 与 Session 认证对比、RBAC 权限模型设计、helmet 安全头、限流策略与 SQL 注入防护，写博客 API 的登录体系并守住它。'
+description: 'Node.js 服务端纵深安全实战：scrypt/argon2 慢哈希与恒定时间比对、双 Token（短 Access JWT + 可吊销 Refresh 轮换）与防重放、RBAC + 行级归属防 IDOR 越权，以及 SQL 注入/SSRF/限流防御。'
 tags: [Node.js, JWT, RBAC, 安全]
 category: Node全栈学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 前端做登录通常是"调接口、存 token、带 header"，三行代码的事。轮到自己写服务端才发现：密码怎么存、token 放哪、权限怎么管、接口怎么防刷——每一环都是事故高发区。这一篇以我给博客 API 做认证系统的过程为主线，把安全的地基打牢。
+> 前端做登录往往只是「调接口、存状态、跳首页」；轮到自己写服务端才发现，安全是**木桶效应最极端**的领域——密码哈希、Token 吊销、行级越权（IDOR）、登录爆破限流、SSRF 内网探测，只要漏掉任何一块短板，攻击者 10 分钟就能搬空整座库。
 
 ---
 
-## 1. 密码存储：第一课就是别自己发明
+## 1. 密码存储：慢哈希 + 独立随机盐 + 恒定时间比对
 
-先立规矩：**密码永远不存明文，永远不自己发明哈希**。用 bcrypt 或 argon2：
+绝对禁区：**严禁明文存储，严禁裸 MD5 / SHA-256（哪怕加了固定盐）**——现代 GPU 集群每秒能暴力枚举几百亿次 SHA-256。
 
-```ts
-import bcrypt from 'bcrypt';
+正确选型只有三家：**Argon2id（首选）、bcrypt、或 Node.js 原生零依赖内置的 `crypto.scrypt`**（内存硬抗 GPU 破解）：
 
-// 注册：saltRounds 10-12 之间，12 更慢但更抗暴力破解
-const hash = await bcrypt.hash(password, 12);
+1. **每个密码独立生成 16 字节随机盐**（防彩虹表，两个用户设了相同密码入库哈希也完全不同）；
+2. **使用异步接口**（`crypto.scrypt` / `argon2.hash`），自动运行在 libuv 线程池，不阻塞主线程事件循环；
+3. **验证时必须用 `crypto.timingSafeEqual` 做恒定时间比对**，防止通过字节提前退出的微秒级耗时差推算签名或哈希（时序侧信道攻击）；
+4. **防账号枚举**：登录失败无论是「邮箱不存在」还是「密码错误」，接口**统一返回相同的模糊提示**（如「账号或密码错误」），避免攻击者批量探测你的注册用户名单。
 
-// 登录：比对，注意必须用 compare 而不是再 hash 一次字符串比较
-const ok = await bcrypt.compare(password, hash);
-```
+---
 
-为什么是 bcrypt 而不是 md5/sha256：bcrypt/argon2 **故意设计得慢**（计算成本可调），攻击者暴力破解的成本被指数级抬高；而 sha256 一次几十亿次的算力对攻击者是"快"。加盐（salt 内置于 hash 字符串）保证相同密码的哈希也不同，防彩虹表。
+## 2. 认证体系：Session vs 双 Token（Access + Refresh 轮换）
 
-## 2. Session vs JWT：老争论的工程答案
+| 维度 | 有状态 Session + `HttpOnly` Cookie | 无状态长命 JWT（反模式） | **短 Access JWT（15m）+ 可吊销 Refresh Session（7d）** |
+| --- | --- | --- | --- |
+| **即时踢人/改密失效** | ✅ 删 Redis 会话即刻生效 | ❌ **发出去收不回来** | ✅ 吊销 Redis Refresh，最多 15 分钟内彻底失效（极高敏操作可加短期黑名单） |
+| **多端与水平扩展** | 需共享 Redis（很成熟） | 天然无状态 | Web 端 Refresh 存 `HttpOnly; Secure; SameSite=Lax` Cookie，多端通用 |
+| **核心暗坑** | 必须配合 CSRF 防护 | XSS 偷 `localStorage` 直接永久接管账号 | **Refresh 令牌必须做「单次轮换 + 重放检测」**：若一个已消费的旧 Refresh 再次被提交，说明令牌被盗，立刻作废该用户整条令牌家族强制重新登录！ |
 
-两种认证模型对比：
+### JWT 验签三条不可破的红线
 
-| 维度 | Session + Cookie | JWT |
+- **JWT Payload 只是 Base64URL 编码，不是加密**——任何拿到字符串的人一秒解码，绝不把密码、手机号、敏感隐私塞进 Payload；
+- **验签必须显式白名单算法（`algorithms: ['HS256']`）**，彻底堵死经典的 `alg: "none"` 空签名伪造攻击；
+- **密钥长度至少 32 字节高熵随机串**，仅从环境变量读取，禁止代码中写 `?? 'dev-secret'` 兜底！
+
+---
+
+## 3. 授权模型：RBAC（能干什么）+ 行级归属（能动哪条数据）
+
+线上 80% 的安全漏洞不是「没做登录」，而是**做完了登录却忘了查数据归属（IDOR，不安全直接对象引用）**——普通用户 A 拿到登录态后，顺手把 `DELETE /api/posts/102` 里的 `102` 改成用户 B 的文章 ID `105`，服务端只验了「已登录且有 `post:delete` 权限」，直接把别人的文章删掉了！
+
+**两道授权门缺一不可**：
+1. **第一道（Guard 层 · RBAC 功能权限）**：判定当前角色是否拥有 `post:delete` 或 `post:delete:any` 能力；
+2. **第二道（Service / SQL 层 · 行级所有权校验）**：普通用户执行更新/删除时，**把 `AND author_id = :currentUserId` 直接焊进数据库查询条件里**，不是资源所有者直接拒绝（敏感多租户场景建议返回 `404` 防止探测 ID 存在性）。
+
+---
+
+## 4. 服务端高频攻击防御速查矩阵
+
+| 攻击类型 | 常见入侵手法 | 工程级防御基线 |
 | --- | --- | --- |
-| 状态 | 服务端存（内存/Redis） | 无状态，信息在 token 里 |
-| 撤销 | 删服务端记录即可，**立即可踢人** | 天然难撤销，要靠黑名单/短过期 |
-| 水平扩展 | 需要 Redis 共享 session | 天然友好，任何节点都能验 |
-| 前端配合 | Cookie 自动携带（要配 CSRF） | 手动放 Authorization header |
-| 适合 | 传统多页应用、管理后台 | 前后端分离、多端（Web + App + 小程序） |
+| **SQL 注入** | 拼接字符串 `' OR 1=1 --` | 一律走 ORM 参数化查询或原生 `?`/`$1` 占位符；Prisma 严禁用 `$queryRawUnsafe` 拼用户输入 |
+| **登录暴力破解 / 撞库** | 脚本并发试密码 | 双维度限流（按 IP + 按账号邮箱，如 5 次/分钟返回 `429`）+ 慢哈希 + 连续失败指数退避 |
+| **CSRF 跨站伪造** | 恶意网页诱导浏览器带 Cookie 发 POST | Cookie 配 `SameSite=Lax/Strict` + 状态变更接口校验 `Origin`/`Referer` 或 CSRF Token |
+| **SSRF 服务端请求伪造** | 用户提交头像/Webhook URL `http://169.254.169.254/latest/meta-data` 偷云服务器元数据或扫内网 Redis | 解析域名后的真实 IP 严格拦截环回（`127.0.0.0/8`、`::1`）、内网保留段（`10/8`、`172.16/12`、`192.168/16`）与云元数据段（`169.254/16`），且禁用自动跟随重定向绕过 |
+| **安全响应头缺失** | 点击劫持、MIME 嗅探 | 挂载 `helmet()`（`X-Content-Type-Options`、`X-Frame-Options`、`HSTS`、`CSP`） |
 
-JWT 结构是三段式：`header.payload.signature`。签发与校验：
+---
+
+## 5. 完整可运行 Demo：`demo-06-auth-scrypt-jwt-rbac.ts`
+
+下面的零依赖 TypeScript 脚本完全基于 Node 原生 `node:crypto`，手写了一套**可直接审计的安全认证授权内核**，一口气跑通 6 组真刀真枪的安全断言：**① `scrypt` 随机盐异步密码哈希与 `timingSafeEqual` 验证**、**② HS256 JWT 签发、恒定时间验签、`alg: "none"` 篡改拦截与过期拦截**、**③ Refresh Token 单次轮换 + 重放攻击检测（旧 Refresh 被二次使用立刻吊销整个会话家族！）**、**④ RBAC + 行级归属防 IDOR 越权（作者只能删自己文章，管理员可删任意文章）**、**⑤ 登录接口滑动窗口限流（第 6 次触发 429）**、**⑥ SSRF 内网与云元数据 IP 拦截器**！
+
+保存为 `demo-06-auth-scrypt-jwt-rbac.ts`，直接运行：
 
 ```ts
-import jwt from 'jsonwebtoken';
+// demo-06-auth-scrypt-jwt-rbac.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-06-auth-scrypt-jwt-rbac.ts
+// 直接运行（Node 22.18+/24）：node demo-06-auth-scrypt-jwt-rbac.ts
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 
-// 签发：payload 只放非敏感信息（它是 base64 可解码的，不是加密！）
-const accessToken = jwt.sign(
-  { sub: user.id, role: user.role },
-  process.env.JWT_SECRET!,
-  { expiresIn: '15m' },                      // 短过期是安全底线
-);
+const scryptAsync = promisify(crypto.scrypt);
 
-// 校验（通常做成 Nest Guard）
-try {
-  const payload = jwt.verify(token, process.env.JWT_SECRET!);
-} catch (err) {
-  throw new UnauthorizedException('token 无效或过期');
+// 1. scrypt 独立随机盐慢哈希 + timingSafeEqual 恒定时间校验
+async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = (await scryptAsync(password, salt, 32)) as Buffer;
+  return `scrypt$${salt}$${derived.toString('hex')}`;
 }
-```
 
-我的实战方案（也是最主流的）：**双 token**——access token 15 分钟 + refresh token 7 天（只存 Redis，可随时吊销）。access 过期用 refresh 换新，refresh 可在"退出登录/改密码"时从 Redis 删除，兼顾无状态扩展和可撤销性。踩坑提醒：**JWT 别放 localStorage 存长命 token**，XSS 一偷一个准；Web 端 refresh token 放 `httpOnly` cookie 更稳。
+async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, hexHash] = parts;
+  if (!salt || !hexHash) return false;
+  const expected = Buffer.from(hexHash, 'hex');
+  const actual = (await scryptAsync(password, salt, expected.length)) as Buffer;
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
 
-Nest 里用 Guard 做统一鉴权：
+// 2. 极简标准 HS256 JWT（强制算法白名单 + timingSafeEqual 验签 + exp 校验）
+interface JwtClaims {
+  readonly sub: string;
+  readonly role: 'ADMIN' | 'AUTHOR' | 'READER';
+  readonly exp: number; // Unix seconds
+}
 
-```ts
-@Injectable()
-export class JwtAuthGuard implements CanActivate {
-  constructor(private reflector: Reflector) {}
-  canActivate(ctx: ExecutionContext): boolean {
-    const isPublic = this.reflector.get(IS_PUBLIC_KEY, ctx.getHandler());
-    if (isPublic) return true;                        // @Public() 标记的接口跳过
-    const req = ctx.switchToHttp().getRequest();
-    const token = req.headers.authorization?.replace('Bearer ', '');
-    req.user = jwt.verify(token, process.env.JWT_SECRET!);  // 失败抛异常
+function b64urlEncode(input: Buffer | string): string {
+  return Buffer.from(input).toString('base64url');
+}
+
+function signHs256Jwt(claims: JwtClaims, secret: string): string {
+  const header = b64urlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = b64urlEncode(JSON.stringify(claims));
+  const data = `${header}.${payload}`;
+  const sig = crypto.createHmac('sha256', secret).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifyHs256Jwt(token: string, secret: string, nowSec: number): JwtClaims {
+  const parts = token.split('.');
+  if (parts.length !== 3) throw new Error('JWT_MALFORMED');
+  const [h, p, s] = parts as [string, string, string];
+  const header = JSON.parse(Buffer.from(h, 'base64url').toString('utf8')) as { alg?: string };
+  if (header.alg !== 'HS256') throw new Error(`JWT_UNSUPPORTED_ALG:${String(header.alg)}`);
+
+  const expectedSig = crypto.createHmac('sha256', secret).update(`${h}.${p}`).digest();
+  const actualSig = Buffer.from(s, 'base64url');
+  if (actualSig.length !== expectedSig.length || !crypto.timingSafeEqual(actualSig, expectedSig)) {
+    throw new Error('JWT_INVALID_SIGNATURE');
+  }
+
+  const claims = JSON.parse(Buffer.from(p, 'base64url').toString('utf8')) as JwtClaims;
+  if (claims.exp <= nowSec) throw new Error('JWT_EXPIRED');
+  return claims;
+}
+
+// 3. Refresh Token 单次轮换 + 重放攻击检测（旧 token 再次提交直接吊销整条家族！）
+class RefreshTokenStore {
+  readonly #activeByFamily = new Map<string, string>(); // familyId -> current active token
+  readonly #usedTokens = new Map<string, string>(); // oldToken -> familyId
+
+  issueFamily(familyId: string): string {
+    const tok = crypto.randomBytes(16).toString('hex');
+    this.#activeByFamily.set(familyId, tok);
+    return tok;
+  }
+
+  rotate(token: string): string {
+    // 若收到了已经消费过的旧 refresh token -> 判定令牌被盗重放，立刻吊销整个家族！
+    const compromisedFamily = this.#usedTokens.get(token);
+    if (compromisedFamily) {
+      this.#activeByFamily.delete(compromisedFamily);
+      throw new Error(`REFRESH_REUSE_DETECTED: revoked family ${compromisedFamily}`);
+    }
+    for (const [familyId, current] of this.#activeByFamily.entries()) {
+      if (current === token) {
+        this.#usedTokens.set(token, familyId);
+        const nextTok = crypto.randomBytes(16).toString('hex');
+        this.#activeByFamily.set(familyId, nextTok);
+        return nextTok;
+      }
+    }
+    throw new Error('REFRESH_INVALID_OR_REVOKED');
+  }
+}
+
+// 4. RBAC + 行级归属防 IDOR 越权
+const ROLE_PERMS: Readonly<Record<JwtClaims['role'], ReadonlySet<string>>> = {
+  ADMIN: new Set(['post:delete:any', 'post:delete:own']),
+  AUTHOR: new Set(['post:delete:own']),
+  READER: new Set([]),
+};
+
+function canDeletePost(user: JwtClaims, postAuthorId: string): boolean {
+  const perms = ROLE_PERMS[user.role];
+  if (perms.has('post:delete:any')) return true;
+  if (perms.has('post:delete:own') && user.sub === postAuthorId) return true;
+  return false;
+}
+
+// 5. 登录防爆破滑动窗口限流 + SSRF URL 检查
+class SlidingWindowLimiter {
+  readonly #hits = new Map<string, number[]>();
+  readonly #windowMs: number;
+  readonly #max: number;
+
+  constructor(windowMs: number, max: number) {
+    this.#windowMs = windowMs;
+    this.#max = max;
+  }
+
+  allow(key: string, nowMs: number): boolean {
+    const cutoff = nowMs - this.#windowMs;
+    const recent = (this.#hits.get(key) ?? []).filter((ts) => ts > cutoff);
+    if (recent.length >= this.#max) {
+      this.#hits.set(key, recent);
+      return false;
+    }
+    recent.push(nowMs);
+    this.#hits.set(key, recent);
     return true;
   }
 }
-```
 
-## 3. RBAC：权限不是 if-else 堆出来的
-
-用户多了就有角色：管理员能删任何文章，作者只能删自己的。初级写法是到处 `if (user.role === 'admin')`——三个月后没人能说清系统里有哪些权限。**RBAC（基于角色的访问控制）** 把"权限"抽象成三层：User → Role → Permission。
-
-```ts
-// 自定义装饰器声明"这个接口需要什么权限"
-@RequirePermission('post:delete')
-@Delete('posts/:id')
-remove(@Param('id') id: string) { ... }
-
-// Guard 里统一判定
-canActivate(ctx) {
-  const required = this.reflector.get<Permission>(PERMISSION_KEY, ctx.getHandler());
-  return this.authService.hasPermission(req.user.role, required);
+function isSafeOutboundUrl(rawUrl: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+  const host = u.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '::1' ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) || // 云元数据段！
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+  ) {
+    return false;
+  }
+  return true;
 }
+
+// --- 执行 6 组安全断言 ---
+const SECRET = 'super-strong-random-jwt-secret-key-at-least-32-bytes';
+const nowSec = 1_750_000_000;
+
+// 1) 相同明文密码两次哈希盐不同，均能通过验证，错误密码失败
+const h1 = await hashPassword('CorrectHorseBatteryStaple!');
+const h2 = await hashPassword('CorrectHorseBatteryStaple!');
+assert.notEqual(h1, h2);
+assert.equal(await verifyPassword('CorrectHorseBatteryStaple!', h1), true);
+assert.equal(await verifyPassword('WrongPassword', h1), false);
+
+// 2) JWT 正常验签、篡改拦截、alg:none 拦截、过期拦截
+const token = signHs256Jwt({ sub: 'u_author', role: 'AUTHOR', exp: nowSec + 900 }, SECRET);
+assert.equal(verifyHs256Jwt(token, SECRET, nowSec).sub, 'u_author');
+assert.throws(() => verifyHs256Jwt(token, SECRET, nowSec + 901), /JWT_EXPIRED/);
+const algNoneForged = `${b64urlEncode('{"alg":"none","typ":"JWT"}')}.${token.split('.')[1]}.`;
+assert.throws(() => verifyHs256Jwt(algNoneForged, SECRET, nowSec), /JWT_UNSUPPORTED_ALG/);
+
+// 3) Refresh 轮换 + 重放攻击吊销整个会话家族
+const refreshStore = new RefreshTokenStore();
+const r1 = refreshStore.issueFamily('fam_1');
+const r2 = refreshStore.rotate(r1);
+assert.notEqual(r1, r2);
+// 攻击者重放已被换掉的旧 r1 -> 触发重放警报，连带合法用户的 r2 一并作废！
+assert.throws(() => refreshStore.rotate(r1), /REFRESH_REUSE_DETECTED/);
+assert.throws(() => refreshStore.rotate(r2), /REFRESH_INVALID_OR_REVOKED/);
+
+// 4) RBAC + 行级归属防 IDOR
+const authorUser: JwtClaims = { sub: 'u_1', role: 'AUTHOR', exp: nowSec + 900 };
+const adminUser: JwtClaims = { sub: 'u_99', role: 'ADMIN', exp: nowSec + 900 };
+assert.equal(canDeletePost(authorUser, 'u_1'), true);
+assert.equal(canDeletePost(authorUser, 'u_2'), false); // 拦住越权删他人文章！
+assert.equal(canDeletePost(adminUser, 'u_2'), true);
+
+// 5) 登录限流：60s 内允许 5 次，第 6 次触发 429
+const limiter = new SlidingWindowLimiter(60_000, 5);
+for (let i = 0; i < 5; i += 1) assert.equal(limiter.allow('ip:1.2.3.4', 10_000 + i * 100), true);
+assert.equal(limiter.allow('ip:1.2.3.4', 11_000), false);
+
+// 6) SSRF 拦截云元数据与内网地址
+assert.equal(isSafeOutboundUrl('https://haolo.cloud/avatar.png'), true);
+assert.equal(isSafeOutboundUrl('http://169.254.169.254/latest/meta-data/'), false);
+assert.equal(isSafeOutboundUrl('http://127.0.0.1:6379/'), false);
+assert.equal(isSafeOutboundUrl('http://10.0.0.8:8080/internal'), false);
+
+console.log('✅ demo-06-auth-scrypt-jwt-rbac 全部 6 组慢哈希/JWT/轮换/IDOR/限流/SSRF 断言通过');
 ```
 
-我的设计心得：权限粒度到"资源:操作"（`post:delete`、`comment:moderate`），角色是权限集合的别名。**数据级权限（只能删自己的文章）不要塞进 RBAC**，那是业务逻辑，写在 Service 里查 `authorId === user.id`。两层分开，权限模型稳定，数据规则灵活。
+---
 
-## 4. 常见攻击与防御清单
+## 6. 常见坑速查表
 
-这一节是清单式速查，建议原文收藏：
-
-| 攻击 | 原理 | 防御 |
+| 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| SQL 注入 | 拼接 SQL 字符串执行恶意语句 | ORM 参数化查询（Prisma/TypeORM 天然防）；绝不手拼 SQL |
-| XSS | 注入脚本偷 cookie/token | 输出转义；httpOnly cookie；CSP 头 |
-| CSRF | 诱导用户浏览器携带 cookie 发请求 | SameSite=Strict/Lax；CSRF token |
-| 暴力破解 | 撞库试密码 | 限流 + 失败锁定 + bcrypt 慢哈希 |
-| SSRF | 服务端被诱导请求内网 | 白名单校验用户提交的 URL |
+| 员工离职或用户改密码后，旧 JWT 在未来 7 天内照样能调后台接口 | 签发了 7 天长命无状态 JWT，服务端无任何吊销机制 | 改用「15 分钟 Access JWT + Redis 可撤销 Refresh Token（带单次轮换与重放吊销）」 |
+| 普通登录用户改一下 URL 里的订单 ID 就能查看甚至删除别人的数据 | 只在 Guard 里校验了「已登录」，Service 查库忘了加 `AND owner_id = currentUserId` | RBAC 与行级归属双层校验，所有单条读写 SQL 强制拼接归属条件 |
+| 把 JWT 存在 `localStorage`，页面引入一个有漏洞的第三方脚本后全站账号被盗 | `localStorage` 对页面上所有 JS 可读，一次 XSS 即全盘沦陷 | Refresh Token / Session ID 放 `HttpOnly; Secure; SameSite=Lax` Cookie，不落 `localStorage` |
+| 用 `===` 直接比对 Webhook HMAC 或 Token 字符串 | 非常数时间比较存在微秒级时序侧信道风险 | 统一使用 `crypto.timingSafeEqual(bufA, bufB)`（比对前先校验长度相等） |
+| 接口接收用户传入的 URL 帮用户抓网页标题，结果把内网云主机密钥读出来了 | 未校验解析后的目标 IP 是否命中内网/云元数据网段（SSRF） | 严格协议白名单 + 解析 DNS 后封禁内网/环回/169.254 网段 + 禁用自动 302 跳转 |
+| 登录接口被撞库脚本每分钟打 2,000 次，CPU 被 bcrypt 同步哈希打到 100% | 未给登录接口配独立严限流，且误用了同步 `bcrypt.hashSync` | 登录接口单独限流（如 5 次/分钟按 IP+账号）+ 一律异步慢哈希 |
 
-两个上手即用的工具：
+---
 
-```ts
-// helmet：一行加全套安全响应头（CSP、HSTS、X-Frame-Options...）
-app.use(helmet());
+## 7. 验收清单
 
-// 限流：IP 维度，60 秒内最多 100 次请求（登录接口单独更严：5 次/分钟）
-app.use(rateLimit({ windowMs: 60_000, max: 100 }));
-```
+- [ ] 密码存储采用异步 `argon2` / `bcrypt` / `scrypt` 随机盐慢哈希 + 恒定时间比对，登录失败统一模糊提示防枚举
+- [ ] 会话/双 Token 具备明确过期时间与服务端即时吊销能力（登出/改密立刻失效），Web 敏感凭据走 `HttpOnly + Secure + SameSite` Cookie
+- [ ] JWT 验签强制锁定算法白名单，密钥仅从环境变量注入且不少于 32 字节
+- [ ] 写接口同时具备 RBAC 权限校验与数据行级归属校验，已通过跨账号越权测试
+- [ ] 已配置 `helmet` 安全头、分层限流（登录接口严于普通接口）、以及外链请求 SSRF 内网封禁
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-06-auth-scrypt-jwt-rbac.ts`
 
-SQL 注入多说一句，因为最致命：手写 SQL 时**任何来自用户的值都必须走占位符**（`?` 或 `$1`），Prisma 的 `$queryRaw` 用 tagged template（`` prisma.$queryRaw`SELECT * FROM users WHERE email = ${email}` ``）同样参数化。我见过的事故全是"这个值我先拼一下，都是内部数据没事"开始的。
+---
 
-## 5. 把认证模块装进博客 API
+## 8. 练习
 
-组合前面的知识，模块结构：
-
-```text
-src/auth/
-├── auth.module.ts        # 注册 JwtStrategy、导出 AuthService
-├── auth.service.ts       # 注册（bcrypt 哈希入库）、登录（签发双 token）
-├── jwt-auth.guard.ts     # 全局守卫 + @Public() 白名单
-└── permission.guard.ts   # @RequirePermission() RBAC 判定
-```
-
-注册顺序的关键认知：**Nest 中间件 → Guard → 拦截器 → Pipe → Controller**，鉴权在 Guard 层意味着业务代码完全不用关心"有没有登录"，只需声明"需要什么权限"。
+1. **验证 Refresh 重放自毁机制**：在 `demo-06-auth-scrypt-jwt-rbac.ts` 中模拟完整时间线：正常登录拿 `r1` → 刷新换 `r2` → 再刷新换 `r3` → 攻击者拿偷来的 `r1` 重放 → 验证 `r3` 随后立刻被拒绝。  
+   **自检**：攻击者触发 `REFRESH_REUSE_DETECTED` 后，合法用户持有的最新 `r3` 也被同步吊销，迫使其重新认证止损。
+2. **演练一次 IDOR 越权回归测试**：在你的博客 API 中用两个测试账号（A 和 B），尝试拿 A 的 Bearer Token 调用 `DELETE /api/posts/<B的文章ID>`。  
+   **自检**：接口必须返回 403 或 404，且数据库中 B 的文章依然完好无损。
+3. **验证登录限流与慢哈希异步性**：用脚本在 10 秒内向 `/api/auth/login` 连续发送 8 次错误登录请求，同时并发请求 `/health`。  
+   **自检**：前 5 次返回 401，第 6–8 次直接返回 `429 Too Many Requests`（带 `Retry-After` 头），且期间 `/health` 延迟低于 20ms。
 
 ---
 
 ## 小结
 
-- 密码用 bcrypt/argon2 慢哈希，saltRounds 12，永远不自造算法。
-- 双 token 方案：短命 access + 可吊销的 refresh（存 Redis），兼得无状态与可控。
-- RBAC 管"角色 → 权限"，数据级归属写在 Service；权限粒度"资源:操作"。
-- helmet + 限流 + ORM 参数化是三件套，SQL 注入防线在"绝不拼字符串"。
-- Nest 鉴权放 Guard 层，业务零感知。
-
----
-
-## 练习
-
-1. 给博客 API 实现注册/登录接口：bcrypt 哈希 + JWT 签发，用 Postman 走通。
-2. 实现 refresh token：签发时存 Redis（`SET refresh:{userId} <token> EX 604800`），退出登录时删除，观察"改密码后旧 refresh 失效"。
-3. 用 `@RequirePermission` 实现"作者只能删自己的文章 + 管理员能删任何文章"，拆分清楚 RBAC 层和业务层各自负责什么。
-4. 给登录接口单独配 5 次/分钟限流，然后用脚本连发请求验证 429 响应。
-
-
-## 验收清单
-
-- [ ] 密码用 bcrypt/argon2 哈希，cost 参数说得清为什么选这个值
-- [ ] 会话或 JWT 有过期与轮换，登出后服务端能失效旧凭据
-- [ ] cookie 是 `httpOnly` + `Secure` + `SameSite`
-- [ ] 每个写接口都校验身份与数据归属（不只是"登录了"）
-- [ ] 限流按 IP 与用户两个维度，登录接口更严
-- [ ] 能各举一个 SQL 注入、路径穿越、SSRF 的防护点（参数化、白名单、出网限制）
-- [ ] 敏感字段（密码、token、cookie）不进日志
+服务端安全没有银弹，靠的是**纵深防御**：慢哈希守住拖库底线、短命凭据 + 轮换守住会话底线、RBAC + 行级条件守住越权底线、参数化 + SSRF 校验 + 限流守住边界底线。下一篇打造生产排障的眼睛：强校验配置与带 `traceId` 的结构化脱敏日志。

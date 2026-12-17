@@ -1,192 +1,279 @@
 ---
 title: '01 · Node 基础与模块系统'
 published: 2026-10-13T10:00:00+08:00
-description: 'Node 入门第一课：nvm 版本管理、CommonJS 与 ESM 双模块体系、npm scripts 与依赖管理、path 与 fs 核心用法，帮前端工程师快速补齐 Node 地基。'
+description: 'Node.js 服务端地基：LTS 版本治理与 Corepack、CommonJS 与 ESM 双模块求值机理及 Node 22+ 原生互操作、path 防路径穿越、fs/promises 原子落盘与进程级异常兜底。'
 tags: [Node.js, 模块系统, npm, nvm]
 category: Node全栈学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 前端工程师学 Node 最容易犯的错，是把它当成"浏览器里的 JS 换了个运行环境"。其实差异从第一行代码就开始了：模块系统、包管理、文件 IO 全是新世界。这一篇把地基打牢——nvm、双模块体系、npm scripts、path/fs，全是后面 12 篇每天都要用的东西。
+> 前端工程师学 Node 最容易犯的错，是把它当成「浏览器里的 JS 换了个终端跑」。真正的分水岭从第 1 行代码就开始了：前端刷新页面一切归零，而服务端进程要连续跑几个月——模块加载模型、跨平台路径安全、文件原子写入与未捕获异常兜底，任何一环疏忽都会直接引发线上宕机或安全漏洞。
 
 ---
 
-## 1. 版本管理：先装 nvm 再装 Node
+## 1. 运行时版本治理：LTS 铁律与零摩擦对齐
 
-我在公司见过的最经典事故之一：新人直接官网装了最新版 Node，结果跑公司老项目 `node-sass` 编译报错，折腾一下午。**Node 版本碎片化是常态，nvm 是解药**。
+公司里最常见的「环境玄学」：新人直接装了奇数 Current 版 Node，拉下项目后原生插件（`better-sqlite3`、`bcrypt`、`sharp`）编译报错折腾半天。
 
-```bash
-# Windows 用 nvm-windows，macOS/Linux 用 nvm
-nvm install 22        # 装一个 LTS 大版本
-nvm install 20.19.0   # 精确到小版本也可以
-nvm use 22            # 切换当前 shell 的版本
-nvm alias default 22  # 设置默认版本（nvm-windows 是 nvm use 默认记住）
-```
-
-版本怎么选，一张表说清：
-
-| 版本线 | 说明 | 建议 |
+| 发布线 | 生命周期特征 | 生产选型建议 |
 | --- | --- | --- |
-| LTS（如 22.x） | 偶数版本，30 个月维护期，API 稳定 | **生产项目和日常开发都用它** |
-| Current（如 23.x） | 奇数版本，尝鲜新特性 | 本地玩具项目可以试 |
-| 旧 LTS（18 及以下） | 部分已停止维护 | 存量项目才需要，新项目别碰 |
+| **偶数 LTS（如 Node 22 / 24）** | 30 个月官方维护（Active LTS + Maintenance LTS），ABI 稳定，预编译二进制全覆盖 | **所有生产服务与团队开发唯一选择** |
+| **奇数 Current（如 Node 23 / 25）** | 仅维护 6–8 个月，用于试验新 API 与 V8 特性 | 仅限本地尝鲜，严禁上生产 |
+| **EOL 已停服版本（Node 18 及更早）** | 不再修复高危安全漏洞（CVE）与 OpenSSL 缺陷 | 存量项目尽快安排升级 |
 
-踩坑提醒：项目根目录加一个 `.nvmrc` 文件写上版本号（如 `22.14.0`），团队里 `nvm use` 一下就能对齐。这个 30 秒的习惯能省掉无数次"我这好好的呀"。
+### 把版本约束写死进仓库（3 个文件零口头沟通）
 
-## 2. CommonJS vs ESM：双模块体系的恩怨
+1. **`.nvmrc` / `.node-version`**：写上 `22`（或精确小版本 `22.18.0`），配合 `nvm` / `fnm` / `volta` 切目录自动切版本；
+2. **`package.json` 的 `engines` + `packageManager`**：配合 Corepack 锁死 Node 与 pnpm 版本，并在 `.npmrc` 写入 `engine-strict=true`；
+3. **Node 22.18+ / 24 现代内置能力**：原生支持 `node --watch` 开发热重启、原生 `node --env-file=.env` 读取环境变量、以及开箱即用的 TypeScript 类型擦除直跑（`node script.ts`），日常运维脚本已不再需要 `nodemon` 或 `dotenv` 也能零依赖起飞。
 
-Node 有两套模块系统，这是前端转后端最懵的地方，我用"来历 + 现状 + 怎么选"三步讲清。
+---
 
-**来历**：Node 2009 年诞生时 ECMAScript 还没有模块标准，于是社区搞了 CommonJS——`require`/`module.exports`。2015 年 ES6 正式推出 ESM（`import`/`export`），浏览器先支持，Node 直到 13.2 才默认稳定支持。
+## 2. CommonJS vs ESM：底层求值模型与互操作真相
 
-**语法差异的三个关键点**：
+Node 历史上存在两套并行的模块规范：诞生于 2009 年的 **CommonJS（CJS）** 与 ES 标准化的 **ES Modules（ESM）**。它们绝不仅仅是 `require` 和 `import` 的语法差别：
 
-```js
-// CommonJS
-const fs = require('fs');          // 同步加载，运行时解析
-module.exports = { hello };
-
-// ESM
-import fs from 'node:fs';          // 静态分析，编译期确定依赖
-export { hello };
-export default hello;
-```
-
-| 特性 | CommonJS | ESM |
+| 机制维度 | CommonJS（`.cjs` / 默认无 `type`） | ESM（`.mjs` / `"type": "module"`） |
 | --- | --- | --- |
-| 加载时机 | 运行时，动态（可以 `if` 里 require） | 静态，顶层声明 |
-| 顶层 await | ❌ | ✅ |
-| 值的导出 | 值的拷贝（快照） | 值的引用（live binding） |
-| `__dirname` | ✅ 有 | ❌ 要用 `import.meta.url` 自己算 |
-| Tree-shaking | 不支持 | 支持静态分析可摇树 |
+| **加载与解析阶段** | **运行期同步执行**：代码走到 `require()` 才同步读盘编译执行，可写在 `if` 分支里 | **编译期静态建图 + 异步加载**：执行任何业务语句前，引擎先解析全量 `import`/`export` 图 |
+| **导出绑定语义** | **值的拷贝快照**：`const { count } = require('./c')` 拿到导出那一瞬的值，源模块后续 `count++` 外部看不到 | **只读活绑定（Live Binding）**：导入方持有源模块内存槽位的引用，源模块修改后导入方实时同步最新值 |
+| **顶层 `await`** | ❌ 不支持 | ✅ 原生支持（启动阶段初始化配置/连接池极方便） |
+| **内置路径变量** | 注入 `__filename`、`__dirname` | **不存在 `__dirname`**！Node 20.11+ 直接用 **`import.meta.dirname`** 与 **`import.meta.filename`**（老版本用 `fileURLToPath(import.meta.url)`） |
+| **双规范互操作** | ESM 可以直接 `import cjs from './a.cjs'`；Node 22.12+ 起同步 `require(esm)` 也已默认可用（**前提：该 ESM 模块不含顶层 `await`**） | 含顶层 `await` 的 ESM 只能通过异步 `await import()` 加载 |
 
-**怎么选**：2026 年的新项目，**无脑 ESM**。操作方式：`package.json` 里加 `"type": "module"`，文件用 `.js` 就走 ESM（`.cjs` 强制 CommonJS，`.mjs` 强制 ESM）。老项目别硬迁移，CommonJS 在 Node 里不会被移除，完全可用。
+### 工程选型与三条避坑纪律
 
-踩坑提醒：ESM 里 `__dirname` 没有了，替代写法记一下，天天用：
+1. **新项目一律启用 ESM**：在 `package.json` 写 `"type": "module"`，所有 Node 内置模块一律加 **`node:` 前缀**（如 `import fs from 'node:fs/promises'`），既一眼区分内置与三方包，又彻底防止 npm 同名抢注包（typosquatting）投毒。
+2. **永远别用 `process.cwd()` 拼项目内静态资源路径**：`process.cwd()` 是"你在哪个目录敲 `node` 命令"，而 `import.meta.dirname` 是"当前脚本文件真实所在目录"。线上 PM2 或 systemd 换了工作目录启动，靠 `process.cwd()` 拼相对路径会瞬间全报 `ENOENT`！
+3. **老 CJS 大项目不要为了政治正确强迁 ESM**：Node 永远不会移除 CommonJS；混合过渡期用 `.mjs` / `.cjs` 显式后缀隔离最稳妥。
 
-```js
-import { fileURLToPath } from 'node:url';
+---
+
+## 3. `path` 与 `fs/promises`：安全边界与原子落盘
+
+浏览器没有磁盘；到了服务端，文件 I/O 是**安全漏洞**（路径穿越）与**数据损坏**（写一半断电）的高发区。
+
+### 防路径穿越（Path Traversal）：绝不能直接 `path.join(root, userInput)`
+
+如果接口接收 `?file=../../etc/passwd`，直接 `path.join('/srv/uploads', '../../etc/passwd')` 会乖乖解析成 `/etc/passwd` 把系统敏感文件吐给攻击者！
+
+**唯一安全的路径校验写法**：先 `path.resolve` 归一化为绝对路径，再用 `path.relative(baseDir, resolved)` 判定结果**绝不以 `..` 开头且不是绝对路径**：
+
+```ts
 import path from 'node:path';
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+export function resolveSafeChildPath(baseDir: string, userSubPath: string): string {
+  const root = path.resolve(baseDir);
+  const target = path.resolve(root, userSubPath);
+  const rel = path.relative(root, target);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: ${userSubPath}`);
+  }
+  return target;
+}
 ```
 
-另外 `require` 动态加载的能力，在 ESM 里对应 `await import()`，是个异步操作。
+### 原子落盘（Atomic Write）：杜绝"文件写到一半崩溃导致 JSON 残缺"
 
-## 3. npm scripts：被低估的工程入口
+在并发或进程随时可能被 `SIGTERM` 重启的服务端，直接 `fs.writeFile('state.json', data)` 并不是原子操作——内核先截断文件为 0 字节再分块写入，若中途进程被杀，重启后读到的就是半截损坏的 JSON。
 
-前端同学天天 `npm run dev`，但很多没意识到 scripts 是个迷你 shell 工具箱。几个我常用却很少人系统的点：
+**POSIX 原子落盘标准姿势**：写进**同一挂载分区**下的临时文件（带 PID + 随机后缀）→ `rename` 覆盖目标文件（同一文件系统内 `rename(2)` 是内核级原子指针替换，读进程要么看到完整旧版，要么看到完整新版）：
 
-```json
-{
-  "scripts": {
-    "dev": "nest start --watch",
-    "build": "nest build",
-    "lint": "eslint . --fix",
-    "db:migrate": "prisma migrate dev",
-    "precommit": "npm run lint && npm run test"
+```ts
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+export async function writeFileAtomic(targetPath: string, content: string): Promise<void> {
+  const dir = path.dirname(targetPath);
+  await fs.mkdir(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.${path.basename(targetPath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+  try {
+    await fs.writeFile(tmpPath, content, 'utf8');
+    await fs.rename(tmpPath, targetPath);
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true });
+    throw err;
   }
 }
 ```
 
-- **生命周期钩子**：`pre<name>` 和 `post<name>` 自动执行，`npm run commit` 会先跑 `precommit`。
-- **环境变量注入**：`NODE_ENV=production npm start`（跨平台要用 `cross-env` 包）。
-- **npx**：临时执行包命令不装全局，`npx prisma studio` 比全局装干净得多。
-- **npm vs pnpm vs yarn**：我 2023 年后全切 pnpm，磁盘省 60%+、安装快、幽灵依赖问题（你没用却能用未声明包）天然免疫。新项目建议 pnpm。
+### `fs` 三代 API 的使用红线
 
-依赖管理还有一条铁律：`dependencies` 是运行时必须的，`devDependencies` 是构建/开发用的，别混。部署时 `npm ci --omit=dev` 能显著减小镜像——第 12 篇会用到。
+- **`fs.readFileSync` 等同步方法**：会完全卡死主线程事件循环，**仅允许在服务启动前读一次小配置时使用**，严禁出现在任何 HTTP 请求处理函数里；
+- **`fs/promises` 异步方法**：日常主力，但超过几十 MB 的文件切勿用 `readFile` 一把加载进堆内存（改用第 02 篇的 `Stream`）。
 
-## 4. path 与 fs：服务端的"手和脚"
+---
 
-浏览器里你没有文件系统；进了 Node，`fs` 和 `path` 是最基础的两个模块。`node:` 前缀表示内置模块（推荐写法，防止被 npm 上的同名包劫持）。
+## 4. 进程级生存底线：信号与未捕获异常
 
-**path 常用 API**（跨平台路径处理，永远别手拼 `/` 或 `\`）：
+前端页面崩了用户刷一下就好；Node 服务端里一个未处理的 Promise 拒绝（Node 15+ 默认直接以退出码 1 杀掉整个进程）会让同进程里正在服务的其它 500 个请求瞬间全部断连。服务入口必须挂载全局诊断钩子：
 
-```js
-import path from 'node:path';
-path.join('/app', 'uploads', 'a.png');   // /app/uploads/a.png 拼接（自动处理斜杠）
-path.resolve('uploads', 'a.png');        // 从当前工作目录解析成绝对路径
-path.extname('a.png');                   // '.png'
-path.basename('/a/b/c.png', '.png');     // 'c'（可去掉扩展名）
-```
-
-`join` 和 `resolve` 的区别我背了很久：`join` 只是拼接，`resolve` 会解析成绝对路径（从右往左遇到根就停）。
-
-**fs 的三种姿势**：
-
-```js
-import fs from 'node:fs';
-import fsPromises from 'node:fs/promises';
-
-// 1. 同步版：阻塞事件循环，只允许在启动脚本时用
-const cfg = fs.readFileSync('./config.json', 'utf-8');
-
-// 2. 回调版：历史产物，别写新代码
-fs.readFile('./config.json', (file) => {
-  console.log('file', file)
+```ts
+process.on('unhandledRejection', (reason) => {
+  console.error('[FATAL] unhandledRejection:', reason);
+  // 记录结构化告警日志后，交给优雅关闭流程排空连接并退出，由 PM2/K8s 拉起干净进程
 });
 
-// 3. Promise 版：日常主力
-const stat = await fsPromises.stat('./uploads');
-await fsPromises.mkdir('./uploads/2026', { recursive: true });
-await fsPromises.writeFile('./a.txt', 'hello', 'utf-8');
+process.on('uncaughtException', (err) => {
+  console.error('[FATAL] uncaughtException:', err);
+  // 处于不可信状态：严禁吞错继续跑！记完日志立刻安全退出重启
+  process.exitCode = 1;
+});
 ```
 
-踩坑提醒：`fsPromises.readFile` 读大文件会一次性占满内存——**超过几十 MB 的文件操作，改用第 02 篇要讲的 Stream**。这是我见过新手最容易把服务内存打爆的地方。
+⚠️ 关键认知：挂 `uncaughtException` **不是为了"吞掉错误假装没事继续跑"**（此时内存状态可能已半损坏），而是为了**在崩溃前把最后一条带堆栈的日志刷出磁盘、通知优雅停机、再交由守护进程拉起全新实例**。
 
-```js
-// 写文件时的原子性技巧：先写临时文件再改名，避免写一半被读
-await fsPromises.writeFile('./data.json.tmp', content);
-await fsPromises.rename('./data.json.tmp', './data.json');
-```
+---
 
-## 5. 第一个 Node 脚本：把学到的串起来
+## 5. 完整可运行 Demo：`demo-01-node-module-fs-guard.ts`
 
-```js
-// count-lines.mjs —— 统计一个目录下所有 .md 文件的总行数
+下面的零依赖 TypeScript 脚本真实调用了 `node:fs/promises`、`node:path`、`node:os`、`node:crypto`，一口气跑通 4 个服务端地基实战断言：**① 路径穿越防线（合法嵌套路径放行，`../../etc/passwd` 与前缀欺骗 `../uploads-evil/a.txt` 全部拦截）**、**② 真实磁盘上的原子落盘（创建临时目录 → 原子写入与覆盖 → 验证无 `.tmp` 垃圾残留）**、**③ 对比 CJS 值拷贝快照 vs ESM 活绑定（Live Binding）行为差异**、**④ 验证 `structuredClone` 深拷贝与不可克隆对象（函数）的边界报错**！
+
+保存为 `demo-01-node-module-fs-guard.ts`，直接运行：
+
+```ts
+// demo-01-node-module-fs-guard.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-01-node-module-fs-guard.ts
+// 直接运行（Node 22.18+/24）：node demo-01-node-module-fs-guard.ts
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 
-const dir = process.argv[2] ?? '.';
-const files = await fs.readdir(dir);
-let total = 0;
-
-for (const f of files.filter(f => f.endsWith('.md'))) {
-  const content = await fs.readFile(path.join(dir, f), 'utf-8');
-  const lines = content.split('\n').length;
-  console.log(`${f}: ${lines} 行`);
-  total += lines;
+// 1. 生产级路径穿越防线（抵御 ../ 穿越及同前缀目录绕过如 /uploads-evil）
+function resolveSafeChildPath(baseDir: string, userInput: string): string {
+  if (userInput.includes('\0')) throw new Error('NULL_BYTE_BLOCKED');
+  const root = path.resolve(baseDir);
+  const resolved = path.resolve(root, userInput);
+  const rel = path.relative(root, resolved);
+  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: ${userInput}`);
+  }
+  return resolved;
 }
-console.log(`共 ${total} 行`);
+
+// 2. 原子写盘：同目录临时文件 -> rename 原子替换
+async function writeFileAtomic(targetPath: string, content: string): Promise<void> {
+  const dir = path.dirname(targetPath);
+  await fs.mkdir(dir, { recursive: true });
+  const suffix = `${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  const tmpPath = path.join(dir, `.${path.basename(targetPath)}.${suffix}.tmp`);
+  try {
+    await fs.writeFile(tmpPath, content, 'utf8');
+    await fs.rename(tmpPath, targetPath);
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true });
+    throw err;
+  }
+}
+
+// 3. 演示 CJS 值拷贝快照 vs ESM 活绑定（Live Binding）的本质区别
+function createCjsCounterModule() {
+  let count = 0;
+  return {
+    count, // 导出当下拷贝为 0，之后 inc() 不会更新这个属性！
+    inc() {
+      count += 1;
+    },
+  };
+}
+
+function createEsmCounterModule() {
+  let count = 0;
+  return {
+    get count() {
+      return count; // ESM 活绑定等价于只读 getter，实时指向源模块槽位
+    },
+    inc() {
+      count += 1;
+    },
+  };
+}
+
+// --- 断言验证 ---
+const sandboxRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'node-demo-01-'));
+try {
+  // A. 路径安全边界测试
+  const okPath = resolveSafeChildPath(sandboxRoot, '2026/avatar.png');
+  assert.ok(okPath.startsWith(sandboxRoot));
+  assert.throws(() => resolveSafeChildPath(sandboxRoot, '../../etc/passwd'), /PATH_TRAVERSAL_BLOCKED/);
+  assert.throws(() => resolveSafeChildPath(sandboxRoot, '../sibling-dir/secret.txt'), /PATH_TRAVERSAL_BLOCKED/);
+  assert.throws(() => resolveSafeChildPath(sandboxRoot, 'a.txt\0.png'), /NULL_BYTE_BLOCKED/);
+
+  // B. 真实磁盘原子写入与更新：内容精确且无 .tmp 残留
+  const stateFile = resolveSafeChildPath(sandboxRoot, 'data/state.json');
+  await writeFileAtomic(stateFile, JSON.stringify({ rev: 1 }));
+  await writeFileAtomic(stateFile, JSON.stringify({ rev: 2 }));
+  const raw = await fs.readFile(stateFile, 'utf8');
+  assert.deepEqual(JSON.parse(raw), { rev: 2 });
+  const dirEntries = await fs.readdir(path.dirname(stateFile));
+  assert.deepEqual(dirEntries, ['state.json']);
+
+  // C. CJS 快照 vs ESM 活绑定
+  const cjs = createCjsCounterModule();
+  cjs.inc();
+  assert.equal(cjs.count, 0); // CJS 导出值停留在 0！
+
+  const esm = createEsmCounterModule();
+  esm.inc();
+  assert.equal(esm.count, 1); // ESM 活绑定实时看到 1！
+
+  // D. structuredClone 深拷贝与边界（不可克隆函数）
+  const original = { cfg: { retries: 3 }, createdAt: new Date('2026-10-01T00:00:00Z') };
+  const cloned = structuredClone(original);
+  cloned.cfg.retries = 9;
+  assert.equal(original.cfg.retries, 3);
+  assert.equal(cloned.createdAt instanceof Date, true);
+  assert.throws(() => structuredClone({ fn: () => 1 }), /could not be cloned|DataCloneError/);
+
+  console.log('✅ demo-01-node-module-fs-guard 全部 4 组路径安全/原子落盘/模块绑定断言通过');
+} finally {
+  await fs.rm(sandboxRoot, { recursive: true, force: true });
+}
 ```
 
-运行 `node count-lines.mjs ./posts`。这个 20 行脚本里有命令行参数（`process.argv`）、异步 IO、path 处理——Node 日常脚本的全部要素。`process` 全局对象也露了一脸：`process.argv` 参数、`process.env` 环境变量（第 07 篇主角）、`process.cwd()` 工作目录，后面天天见。
+---
+
+## 6. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 启动报 `SyntaxError: Cannot use import statement outside a module` | 文件后缀为 `.js` 但 `package.json` 未声明 `"type": "module"` | 新项目加 `"type": "module"`，或单脚本改用 `.mjs` 后缀 |
+| ESM 文件里写 `__dirname` 报 `ReferenceError: __dirname is not defined` | ESM 不注入 CJS 的模块包装变量 | Node 20.11+ 直接用 `import.meta.dirname`（或 `path.dirname(fileURLToPath(import.meta.url))`） |
+| 本地 `node src/app.js` 正常，PM2/systemd 启动报 `ENOENT` 找不到模板文件 | 用了相对工作目录 `process.cwd()` 而不是脚本目录 `import.meta.dirname` | 相对项目内部资源一律以 `import.meta.dirname` 为锚点拼接 |
+| 文件下载接口被传入 `../../.env` 把数据库密码下载走了 | 直接 `path.join(uploadDir, req.query.file)` 未做根目录边界校验 | 用 `path.resolve` + `path.relative` 严格拦截 `..` 与绝对路径 |
+| 用 `startsWith(baseDir)` 校验路径，结果 `/uploads-secret/a` 绕过了 `/uploads` 检查 | 字符串前缀未处理路径分隔符边界 | 改用 `path.relative(root, resolved)` 判断不以 `..` 开头且非绝对路径 |
+| 生产服务器偶发重启后本地 JSON 配置/状态文件变成 0 字节或半截乱码 | 直接 `fs.writeFile` 覆写原文件，中途进程被杀导致截断 | 改为同分区临时文件 + `fs.rename` 原子替换 |
+| 同步方法 `fs.readFileSync` 放进请求处理函数，高并发下接口延迟暴涨 | 同步磁盘 I/O 完全阻塞 Node 单线程事件循环 | 业务请求路径一律改 `fs/promises` 或 `Stream` |
+
+---
+
+## 7. 验收清单
+
+- [ ] 本机已使用 `nvm` / `fnm` 固定偶数 LTS 版本（如 Node 22/24），项目根已建 `.nvmrc` 并声明 `engines`
+- [ ] 能清晰解释 CommonJS（运行期同步 + 值拷贝）与 ESM（静态建图 + 活绑定）的差异，并在 `package.json` 正确配置 `"type": "module"`
+- [ ] 所有内置模块导入均使用 `node:` 前缀，路径定位使用 `import.meta.dirname` 而非 `process.cwd()`
+- [ ] 凡涉及用户输入拼文件路径的逻辑均经过 `resolveSafeChildPath` 防穿越校验
+- [ ] 重要本地文件落盘采用同目录 `.tmp` + `rename` 原子写入，请求路径零同步 `fs.*Sync` 调用
+- [ ] 服务入口已挂载 `unhandledRejection` 与 `uncaughtException` 诊断日志与安全退出处理
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-01-node-module-fs-guard.ts`
+
+---
+
+## 8. 练习
+
+1. **实测前缀欺骗绕过**：用 `path.resolve('/tmp/uploads-evil/a.txt').startsWith('/tmp/uploads')` 与本文的 `resolveSafeChildPath('/tmp/uploads', '../uploads-evil/a.txt')` 做对照实验。  
+   **自检**：前者错误返回 `true`（存在高危安全漏洞），后者准确抛出 `PATH_TRAVERSAL_BLOCKED`。
+2. **编写目录大文件巡检脚本**：用 `fs/promises` + `path` 递归遍历指定目录，列出所有大于 1MB 的文件（按体积降序排列），全程不得使用任何同步 `fs.*Sync` API。  
+   **自检**：在包含嵌套子目录的文件夹上运行无报错，且能正确跳过无权限读取的目录而不崩溃。
+3. **验证 Node 22+ 原生 `--env-file` 与 `--watch`**：创建一个 `.env.local` 写入 `PORT=4000`，用 `node --env-file=.env.local --watch server.mjs` 启动并修改代码观察自动重启。  
+   **自检**：终端能正确打印 `process.env.PORT === '4000'`，保存文件后 1 秒内自动重启生效。
 
 ---
 
 ## 小结
 
-- 用 nvm 管版本，项目放 `.nvmrc`；新项目一律 LTS + ESM（`"type": "module"`）。
-- CommonJS 运行时加载值拷贝，ESM 静态加载值引用；ESM 里 `__dirname` 要手动算。
-- npm scripts 有生命周期钩子；pnpm 解决幽灵依赖，值得切换。
-- `path.join`/`resolve` 别手拼路径；fs 用 `fs/promises`，大文件留给 Stream。
-
----
-
-## 练习
-
-1. 用 nvm 装 22 并设为默认，在你的博客项目根目录创建 `.nvmrc`。
-2. 写一个脚本：遍历目录，找出所有大于 1MB 的文件并列出（提示：`stat` 的 `size` 字节，除 1024 换算）。
-3. 写一个 CommonJS 文件验证"值拷贝"：导出 `let count = 0` 的模块，在另一个文件里 require 两次并自增，观察值是否共享。再用 ESM 复现，对比 live binding。
-4. 给 `package.json` 加一个 `clean` script，删除 `dist` 目录（`node -e "fs.rmSync('dist',{recursive:true})"`），并验证 `preclean` 钩子会先执行。
-
-
-## 验收清单
-
-- [ ] 能说出 `package.json` 里 `type: "module"` 的作用，以及不设它时 `import` 会报什么错
-- [ ] 用 ESM 和 CJS 各写过一个可运行脚本，并知道同一包里混用时的限制（`require` 不能加载 ESM 的顶层 await）
-- [ ] 用 `import.meta.dirname`（或 `fileURLToPath`）拿过当前文件目录，不再靠 `process.cwd()`
-- [ ] 读过 `.env`，且密钥没有硬编码进代码
-- [ ] 给 `unhandledRejection` 与 `uncaughtException` 挂了日志，进程不会静默退出
-- [ ] 用 `node --watch` 起过热更新，知道它和生产进程的区别
-- [ ] 用过 `structuredClone`，并知道它不能拷贝函数与类实例
+Node 服务端开发的第一课不是 API 列表，而是**边界意识**：模块边界（ESM + `node:` 前缀）、路径边界（防穿越 + `import.meta.dirname`）、落盘边界（原子 `rename`）、以及进程生存边界（异常日志与重启）。下一篇深入 Node 高并发的心脏：libuv 事件循环、背压流处理与 `worker_threads`。
