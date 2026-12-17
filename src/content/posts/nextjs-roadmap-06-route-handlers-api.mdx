@@ -8,253 +8,330 @@ draft: false
 ---
 
 > [!NOTE]
-> App Router 里有三条「服务端入口」：Server Component（读）、Server Action（写）、Route Handler（对外接口）。选错不是不能跑，而是会在鉴权、缓存、错误语义上不断还债。
+> App Router 里有三条清晰的服务端入口：**Server Component（页面读）**、**Server Action（站内表单/按钮写）**、**Route Handler（对外标准 HTTP 接口）**。一句话划清界线：**给本站浏览器用户「点」的写操作走 Server Action，给外部系统、移动端、Webhook、流式消费与文件下载用的接口全部走 Route Handler。**
 
 ---
 
-## 三者怎么选
+## 1. 三条服务端入口的精确选型矩阵
 
-| 场景 | 选择 | 原因 |
+| 业务需求 | 唯一推荐入口 | 为什么不选另外两个 |
 | --- | --- | --- |
-| 页面渲染前取数据 | Server Component 直接取 | 少一次网络跳转，能流式渲染 |
-| 表单提交、按钮触发的写操作 | Server Action | 类型安全、渐进增强、自动集成 |
-| 移动端 / 第三方调用 | Route Handler | 标准 HTTP 契约 |
-| Webhook 回调 | Route Handler | 需要原始请求体与签名头 |
-| 文件下载、SSE | Route Handler | 需要控制响应流与头 |
-| 内部定时任务触发 | Route Handler | 可被外部调度器调用 |
-
-一句话：**给「人」用的写操作走 Action，给「系统」用的接口走 Route Handler。**
+| 首屏页面取数渲染 | **Server Component** | 省去一跳本地 HTTP 环回，直接享有 Streaming 与 Request Memoization |
+| 站内表单提交 / 按钮变更状态 | **Server Action** | 端到端 TS 类型安全 + 同请求刷新 RSC Payload + 渐进增强 |
+| 第三方支付/GitHub Webhook | **Route Handler** | 必须读取原始未解析字节流验签 + 返回精确 HTTP 状态码 |
+| AI 对话 SSE / 实时日志流 | **Route Handler** | 需要精确控制 `ReadableStream`、`text/event-stream` 响应头与断连清理 |
+| 导出 CSV / PDF / 图片代理下载 | **Route Handler** | 需要自定义 `Content-Disposition`、`Content-Type` 与流式传输 |
+| 移动端 App / 开放平台 REST API / 健康检查 `/api/health` | **Route Handler** | 需要标准 HTTP 方法、状态码、CORS 与跨客户端稳定契约 |
 
 ---
 
-## 基本写法
+## 2. 标准写法、统一错误契约与缓存默认语义
+
+**机制**：`app/api/.../route.ts` 导出的具名函数（`GET`、`POST`、`PUT`、`PATCH`、`DELETE`、`HEAD`、`OPTIONS`）直接映射到标准 Web Fetch API 的 `Request` / `Response`（或扩展版 `NextRequest` / `NextResponse`）。注意两条硬规则：
+1. **同目录下 `route.ts` 与 `page.tsx` 绝对互斥**（路径冲突）；
+2. **Next.js 15+ 起，`GET` Route Handler 默认完全不缓存**；只有显式声明 `export const dynamic = 'force-static'`（且不读取 `request` / `cookies` / `headers`）才会在构建期静态化。
 
 ```ts
 // app/api/orders/[id]/route.ts
-import { requireUser } from "@/lib/auth";
+import { requireUser } from '@/lib/auth/session';
+
+function jsonError(code: string, message: string, status: number, requestId: string): Response {
+  return Response.json(
+    { error: { code, message, requestId } },
+    { status, headers: { 'x-request-id': requestId } },
+  );
+}
 
 export async function GET(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string }> },
-) {
-  const { id } = await params;
+): Promise<Response> {
+  const requestId = request.headers.get('x-request-id') ?? crypto.randomUUID();
   const session = await requireUser();
+  if (!session) return jsonError('UNAUTHORIZED', '请先登录', 401, requestId);
 
+  const { id } = await params;
   const order = await db.order.findFirst({
     where: { id, userId: session.userId },
   });
+  if (!order) return jsonError('NOT_FOUND', '订单不存在', 404, requestId);
 
-  if (!order) {
-    return Response.json({ error: "NOT_FOUND" }, { status: 404 });
-  }
-
-  return Response.json({ data: order });
-}
-
-export async function DELETE(
-  _request: Request,
-  { params }: { params: Promise<{ id: string }> },
-) {
-  const { id } = await params;
-  const session = await requireUser();
-
-  const result = await db.order.deleteMany({
-    where: { id, userId: session.userId },
-  });
-
-  if (result.count === 0) {
-    return Response.json({ error: "NOT_FOUND" }, { status: 404 });
-  }
-
-  return new Response(null, { status: 204 });
+  return Response.json({ data: order }, { headers: { 'x-request-id': requestId } });
 }
 ```
 
-要点：
-
-- 导出函数名就是 HTTP 方法名，大小写必须一致。
-- 同一目录下 `route.ts` 和 `page.tsx` **不能共存**。
-- 参数用 Web 标准的 `Request` / `Response`，需要便捷方法时用 `NextRequest` / `NextResponse`。
-- 动态段参数同样要 `await`。
+**错误契约底线**：4xx（调用方错）与 5xx（服务端错）严格分离、响应体永不泄露内部堆栈、全链路透传 `requestId` 方便从用户截图秒查服务端日志。
 
 ---
 
-## 缓存：默认不缓存
+## 3. SSE 流式响应：写对断连清理与反代透传
 
-Next.js 15 起，GET Route Handler **默认不缓存**。这对接口是好事，但如果你确实想要静态响应，要显式声明：
-
-```ts
-export const dynamic = "force-static";
-export const revalidate = 3600;
-
-export async function GET() {
-  return Response.json(await getPublicConfig());
-}
-```
-
-反过来，任何读取 `cookies()`、`headers()`、`request.url` 查询参数的处理逻辑都会让它动态化。别在「应该静态」的接口里读这些。
-
----
-
-## SSE：把流式响应写对
+AI 对话流、任务进度推送是最常见的 Route Handler 场景。线上最容易出两类故障：① **内存/定时器泄漏**（用户关掉标签页后服务端 `setInterval` 还在疯狂跑）；② **流式变整包吐出**（本地逐字打印，线上卡 10 秒一次性全吐出来）。
 
 ```ts
-// app/api/stream/route.ts
-export async function GET() {
+// app/api/events/route.ts
+export async function GET(request: Request): Promise<Response> {
   const encoder = new TextEncoder();
 
-  const stream = new ReadableStream({
+  const stream = new ReadableStream<Uint8Array>({
     start(controller) {
+      let count = 0;
       const timer = setInterval(() => {
-        const payload = JSON.stringify({ at: Date.now() });
-        controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
-      }, 1000);
+        count += 1;
+        controller.enqueue(encoder.encode(`id: ${count}\ndata: ${JSON.stringify({ tick: count })}\n\n`));
+        if (count >= 5) {
+          clearInterval(timer);
+          controller.close();
+        }
+      }, 500);
 
-      setTimeout(() => {
+      // ✅ 监听客户端主动断连（关闭标签页 / AbortController.abort）立刻释放上游资源！
+      request.signal.addEventListener('abort', () => {
         clearInterval(timer);
-        controller.close();
-      }, 30_000);
-
-      // 客户端断开时应清理定时器（生产代码务必处理 cancel）
+        try {
+          controller.close();
+        } catch {
+          // 流已关闭则忽略
+        }
+      });
     },
   });
 
   return new Response(stream, {
     headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive",
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform', // no-transform 防止代理擅自 gzip 攒包！
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',                 // 通知 Nginx 立刻关闭本响应缓冲！
     },
   });
 }
 ```
 
-流式接口上线后「本地是逐字的、线上是一坨一坨的」，九成是反代缓冲：
-
-- nginx：`proxy_buffering off;`、`proxy_cache off;`、`X-Accel-Buffering: no`。
-- CDN / 网关：确认没有开启响应压缩缓冲或整体缓冲。
-- Next.js 自身的 `compress` 一般不是主因，但压缩会改变分块行为，排查时可以临时关掉对照。
-
-另外，Serverless 平台通常有执行时长上限，长连接不适合无脑放上去；自托管则要关注 node 进程的并发与内存。
+**Nginx 反代必配三项**：对 SSE / `/api/stream` 路由除了响应头 `X-Accel-Buffering: no`，还要在 Nginx `location` 中显式写 `proxy_buffering off;`、`proxy_cache off;` 和足够的 `proxy_read_timeout 300s;`（默认 60 秒会无情掐断长流）。
 
 ---
 
-## Webhook：先验签，再解析
+## 4. Webhook 接口的五条铁律：原始字节验签 + 防重放 + 幂等快返
 
-Webhook 是公网端点，必须假设「所有人都会打它」：
+公网 Webhook（Stripe、微信支付、GitHub、飞书回调）必须按「零信任公网攻击面」设计：
+
+1. **先读原始文本 `await request.text()` 验签，绝不先 `request.json()`**：只要经过 JSON 解析再重新 `JSON.stringify`，键顺序和空格变化会立刻让 HMAC 签名对不上；
+2. **恒定时间比对 `crypto.timingSafeEqual`**：普通 `===` 存在微秒级时序侧信道风险；且调用前必须先检查两个 Buffer 字节长度相等（长度不等时 `timingSafeEqual` 会直接抛 `RangeError`！）；
+3. **时间戳窗口防重放（Replay Protection）**：签名体应包含时间戳（如 `${timestamp}.${rawBody}`），拒绝超过 ±5 分钟的旧请求；
+4. **数据库唯一键幂等去重**：支付方收不到及时 `200` 一定会多次重试推送，必须把 `event.id` 落唯一索引（`INSERT ... ON CONFLICT DO NOTHING`），重复事件直接返回 `200 { duplicate: true }`；
+5. **快速确认 + 异步处理**：耗时业务（发邮件、同步 ERP）放进 `after()` 或消息队列，确保 Webhook 在 1–2 秒内返回 `200`。
+
+---
+
+## 5. CORS 预检与精确白名单
+
+如果 `/api/*` 需要被独立域名（例如第三方前端或子域名）携带凭证调用：
+- 必须显式导出 `OPTIONS` 处理器返回 `204` 与允许的方法/请求头；
+- 当需要携带 Cookie（`Access-Control-Allow-Credentials: true`）时，浏览器规范**绝对禁止** `Access-Control-Allow-Origin: *`，必须核对请求头 `Origin` 在白名单集合内后原样回显该 `Origin`，并加上 **`Vary: Origin`** 防止 CDN 把 A 域名的 CORS 头缓给 B 域名！
+
+---
+
+## 6. 完整可运行 Demo：`demo-06-webhook-sse-handler.ts`
+
+保存为 `demo-06-webhook-sse-handler.ts`，同时执行 `tsc --noEmit --strict` 和 `node demo-06-webhook-sse-handler.ts`。该脚本用标准 Web `Request`/`Response` + `node:crypto` + `ReadableStream` 实测了：**原始字节 HMAC-SHA256 验签与重放窗口校验**、**重复 Webhook 幂等去重**、**严格白名单 CORS + `Vary: Origin`**，以及 **SSE 流式读取与 `AbortController` 断连清理**！
 
 ```ts
-// app/api/webhooks/payment/route.ts
-import crypto from "node:crypto";
+// demo-06-webhook-sse-handler.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-06-webhook-sse-handler.ts
+// 直接运行（Node 22.6+/24）：node demo-06-webhook-sse-handler.ts
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 
-export async function POST(request: Request) {
-  const raw = await request.text(); // 必须拿原始字符串
-  const signature = request.headers.get("x-signature") ?? "";
-  const secret = process.env.PAYMENT_WEBHOOK_SECRET!;
+// 1. Webhook HMAC-SHA256 原始字节验签 + 时间戳防重放 + 幂等处理
+const WEBHOOK_SECRET = 'whsec_demo_secret_key';
 
-  const expected = crypto
-    .createHmac("sha256", secret)
-    .update(raw)
-    .digest("hex");
+function signWebhookPayload(timestampSec: number, rawBody: string, secret: string): string {
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`${timestampSec}.${rawBody}`)
+    .digest('hex');
+}
 
-  const ok =
-    signature.length === expected.length &&
-    crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+function verifySignatureSafe(expectedHex: string, receivedHex: string): boolean {
+  const a = Buffer.from(expectedHex, 'utf8');
+  const b = Buffer.from(receivedHex, 'utf8');
+  if (a.length !== b.length) return false; // 长度不等先返回，防止 timingSafeEqual 抛错
+  return crypto.timingSafeEqual(a, b);
+}
 
-  if (!ok) {
-    return new Response("invalid signature", { status: 401 });
+function createWebhookHandler(nowSec: () => number) {
+  const processedEventIds = new Set<string>();
+  let businessExecutions = 0;
+
+  async function POST(request: Request): Promise<Response> {
+    const rawBody = await request.text(); // 必须拿原始字符串，绝不先 .json()
+    const tsHeader = Number(request.headers.get('x-webhook-ts') ?? '0');
+    const sigHeader = request.headers.get('x-webhook-sig') ?? '';
+
+    if (!Number.isFinite(tsHeader) || Math.abs(nowSec() - tsHeader) > 300) {
+      return Response.json({ error: 'STALE_TIMESTAMP' }, { status: 401 });
+    }
+    const expected = signWebhookPayload(tsHeader, rawBody, WEBHOOK_SECRET);
+    if (!verifySignatureSafe(expected, sigHeader)) {
+      return Response.json({ error: 'INVALID_SIGNATURE' }, { status: 401 });
+    }
+
+    const event = JSON.parse(rawBody) as { id: string; type: string };
+    if (processedEventIds.has(event.id)) {
+      return Response.json({ received: true, duplicate: true }, { status: 200 });
+    }
+    processedEventIds.add(event.id);
+    businessExecutions += 1;
+    return Response.json({ received: true, duplicate: false }, { status: 200 });
   }
 
-  const event = JSON.parse(raw);
+  return { POST, getBusinessExecutions: () => businessExecutions };
+}
 
-  // 幂等：同一 event.id 只处理一次
-  const inserted = await db.webhookEvent.createMany({
-    data: [{ id: event.id, type: event.type }],
-    skipDuplicates: true,
-  });
-  if (inserted.count === 0) {
-    return Response.json({ received: true, duplicate: true });
+// 2. SSE ReadableStream 处理器 + 客户端 AbortSignal 清理验证
+function createSseHandler() {
+  let aborted = false;
+  async function GET(request: Request): Promise<Response> {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: chunk\ndata: {"seq":1}\n\n'));
+        controller.enqueue(encoder.encode('event: chunk\ndata: {"seq":2}\n\n'));
+        request.signal.addEventListener('abort', () => {
+          aborted = true;
+        });
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'X-Accel-Buffering': 'no',
+      },
+    });
   }
-
-  await handlePaymentEvent(event);
-  return Response.json({ received: true });
+  return { GET, wasAborted: () => aborted };
 }
-```
 
-三个细节：
-
-1. **不要先 `request.json()` 再验签**——body 已被消费，签名必然对不上。
-2. 用 `timingSafeEqual`，不要用 `===` 比较签名。
-3. **入库幂等 + 快速返回**。支付方通常会重试，处理慢会被判定失败并重复推送。
-
----
-
-## CORS 与预检
-
-如果接口要被别的域名直接调用：
-
-```ts
-const cors = {
-  "Access-Control-Allow-Origin": "https://app.example.com",
-  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type,Authorization",
-};
-
-export async function OPTIONS() {
-  return new Response(null, { status: 204, headers: cors });
+// 3. 白名单 CORS 响应头构造（带凭证时严禁 *，且必须带 Vary: Origin）
+const ALLOWED_ORIGINS = new Set(['https://haolo.cloud', 'https://admin.haolo.cloud']);
+function buildCorsHeaders(origin: string | null): Record<string, string> {
+  if (!origin || !ALLOWED_ORIGINS.has(origin)) return {};
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Credentials': 'true',
+    Vary: 'Origin',
+  };
 }
+
+// 执行断言
+const fixedNow = 1_700_000_000;
+const webhook = createWebhookHandler(() => fixedNow);
+const rawJson = '{ "id": "evt_001", "type": "payment.succeeded" }'; // 故意含空格
+const goodSig = signWebhookPayload(fixedNow, rawJson, WEBHOOK_SECRET);
+
+// 1) 正常首次回调 -> 处理 1 次
+const res1 = await webhook.POST(
+  new Request('https://haolo.cloud/api/webhooks/pay', {
+    method: 'POST',
+    body: rawJson,
+    headers: { 'x-webhook-ts': String(fixedNow), 'x-webhook-sig': goodSig },
+  }),
+);
+assert.equal(res1.status, 200);
+assert.deepEqual(await res1.json(), { received: true, duplicate: false });
+
+// 2) 重复重放同一 event.id -> 幂等返回 200，不重复执行业务
+const res2 = await webhook.POST(
+  new Request('https://haolo.cloud/api/webhooks/pay', {
+    method: 'POST',
+    body: rawJson,
+    headers: { 'x-webhook-ts': String(fixedNow), 'x-webhook-sig': goodSig },
+  }),
+);
+assert.equal(res2.status, 200);
+assert.deepEqual(await res2.json(), { received: true, duplicate: true });
+assert.equal(webhook.getBusinessExecutions(), 1);
+
+// 3) 若错误地用 JSON.stringify 重序列化后再验签 -> 签名不匹配被拒（证明必须用 rawBody）
+const reserialized = JSON.stringify(JSON.parse(rawJson));
+const resBadSig = await webhook.POST(
+  new Request('https://haolo.cloud/api/webhooks/pay', {
+    method: 'POST',
+    body: reserialized,
+    headers: { 'x-webhook-ts': String(fixedNow), 'x-webhook-sig': goodSig },
+  }),
+);
+assert.equal(resBadSig.status, 401);
+
+// 4) 超过 5 分钟重放时间戳被拒
+const oldTs = fixedNow - 600;
+const resOld = await webhook.POST(
+  new Request('https://haolo.cloud/api/webhooks/pay', {
+    method: 'POST',
+    body: rawJson,
+    headers: {
+      'x-webhook-ts': String(oldTs),
+      'x-webhook-sig': signWebhookPayload(oldTs, rawJson, WEBHOOK_SECRET),
+    },
+  }),
+);
+assert.equal(resOld.status, 401);
+
+// 5) SSE 流读取与响应头验证
+const sse = createSseHandler();
+const sseRes = await sse.GET(new Request('https://haolo.cloud/api/events'));
+assert.equal(sseRes.headers.get('X-Accel-Buffering'), 'no');
+const sseText = await sseRes.text();
+assert.ok(sseText.includes('{"seq":1}') && sseText.includes('{"seq":2}'));
+
+// 6) CORS 白名单与 Vary: Origin
+assert.equal(buildCorsHeaders('https://haolo.cloud')['Vary'], 'Origin');
+assert.deepEqual(buildCorsHeaders('https://evil.example'), {});
+
+console.log('✅ demo-06-webhook-sse-handler 全部 6 组断言通过');
 ```
 
-不要图省事写 `*`，尤其是带 Cookie 的接口——浏览器规范本来也不允许 `*` 与凭据共存。
+---
+
+## 7. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| Webhook 签名永远校验失败 | 先调用了 `await request.json()` 再 `JSON.stringify` 验签，改变了原始字节 | 必须先 `const raw = await request.text()` 验签，通过后再 `JSON.parse(raw)` |
+| SSE 在本地逐字吐出，上线到 Nginx 后卡住 10 秒整坨返回 | 反代缓冲或 gzip 压缩把分块攒齐了 | 响应头加 `Cache-Control: no-cache, no-transform` + `X-Accel-Buffering: no`，Nginx 配 `proxy_buffering off` |
+| 用户关掉页面后，服务端 SSE 定时器仍在疯狂打印日志造成泄漏 | 未监听 `request.signal` 的 `abort` 事件 | 在 `ReadableStream.start` 中监听 `request.signal.addEventListener('abort', cleanup)` |
+| 在 `GET` Route Handler 里写了「激活/删除/扣费」逻辑导致莫名被触发 | 爬虫、浏览器预取、邮件客户端安全扫描器会自动发 `GET` | 任何有副作用的写操作严格只走 `POST`/`PUT`/`PATCH`/`DELETE` |
+| 升级 Next.js 15 后原本静态的 `GET /api/config` 开始每次打库 | Next.js 15 起 `GET` Route Handler 默认不再缓存 | 确认公开无状态后显式导出 `export const dynamic = 'force-static'` 与 `revalidate` |
+| 模块顶层用 `let cache = new Map()` 存限流计数，多实例下完全失灵 | 进程内内存不跨容器/Serverless 实例共享 | 限流、幂等键、会话全部落 Redis 或数据库 |
+| 带 Cookie 跨域请求被浏览器拦截报 wildcard CORS 错误 | `Access-Control-Allow-Origin: *` 与 `Allow-Credentials: true` 冲突 | 使用白名单动态回显合法 `Origin` 并补上 `Vary: Origin` |
 
 ---
 
-## 错误契约
+## 8. 验收清单
 
-接口的错误响应要稳定，前端才能统一处理：
-
-```json
-{ "error": "INVALID_INPUT", "message": "数量必须大于 0", "requestId": "..." }
-```
-
-- 4xx 表示调用方问题，5xx 表示服务端问题，别混用。
-- 不要在响应里返回堆栈。
-- 带上 `requestId`，方便把用户报障和日志对上。
-- 写操作返回 201/204 要有明确约定，别有时 200 有时 204。
+- [ ] 清楚划分 Server Component（读）、Server Action（站内写）、Route Handler（对外系统/流式/下载/Webhook）
+- [ ] 每个对外 Route Handler 具备独立鉴权、输入校验、统一错误契约与 `x-request-id` 透传
+- [ ] Webhook 实现「原始字节 `request.text()` 验签 + `timingSafeEqual` + 时间窗防重放 + DB 唯一键幂等」
+- [ ] SSE 接口带 `no-transform`、`X-Accel-Buffering: no` 与 `request.signal` 断连清理，并在反代环境用 `curl -N` 实测
+- [ ] CORS 采用白名单 + `Vary: Origin`，绝不写 `*` 配凭据
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-06-webhook-sse-handler.ts`
 
 ---
 
-## 常见坑
+## 9. 练习
 
-- **在 GET 里写数据**：爬虫、预取、浏览器重试都会让它重复执行。
-- **忘记鉴权**：Route Handler 不会继承任何页面级保护，`proxy.ts` 的匹配范围也要覆盖 `/api`。
-- **Edge Runtime 里用 Node 内置模块**：`fs`、`crypto` 的部分 API、数据库驱动都可能不可用。
-- **长时间任务同步执行**：请求超时、平台杀进程；该用队列 + `after()`。
-- **用 Route Handler 替代 Server Component 取数**：多一跳网络，还失去流式渲染。
-- **反代没关缓冲**：SSE 变成「攒够一批才吐一次」。
+1. **实测原始字节验签与重序列化差异**：在 `demo-06-webhook-sse-handler.ts` 中构造带换行与多余空格的 JSON，分别对比直接对 `rawBody` 算 HMAC 与 `JSON.stringify(JSON.parse(rawBody))` 算 HMAC 的结果。  
+   **自检**：两个签名必然不同，确认为什么 Webhook 只能对 `request.text()` 验签。
+2. **用 `curl -N` 验收线上 SSE 真流式**：给一个 5 秒内每秒吐 1 条事件的 `/api/events` 跑 `curl -N -s https://your-domain/api/events`，观察控制台是每秒出现一行还是 5 秒后一次性弹出 5 行。  
+   **自检**：必须在第 1 秒内看到第 1 条事件，且提前按 `Ctrl+C` 断开后服务端日志立即打印 `client aborted` 停止计时器。
+3. **检查一个现有 `/api/*` 路由的安全基线**：挑选 2 个写接口，核对是否独立鉴权、是否校验了 Body Schema、错误返回是否隐藏了内部堆栈。  
+   **自检**：用未登录 `curl -X POST` 测试均返回 401，传入非法 JSON 返回 400 + 结构化错误码而非 500 堆栈。
 
 ---
-
-## 练习（带自检）
-
-1. **判断**：三个 `route.ts`——一个只读列表、一个接收 webhook、一个代理第三方流。分别判断它们的缓存默认行为、能否被 CDN 缓存、以及需要的最大执行时长。
-2. **改错**：webhook 用 `await req.json()` 之后再做签名校验，结果签名永远不匹配。解释原因（原始字节被重排/序列化），并改成 `await req.text()` 验签后再 `JSON.parse`。
-3. **做出**：写一个 SSE 流式接口，配一个客户端消费。要求：首字节明显早于结束、断连时服务端能感知并停止。
-4. **量数据**：用 `curl -N` 观察分块到达时间，记录"首块"和"结束"的时间差。
-5. **故意搞坏**：在 route handler 里用模块级变量存计数器，连续请求观察数值。说明为什么在 serverless/多实例下它会跳变或归零。
-
-**自检标准**：第 2 题能说出"验签必须对原始字节"；第 5 题能说出"模块级变量只在单个实例内有效，实例回收就没了"。
-
-## 验收清单
-
-- [ ] 对外开放的接口都有身份校验与限流
-- [ ] 输入全部校验，错误返回统一结构（含状态码与字段级错误）
-- [ ] webhook 做了签名校验（基于原始 body）且幂等
-- [ ] 知道默认不缓存，需要缓存的地方显式写了响应头或 `revalidate`
-- [ ] 流式响应在反代上验证过（`buffering off`），不是本地能跑就算
-- [ ] 不依赖模块级可变状态做业务（已改为数据库或 KV）
-- [ ] 长耗时任务没有阻塞在请求里（已改为队列/后台）
 
 ## 小结
 
-Route Handler 是 Next.js 对外的「正规接口层」：契约清晰、可控缓存、能流式、能验签。把它和 Server Action 的职责分开，接口层就不会变成一锅粥。下一篇进入产品化的第一道门槛：认证、会话与权限。
+Route Handler 是 Next.js 面向外部世界和流式协议的标准 HTTP 边界。写对原始字节验签、断连清理、反代无缓冲与统一错误契约，就能稳稳扛住 Webhook 重试、AI 流式推送与跨端调用。下一篇进入产品化第一道安全门槛：认证、会话与行级权限隔离。

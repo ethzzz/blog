@@ -8,261 +8,279 @@ draft: false
 ---
 
 > [!NOTE]
-> 小项目的目录结构是「放文件」，大项目的目录结构是「划边界」。判断标准很简单：**半年后另一个人，能不能只看结构就知道改哪里、不会误伤别的模块。**
+> 小项目的目录结构只是「把文件放整齐」，大项目的目录结构是「**用物理边界防住 10 个工程师互相踩踏**」。唯一检验标准：**半年后一个新人接手需求，能不能靠目录和 lint 规则在 5 分钟内确定代码该写在哪、且改完绝不误伤无关业务域**。
 
 ---
 
-## 按业务域组织，而不是按文件类型
+## 1. 按业务域（Feature-First）组织，把 `app/` 压缩成纯路由编排层
 
-```ts
-// ❌ 技术分层：所有组件挤在一起，改一个功能要跳五个目录
-src/
-├── components/
-├── hooks/
-├── services/
-├── types/
-└── utils/
+**结论**：超过 15 个页面后，按文件类型分桶（`components/`、`hooks/`、`services/`、`types/`）一定会腐烂——改一个「订单退款」需求要在 6 个顶层目录里来回切标签页，而且没人敢删任何文件。正确做法是**业务域内聚 + `app/` 极薄化**：
 
-// ✅ 业务域优先
+```text
 src/
-├── app/                  # 只放路由与页面组装
+├── app/                      # 仅负责路由约定、layout 组合与页面级编排（不藏重业务逻辑）
 │   ├── (marketing)/
-│   ├── (app)/
+│   ├── (dashboard)/
 │   └── api/
-├── features/
+├── features/                 # 按业务域高内聚：组件、查询、Action、Schema、测试全放一起
 │   ├── orders/
-│   │   ├── components/
-│   │   ├── actions.ts
-│   │   ├── queries.ts
-│   │   ├── schema.ts
-│   │   └── index.ts
+│   │   ├── components/       # 仅 orders 域内部使用的组件
+│   │   ├── actions.ts        # 'use server' 写入口
+│   │   ├── queries.ts        # 'server-only' 读入口（返回 DTO）
+│   │   ├── schema.ts         # Zod Schema + 推导类型（单一契约源）
+│   │   ├── index.ts          # 唯一允许外部引用的客户端/共享公共出口
+│   │   └── server.ts         # 唯一允许外部引用的服务端公共出口（带 'server-only'！）
 │   └── billing/
-├── components/ui/        # 无业务语义的设计系统
-├── lib/                  # 跨域基础设施
-└── styles/
+├── components/ui/            # 零业务语义的设计系统原语（Button / Dialog / Table）
+└── lib/                      # 跨域底层基础设施（db / auth / logger / cache-tags）
 ```
 
-原则：
-
-- `app/` 只做**路由和数据编排**，不写业务细节。
-- 一个 feature 内部的组件、查询、Action、校验、测试放在一起。
-- 跨 feature 复用的东西才上提到 `components/ui` 或 `lib`。
-- 没有业务语义的组件（Button、Dialog、Table）才是「通用组件」。
+**关键演进（为什么要拆 `index.ts` 和 `server.ts` 两个出口）**：在 Next.js App Router 里，如果一个 feature 只有一个总 `index.ts` 同时导出了客户端组件和 `queries.ts`（带 `server-only`），只要别的客户端文件引用了这个 `index.ts`，打包器就会顺着桶文件把 `server-only` 拉进客户端直接构建崩坏！**拆分 `index.ts`（共享/客户端安全）与 `server.ts`（服务端专用）**，并严禁 `export *`，彻底消除桶文件串边界和打包体积爆炸。
 
 ---
 
-## Feature 要有公共出口
+## 2. 四条硬性依赖方向：写进 Lint 规则，不靠口头自觉
 
-每个 feature 只暴露一个 `index.ts`，外部不许深引用：
+口头约定「大家别跨模块乱 import」在赶工期时存活不超过三周。必须把以下四条单向依赖规则落成 CI 报错门禁：
 
-```ts
-// features/orders/index.ts
-export { OrderList } from "./components/order-list";
-export { createOrder } from "./actions";
-export type { OrderDTO } from "./schema";
+```text
+app/ ──► features/<domain>/{index,server} ──► components/ui/ & lib/
+                     ✕ 禁止反向依赖 app/
+                     ✕ 禁止 lib/ 或 components/ui/ 反向依赖 features/
+                     ✕ 禁止 feature A 直接深引用 feature B 内部子文件
+                     ✕ 禁止客户端文件导入任何 server.ts / server-only 模块
 ```
 
-配合 ESLint 禁止深层导入：
+用 ESLint `no-restricted-imports`（或 `eslint-plugin-boundaries` / `dependency-cruiser`）直接锁死：
 
 ```js
-// eslint.config.mjs
-"no-restricted-imports": [
-  "error",
-  {
-    patterns: [
+// eslint.config.mjs 片段
+{
+  rules: {
+    'no-restricted-imports': [
+      'error',
       {
-        group: ["@/features/*/components/*", "@/features/*/queries"],
-        message: "请从 feature 的公共出口导入",
+        patterns: [
+          {
+            group: ['@/features/*/components/*', '@/features/*/queries', '@/features/*/actions'],
+            message: '禁止绕过公共出口深引用 feature 内部文件，请从 @/features/<name> 或 /server 导入',
+          },
+        ],
       },
     ],
   },
-],
+}
 ```
-
-好处：
-
-- 重构内部文件不影响调用方。
-- 依赖方向清晰，能看到谁用了什么。
-- 减少 barrel file 导致的 bundle 意外膨胀——**公共出口要显式导出，不要 `export *`**。
 
 ---
 
-## 三条边界必须物理隔离
+## 3. 契约单一真相源：消灭「五处手抄同一份枚举」
 
-1. **Server / Client**：服务端模块加 `import "server-only"`。
-2. **数据访问 / UI**：页面不直接查库，走 feature 的 query/service。
-3. **Feature / Feature**：不允许互相深引用，跨域协作走事件、共享 DTO 或上层编排。
-
-```
-app/page.tsx
-   ↓ 只调用
-features/orders/index.ts
-   ↓
-features/orders/queries.ts（server-only）
-   ↓
-lib/db.ts
-```
-
-一旦出现 `features/orders` 直接 import `features/billing` 的内部实现，两个域就开始耦合，最终会变成「改 A 必坏 B」。
-
----
-
-## 契约单一来源
-
-大型项目里最容易失控的是「同一个概念有五种写法」：
-
-- 权限码散落在页面、Action、菜单配置里。
-- 请求/响应的类型前后端各写一份。
-- 状态枚举在数据库、后端、前端各有一套。
-
-收敛方式：
+大团队最隐蔽的维护黑洞是「同一个业务概念在数据库、Zod 校验、前端下拉框、权限表、测试工厂里各写了一遍」。强制以 `features/<domain>/schema.ts` 作为单一真相源：
 
 ```ts
 // features/orders/schema.ts
-import { z } from "zod";
+import { z } from 'zod';
 
-export const orderStatus = z.enum([
-  "pending",
-  "paid",
-  "shipped",
-  "cancelled",
-]);
+export const ORDER_STATUS = ['pending', 'paid', 'shipped', 'cancelled'] as const;
+export const orderStatusSchema = z.enum(ORDER_STATUS);
+export type OrderStatus = z.infer<typeof orderStatusSchema>;
 
 export const createOrderSchema = z.object({
-  productId: z.string().uuid(),
-  qty: z.number().int().min(1).max(99),
+  productId: z.string().min(1),
+  qty: z.coerce.number().int().min(1).max(99),
 });
-
-export type OrderStatus = z.infer<typeof orderStatus>;
 export type CreateOrderInput = z.infer<typeof createOrderSchema>;
 ```
 
-同一份 schema 用于：
-
-- Server Action 的输入校验。
-- 表单的客户端校验。
-- 测试数据工厂。
-- 必要时生成 API 文档。
-
-权限码同理，定义成常量联合类型，菜单、路由、Action 全部引用同一份。
+Server Action、表单校验、客户端筛选标签、测试数据工厂全部从这份文件消费，增删一个状态值时 `tsc` 自动在全仓标出所有需要同步的 `switch` 分支。
 
 ---
 
-## Monorepo：什么时候值得
+## 4. 何时才该拆 Monorepo，以及内部包（Internal Packages）策略
 
-出现下面两个信号再拆：
+**不要在只有 1 个 Next.js 应用时就为了「架构高级」硬上 Monorepo**——多包管理会直接抬高依赖冲突、CI 配置和本地调试成本。出现下面两个真实信号再拆：
+1. 同时存在 2 个以上独立部署的 Next.js 应用（如 C 端 `apps/web` + B 端 `apps/admin`），且需要实时同步演进数据库 Schema、权限核心或 UI 组件库；
+2. 独立发布对外的 SDK / CLI 与主应用共享契约。
 
-- 有多个 Next.js 应用（C 端、后台、运营端）共享大量代码。
-- 数据库 schema、UI 组件、鉴权逻辑需要在应用间同步演进。
+**低成本落地策略**：Monorepo 内的共享包（`packages/ui`、`packages/db`、`packages/auth`）初期优先用 **Just-in-Time Internal Packages**（在 Next.js 的 `transpilePackages: ['@repo/ui', '@repo/auth']` 直接消费 TS 源码），省掉单独维护多套打包产物；并且**共享包绝不直接读取具体应用的 `process.env`**，一律由调用方应用通过初始化函数注入配置。
 
-典型结构：
+---
 
-```
-apps/
-├── web/          # 面向用户
-├── admin/        # 内部后台
-└── docs/
-packages/
-├── ui/           # 设计系统
-├── db/           # schema 与 client
-├── auth/         # 会话与权限
-└── config/       # eslint / tsconfig / tailwind
+## 5. 高效协作三件套：小 PR、ADR 决策记录、CODEOWNERS
+
+1. **小 PR + 重构与功能拆开**：单个 PR 控制在 300–500 行内；纯目录移动/类型重构单独提 PR，绝不夹带业务逻辑改动；
+2. **用一页 ADR（Architecture Decision Record）留住「为什么这么选」**：数据库选型、会话方案、缓存策略、是否拆 Monorepo 这些高成本决策，在 `docs/adr/0003-db-session.md` 用 4 段话写清背景、决策、代价与被放弃的替代方案：
+
+```markdown
+# ADR-003：后台采用数据库会话而非纯无状态 JWT
+
+- **背景**：需要支持管理员秒级踢人下线与角色变更实时生效。
+- **决策**：Cookie 存高熵随机 Token，数据库存 SHA-256 哈希，用 React cache() 合并单请求查询。
+- **代价**：每个动态请求增加一次轻量查表，后续高并发通过 Redis 缓存缓解。
+- **放弃方案**：长效无状态 JWT（无法即时撤销）。
 ```
 
-要点：
-
-- 每个 package 有明确的 `exports`，不暴露内部路径。
-- 共享包不读应用专属环境变量。
-- 用 Turborepo / Nx 管理任务依赖与缓存。
-- 版本策略先 internal package（不发布），别一上来搞独立发版。
-
-**代价**：构建复杂度、依赖管理、CI 时间都会上升。单应用团队不要为了「显得专业」上 Monorepo。
+3. **CODEOWNERS + 克制原则（Rule of Three）**：每个 `features/<domain>/` 在 `.github/CODEOWNERS` 指定明确负责人；抽象遵守三次法则——第 1、2 次允许重复复制，真正出现第 3 个稳定调用方再抽到公共层，避免制造无人敢改的「过度抽象基座」。
 
 ---
 
-## 团队协作的工程约定
+## 6. 完整可运行 Demo：`demo-13-feature-boundary-lint.ts`
 
-### 小 PR，单一目的
+保存为 `demo-13-feature-boundary-lint.ts`，同时执行 `tsc --noEmit --strict` 和 `node demo-13-feature-boundary-lint.ts`。该脚本实现了一个**零依赖的业务域架构守护器（Architecture Boundary Guard）**——一次检出「跨 feature 深引用」「公共层 `lib/` 反向依赖业务域」「客户端导入 `server.ts`」以及「模块循环依赖环」，可直接放进 CI 当架构守门员！
 
-- 一个 PR 只做一件事，控制在几百行以内。
-- 重构与功能分开提交，否则 review 无法聚焦。
-- 提交信息写清「为什么」，而不只是「改了什么」。
+```ts
+// demo-13-feature-boundary-lint.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-13-feature-boundary-lint.ts
+// 直接运行（Node 22.6+/24）：node demo-13-feature-boundary-lint.ts
+import assert from 'node:assert/strict';
 
-### 架构决策记录（ADR）
+interface ImportEdge {
+  readonly from: string;
+  readonly to: string;
+  readonly fromIsClient?: boolean;
+}
 
-不可逆或高成本的选择，写一页 ADR：
+function getFeatureName(filePath: string): string | null {
+  const m = filePath.match(/^features\/([^/]+)\//);
+  return m?.[1] ?? null;
+}
 
+function isFeaturePublicEntry(filePath: string): boolean {
+  return /^features\/[^/]+\/(index|server)\.ts$/.test(filePath);
+}
+
+// 1. 架构依赖方向与边界规则审计
+function checkArchitectureBoundaries(edges: readonly ImportEdge[]): string[] {
+  const violations: string[] = [];
+
+  for (const edge of edges) {
+    const fromFeature = getFeatureName(edge.from);
+    const toFeature = getFeatureName(edge.to);
+
+    // 规则 1：lib/ 与 components/ui/ 绝不能反向依赖 features/ 或 app/
+    if ((edge.from.startsWith('lib/') || edge.from.startsWith('components/ui/')) && (toFeature || edge.to.startsWith('app/'))) {
+      violations.push(`禁止底层反向依赖上层: ${edge.from} -> ${edge.to}`);
+    }
+
+    // 规则 2：任何外部模块（app 或其他 feature）不得绕过 index.ts / server.ts 深引用 feature 内部文件
+    if (toFeature && fromFeature !== toFeature && !isFeaturePublicEntry(edge.to)) {
+      violations.push(`禁止绕过公共出口深引用: ${edge.from} -> ${edge.to}`);
+    }
+
+    // 规则 3：客户端文件禁止导入任意 feature 的 server.ts
+    if (edge.fromIsClient && edge.to.endsWith('/server.ts')) {
+      violations.push(`禁止客户端导入服务端出口: ${edge.from} -> ${edge.to}`);
+    }
+  }
+
+  return violations;
+}
+
+// 2. DFS 检测模块依赖环（Circular Dependency）
+function detectCycles(edges: readonly ImportEdge[]): string[][] {
+  const adj = new Map<string, string[]>();
+  for (const { from, to } of edges) {
+    const list = adj.get(from) ?? [];
+    list.push(to);
+    adj.set(from, list);
+  }
+
+  const state = new Map<string, 'visiting' | 'done'>();
+  const stack: string[] = [];
+  const cycles: string[][] = [];
+
+  function dfs(node: string): void {
+    state.set(node, 'visiting');
+    stack.push(node);
+    for (const next of adj.get(node) ?? []) {
+      const s = state.get(next);
+      if (s === 'visiting') {
+        const idx = stack.indexOf(next);
+        cycles.push([...stack.slice(idx), next]);
+      } else if (!s) {
+        dfs(next);
+      }
+    }
+    stack.pop();
+    state.set(node, 'done');
+  }
+
+  for (const node of adj.keys()) {
+    if (!state.has(node)) dfs(node);
+  }
+  return cycles;
+}
+
+// 场景 A：合规架构 -> 0 违规、0 循环依赖
+const cleanEdges: readonly ImportEdge[] = [
+  { from: 'app/orders/page.tsx', to: 'features/orders/server.ts' },
+  { from: 'app/orders/page.tsx', to: 'features/orders/index.ts' },
+  { from: 'features/orders/server.ts', to: 'features/orders/queries.ts' },
+  { from: 'features/orders/queries.ts', to: 'lib/db.ts' },
+  { from: 'features/orders/components/OrderCard.tsx', to: 'components/ui/Button.tsx', fromIsClient: true },
+];
+assert.deepEqual(checkArchitectureBoundaries(cleanEdges), []);
+assert.deepEqual(detectCycles(cleanEdges), []);
+
+// 场景 B：违规架构 -> 精准捕获全部 3 类边界违规 + 1 条循环依赖
+const brokenEdges: readonly ImportEdge[] = [
+  { from: 'features/orders/actions.ts', to: 'features/billing/queries.ts' }, // 跨 feature 深引用
+  { from: 'lib/format.ts', to: 'features/orders/index.ts' },                 // lib 反向依赖业务域
+  { from: 'app/orders/ClientToolbar.tsx', to: 'features/orders/server.ts', fromIsClient: true }, // 客户端引服务端出口
+  { from: 'features/orders/index.ts', to: 'features/billing/index.ts' },
+  { from: 'features/billing/index.ts', to: 'features/orders/index.ts' },     // 环！
+];
+const violations = checkArchitectureBoundaries(brokenEdges);
+assert.equal(violations.length, 3);
+const cycles = detectCycles(brokenEdges);
+assert.equal(cycles.length, 1);
+assert.deepEqual(cycles[0], [
+  'features/orders/index.ts',
+  'features/billing/index.ts',
+  'features/orders/index.ts',
+]);
+
+console.log('✅ demo-13-feature-boundary-lint 全部断言通过');
 ```
-# ADR-003 会话方案选择数据库会话
-
-## 背景
-需要支持管理员强制下线与权限即时生效。
-
-## 决策
-使用数据库会话，Cookie 存随机 token，库内存哈希。
-
-## 代价
-每次请求多一次查询，通过 React cache + Redis 缓解。
-
-## 替代方案
-JWT：无法即时撤销，放弃。
-```
-
-半年后新人会感谢这份记录，而不是对着一堆代码猜。
-
-### 预览环境
-
-每个 PR 部署一个 preview，产品和设计能在合并前点一遍。Next.js 的部署平台大多原生支持；自托管可以用 Docker + 动态域名。
-
-### 所有权
-
-用 CODEOWNERS 或文档明确每个 feature 的负责人。没有 owner 的模块，最后一定变成垃圾场。
 
 ---
 
-## 避免过度设计
+## 7. 常见坑速查表
 
-三条克制原则：
-
-1. **Rule of Three**：第三次重复才抽象，前两次允许复制。
-2. **不为假想需求留钩子**：没有第二个调用方的「通用层」就是负债。
-3. **先解决问题，再提炼模式**：架构是复盘出来的，不是预判出来的。
-
-一个典型反例：项目初期就设计插件系统、事件总线、微前端，结果业务还没跑通，团队先被基础设施拖死。
-
----
-
-## 常见坑
-
-- **`lib/utils.ts` 变成垃圾桶**：什么函数都往里塞，最后没人敢删。
-- **`export *` 的 barrel file**：打包体积失控，循环依赖难查。
-- **根布局被所有人修改**：每次合并都冲突；布局应保持稳定，业务逻辑下沉。
-- **共享包依赖应用代码**：依赖方向倒挂，Monorepo 变成一团。
-- **没有边界检查**：只能靠 review 里的「记得别这么写」。
-- **文档缺失**：架构只存在于某个人脑子里。
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 在一个 `features/orders/index.ts` 里用 `export *` 混合导出客户端组件和 DB 查询，引发构建失败 | 单桶文件把 `server-only` 模块拉进了客户端依赖图 | 拆成 `index.ts`（共享/客户端安全）与 `server.ts`（服务端专用），禁止 `export *` |
+| `lib/utils.ts` 长到 2,000 行成了无人敢动的垃圾桶 | 缺少业务域归属，所有辅助函数无脑塞进公共工具 | 按领域拆分（`lib/date.ts`、`features/orders/pricing.ts`），业务规则回迁对应 feature |
+| 改了 `billing` 一个内部函数导致 `orders` 报错崩溃 | 缺少跨 feature 导入门禁，团队互相深引用内部文件 | 用 ESLint `no-restricted-imports` 或 `dependency-cruiser` 强制只走公共出口 |
+| 单应用团队拆了 8 个 Monorepo 子包，改一个字段要编 3 次 | 过早抽象与盲目拆包 | 遵守 Rule of Three，单应用保持单包 Feature-First 即可 |
+| 根 `app/layout.tsx` 每个 PR 都在合并冲突 | 所有人把全局弹窗、业务统计、特定页逻辑全塞进根布局 | 根布局保持极简稳定，业务外壳下沉到路由组 `(dashboard)/layout.tsx` |
+| 共享包里直接写了 `process.env.WEB_API_URL` 导致管理端构建失败 | 共享包强绑定某个应用的私有环境变量 | 共享包通过 `createClient({ apiBase })` 依赖注入接收配置 |
 
 ---
 
-## 练习（带自检）
+## 8. 验收清单
 
-1. **判断**：给出一棵目录树，找出"跨 feature 直接 import"的地方，并说明它会在什么时候变成事故（比如改一处的连带影响）。
-2. **改错**：团队靠口头约定"不要跨模块引用"，三个月后失效。用 `no-restricted-imports` 或等价 lint 规则把边界变成机器可查的，并给出配置片段。
-3. **做出**：从零加一条新 feature（目录、路由、数据层、action、测试），要求不改动公共层与其它 feature。
-4. **量数据**：记录加这条 feature 时改动了几个文件、构建时间变化多少，用来说明"边界清晰"的实际收益。
-5. **故意搞坏**：制造一个循环依赖（A 引 B、B 引 A），观察构建报错或运行时 `undefined`，并说出你会用什么工具提前发现。
+- [ ] 项目按 `app/`（薄编排）+ `features/<domain>/`（内聚）+ `components/ui/` + `lib/` 分层清晰
+- [ ] 每个 feature 拆分 `index.ts` 与 `server.ts` 显式公共出口，杜绝 `export *` 桶文件灾难
+- [ ] 跨 feature 深引用与底层反向依赖已配置自动化 lint/CI 拦截（不靠人工 Review 记忆）
+- [ ] 领域 Schema、权限码、状态枚举均保持单一真相源
+- [ ] 关键不可逆架构决策在 `docs/adr/` 有简洁记录，各业务域有明确 CODEOWNERS
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-13-feature-boundary-lint.ts`
 
-**自检标准**：第 2 题能给出能真正拦住 import 的配置（而不是文档里的一句话）；第 5 题能说出循环依赖在 ESM 下的典型症状是"某个导出在初始化时为 undefined"。
+---
 
-## 验收清单
+## 9. 练习
 
-- [ ] 目录按 feature 切，而不是按 `components/`、`hooks/` 切
-- [ ] 模块边界有 lint 规则兜底，CI 会拦
-- [ ] 公共层（UI 组件、工具、类型）与业务层分明，公共层不反向依赖业务
-- [ ] 新功能不需要改公共层就能加完
-- [ ] 服务端与客户端的代码物理隔离（`server/` 或 `server-only`）
-- [ ] 团队对"一段代码该放哪"有唯一答案（写在 README 里）
-- [ ] 构建时间与影响面有记录，改动能被量化
+1. **画出并审计你当前项目的依赖方向**：挑 3 个核心业务目录，检查是否存在 `lib/` 引用业务目录、或两个业务域互相直接导入内部文件。  
+   **自检**：把发现的依赖边填进 `demo-13-feature-boundary-lint.ts` 跑一遍，所有违规项和循环环全部清零。
+2. **为项目补上 `no-restricted-imports` 门禁**：在 ESLint 配置中禁止外部深引用 `@/features/*/queries` 与 `@/features/*/components/*`，故意写一行违规导入跑 `pnpm lint`。  
+   **自检**：lint 必须报 error 阻断合并，改成从公共出口导入后通过。
+3. **写一份真实的 1 页 ADR**：针对你手头项目选一个关键决策（如「为什么选 Prisma 还是 Drizzle」「为什么暂不上 Monorepo」），按「背景 / 决策 / 代价 / 放弃方案」四段写完。  
+   **自检**：控制在 200–400 字内，半年后的新人只看这页就能理解取舍理由。
+
+---
 
 ## 小结
 
-大型项目的架构不是「更复杂的目录」，而是**更清晰的依赖方向**：app 编排、feature 内聚、lib 提供基础设施、跨域走公共出口。把边界写进 lint、把决策写进 ADR、把所有权写进 CODEOWNERS，团队规模上来后才不会互相踩踏。最后一篇，我们把这些能力串成一个真实的多租户 SaaS。
+大型 Next.js 仓库的治理核心不是造复杂框架，而是把**单向依赖方向**写死在目录结构与 CI 门禁里：`app/` 编排、`features/` 内聚并区分客户端/服务端出口、`lib/` 不反向依赖业务。下一篇讲让产品真正能被搜索与跨语言访问的能力：Metadata、SEO 与国际化。

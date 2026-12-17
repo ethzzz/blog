@@ -8,209 +8,321 @@ draft: false
 ---
 
 > [!NOTE]
-> App Router 的目录结构不是「文件放哪」的问题，而是**架构本身**。一个 `layout.tsx` 放在哪一层，决定了哪些状态能保留、哪些代码会重复执行、导航时哪些部分不重新渲染。
+> App Router 的目录结构不是「文件放哪好看」的洁癖问题，而是**运行时的组件树架构本身**。一个 `layout.tsx`、`loading.tsx`、`error.tsx` 放在哪一层目录，直接决定了导航时哪些 React 状态持久保留、哪些 Suspense 骨架被触发、以及错误被哪一层兜住。
 
 ---
 
-## 文件约定速查
+## 1. 文件约定与运行时真实嵌套层级
 
-一个路由段的目录里，下面这些文件各有明确语义：
+**结论**：App Router 的 8 个特殊文件并不是平级并列的，它们在同一路由段目录内会被 Next.js 按**固定内外顺序**自动组装成一棵 React 组件树：
 
-| 文件 | 作用 | 关键行为 |
-| --- | --- | --- |
-| `page.tsx` | 页面入口 | 使该段成为可访问路由 |
-| `layout.tsx` | 持久布局 | 导航时不重新挂载，可嵌套 |
-| `template.tsx` | 模板 | 每次导航重新挂载，适合入场动画 |
-| `loading.tsx` | 加载态 | 自动包一层 Suspense |
-| `error.tsx` | 错误边界 | 必须是 Client Component |
-| `not-found.tsx` | 404 | 由 `notFound()` 触发 |
-| `route.ts` | HTTP 处理器 | 与 `page.tsx` 互斥 |
-| `default.tsx` | 并行路由兜底 | 硬导航时渲染 |
+```text
+<Layout>                         ← layout.tsx（跨子路由导航持久不卸载）
+  <Template>                     ← template.tsx（每次导航换新 key，强制重新挂载）
+    <ErrorBoundary fallback={Error}>     ← error.tsx（必须是 'use client'，抓不住同级 layout 的错！）
+      <Suspense fallback={Loading}>      ← loading.tsx（只包住同级 page 与子段，不遮挡 layout）
+        <NotFoundBoundary fallback={NotFound}>  ← not-found.tsx
+          <Page />               ← page.tsx
+        </NotFoundBoundary>
+      </Suspense>
+    </ErrorBoundary>
+  </Template>
+</Layout>
+```
 
-目录名也有语义：
+**机制（一眼看穿两个经典困惑）**：
+1. 为什么同目录的 `error.tsx` **抓不到**同目录 `layout.tsx` 里抛出的错误？看上面这棵树一目了然——`<ErrorBoundary>` 在 `<Layout>` **内部**！要兜住某个 `layout.tsx` 的错误，必须把 `error.tsx` 放在它的**父级目录**（根布局本身则靠 `app/global-error.tsx` 兜底）；
+2. 为什么同目录的 `loading.tsx` 不会把导航栏和侧边栏盖掉？因为 `<Suspense>` 在 `<Layout>` 内部，只替换内容区。
 
-- `(group)`：路由组，**不进 URL**，用来共享布局或按业务分域。
-- `[id]`：动态段。
-- `[...slug]`：通配段，必须匹配至少一段。
-- `[[...slug]]`：可选通配段，连根路径都能匹配。
-- `@modal`：插槽，配合并行路由。
-- `(.)`、`(..)`、`(...)`：拦截路由的相对层级。
+| 特殊文件 / 目录 | 语义与关键约束 |
+| --- | --- |
+| `page.tsx` | 使当前目录成为可公开访问的路由叶子（与同级 `route.ts` 互斥） |
+| `layout.tsx` | 持久布局；**收不到 `searchParams`**，也不能直接拿到子路由的 `params` |
+| `template.tsx` | 每次导航重建实例，适合入场过渡动画或每页独立埋点 `useEffect` |
+| `loading.tsx` | 自动套在 `<Page>` 外的 `<Suspense>` 骨架 |
+| `error.tsx` / `global-error.tsx` | React ErrorBoundary（必须写 `'use client'`）；`global-error.tsx` 必须自带 `<html><body>` |
+| `not-found.tsx` | 由 `notFound()` 触发；支持按业务子目录分别定制 404 视图 |
+| `default.tsx` | 并行路由插槽在硬刷新无法匹配子路径时的兜底视图（漏写必 404） |
+| `(group)` / `_private` | `(group)` 路由组不进 URL；`_folder` 私有目录彻底退出路由系统（可就近放 `_components`） |
+| `[id]` / `[...slug]` / `[[...slug]]` | 单段动态 / 至少一段通配 / 可选通配（含空路径 `/`） |
 
 ---
 
-## layout 与 template：一个常被忽略的差别
+## 2. `layout.tsx` vs `template.tsx` 与详情页状态残留
 
-`layout.tsx` 在客户端导航时**保持挂载**。这意味着：
-
-- 布局里的 Client Component 状态不会丢。
-- 布局里的 `fetch` 不会因为子路由切换而重跑。
-- 但布局**收不到子路由的 `params`**，也**不会因为 `searchParams` 变化而重渲染**。
-
-`template.tsx` 则相反：每次导航都重新挂载。需要「切换页面时重置表单/播放动画」时用它。
+**结论**：90% 的场景用 `layout.tsx`；但要警惕同类型组件复用导致的状态残留——从 `/posts/a` 软导航到 `/posts/b` 时，虽然 `page.tsx` 重新渲染了，但挂载在同一位置的客户端子组件如果没换 `key`，内部的 `useState`（比如评论框草稿、折叠面板状态）**不会自动重置**！
 
 ```tsx
-// app/(dashboard)/template.tsx
-export default function Template({ children }: { children: React.ReactNode }) {
-  return <div className="animate-in">{children}</div>;
+// app/posts/[slug]/page.tsx
+import { CommentBox } from './CommentBox';
+
+export default async function PostPage({ params }: { params: Promise<{ slug: string }> }) {
+  const { slug } = await params;
+  const post = await getPost(slug);
+  // ✅ 显式传 key={slug}：切换文章时强制卸载旧 CommentBox 并挂载新实例，防止草稿串页
+  return <CommentBox key={slug} postId={post.id} />;
 }
 ```
 
-> 经验：90% 的场景用 `layout`，剩下 10% 里有一半其实是「状态该提升到 URL」。真正需要 `template` 的场景很少。
+如果确实需要整个路由段每次切换都重置所有子状态或重播 CSS 入场动画，才使用 `template.tsx`——底层原理其实就是 Next.js 每次导航给 `<Template key={pathname}>` 换一个新 `key`。
 
 ---
 
-## 路由组：把 URL 和代码结构解耦
+## 3. 路由组 `(group)` 与多根布局（Multiple Root Layouts）
 
-最常见的后台结构：
+路由组把「代码按业务分域」和「公网 URL 路径」彻底解耦，最经典的用途有两个：
+1. **隔离公开营销页与登录后后台的布局与动态边界**（避免后台鉴权壳污染营销页静态化）；
+2. **多根布局**：去掉顶层 `app/layout.tsx`，分别在 `app/(marketing)/layout.tsx` 和 `app/(admin)/layout.tsx` 各自渲染 `<html><body>`，彻底隔离字体、主题样式或第三方脚本。
 
-```
+```text
 app/
-├── (auth)/
-│   ├── login/page.tsx        → /login
-│   └── register/page.tsx     → /register
-├── (dashboard)/
-│   ├── layout.tsx            → 带侧边栏的壳
-│   ├── orders/page.tsx       → /orders
-│   └── settings/page.tsx     → /settings
-└── layout.tsx                → 根布局
+├── (marketing)/
+│   ├── layout.tsx        → 自带 <html><body>（纯静态，零后台依赖）
+│   ├── page.tsx          → /
+│   └── pricing/page.tsx  → /pricing
+└── (admin)/
+    ├── layout.tsx        → 自带 <html><body>（后台侧边栏 + Antd/ThemeProvider）
+    └── orders/page.tsx   → /orders
 ```
 
-`(auth)` 和 `(dashboard)` 不出现在 URL 里，但各自可以有独立布局。更进一步，**多个根布局**也是允许的：让登录页和后台拥有完全不同的 `<html>` 结构。
-
-```
-app/
-├── (marketing)/layout.tsx   → 自带 <html><body>
-└── (app)/layout.tsx         → 自带 <html><body>
-```
-
-注意：一旦使用多个根布局，导航在两个根之间切换会**整页刷新**，这是预期行为。
+**坑与边界**：
+- **不同路由组不能解析出相同的 URL**（比如 `(a)/about/page.tsx` 和 `(b)/about/page.tsx` 同时指向 `/about`，构建直接冲突报错）；
+- 跨**不同根布局**导航（从 `/pricing` 点到 `/orders`）必然触发浏览器整页硬刷新，不会保留客户端状态。
 
 ---
 
-## 动态段与类型安全
-
-Next.js 15 之后，页面收到的 `params` 是 Promise：
+## 4. 动态段、`generateStaticParams` 与 `dynamicParams`
 
 ```tsx
-type Props = { params: Promise<{ slug: string }> };
+// app/posts/[slug]/page.tsx
+import { notFound } from 'next/navigation';
+
+interface Props {
+  params: Promise<{ slug: string }>;
+}
+
+// 1) 构建期批量预生成静态页面列表
+export async function generateStaticParams(): Promise<Array<{ slug: string }>> {
+  const slugs = await listPublishedSlugs();
+  return slugs.map((slug) => ({ slug }));
+}
+
+// 2) false 表示未在 generateStaticParams 里列出的任意路径直接返回 404，不回源查库！
+//    内容站/文档站开启可防爬虫随机枚举 slug 压垮数据库；大型 UGC/电商站保持 true 按需 ISR 生成
+export const dynamicParams = false;
 
 export default async function PostPage({ params }: Props) {
   const { slug } = await params;
+  // 永远校验动态参数格式，别把脏 slug 直接塞进 SQL 或文件路径
+  if (!/^[a-z0-9-]+$/.test(slug)) notFound();
+
   const post = await getPost(slug);
   if (!post) notFound();
-  return <Article post={post} />;
+  return <article>{post.title}</article>;
 }
 ```
-
-`generateStaticParams` 决定构建期预渲染哪些值：
-
-```tsx
-export async function generateStaticParams() {
-  const posts = await listPublishedPosts();
-  return posts.map((p) => ({ slug: p.slug }));
-}
-
-export const dynamicParams = false; // 未列出的 slug 直接 404
-```
-
-`dynamicParams = false` 是个很有用的开关：内容站不希望搜索引擎抓到任意 slug 组合时，把它关掉。
 
 ---
 
-## 并行路由 + 拦截路由：模态框的正确姿势
+## 5. 并行路由 `@slot` + 拦截路由 `(.)` 实现「弹窗 + 独立页」双形态
 
-这是 App Router 最容易被低估的能力。目标：列表页点详情，弹模态框；直接访问详情 URL，又是完整页面。
+**结论**：像 Instagram / GitHub Issue 那样「从列表点击弹模态框、但复制 URL 给别人或按 F5 刷新打开完整详情页」，靠的是**并行路由（同时在同一 layout 渲染多个独立槽）+ 拦截路由（软导航时截胡到 `@modal` 槽）**。
 
-```
+```text
 app/orders/
-├── layout.tsx
-├── page.tsx
-├── @modal/
-│   ├── default.tsx
-│   └── (..)orders/[id]/page.tsx   ← 拦截软导航
-└── [id]/page.tsx                  ← 硬导航/刷新时的完整页
+├── layout.tsx                    → 接收 { children, modal } 两个并行槽
+├── page.tsx                      → /orders 列表页
+├── [id]/page.tsx                 → /orders/123 完整独立详情页（硬刷新/直链走这里）
+└── @modal/
+    ├── default.tsx               → 必须返回 null！硬刷新或访问 /orders 时兜底，否则 404！
+    └── (.)[id]/page.tsx          → 拦截同级 [id]，软导航点进 /orders/123 时渲染为弹窗
 ```
 
-- 软导航进入 `/orders/123` 时，`@modal` 插槽渲染拦截版本。
-- 刷新或直接打开时，`@modal` 用 `default.tsx` 兜底，完整页正常渲染。
+**拦截层级相对符号速记**（记住：**按 URL 路由段计数，`(group)` 和 `@slot` 不算一层！**）：
+- `(.)`：匹配**同一路由段层级**；
+- `(..)`：匹配**上一层路由段**；
+- `(..)(..)`：匹配**上两层路由段**；
+- `(...)`：直接从 **`app/` 根路由**开始匹配（深层目录里最不容易数错）。
 
-```tsx
-// app/orders/layout.tsx
-export default function Layout({
-  children,
-  modal,
-}: {
-  children: React.ReactNode;
-  modal: React.ReactNode;
-}) {
-  return (
-    <>
-      {children}
-      {modal}
-    </>
-  );
-}
-```
-
-坑在于：**拦截路由只对客户端软导航生效**。任何导致整页加载的操作（刷新、外链进入、`window.location`）都会走完整页。所以详情页必须能独立工作，模态框只是增强。
+**核心约束**：拦截路由只在**客户端软导航**生效；任何硬刷新、新标签页打开、外链直达都会绕过拦截走完整 `[id]/page.tsx`，因此**千万不能把拦截路由当安全权限边界**，且关闭弹窗必须用 `router.back()` 回到列表路由。
 
 ---
 
-## metadata：别在客户端拼 SEO
+## 6. `generateMetadata` 与 React `cache()` 请求合并
 
-静态元数据直接导出对象，动态的用 `generateMetadata`：
+动态 SEO 元数据必须在服务端完成，且 `generateMetadata` 与 `page.tsx` 通常需要读取同一条数据库记录——如果直接各查一次库，每次访问都会发出双倍 SQL：
 
 ```tsx
+import { cache } from 'react';
+import type { Metadata } from 'next';
+
+// 用 React cache() 包装单次请求内去重：generateMetadata 和 Page 共用同一次查询结果
+const getPostCached = cache(async (slug: string) => db.post.findUnique({ where: { slug } }));
+
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { slug } = await params;
-  const post = await getPost(slug);
-  if (!post) return {};
+  const post = await getPostCached(slug);
+  if (!post) return { title: '未找到文章' };
   return {
     title: post.title,
     description: post.excerpt,
-    openGraph: { images: [post.cover] },
+    openGraph: { title: post.title, images: [post.coverUrl] },
   };
 }
 ```
 
-要点：
-
-- 配置 `metadataBase`，否则 OG 图片会是相对路径，社交平台抓不到。
-- `generateMetadata` 与页面会**并行取数**，不要在里面做重复查询；用 React `cache()` 包一层请求函数。
-- 客户端组件里不能导出 metadata。需要动态标题时，把页面保持为 Server Component，只把交互区抽成客户端岛屿。
+根布局务必配置 `metadataBase: new URL('https://haolo.cloud')`，否则相对路径的 OG 图片在微信/Twitter 分享卡片中会解析失败（完整 SEO/i18n 详见第 14 篇）。
 
 ---
 
-## 常见坑
+## 7. 完整可运行 Demo：`demo-02-route-matcher.ts`
 
-- **同一路径在两个路由组里重复定义**：构建报错，或行为取决于匹配顺序。
-- **在 `layout` 里读 `searchParams`**：布局根本拿不到，别白费劲。
-- **`loading.tsx` 放太高**：整个段都进同一个骨架，子路由之间的快速切换会闪烁。
-- **路由组命名带业务含义却指望它出现在 URL 里**：括号目录永远不进 URL。
-- **拦截路由当权限控制**：它只是导航行为，不构成任何安全边界。
+保存为 `demo-02-route-matcher.ts`，同时执行 `tsc --noEmit --strict` 和 `node demo-02-route-matcher.ts`。该脚本用纯 TypeScript 实现了 App Router 的核心路由解析引擎：处理 `(group)` 剥离、`_private` 忽略、`[id]`/`[...slug]`/`[[...slug]]` 优先级匹配、路由组 URL 冲突检测，以及并行路由 `@modal` 软导航拦截 vs 硬刷新回落 `default.tsx`！
+
+```ts
+// demo-02-route-matcher.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-02-route-matcher.ts
+// 直接运行（Node 22.6+/24）：node demo-02-route-matcher.ts
+import assert from 'node:assert/strict';
+
+interface RouteEntry {
+  readonly filePath: string;
+  readonly urlSegments: readonly string[];
+  readonly hasParallelModal: boolean;
+  readonly hasModalDefault: boolean;
+}
+
+// 1. 将 app/ 目录路径归一化为公网 URL 段：剥离 (group)，忽略 _private
+function toUrlSegments(appRelativeFile: string): readonly string[] | null {
+  const parts = appRelativeFile.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (parts.some((p) => p.startsWith('_'))) return null; // 私有目录不参与路由
+  const withoutLeaf = parts.slice(0, -1); // 去掉 page.tsx
+  return withoutLeaf.filter((seg) => !(seg.startsWith('(') && seg.endsWith(')')));
+}
+
+// 2. 检测不同路由组是否撞出相同公网 URL（构建期必拦错误）
+function detectRouteCollisions(files: readonly string[]): string[] {
+  const seen = new Map<string, string>();
+  const collisions: string[] = [];
+  for (const file of files) {
+    const segs = toUrlSegments(file);
+    if (!segs) continue;
+    const key = '/' + segs.join('/');
+    const prev = seen.get(key);
+    if (prev) {
+      collisions.push(`URL 冲突 ${key}: ${prev} <-> ${file}`);
+    } else {
+      seen.set(key, file);
+    }
+  }
+  return collisions;
+}
+
+// 3. 动态段 / 通配段 / 可选通配段匹配（静态优先 > 动态 > 通配）
+function matchSegments(
+  pattern: readonly string[],
+  actual: readonly string[],
+): Record<string, string | string[]> | null {
+  const params: Record<string, string | string[]> = {};
+  for (let i = 0; i < pattern.length; i += 1) {
+    const pat = pattern[i];
+    if (pat === undefined) break;
+    if (pat.startsWith('[[...') && pat.endsWith(']]')) {
+      const name = pat.slice(5, -2);
+      params[name] = actual.slice(i); // 可选通配允许 0 段
+      return params;
+    }
+    if (pat.startsWith('[...') && pat.endsWith(']')) {
+      const name = pat.slice(4, -1);
+      const rest = actual.slice(i);
+      if (rest.length === 0) return null; // 必选通配至少 1 段
+      params[name] = rest;
+      return params;
+    }
+    const seg = actual[i];
+    if (seg === undefined) return null;
+    if (pat.startsWith('[') && pat.endsWith(']')) {
+      params[pat.slice(1, -1)] = seg;
+    } else if (pat !== seg) {
+      return null;
+    }
+  }
+  return pattern.length === actual.length ? params : null;
+}
+
+// 4. 模拟并行路由 + 拦截路由在软导航 vs 硬刷新下的渲染分支
+function resolveModalNavigation(
+  navType: 'soft' | 'hard',
+  entry: Pick<RouteEntry, 'hasParallelModal' | 'hasModalDefault'>,
+): 'intercept-modal' | 'full-page-with-default' | '404-missing-default' {
+  if (navType === 'soft' && entry.hasParallelModal) return 'intercept-modal';
+  if (entry.hasParallelModal && !entry.hasModalDefault) return '404-missing-default';
+  return 'full-page-with-default';
+}
+
+// 执行断言
+assert.deepEqual(toUrlSegments('(marketing)/pricing/page.tsx'), ['pricing']);
+assert.equal(toUrlSegments('orders/_components/Card.tsx'), null);
+
+const collisions = detectRouteCollisions([
+  '(marketing)/about/page.tsx',
+  '(company)/about/page.tsx',
+  '(dashboard)/orders/page.tsx',
+]);
+assert.equal(collisions.length, 1);
+assert.ok(collisions[0]?.includes('/about'));
+
+assert.deepEqual(matchSegments(['orders', '[id]'], ['orders', '42']), { id: '42' });
+assert.equal(matchSegments(['docs', '[...slug]'], ['docs']), null);
+assert.deepEqual(matchSegments(['docs', '[...slug]'], ['docs', 'a', 'b']), { slug: ['a', 'b'] });
+assert.deepEqual(matchSegments(['docs', '[[...slug]]'], ['docs']), { slug: [] });
+
+assert.equal(resolveModalNavigation('soft', { hasParallelModal: true, hasModalDefault: true }), 'intercept-modal');
+assert.equal(resolveModalNavigation('hard', { hasParallelModal: true, hasModalDefault: true }), 'full-page-with-default');
+assert.equal(resolveModalNavigation('hard', { hasParallelModal: true, hasModalDefault: false }), '404-missing-default');
+
+console.log('✅ demo-02-route-matcher 全部断言通过');
+```
 
 ---
 
-## 练习（带自检）
+## 8. 常见坑速查表
 
-1. **判断**：给出目录 `app/(marketing)/pricing/page.tsx`、`app/(shop)/cart/page.tsx`、`app/blog/[slug]/page.tsx`。哪些 URL 会冲突？路由组为什么能共存？如果两个组里都有 `layout.tsx`，哪个生效？
-2. **改错**：从 `/blog/a` 跳到 `/blog/b` 时，页面里的 `useState` 没有重置，导致 b 页显示 a 页的展开状态。解释原因，并给出两种修法。
-3. **做出**：用并行路由做"列表 + 详情"同屏布局（`@list` / `@detail`），要求直接刷新详情 URL 时两个槽都有内容，且没有 `default.tsx` 时报错能被你解释。
-4. **量数据**：同一条慢路由，分别在有 `loading.tsx` 和无 `loading.tsx` 的情况下，用 `curl -w "%{time_starttransfer}"` 记录首字节时间，说明流式到底省了什么。
-5. **故意搞坏**：用拦截路由 `(.)photo/[id]` 做弹窗预览，然后直接在新标签页打开该 URL——观察全页版本与弹窗版本各走哪套文件，并说明为什么会这样。
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 同目录写了 `error.tsx`，但 `layout.tsx` 抛错时直接白屏 | 运行时组件树里 `<ErrorBoundary>` 在 `<Layout>` 内部 | 将 `error.tsx` 放到父级目录，根布局错误交由 `app/global-error.tsx` 兜底 |
+| 两个路由组同时定义了 `/about`，构建报错或路由错乱 | `(group)` 不进 URL，导致公网路径冲突 | 保证每个公网路径在全仓只对应唯一一个 `page.tsx` |
+| 从 `/posts/a` 切到 `/posts/b`，评论框或折叠面板残留上一页状态 | 同位置同类型客户端组件被 React 原地复用 | 给状态组件加 `key={slug}`，或该层改用 `template.tsx` |
+| 并行路由 `@modal` 软导航正常，一按 F5 刷新直接 404 | 缺少 `@modal/default.tsx` 兜底 | 每个 `@slot` 目录必须配 `default.tsx`（模态框槽返回 `null`） |
+| 试图在 `layout.tsx` 里读取 `searchParams` 获取筛选条件 | 布局跨导航复用，设计上不接收 `searchParams` | 在 `page.tsx` 读取 `searchParams`，或客户端用 `useSearchParams` + `<Suspense>` |
+| `generateMetadata` 和 `page.tsx` 导致每次请求把同一条 SQL 跑两遍 | 未做请求内去重 | 用 React `cache()` 包裹数据读取函数 |
+| 分享链接到微信/Twitter 时 OG 封面图裂开 | 未在根布局设置 `metadataBase` 导致生成相对 URL | 在根布局导出 `metadataBase: new URL('https://haolo.cloud')` |
 
-**自检标准**：第 2 题能说出"同层级同类型组件被复用，state 不会重置"，修法是 `key` 或 `layout` 分层；第 4 题能说出"流式提前送出的是 HTML 外壳，不是数据"。
+---
 
-## 验收清单
+## 9. 验收清单
 
-- [ ] 能画出自己项目的路由树，标出每个 `layout` 的作用范围
-- [ ] 路由组用过一次，且能解释"不改变 URL"这一点
-- [ ] 详情页切换时状态会正确重置（`key` 或结构分层）
-- [ ] 慢页面有 `loading.tsx`，且浏览器里能看到流式填充
-- [ ] 并行路由的两个槽都有 `default.tsx`，硬刷新不 404
-- [ ] 知道 `not-found.tsx` 放在哪一层只影响哪一层
-- [ ] 动态段参数做了校验（非法 slug 直接 404，而不是把脏参数透传到查询）
+- [ ] 能画出同一路由段内 `layout > template > error > loading > not-found > page` 的嵌套顺序，解释 `error.tsx` 为何抓不住同级 `layout` 的错
+- [ ] 能用路由组 `(group)` 隔离不同布局或静态/动态边界，且零 URL 路径冲突
+- [ ] 详情页切换时通过 `key={id}` 保证客户端局部状态正确重置
+- [ ] 使用并行路由 `@slot` 时已配齐 `default.tsx`，硬刷新不出现 404
+- [ ] 动态段参数均经过格式校验（非法参数直接 `notFound()`），内容站合理设置 `dynamicParams`
+- [ ] `generateMetadata` 与 `page.tsx` 通过 React `cache()` 共享同一次查询
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-02-route-matcher.ts`
+
+---
+
+## 10. 练习
+
+1. **修复同级组件状态串页**：建一条 `/items/[id]` 路由，在子客户端组件里放一个 `useState('')` 备注输入框，先复现从 `/items/1` 切到 `/items/2` 时输入文字残留，再通过 `key={id}` 修复。  
+   **自检**：加 `key={id}` 后切换路由输入框立刻清空，而外层 `layout.tsx` 侧边栏状态依然保持不变。
+2. **搭建并行 + 拦截弹窗并实测硬刷新**：实现 `/photos` 列表、`/photos/[id]` 完整页、`@modal/(.)[id]/page.tsx` 弹窗与 `@modal/default.tsx`。  
+   **自检**：列表点击弹出模态框且 URL 变为 `/photos/1`；按 F5 刷新后呈现完整详情页且无 404；删掉 `default.tsx` 后刷新复现 404 并能解释原因。
+3. **验证 `generateMetadata` + `cache()` 请求合并**：在数据函数里加一行 `console.count('db.getPost')`，分别测试未包 `cache()` 与包了 `cache()` 访问详情页时的控制台打印次数。  
+   **自检**：未包时每次请求打印 2 次，包上 React `cache()` 后严格降为 1 次。
+
+---
 
 ## 小结
 
-路由文件约定本质是在回答三个问题：**哪些 UI 要持久（layout）、哪些要重挂（template）、哪些要并行（@slot）**。把这三点想清楚，目录结构自然就是架构图。下一篇进入最关键的一题：Server 与 Client 的边界到底怎么划。
+路由文件约定本质上在回答四个架构问题：**哪些 UI 跨导航持久（`layout`）、哪些必须重建（`template` / `key`）、哪些流式独立加载（`loading` / `<Suspense>`）、哪些同屏多视图协作（`@slot` + 拦截路由）**。下一篇进入整个 App Router 最核心的分水岭：Server / Client 组件边界。

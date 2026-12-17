@@ -7,270 +7,279 @@ category: Next.js学习路线
 draft: false
 ---
 
-前 13 篇讲的是"能不能跑"，这一篇讲"能不能被找到"。对内容站、SaaS 官网、电商来说，**SEO 是功能需求，不是运营需求**——它决定了你的页面在搜索结果里长什么样、能不能被抓到、多语言版本会不会互相打架。
+> [!NOTE]
+> 前 13 篇解决的是「应用跑得稳不稳」，这一篇解决的是「**用户和搜索引擎能不能找到你、分享卡片好不好看、多语言版本会不会互相抢排名**」。对于内容站、SaaS 官网、文档和电商来说，SEO 与 i18n 是一级架构需求，必须从路由和缓存第一天就设计对。
 
-Next.js 的 Metadata API 把这堆东西收进了框架：不用手写 `<head>`，但**继承规则和优先级必须搞清楚**，否则会出现"明明写了 description，线上却是另一段"。
+---
 
-## 两套写法，一条继承链
+## 1. Metadata API 的继承链与四条铁律
 
-```tsx
-// 静态：值在构建期确定
-import type { Metadata } from "next";
+**结论**：Next.js 沿路由树自上而下（Root Layout → Segment Layout → Page）收集并合并 `metadata` / `generateMetadata`，但合并不等于「深合并」。
 
-export const metadata: Metadata = {
-	title: "任务管理 · NoteLab",
-	description: "把任务、筛选与协作放在一个页面里。",
-};
-
-// 动态：需要读 params / 外部数据
-export async function generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<Metadata> {
-	const { id } = await params;
-	const task = await getTask(id);
-	if (!task) return { title: "任务不存在" };
-	return {
-		title: task.title,
-		description: task.summary.slice(0, 120),
-		openGraph: { images: [`/api/og/task/${id}`] },
-	};
-}
-```
-
-两条硬规则：
-
-- **同一个文件里不能同时导出 `metadata` 和 `generateMetadata`**，会直接报错。
-- **子段覆盖父段，但是"浅合并"**：子段写了 `openGraph`，不会丢父段的 `openGraph.title`，但**数组会被整体替换**（比如 `keywords`）。
+四条必须吃透的硬规则：
+1. **同文件互斥**：同一个文件只能导出静态 `metadata` 或动态 `generateMetadata` 之一；
+2. **浅合并陷阱**：子段定义了 `openGraph: { title: '定价' }` 会**整体替换**父段的 `openGraph` 对象（父段里的 `openGraph.images` 会悄悄丢掉！），必须把需要保留的公共字段显式展开或封装共享 `buildMetadata()` 工厂；
+3. **`metadataBase` 必填**：根布局必须设置 `metadataBase: new URL('https://haolo.cloud')`，否则相对路径的 `canonical` 与 `openGraph.images` 在构建期可能退化成 `http://localhost:3000/...`；
+4. **`title.template` 防双后缀**：根布局写了 `title: { default: 'NoteLab', template: '%s · NoteLab' }` 后，子页只写 `title: '定价'` 即可（写成 `'定价 · NoteLab'` 会拼出 `'定价 · NoteLab · NoteLab'`；确实要跳过模板时用 `title: { absolute: '完整标题' }`）。
 
 ```tsx
-// 根布局：给全站兜底 + 标题模板
+// app/layout.tsx（根布局基座）
+import type { Metadata } from 'next';
+
 export const metadata: Metadata = {
-	metadataBase: new URL("https://haolo.cloud"),
-	title: { default: "NoteLab", template: "%s · NoteLab" },   // 子页只写 title，自动拼后缀
-	description: "笔记、任务与协作工具。",
-	openGraph: { type: "website", siteName: "NoteLab" },
+  metadataBase: new URL('https://haolo.cloud'),
+  title: { default: 'NoteLab', template: '%s · NoteLab' },
+  description: '工程化、全栈与 AI 应用实践。',
+  openGraph: {
+    type: 'website',
+    siteName: 'NoteLab',
+    images: [{ url: '/og/default.png', width: 1200, height: 630 }],
+  },
+  twitter: { card: 'summary_large_image' },
 };
 ```
 
-**`metadataBase` 必须设**。不设的话，相对 URL（OG 图、canonical）在构建时只能猜，产物里会出现 `http://localhost:3000/...`——这条在预发环境测不出来，上线后才被社交平台抓出一堆坏图。
+---
 
-## 页面级的七个必写项
+## 2. 页面级 SEO 七件套与 `noindex` 误区
 
-```tsx
-export const metadata: Metadata = {
-	title: "定价",
-	description: "按席位计费，随时升降级。",
-	alternates: { canonical: "/pricing" },          // 1) 归一化，防重复内容
-	openGraph: {
-		title: "定价 · NoteLab",
-		description: "按席位计费，随时升降级。",
-		url: "/pricing",
-		images: [{ url: "/og/pricing.png", width: 1200, height: 630 }],   // 2) 1200×630
-	},
-	twitter: { card: "summary_large_image" },        // 3) 大图卡片
-	robots: { index: true, follow: true },           // 4) 明确允许
-};
-```
+| 必写项 | 推荐值 / 规格 | 漏写的真实后果 |
+| --- | --- | --- |
+| `title` | 中文控制在 20 字内（英文 50–60 字符） | 过长在搜索结果被截断，丢失核心关键词 |
+| `description` | 80–120 字精准摘要 | 搜索引擎随机抓取正文导航文字拼凑摘要 |
+| `alternates.canonical` | 指向唯一规范 URL（如 `/posts/foo`） | 带 `?utm_source=` 参数或大小写变体稀释页面权重 |
+| `openGraph.images` | **1200×630** 公开可访问绝对 URL | 微信、飞书、X/Twitter 分享卡片变纯文字或裁切畸形 |
+| `twitter.card` | `'summary_large_image'` | X/Slack 仅展示干瘪小图标 |
+| `robots` | 后台/草稿/搜索结果页显式 `index: false, follow: false` | 仅靠 `robots.txt` 的 `Disallow` **拦不住外部链接带进来的索引**，必须输出 `<meta name="robots" content="noindex">`！ |
+| JSON-LD | `<script type="application/ld+json">` | 缺失文章发布时间、面包屑、FAQ 等搜索富媒体展示 |
 
-五项容易被漏掉的：
+**JSON-LD 安全细节（容易被忽略的 XSS 风险）**：用 `dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}` 注入来自数据库的文章标题时，如果标题里恰好含 `</script><script>alert(1)</script>`，直接导致脚本逃逸 XSS！**序列化 JSON-LD 务必把 `<` 转义为 `\u003c`**（`JSON.stringify(obj).replace(/</g, '\\u003c')`）。
 
-1. **`canonical`**：同一个内容有多个 URL（带参数、带尾斜杠、www 与非 www）时，告诉搜索引擎哪个是正主。不做的话权重会被摊薄。
-2. **OG 图尺寸 1200×630**：别的尺寸在多数平台会被裁切。
-3. **`twitter.card`**：不写就只有一条纯文本链接。
-4. **`robots`**：后台、草稿、搜索结果页应该 `noindex`——**靠 `robots.txt` 拦不住，必须用 meta**（`robots.txt` 只阻止抓取，页面仍可能被索引）。
-5. **`title` 长度**：中文建议 20 字内，超出在结果页会被截断成省略号。
+---
 
-## 动态 OG 图：一行代码出图
+## 3. 动态 OG 图（`ImageResponse`）：三个必踩坑
 
 ```tsx
-// app/og/route.tsx
-import { ImageResponse } from "next/og";
+// app/api/og/route.tsx
+import { ImageResponse } from 'next/og';
 
-export const runtime = "nodejs";
-
-export async function GET(req: Request) {
-	const title = new URL(req.url).searchParams.get("title") ?? "NoteLab";
-
-	return new ImageResponse(
-		(
-			<div style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", width: "100%", height: "100%", padding: 64, background: "#0b0b0c", color: "#fff" }}>
-				<div style={{ fontSize: 28, opacity: 0.7 }}>haolo.cloud</div>
-				<div style={{ fontSize: 64, lineHeight: 1.2 }}>{title}</div>
-				<div style={{ fontSize: 24, opacity: 0.6 }}>前端 · 全栈 · 工程化</div>
-			</div>
-		),
-		{ width: 1200, height: 630 },
-	);
+export async function GET(request: Request) {
+  const title = new URL(request.url).searchParams.get('title')?.slice(0, 60) ?? 'NoteLab';
+  return new ImageResponse(
+    (
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'space-between',
+          width: '100%',
+          height: '100%',
+          padding: 64,
+          background: '#0b0b0c',
+          color: '#ffffff',
+        }}
+      >
+        <div style={{ fontSize: 28, opacity: 0.7 }}>haolo.cloud</div>
+        <div style={{ fontSize: 60, lineHeight: 1.25 }}>{title}</div>
+        <div style={{ fontSize: 24, opacity: 0.6 }}>全栈 · 架构 · 工程化</div>
+      </div>
+    ),
+    {
+      width: 1200,
+      height: 630,
+      headers: { 'Cache-Control': 'public, max-age=86400, s-maxage=604800' },
+    },
+  );
 }
 ```
 
-三个注意点：
+三个必防坑：
+1. **底层 Satori 引擎只支持 Flexbox**（写 CSS `display: grid` 会报错或静默错位）；
+2. **中文字体必须显式传入 `fonts` Buffer**（内置默认字体仅含拉丁字符，渲染中文会全变豆腐块）；
+3. **必须加缓存头与长度截断**（`title.slice(0, 60)`），防止恶意爬虫构造不同 `?title=` 参数把服务端 CPU 渲染打满（甚至给动态 OG 入口加 HMAC 签名防盗刷）。
 
-- `ImageResponse` 里的 JSX **只支持 flex 布局**（内部用的是 satori），写 `grid` 会静默失效；
-- **它是运行时渲染**，每次请求都算一遍，所以要缓存（`Cache-Control` 或 CDN），否则社交平台抓取会拖慢你的服务；
-- 字体要显式加载（`fonts` 选项），默认字体不支持中文——**中文 OG 图必须传字体文件**，否则全是方块。
+---
 
-## sitemap、robots 与结构化数据
+## 4. `app/sitemap.ts` 与 `app/robots.ts`
 
-```ts
-// app/sitemap.ts
-import type { MetadataRoute } from "next";
+- **`app/sitemap.ts`**：只列出**真实可索引（200 且非 `noindex`）的已发布页面**，带上准确 `lastModified`；超过 50,000 条 URL 时用 Next.js 原生 `generateSitemaps()` 分片；
+- **`app/robots.ts`**：明确声明 `sitemap: 'https://haolo.cloud/sitemap.xml'`，仅屏蔽 `/admin`、`/api`、`/preview`；**上线前务必核对生产环境的 `robots.txt` 没有残留测试环境遗留的 `Disallow: /`**！
 
-export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
-	const posts = await listPublishedPosts();
-	return [
-		{ url: "https://haolo.cloud/", changeFrequency: "weekly", priority: 1 },
-		...posts.map(p => ({
-			url: `https://haolo.cloud/posts/${p.slug}`,
-			lastModified: p.updatedAt,
-			changeFrequency: "monthly" as const,
-			priority: 0.7,
-		})),
-	];
-}
-```
+---
 
-```ts
-// app/robots.ts
-import type { MetadataRoute } from "next";
-
-export default function robots(): MetadataRoute.Robots {
-	return {
-		rules: [{ userAgent: "*", allow: "/", disallow: ["/admin", "/api", "/preview"] }],
-		sitemap: "https://haolo.cloud/sitemap.xml",
-	};
-}
-```
-
-**结构化数据**（JSON-LD）是让搜索结果出现富媒体摘要的唯一途径：
-
-```tsx
-export default async function PostPage({ params }: { params: Promise<{ slug: string }> }) {
-	const { slug } = await params;
-	const post = await getPost(slug);
-	const jsonLd = {
-		"@context": "https://schema.org",
-		"@type": "Article",
-		headline: post.title,
-		datePublished: post.publishedAt,
-		author: { "@type": "Person", name: "Ethan" },
-	};
-
-	return (
-		<article>
-			<script
-				type="application/ld+json"
-				// JSON-LD 必须序列化后注入，不能直接塞对象
-				dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
-			/>
-			<h1>{post.title}</h1>
-		</article>
-	);
-}
-```
-
-`@type` 要和页面内容一致（文章用 `Article`，商品用 `Product`，FAQ 用 `FAQPage`）。**乱标会被判为垃圾结构化数据**，比不标更糟。
-
-## 国际化：路由段是唯一可靠的方案
+## 5. 国际化（i18n）：基于 `[locale]` 路由段是 SEO 与缓存的唯一正解
 
 ```text
 app/
 ├── [locale]/
-│   ├── layout.tsx            # <html lang={locale}> + 语言切换
-│   ├── page.tsx
-│   └── pricing/page.tsx
+│   ├── layout.tsx        # <html lang={locale} dir={locale === 'ar' ? 'rtl' : 'ltr'}>
+│   ├── page.tsx          # /zh、/en
+│   └── pricing/page.tsx  # /zh/pricing、/en/pricing
 └── api/
 ```
 
-```tsx
-// app/[locale]/layout.tsx
-export function generateStaticParams() {
-	return [{ locale: "zh" }, { locale: "en" }];   // 静态生成两套
+**为什么严禁只靠 Cookie 或 `Accept-Language` 在同一 URL 下切语言**：
+1. **SEO 灾难**：Googlebot / Baiduspider 抓取同一个 `/pricing` 不带 Cookie，非默认语言永远无法被收录；
+2. **静态化与 CDN 缓存全灭**：页面一旦读取 `cookies()` 决定语言，整站瞬间从 `○` 变成 `ƒ Dynamic`，CDN 命中率归零！
+
+**正确设计**：
+- 每种语言拥有独立 URL（`/zh/pricing`、`/en/pricing`）+ `generateStaticParams` 静态预生成；
+- 每个页面输出完整 **`alternates.languages`（`hreflang`）** 并必须包含 **`x-default`** 兜底，且所有语言页之间互指（A 指向 B，B 必须指回 A，否则搜索引擎忽略整组 `hreflang`）；
+- Cookie 和 `Accept-Language` 只在用户首次访问根路径 `/` 时由 `proxy.ts` 做一次重定向记忆，绝不参与具体 `[locale]` 页面的渲染！
+
+---
+
+## 6. 完整可运行 Demo：`demo-14-seo-i18n-validator.ts`
+
+保存为 `demo-14-seo-i18n-validator.ts`，同时执行 `tsc --noEmit --strict` 和 `node demo-14-seo-i18n-validator.ts`。该脚本实现了一个**Next.js Metadata 合成、标题防双后缀、多语言 `canonical`/`hreflang` 校验与防 XSS JSON-LD 序列化器**！
+
+```ts
+// demo-14-seo-i18n-validator.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-14-seo-i18n-validator.ts
+// 直接运行（Node 22.6+/24）：node demo-14-seo-i18n-validator.ts
+import assert from 'node:assert/strict';
+
+const SUPPORTED_LOCALES = ['zh', 'en'] as const;
+type Locale = (typeof SUPPORTED_LOCALES)[number];
+
+interface SeoPageInput {
+  readonly siteOrigin: string;
+  readonly siteName: string;
+  readonly locale: Locale;
+  readonly pathname: string; // 不含 locale 前缀，如 '/pricing'
+  readonly rawTitle: string;
+  readonly description: string;
+  readonly ogImagePath: string;
+  readonly isPrivate?: boolean;
 }
 
-export default async function LocaleLayout({ children, params }: {
-	children: React.ReactNode;
-	params: Promise<{ locale: string }>;
-}) {
-	const { locale } = await params;
-	if (!["zh", "en"].includes(locale)) notFound();   // 关键：白名单
-	return (
-		<html lang={locale} dir={locale === "ar" ? "rtl" : "ltr"}>
-			<body>{children}</body>
-		</html>
-	);
+// 1. 标题模板拼接 + 防止重复拼接站点后缀（如 '定价 · NoteLab · NoteLab'）
+function resolveTitle(rawTitle: string, siteName: string): string {
+  const suffix = ` · ${siteName}`;
+  const clean = rawTitle.endsWith(suffix) ? rawTitle.slice(0, -suffix.length) : rawTitle;
+  return `${clean}${suffix}`;
 }
+
+// 2. 生成绝对 URL 的 canonical、OG 图与完整互指 hreflang（含 x-default）
+function buildSeoMetadata(input: SeoPageInput) {
+  const base = new URL(input.siteOrigin);
+  const normPath = input.pathname === '/' ? '' : input.pathname;
+  const canonical = new URL(`/${input.locale}${normPath}`, base).href;
+  const ogImageUrl = new URL(input.ogImagePath, base).href;
+
+  const languages: Record<string, string> = {};
+  for (const loc of SUPPORTED_LOCALES) {
+    languages[loc] = new URL(`/${loc}${normPath}`, base).href;
+  }
+  languages['x-default'] = new URL(`/en${normPath}`, base).href;
+
+  return {
+    title: resolveTitle(input.rawTitle, input.siteName),
+    description: input.description,
+    canonical,
+    ogImageUrl,
+    languages,
+    robots: input.isPrivate ? 'noindex, nofollow' : 'index, follow',
+  };
+}
+
+// 3. 安全 JSON-LD 序列化（转义 '<' 防止 </script> 闭合注入 XSS）
+function serializeJsonLd(data: Record<string, unknown>): string {
+  return JSON.stringify(data).replace(/</g, '\\u003c');
+}
+
+// 4. 校验 SEO 产物是否符合上线红线
+function auditSeoOutput(meta: ReturnType<typeof buildSeoMetadata>): string[] {
+  const errs: string[] = [];
+  if (meta.canonical.includes('localhost')) errs.push('canonical 包含 localhost');
+  if (!meta.ogImageUrl.startsWith('https://')) errs.push('og:image 不是 https 绝对地址');
+  if (!meta.languages['x-default']) errs.push('缺少 hreflang x-default');
+  if (meta.title.split(' · ').length > 2) errs.push(`标题疑似重复拼接站点后缀: ${meta.title}`);
+  return errs;
+}
+
+// 执行断言 1：正常多语言页生成合规绝对 URL 与互指 hreflang
+const pricingMeta = buildSeoMetadata({
+  siteOrigin: 'https://haolo.cloud',
+  siteName: 'NoteLab',
+  locale: 'zh',
+  pathname: '/pricing',
+  rawTitle: '定价 · NoteLab', // 故意重复写了后缀，resolveTitle 自动去重
+  description: '按席位透明计费，随时升级或取消。',
+  ogImagePath: '/og/pricing.png',
+});
+assert.equal(pricingMeta.title, '定价 · NoteLab');
+assert.equal(pricingMeta.canonical, 'https://haolo.cloud/zh/pricing');
+assert.equal(pricingMeta.ogImageUrl, 'https://haolo.cloud/og/pricing.png');
+assert.equal(pricingMeta.languages['en'], 'https://haolo.cloud/en/pricing');
+assert.equal(pricingMeta.languages['x-default'], 'https://haolo.cloud/en/pricing');
+assert.equal(pricingMeta.robots, 'index, follow');
+assert.deepEqual(auditSeoOutput(pricingMeta), []);
+
+// 执行断言 2：私有后台页强制 noindex
+const adminMeta = buildSeoMetadata({
+  siteOrigin: 'https://haolo.cloud',
+  siteName: 'NoteLab',
+  locale: 'zh',
+  pathname: '/admin',
+  rawTitle: '后台管理',
+  description: '内部控制台',
+  ogImagePath: '/og/default.png',
+  isPrivate: true,
+});
+assert.equal(adminMeta.robots, 'noindex, nofollow');
+
+// 执行断言 3：JSON-LD 转义拦截 </script> 注入攻击
+const maliciousJsonLd = serializeJsonLd({
+  '@context': 'https://schema.org',
+  '@type': 'Article',
+  headline: 'Test </script><script>alert(1)</script>',
+});
+assert.equal(maliciousJsonLd.includes('</script>'), false);
+assert.ok(maliciousJsonLd.includes('\\u003c/script>'));
+
+console.log('✅ demo-14-seo-i18n-validator 全部断言通过');
 ```
 
-**为什么用 `/en/...` 而不是 cookie 或 `Accept-Language` 自动跳转**：
+---
 
-- 每个语言有**独立可分享的 URL**，能分别被索引（SEO 的唯一正确做法）；
-- CDN 能分别缓存；
-- 用户能手动固定语言，不会被"猜错"反复跳走。
-
-自动跳转（读 `Accept-Language` 再 302）是常见错误：**搜索引擎抓到的永远是默认语言**，其它版本等于不存在。
-
-### hreflang：告诉搜索引擎"这些是同一页的不同语言"
-
-```tsx
-export const metadata: Metadata = {
-	alternates: {
-		canonical: "/zh/pricing",
-		languages: {
-			zh: "/zh/pricing",
-			en: "/en/pricing",
-			"x-default": "/en/pricing",   // 兜底版本
-		},
-	},
-};
-```
-
-漏了这一步，多语言站点会出现"两个语言版本互相竞争同一批关键词"。
-
-### 多语言下的缓存陷阱
-
-```tsx
-// ❌ 用 cookie 决定语言 → 整条路由动态化，CDN 缓存全失效
-const locale = (await cookies()).get("locale")?.value ?? "zh";
-```
-
-语言从**路由段**取（`params.locale`），不从 cookie 取。cookie 只用于"记住用户上次选的"，用来做**首次重定向**，不参与渲染。
-
-## 常见坑
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| 线上 description 不是自己写的 | 父子段浅合并 + 数组整体替换 | 在产生该页面的那一层显式覆盖 |
-| OG 图是 `localhost:3000` | 没设 `metadataBase` | 在根布局设置 |
-| 社交平台抓不到图 | 相对路径 / 尺寸不对 / 需要鉴权 | 用绝对路径 + 1200×630 + 公开可访问 |
-| 中文 OG 图全是方块 | 没加载中文字体 | `ImageResponse` 传 `fonts` |
-| 后台页面被搜到 | 只做了 `robots.txt` | 加 `robots: { index: false }` |
-| 多语言互相抢排名 | 没有 hreflang / canonical 指错 | 每个语言页都写 `alternates.languages` |
-| 切换到英文后还是中文 | 文案写死在组件里，没走字典 | 统一 `messages` 读取 |
-| 语言切换后 404 | `params` 是 Promise，没 await | `const { locale } = await params` |
+| --- | --- | --- |
+| 子页只改了 `openGraph.title`，结果分享卡片的封面图不见了 | Metadata 嵌套对象是浅合并，子段整体替换了父段 `openGraph` | 封装共享 `buildMetadata()` 工厂显式保留默认 `images` |
+| 社交分享抓到的 `og:image` 是 `http://localhost:3000/og.png` | 根布局漏设 `metadataBase` | 在 `app/layout.tsx` 强制配置 `metadataBase: new URL('https://...')` |
+| 子页标题在线上变成「定价 · NoteLab · NoteLab」 | 子页手动拼了站点后缀，根布局 `title.template` 又拼了一遍 | 子页只写短标题 `'定价'`，或使用 `title: { absolute: '...' }` |
+| 动态 OG 图里中文全部渲染成方块 | Satori 默认无中文字体 | 在 `ImageResponse` 的 `fonts` 参数里传入本地中文字体子集文件 |
+| 给后台加了 `robots.txt` 的 `Disallow: /admin`，Google 里照样能搜到 | `robots.txt` 只禁抓取、不禁外链收录 | 后台布局必须同时输出 `robots: { index: false, follow: false }` |
+| 多语言站点全站静态化失效、CDN 命中率归零 | 在页面/布局里直接读 `cookies()` 决定当前语言 | 语言改走 `[locale]` 路由段 + `generateStaticParams`，Cookie 仅作首次重定向 |
+| JSON-LD 注入用户标题引发页面脚本闭合 XSS | `JSON.stringify` 未转义 `<` 字符 | 统一使用 `.replace(/</g, '\\u003c')` 序列化 |
 
-## 练习（带自检）
+---
 
-1. **判断**：根布局写了 `title.template: "%s · NoteLab"`，某个子页写了 `title: "定价 · NoteLab"`。线上标题会变成什么？为什么？
-2. **改错**：线上分享卡片没有图，代码里 `openGraph.images` 写的是 `"/og/home.png"`。列出三个可能原因并逐一说明怎么验。
-3. **做出**：给文章页做动态 OG 图，要求中文正常显示、尺寸 1200×630、响应带缓存头。
-4. **量数据**：用 `curl` 抓页面 HTML，检查 `canonical`、`og:image`、`hreflang` 三处是否都是绝对 URL 且正确。
-5. **故意搞坏**：把语言从路由段改成读 cookie，观察构建符号（是否变 `ƒ`）与两套语言是否还能各自被 CDN 缓存。
+## 8. 验收清单
 
-**自检标准**：第 1 题能说出"模板会再拼一次后缀，变成'定价 · NoteLab · NoteLab'"；第 5 题能说出"用 cookie 决定语言会让整条路由动态化，且 CDN 无法按语言分缓存"。
+- [ ] 根布局已配置 `metadataBase` 与 `title.template`，页面标题无双后缀现象
+- [ ] 每个公开可索引页均有唯一 `title`、`description`、`canonical` 与 `1200×630` 绝对地址 OG 图
+- [ ] 后台、草稿、搜索结果页均带 `robots: { index: false, follow: false }`
+- [ ] `app/sitemap.ts` 与 `app/robots.ts` 在线上返回 200 且内容准确，无测试环境的 `Disallow: /`
+- [ ] JSON-LD 序列化已对 `<` 做 `\u003c` 转义，防脚本注入
+- [ ] 多语言采用 `[locale]` 路由段 + `generateStaticParams` + 互指 `hreflang`（含 `x-default`），不在页面内读 Cookie 切语言
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-14-seo-i18n-validator.ts`
 
-## 验收清单
+---
 
-- [ ] 根布局设了 `metadataBase` 与 `title.template`
-- [ ] 每个可索引页面都有唯一的 `title`、`description`、`canonical`
-- [ ] OG 图是绝对 URL、1200×630、公开可访问
-- [ ] 后台/草稿/预览页有 `robots: { index: false }`
-- [ ] `sitemap.ts` 只收录已发布内容，且 `lastModified` 是真实更新时间
-- [ ] `robots.ts` 指向 sitemap，且没把全站 disallow
-- [ ] 文章页有 JSON-LD，`@type` 与内容一致
-- [ ] 多语言用路由段，每页都有 `alternates.languages` 含 `x-default`
-- [ ] `<html lang>` 随语言变化，切换语言后 URL 与内容都变
+## 9. 练习
+
+1. **用 `curl` 审计线上 HTML 的四大 SEO 标签**：对你的一篇公开详情页执行 `curl -s https://your-domain/... | grep -iE 'canonical|og:image|hreflang|application/ld\+json'`。  
+   **自检**：`canonical` 和 `og:image` 必须全部是 `https://` 绝对 URL 且不出现 `localhost` 或重复站点后缀。
+2. **验证 JSON-LD 防 XSS 转义**：向 `serializeJsonLd` 传入包含 `</script><img src=x>` 的标题，再把输出重新 `JSON.parse`。  
+   **自检**：原始字符串不含 `<` 字符，且 `JSON.parse` 后无损还原出原字符串内容（合法 JSON Unicode 转义）。
+3. **验证 `[locale]` 路由段静态化**：新建 `app/[locale]/about/page.tsx` 并导出 `generateStaticParams` 返回 `zh`/`en`，运行 `next build`。  
+   **自检**：构建日志中 `/zh/about` 与 `/en/about` 均呈现 `●` 静态预生成，且两页 HTML 的 `<html lang="...">` 分别输出 `zh` 与 `en`。
+
+---
 
 ## 小结
 
-SEO 在 Next.js 里不是"加几个 meta 标签"，而是**让每一层都输出正确、可被索引的东西**：URL 唯一（canonical）、语言分明（hreflang）、分享可读（OG）、结构可解析（JSON-LD）。这些一旦漏掉，内容写得再好也没人点进来。
-
-下一篇是整条路线的收口：用一个多租户 SaaS 把边界、缓存、鉴权、部署全部串起来。
+SEO 与国际化在 Next.js 里本质是把四件事做到位：**规范唯一 URL（`canonical` + `metadataBase`）、多语言可静态索引（`[locale]` + `hreflang`）、富媒体卡片安全可读（OG + 转义 JSON-LD）、隐私页彻底禁收（`noindex`）**。下一篇将前 14 篇全部能力串成一个完整的多租户 SaaS 综合实战。

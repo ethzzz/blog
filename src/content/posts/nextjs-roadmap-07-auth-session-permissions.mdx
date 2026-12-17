@@ -8,226 +8,296 @@ draft: false
 ---
 
 > [!NOTE]
-> 认证（你是谁）和授权（你能干什么）是两件事。生产事故里，前者通常做得还行，后者一塌糊涂：登录了就能看别人的订单，前端藏了按钮就以为后端安全了。
+> **认证**（Authentication，你是谁）和**授权**（Authorization，你能看/改哪条数据）是两道完全独立的门。线上安全事故里，八成不是没做登录，而是做完了登录却犯了三类低级错误：**只在前端藏按钮、只靠 middleware 拦路由、查库时忘了带 `userId` / `tenantId` 导致越权（IDOR）**。
 
 ---
 
-## 先选会话形态
+## 1. 先选会话形态：有状态数据库会话 vs 无状态 JWT
 
-| 方案 | 优点 | 代价 |
-| --- | --- | --- |
-| JWT（无状态） | 不查库、易横向扩展 | 难撤销、权限变更滞后、体积大 |
-| 数据库会话（有状态） | 可随时撤销、权限实时 | 每次请求查一次（可加缓存） |
-| 混合（短 JWT + 刷新令牌） | 平衡体验与安全 | 实现复杂、要处理刷新竞态 |
+**结论**：对于绝大多数全栈 Next.js 应用与中后台，**首选「不透明随机 Token + 服务端会话存储（DB / Redis）」**；只有确实存在多微服务离线验签需求时，才引入**短时效 Access JWT（5–15 分钟）+ 可撤销服务端 Refresh Session** 混合方案。
 
-我的默认建议：**后台管理系统用数据库会话，面向公众的 C 端可以用短 JWT + 服务端会话表兜底**。除非你确实有跨服务无状态校验的硬需求，否则别一上来就 JWT。
+| 方案 | 优势 | 致命短板 | 适用场景 |
+| --- | --- | --- | --- |
+| **有状态数据库/Redis 会话** | 随时秒级撤销（踢人/改密/封号立即生效）、Cookie 极小（32 字节） | 每次请求需查一次 Redis/DB（同请求内可用 React `cache()` 合并） | **后台管理、SaaS、绝大多数全栈应用首选** |
+| **纯无状态 JWT（长 TTL）** | 不查库 | **发出去就收不回来**！员工离职或密码泄露后数天内仍畅通无阻 | 仅限极短生命周期（如 5 分钟）的一次性跨服务票据 |
+| **短 Access JWT + Refresh Session** | 读接口少查库，刷新时可控撤销 | 并发刷新竞态、双 Token 同步复杂度高 | 大规模微服务网关架构 |
 
 ---
 
-## 数据库会话的最小实现
+## 2. 安全会话 + Cookie 的四项不可妥协设计
+
+1. **Cookie 放明文随机 Token，数据库只存 `SHA-256(token)` 哈希**：即便数据库备份意外泄露，攻击者也无法反推出合法 Cookie 登录任何人的账号；
+2. **Cookie 属性四件套缺一不可**：`httpOnly: true`（防 XSS `document.cookie` 窃取）、`secure: true`（生产强制 HTTPS）、`sameSite: 'lax'`（阻断跨站表单 POST 携带 Cookie）、`path: '/'`；**绝不把登录凭证存进 `localStorage`**；
+3. **登录后轮换 Session ID，登出后服务端删除记录**：防止会话固定攻击，且退出登录后旧 Cookie 即使被提前拷贝也彻底作废；
+4. **用 React `cache()` 包装 `getSession()`** 放在带 `import 'server-only'` 的数据访问层（DAL），确保单次渲染里 Layout、Page、Metadata 和多次权限判断只查一次会话库。
 
 ```ts
-// lib/auth/session.ts
-import "server-only";
-import { cache } from "react";
-import { cookies } from "next/headers";
-import { redirect } from "next/navigation";
+// lib/auth/dal.ts
+import 'server-only';
+import crypto from 'node:crypto';
+import { cache } from 'react';
+import { cookies } from 'next/headers';
+import { redirect } from 'next/navigation';
 
-const COOKIE = "session";
+const SESSION_COOKIE = 'app_session';
 
-export const getSession = cache(async () => {
-  const token = (await cookies()).get(COOKIE)?.value;
-  if (!token) return null;
+export const verifySession = cache(async () => {
+  const rawToken = (await cookies()).get(SESSION_COOKIE)?.value;
+  if (!rawToken) return null;
 
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
   const session = await db.session.findUnique({
-    where: { tokenHash: sha256(token) },
-    include: { user: true },
+    where: { tokenHash },
+    include: { user: { select: { id: true, tenantId: true, role: true, status: true } } },
   });
 
-  if (!session || session.expiresAt <= new Date()) return null;
-  return session;
+  if (!session || session.revokedAt !== null || session.expiresAt <= new Date()) {
+    return null;
+  }
+  if (session.user.status !== 'ACTIVE') return null;
+
+  return {
+    sessionId: session.id,
+    userId: session.user.id,
+    tenantId: session.user.tenantId,
+    role: session.user.role,
+  };
 });
 
-export async function requireUser() {
-  const session = await getSession();
-  if (!session) redirect("/login");
-  return session.user;
+export async function requireSession() {
+  const session = await verifySession();
+  if (!session) redirect('/login');
+  return session;
 }
 ```
 
-关键点：
+---
 
-- **Cookie 里放随机 token，库里存它的哈希**。数据库泄露时，攻击者不能直接拿来登录。
-- 过期时间在服务端判断，不要只依赖 Cookie 的 `max-age`。
-- 用 React `cache()` 包一层，保证同一次渲染里布局、页面、`generateMetadata` 只查一次。
+## 3. 密码哈希、登录防枚举与回跳地址开放重定向
 
-Cookie 属性别漏：
-
-```ts
-(await cookies()).set(COOKIE, token, {
-  httpOnly: true,
-  secure: process.env.NODE_ENV === "production",
-  sameSite: "lax",
-  path: "/",
-  maxAge: 60 * 60 * 24 * 7,
-});
-```
-
-- `httpOnly`：禁止 JS 读取，防 XSS 窃取。
-- `secure`：只走 HTTPS。
-- `sameSite=lax`：挡住大部分跨站 POST；如果你的登录回调需要跨站，才考虑 `none`（必须配 `secure`）。
-- 登录成功后**轮换 session id**，防会话固定攻击。
+- **密码哈希**：使用 **Argon2id**（首选）或 Node 内置零依赖的 **`crypto.scryptSync`**（每个用户独立 16 字节随机 salt）或 bcrypt（cost ≥ 12），比较哈希一律用 `crypto.timingSafeEqual`；
+- **防账号枚举**：无论「邮箱不存在」还是「密码错误」，统一返回相同的模糊文案「账号或密码错误」，且尽量保持近似耗时；
+- **防开放重定向（Open Redirect）**：登录页常带 `?next=/orders`，登录成功后直接 `redirect(next)` 是经典钓鱼漏洞——攻击者只需发链接 `https://haolo.cloud/login?next=https://evil.com` 或 `?next=//evil.com`！必须校验 `next` **以单个 `/` 开头且不以 `//` 开头、不含反斜杠**，否则一律回退 `/`！
 
 ---
 
-## 密码与登录
+## 4. 纵深防御：为什么 `proxy.ts`（原 `middleware.ts`）绝不能当唯一安全边界
 
-- 哈希用 **argon2id**（首选）或 bcrypt（cost ≥ 12），绝不自己写加密。
-- 登录失败提示统一为「账号或密码错误」，不要暴露账号是否存在。
-- 按 IP + 账号双维度限流，失败次数递增延迟。
-- 支持 TOTP 二次验证的后台，安全性会上一个台阶。
-- 密码重置 token 一次性、短时效、存哈希。
+**机制与历史教训（CVE-2025-29927）**：2025 年曝光的 Next.js 高危漏洞 CVE-2025-29927 曾允许攻击者通过伪造内部请求头 `x-middleware-subrequest` 直接绕过 `middleware.ts` 执行！虽然官方已第一时间修复，但它用血的教训印证了 Next.js 官方反复强调的 **DAL（Data Access Layer）纵深防御架构**：
 
----
-
-## Auth.js 值不值得用
-
-如果需求是「Google/GitHub 登录 + 邮箱魔法链接 + 标准会话」，Auth.js（原 NextAuth）能省掉大量样板：
-
-```ts
-// auth.ts
-import NextAuth from "next-auth";
-import GitHub from "next-auth/providers/github";
-
-export const { handlers, auth, signIn, signOut } = NextAuth({
-  providers: [GitHub],
-});
-```
-
-```ts
-// app/api/auth/[...nextauth]/route.ts
-import { handlers } from "@/auth";
-export const { GET, POST } = handlers;
-```
-
-但要注意：
-
-- Adapter 决定会话存哪，默认的 JWT 策略同样存在「难撤销」问题。
-- 自定义 Credentials 登录时，密码校验、限流、审计仍要自己写。
-- 版本升级有过破坏性变更，锁版本、读迁移指南。
-
-**不要为了省事把认证完全交给一个不理解的库**。至少要知道：token 存哪、什么时候过期、怎么撤销。
+| 防御层级 | 职责 | 能防什么 | 防不住什么 |
+| --- | --- | --- | --- |
+| **第 1 层：`proxy.ts`（乐观粗筛）** | 检查 Cookie 是否存在，未登录直接 302 跳 `/login` | 拦截 99% 无 Cookie 流量，省掉后端渲染开销 | 看不到库里角色变更/封号、无法校验行级数据归属、可能因 matcher 漏配绕过 |
+| **第 2 层：数据访问层 DAL（权威裁决）** | 每个 Server Component、Server Action、Route Handler 内部调 `requirePermission()` + 带 `tenantId`/`userId` 查库 | **彻底阻断越权与 IDOR**（即使请求绕过外层也绝拿不到数据） | 需要团队纪律确保所有数据入口统一走 DAL |
 
 ---
 
-## 中间件只做「乐观校验」
+## 5. RBAC 权限收敛与租户/行级隔离（根治 IDOR）
 
-Next.js 16 把 `middleware.ts` 更名为 `proxy.ts`（运行在 Node.js runtime），职责不变：在路由匹配前执行。
+不要把 `if (user.role === 'admin' || user.role === 'ops')` 写死在 30 个页面里——角色一拆分，全仓漏改一半。正确做法是**基于权限码（Permission Code）收敛到单一守卫**，并且把行级归属锁死在 SQL `where` 条件里：
 
 ```ts
-// proxy.ts
-import { NextResponse, type NextRequest } from "next/server";
+// 权限码映射集中在一处，业务代码永远只检查「能不能做某动作」而不是「是不是某角色」
+const ROLE_PERMISSIONS = {
+  viewer: ['order:read'],
+  editor: ['order:read', 'order:write'],
+  admin: ['order:read', 'order:write', 'order:delete', 'member:manage'],
+} as const;
 
-export function proxy(request: NextRequest) {
-  const hasSession = request.cookies.has("session");
-  const isApp = request.nextUrl.pathname.startsWith("/app");
+// 查订单永远带上 tenantId（来自服务端会话，绝不信 URL 或 body 传来的 tenantId！）
+// const order = await db.order.findFirst({ where: { id: orderId, tenantId: session.tenantId } });
+```
 
-  if (isApp && !hasSession) {
-    const url = new URL("/login", request.url);
-    url.searchParams.set("next", request.nextUrl.pathname);
-    return NextResponse.redirect(url);
+---
+
+## 6. 完整可运行 Demo：`demo-07-auth-session-rbac.ts`
+
+保存为 `demo-07-auth-session-rbac.ts`，同时执行 `tsc --noEmit --strict` 和 `node demo-07-auth-session-rbac.ts`。该脚本用 `node:crypto` 零依赖实现了一套完整的安全认证与授权底座：**`scryptSync` + 随机盐 + `timingSafeEqual` 密码校验**、**SHA-256 哈希会话表（支持登出撤销与改密全量踢下线）**、**防开放重定向 `sanitizeNextPath`**，以及 **RBAC + 租户行级防 IDOR 守卫**！
+
+```ts
+// demo-07-auth-session-rbac.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-07-auth-session-rbac.ts
+// 直接运行（Node 22.6+/24）：node demo-07-auth-session-rbac.ts
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+
+// 1. 密码哈希与恒定时间校验（Node 原生 scrypt，零三方依赖）
+function hashPassword(plain: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(plain, salt, 32).toString('hex');
+  return `${salt}:${derived}`;
+}
+function verifyPassword(plain: string, stored: string): boolean {
+  const [salt, expectedHex] = stored.split(':');
+  if (!salt || !expectedHex) return false;
+  const actual = crypto.scryptSync(plain, salt, 32);
+  const expected = Buffer.from(expectedHex, 'hex');
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
+
+// 2. 防止开放重定向攻击（拒绝 https://evil.com、//evil.com、/\evil.com）
+function sanitizeNextPath(raw: string | null | undefined): string {
+  if (!raw) return '/';
+  if (!raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) {
+    return '/';
+  }
+  return raw;
+}
+
+// 3. 数据库会话表（Cookie 存随机明文 Token，DB 仅存 SHA-256 哈希，支持撤销与单用户全踢）
+type Role = 'viewer' | 'editor' | 'admin';
+type Permission = 'order:read' | 'order:write' | 'order:delete';
+const ROLE_PERMS: Record<Role, ReadonlySet<Permission>> = {
+  viewer: new Set(['order:read']),
+  editor: new Set(['order:read', 'order:write']),
+  admin: new Set(['order:read', 'order:write', 'order:delete']),
+};
+
+interface SessionRow {
+  readonly tokenHash: string;
+  readonly userId: string;
+  readonly tenantId: string;
+  readonly role: Role;
+  readonly expiresAtMs: number;
+  revoked: boolean;
+}
+
+class SessionStore {
+  readonly #rows = new Map<string, SessionRow>();
+
+  #hash(rawToken: string): string {
+    return crypto.createHash('sha256').update(rawToken).digest('hex');
+  }
+
+  issue(user: { userId: string; tenantId: string; role: Role }, ttlMs: number, nowMs: number): string {
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = this.#hash(rawToken);
+    this.#rows.set(tokenHash, {
+      tokenHash,
+      ...user,
+      expiresAtMs: nowMs + ttlMs,
+      revoked: false,
+    });
+    return rawToken;
+  }
+
+  verify(rawToken: string, nowMs: number): SessionRow | null {
+    const row = this.#rows.get(this.#hash(rawToken));
+    if (!row || row.revoked || nowMs >= row.expiresAtMs) return null;
+    return row;
+  }
+
+  revoke(rawToken: string): void {
+    const row = this.#rows.get(this.#hash(rawToken));
+    if (row) row.revoked = true;
+  }
+
+  revokeAllForUser(userId: string): number {
+    let count = 0;
+    for (const row of this.#rows.values()) {
+      if (row.userId === userId && !row.revoked) {
+        row.revoked = true;
+        count += 1;
+      }
+    }
+    return count;
   }
 }
 
-export const config = { matcher: ["/app/:path*"] };
-```
-
-它适合做：未登录跳转、 locale 重写、A/B 分流、简单限流。**不适合做唯一的安全边界**：
-
-- 它看不到数据库里的角色变化。
-- 历史上有过通过伪造内部请求头绕过中间件的漏洞（CVE-2025-29927）。框架已修复，但教训是：**安全不能只压在一层**。
-- Server Action 和 Route Handler 都可能不经过你预期的 matcher。
-
-正确姿势是**双层校验**：
-
-1. `proxy.ts`：没登录直接踢走，省一次渲染。
-2. 数据层 / Action / Route Handler：再次 `requireUser()` + 权限判断。
-
----
-
-## RBAC 与租户隔离
-
-权限判断要收敛成少数几个函数，别散落在页面里：
-
-```ts
-// lib/auth/guard.ts
-export async function requirePermission(code: PermissionCode) {
-  const user = await requireUser();
-  const allowed = await hasPermission(user.id, code);
-  if (!allowed) throw new ForbiddenError(code);
-  return user;
+// 4. DAL 权威权限 + 行级租户隔离（防 IDOR）
+interface OrderRow {
+  readonly id: string;
+  readonly tenantId: string;
+  readonly amount: number;
 }
+function deleteOrderDal(
+  session: SessionRow | null,
+  orderId: string,
+  orders: Map<string, OrderRow>,
+): 'deleted' | '401' | '403' | '404' {
+  if (!session) return '401';
+  if (!ROLE_PERMS[session.role].has('order:delete')) return '403';
+  const target = orders.get(orderId);
+  // 关键：租户 ID 只取自服务端 session，绝不信任客户端入参！
+  if (!target || target.tenantId !== session.tenantId) return '404';
+  orders.delete(orderId);
+  return 'deleted';
+}
+
+// 执行断言
+const hashed = hashPassword('MyStr0ng!Pass');
+assert.equal(verifyPassword('MyStr0ng!Pass', hashed), true);
+assert.equal(verifyPassword('wrong-pass', hashed), false);
+
+assert.equal(sanitizeNextPath('/orders/42?tab=items'), '/orders/42?tab=items');
+assert.equal(sanitizeNextPath('https://evil.com/phish'), '/');
+assert.equal(sanitizeNextPath('//evil.com'), '/');
+assert.equal(sanitizeNextPath('/\\evil.com'), '/');
+
+const now = 1_700_000_000_000;
+const store = new SessionStore();
+const adminToken = store.issue({ userId: 'u_admin', tenantId: 'tenant_A', role: 'admin' }, 3600_000, now);
+const editorToken = store.issue({ userId: 'u_ed', tenantId: 'tenant_A', role: 'editor' }, 3600_000, now);
+const adminSession = store.verify(adminToken, now);
+const editorSession = store.verify(editorToken, now);
+
+const orders = new Map<string, OrderRow>([
+  ['ord_A1', { id: 'ord_A1', tenantId: 'tenant_A', amount: 100 }],
+  ['ord_B1', { id: 'ord_B1', tenantId: 'tenant_B', amount: 999 }],
+]);
+
+// editor 缺 order:delete 权限 -> 403
+assert.equal(deleteOrderDal(editorSession, 'ord_A1', orders), '403');
+// tenant_A 的 admin 试图删除 tenant_B 的订单（IDOR 攻击）-> 404 隔离拦截！
+assert.equal(deleteOrderDal(adminSession, 'ord_B1', orders), '404');
+// 删除本租户合法订单 -> deleted
+assert.equal(deleteOrderDal(adminSession, 'ord_A1', orders), 'deleted');
+
+// 登出 / 改密后立刻吊销旧会话
+store.revoke(adminToken);
+assert.equal(store.verify(adminToken, now), null);
+
+console.log('✅ demo-07-auth-session-rbac 全部断言通过');
 ```
 
-调用时：
+---
 
-```ts
-const user = await requirePermission("order:read");
-const orders = await db.order.findMany({ where: { tenantId: user.tenantId } });
-```
+## 7. 常见坑速查表
 
-两条铁律：
-
-- **默认拒绝**：没有明确授予的权限就是没有。
-- **租户 ID 从会话取，不从请求参数取**。查询条件里永远带 `tenantId`，并且用数据库层面的组合索引/唯一约束兜底。
-
-对象级权限（这条订单是不是你的）必须查库确认，不能靠「URL 里有 id 就说明有权限」——这就是最典型的 IDOR。
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 只在 `middleware.ts`/`proxy.ts` 拦了登录，内部 Server Action 被绕过或越权 | 把单层中间件当成唯一安全防线（如历史 CVE-2025-29927 教训） | 坚持「`proxy.ts` 乐观粗筛 + DAL 强鉴权与行级校验」双层防御 |
+| 退出登录或封禁账号后，旧 Token 还能正常访问接口好几天 | 使用长有效期无状态 JWT 且无服务端撤销表 | 改用服务端 DB/Redis 会话，或给短 JWT 配 `sessionVersion` 撤销检查 |
+| 攻击者构造 `/login?next=//evil.com` 借你的域名钓鱼 | 登录回跳直接 `redirect(searchParams.next)` 未校验 | 用 `sanitizeNextPath` 强制单斜杠相对路径，否则回退 `/` |
+| 租户 A 把 URL 里的 `/orders/ord_B1` 改一下就看到了租户 B 的订单 | 查询只按 `id` 查，忘了在 `where` 里强制拼接服务端 `session.tenantId` | 所有租户表查询强制 `where: { id, tenantId: session.tenantId }` |
+| 把登录 JWT 存进 `localStorage` | 任意第三方脚本或 XSS 漏洞直接一把偷走全部用户凭证 | 凭证统一走 `HttpOnly + Secure + SameSite=Lax` Cookie |
+| 数据库泄露后攻击者直接拿 `sessions.token` 拼进 Cookie 登录 | 数据库明文存储了会话 Token | 数据库只存 `SHA-256(token)`，Cookie 存高熵随机明文 |
+| 登出接口只清了浏览器 Cookie，未删除数据库会话行 | 被提前截获的旧 Cookie 在有效期内仍可继续使用 | 登出必须先在服务端置 `revoked = true` / 删除会话行，再清 Cookie |
 
 ---
 
-## 会话撤销与权限变更
+## 8. 验收清单
 
-JWT 方案下，用户被禁用后 token 仍然有效，这是真实存在的安全事故。解决方式：
-
-- 会话表记录 `userId` 与 `revokedAt`，敏感操作时校验。
-- JWT 里放 `sessionVersion`，用户改密码/被禁用时自增，旧 token 全部失效。
-- 权限变更后强制刷新会话，或把权限放进短 TTL 缓存并在变更时主动清除。
-
-「退出登录」也必须服务端删会话，不能只清浏览器 Cookie。
-
----
-
-## 常见坑
-
-- **只在前端隐藏按钮**：接口裸奔，改个请求就能删数据。
-- **把 token 存 `localStorage`**：XSS 一把梭。
-- **JWT 有效期设成 30 天且不可撤销**：等于发了一张长期通行证。
-- **权限码硬编码在页面里**：改一次权限要改十个文件，必然漏。
-- **登录回跳不校验 `next` 参数**：开放重定向，钓鱼神器。
-- **多租户查询漏了 `tenantId`**：A 公司看到 B 公司数据。
+- [ ] 会话 Cookie 已配齐 `httpOnly`、`secure`、`sameSite: 'lax'`，数据库只存 Token 哈希而非明文
+- [ ] 登出、改密、封号均在服务端立即吊销旧会话（可实测旧 Cookie 立刻返回 401）
+- [ ] `proxy.ts` 只承担未登录粗筛，所有 Server Component、Server Action、Route Handler 均在 DAL 层执行强鉴权与行级租户过滤
+- [ ] 登录回跳参数 `next` 已做严格相对路径校验，阻断开放重定向
+- [ ] 密码使用 Argon2id / `scrypt` / bcrypt 加盐存储，登录失败统一模糊提示不枚举账号
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-07-auth-session-rbac.ts`
 
 ---
 
-## 练习（带自检）
+## 9. 练习
 
-1. **判断**：中间件校验、页面内校验、数据层校验——三者各自能拦住什么、拦不住什么。给出一个"只在中间件做了鉴权"会漏掉的攻击路径。
-2. **改错**：会话 cookie 设了 `httpOnly` 但没设 `SameSite` 与 `Secure`，且登出只清前端状态。指出两个漏洞，并给出正确写法（含服务端失效旧 token）。
-3. **做出**：实现 cookie 会话：登录写 httpOnly cookie、中间件做粗筛、数据层做行级校验（只能读自己的数据）。三处都要能说清职责。
-4. **量数据**：未登录访问受保护页，记录 302 状态码与 `Location` 里的回跳参数；登录后验证能回到原页面。
-5. **故意搞坏**：手动改 JWT 的 payload 把 `role` 提成 admin（用弱密钥或直接改 base64），观察服务端是否仍拒绝。如果通过了，说明你缺了签名校验。
+1. **做一次跨租户 IDOR 攻防演练**：在你的项目或 `demo-07-auth-session-rbac.ts` 中，用租户 A 的管理员会话请求租户 B 的资源 ID。  
+   **自检**：必须返回 404（避免暴露目标资源存在性）或 403，且底层数据完全未被读取或修改。
+2. **验证登录回跳防钓鱼边界**：给 `sanitizeNextPath` 喂入 `'/dashboard'`、`'https://evil.com'`、`'//evil.com'`、`'/\evil.com'`、`'javascript:alert(1)'` 五个输入。  
+   **自检**：只有 `'/dashboard'` 原样返回，其余 4 个非法跳转全部安全回退 `'/'`。
+3. **验证改密全量踢下线**：用同一 `userId` 在 `SessionStore` 签发手机端和电脑端两份会话 Token，调用 `revokeAllForUser(userId)` 后同时校验两份 Token。  
+   **自检**：两份 Token 必须全部立刻失效返回 `null`。
 
-**自检标准**：第 1 题能说出"中间件只看得到路径和 cookie，看不到数据归属，所以行级权限必须在数据层"；第 5 题能复现或证明被拦住，并说出依据。
-
-## 验收清单
-
-- [ ] 会话 cookie 是 `httpOnly` + `Secure` + `SameSite`，且有过期与轮换
-- [ ] 登出后旧 token 在服务端失效（不是只清前端）
-- [ ] 中间件只做"是否登录"的粗筛，不承担数据归属判断
-- [ ] 每个读/写数据的地方都带 `where userId = 当前用户`（行级隔离）
-- [ ] 未登录访问受保护页会跳登录并带回跳地址，登录后能回去
-- [ ] 密码哈希用 bcrypt/argon2，且登录失败不泄露"用户是否存在"
-- [ ] 敏感操作（改密码、删账号）要求重新验证
+---
 
 ## 小结
 
-认证解决「进门」，授权解决「能进哪个房间」。把会话做成可撤销的、把权限收敛成 `requirePermission`、把租户 ID 锁死在服务端会话里，这三件事做完，后台的安全底座才算立住。下一篇讲数据层：ORM、连接池、事务和 N+1。
+安全底座靠的不是某一个神奇框架，而是四条朴素纪律：**可撤销的哈希会话、HttpOnly Cookie、回跳白名单、`proxy.ts` 粗筛 + DAL 行级强校验**。下一篇讲全栈数据层的核心工程难题：ORM 选型、连接池、N+1、游标分页与并发防超卖事务。

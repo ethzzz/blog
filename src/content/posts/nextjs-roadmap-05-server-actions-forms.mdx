@@ -8,248 +8,373 @@ draft: false
 ---
 
 > [!NOTE]
-> Server Action 最大的误导性在于「像调函数」。你在客户端 `await saveOrder(data)`，感觉是在本地调用；实际上它是一次 POST 请求，任何人都能构造同样的请求。**把它当公开 API 对待，安全模型才不会错。**
+> Server Action 最大的误导在于「写起来像调本地函数」。你在客户端写 `await createOrder(formData)`，但它在底层实际上是一次 **带 `Next-Action` 请求头的公开 HTTP `POST` 请求**——任何懂 `curl` 的人都可以跳过你的前端页面直接构造参数打它。**永远把每一个 `'use server'` 导出函数当成公网暴露的写接口来设防。**
 
 ---
 
-## 它到底是什么
+## 1. `'use server'` 的底层机制：编译器为你生成了什么
+
+**结论**：`'use server'` 指令并不代表「这段代码只能服务端内部调用」——恰恰相反，它的准确含义是「**把这里导出的函数注册成客户端可以通过网络远程调用的 RPC 写端点**」（只打算在服务端内部复用的模块，应该用 `import 'server-only'`，绝不写 `'use server'`！）。
+
+**机制**：编译阶段 Next.js 会为每个导出的 Server Action 计算一个不可预测的哈希 ID（Action ID），同时：
+1. 在服务端路由表里注册 `POST` 处理器，按 `Next-Action: <actionId>` 头路由到对应函数；
+2. 把客户端 `import { createOrder }` 替换成一个轻量 RPC 代理函数——调用时把实参按 Flight 协议序列化后发 `POST`；
+3. 如果放在 `<form action={createOrder}>` 上，表单提交不仅天然支持**渐进增强**（JS 还没下载完也能正常提交），而且服务端执行完 `revalidateTag` / `updateTag` 后，会在**同一次 HTTP 响应里顺带返回刷新后的 RSC Payload**，一次往返完成「写入 + 刷新 UI」！
+
+**一个关键行为细节**：Next.js 对同一个页面触发的多次 Server Action 默认在客户端**串行排队执行**（防止并发写乱序覆盖 UI），因此**绝不要拿 Server Action 当并发读接口**——读取数据一律放 Server Component 或 Route Handler。
+
+---
+
+## 2. React 19 表单现代写法：`useActionState` + `useFormStatus`
+
+**结论**：不要再手动维护 `loading`、`error`、`fieldErrors`、`submitted` 四个 `useState`。React 19 的 `useActionState` 把「服务端返回状态 + 提交动作 + 进行中状态 `isPending`」收口成一个标准三元组。
 
 ```ts
-// app/actions/orders.ts
-"use server";
+// app/orders/actions.ts
+'use server';
+import { revalidateTag } from 'next/cache';
+import { redirect } from 'next/navigation';
+import { z } from 'zod';
+import { requireUser } from '@/lib/auth/session';
 
-export async function createOrder(formData: FormData) {
-  const session = await requireUser();
-  const productId = String(formData.get("productId"));
-  await db.order.create({
-    data: { productId, userId: session.userId },
-  });
+export interface CreateOrderState {
+  readonly ok: boolean;
+  readonly message?: string;
+  readonly fieldErrors?: Partial<Record<'productId' | 'qty', string>>;
+  readonly values?: { readonly productId: string; readonly qty: string };
+}
+
+const createOrderSchema = z.object({
+  productId: z.string().trim().min(1, '请选择商品'),
+  qty: z.coerce.number().int().min(1, '数量至少为 1').max(99, '单笔最多 99 件'),
+});
+
+export async function createOrderAction(
+  _prevState: CreateOrderState,
+  formData: FormData,
+): Promise<CreateOrderState> {
+  // 1) 第一行永远是身份鉴权（绝不依赖页面隐藏按钮）
+  const user = await requireUser();
+
+  const rawValues = {
+    productId: String(formData.get('productId') ?? ''),
+    qty: String(formData.get('qty') ?? ''),
+  };
+
+  // 2) 服务端严格校验（失败时连同 rawValues 一起返回，保留用户已填内容！）
+  const parsed = createOrderSchema.safeParse(rawValues);
+  if (!parsed.success) {
+    const flat = parsed.error.flatten().fieldErrors;
+    return {
+      ok: false,
+      fieldErrors: { productId: flat.productId?.[0], qty: flat.qty?.[0] },
+      values: rawValues,
+    };
+  }
+
+  // 3) 写库（只把真正可能出基础设施异常的步骤放进 try/catch）
+  try {
+    await db.order.create({
+      data: { ...parsed.data, userId: user.id },
+    });
+  } catch (err) {
+    console.error('[createOrderAction]', err);
+    return { ok: false, message: '下单失败，请稍后重试', values: rawValues };
+  }
+
+  // 4) 成对失效缓存 + 在 try/catch 之外调用 redirect！
+  revalidateTag(`orders:${user.id}`, 'max');
+  redirect('/orders');
 }
 ```
 
-`'use server'` 做了两件事：
-
-1. 把这个模块里的导出函数登记为**可被客户端调用的服务端函数**。
-2. 生成一个隐藏的 HTTP 端点，客户端调用时发送 POST，参数经序列化传输。
-
-所以它天然具备：
-
-- **渐进增强**：不写 `onSubmit`，直接用 `form action={createOrder}` 这种写法，JS 没加载完也能提交。
-- **类型安全**：端到端 TypeScript，参数类型在编译期检查。
-- **自动集成**：可以在 action 里 `cookies().set()`、`redirect()`、`revalidatePath()`。
-
-但它**不具备**：自动鉴权、自动校验、自动防重放。这些都得自己写。
-
----
-
-## 表单的现代写法
-
-React 19 提供 `useActionState`，把「提交结果 + 错误 + pending」收进一个 Hook：
+客户端表单通过 `defaultValue={state.values?.productId}` 在校验失败时无损保留用户输入，并把提交按钮拆为独立子组件使用 `useFormStatus()`：
 
 ```tsx
-"use client";
+// app/orders/OrderForm.tsx
+'use client';
+import { useActionState } from 'react';
+import { useFormStatus } from 'react-dom';
+import { createOrderAction, type CreateOrderState } from './actions';
 
-import { useActionState } from "react";
-import { createOrder } from "@/app/actions/orders";
+function SubmitButton() {
+  // ⚠️ useFormStatus 只能读祖先 <form> 的状态，不能和 <form> 写在同一个组件里！
+  const { pending } = useFormStatus();
+  return (
+    <button type="submit" disabled={pending}>
+      {pending ? '提交中…' : '提交订单'}
+    </button>
+  );
+}
+
+const INITIAL_STATE: CreateOrderState = { ok: true };
 
 export function OrderForm() {
-  const [state, action, pending] = useActionState(createOrder, {
-    ok: true,
-    errors: {},
-  });
-
+  const [state, formAction] = useActionState(createOrderAction, INITIAL_STATE);
   return (
-    <form action={action}>
-      <input name="productId" />
-      {state.errors?.productId && <p>{state.errors.productId}</p>}
+    <form action={formAction}>
+      <input name="productId" defaultValue={state.values?.productId ?? ''} />
+      {state.fieldErrors?.productId && <p>{state.fieldErrors.productId}</p>}
 
-      <input name="qty" type="number" defaultValue={1} />
-      {state.errors?.qty && <p>{state.errors.qty}</p>}
+      <input name="qty" type="number" defaultValue={state.values?.qty ?? '1'} />
+      {state.fieldErrors?.qty && <p>{state.fieldErrors.qty}</p>}
 
-      <button disabled={pending}>{pending ? "提交中…" : "下单"}</button>
-      {state.message && <p>{state.message}</p>}
+      <SubmitButton />
+      {state.message && <p role="alert">{state.message}</p>}
     </form>
   );
 }
 ```
 
-对应的 action 签名变成 `(prevState, formData)`：
+---
+
+## 3. 错误契约与 `redirect()` / `notFound()` 的内部异常机制
+
+**结论**：把「预期内业务失败」和「非预期程序崩溃」彻底分开：
+1. **预期内失败**（字段不合法、余额不足、重复提交）→ 返回结构化 `{ ok: false, fieldErrors, message }`，不要 `throw`；
+2. **非预期基础设施异常** → 记录日志后返回脱敏错误提示，或抛给最近的 `error.tsx`（生产模式下 Next.js 会自动抹掉 Server Action 抛出错误的原始 `message` 替换成带 `digest` 的通用文案，防止泄漏 SQL 细节）；
+3. **绝对不要把 `redirect()` / `notFound()` 写进 `try/catch`**：Next.js 实现这两个函数的方式是**抛出带 `NEXT_REDIRECT` / `NEXT_HTTP_ERROR_FALLBACK` 标记的特殊控制流错误**！一旦包进 `try/catch` 被吞掉，页面既不跳转又走错分支。如果业务框架确实外层有统一拦截器，必须用 Next.js 提供的 `isRedirectError(err)` 识别后立刻原样重抛。
+
+---
+
+## 4. 四道必须自己亲手上的安全锁
+
+| 安全防线 | 常见漏洞 | 正确落地方式 |
+| --- | --- | --- |
+| **1. 鉴权 + 行级归属校验** | 只在页面隐藏了「删除」按钮，action 未校验 `order.userId === session.userId` | 每个 action 首行调 `requireUser()`，更新/删除 `where` 条件强绑 `userId` / `tenantId` |
+| **2. 零信任入参 & 闭包加密** | 从隐藏 `<input name="price">` 读单价，或盲信前端传来的 `role` | 金额、身份、权限永远从服务端 DB/Session 重新查；所有外部输入走 Zod Schema |
+| **3. CSRF 与反代 `allowedOrigins`** | Nginx / CDN 反代修改了 `Host`，导致内置 Origin 对比报 403 | 正确透传 `X-Forwarded-Host`，多域名/网关场景在 `next.config.ts` 配 `experimental.serverActions.allowedOrigins` |
+| **4. 限流 + 幂等键** | 用户手抖双击或脚本刷 POST 导致重复扣款/建 10 张订单 | 前端按钮 `disabled={pending}` + 表单附带 `idempotencyKey` + 数据库唯一索引防重 |
+
+**隐藏知识（闭包捕获变量）**：如果你在 Server Component 里写了内联 `'use server'` 函数并引用了外层变量 `const userId = session.userId`，Next.js 会自动把捕获值**加密签名**后再发给浏览器并在提交时验签解密——它防篡改，但依然建议只把极简标量（如 `orderId`）传入，避免把大对象或密钥带进闭包。
+
+---
+
+## 5. `useOptimistic` 乐观更新与文件上传、长任务解耦
+
+- **乐观更新（`useOptimistic`）**：适合点赞、收藏、勾选待办等「失败概率极低、回滚无心理落差」的交互——Action 返回或抛错后 React 会自动把乐观态回滚到真实服务端 props；**绝不用于支付、删库、不可逆发布**；
+- **文件上传**：`next.config.ts` 默认限制 Server Action 请求体上限为 **1 MB**（可按需调高 `experimental.serverActions.bodySizeLimit`）；大文件（视频、超过 5 MB 的素材）不要走 Server Action 中转，改用 Action 签发对象存储（S3/OSS）**预签名直传 URL**，浏览器直传存储桶；
+- **长耗时后置工作**：发欢迎邮件、写异步审计、通知飞书群不要阻塞表单返回，用 Next.js 15+ 原生的 **`after(async () => ...)`**（或消息队列）在响应发出后异步执行！
+
+---
+
+## 6. 完整可运行 Demo：`demo-05-server-action-guard.ts`
+
+保存为 `demo-05-server-action-guard.ts`，同时执行 `tsc --noEmit --strict` 和 `node demo-05-server-action-guard.ts`。该脚本完整模拟了一个生产级 Server Action 安全管线：包含 Origin/Host CSRF 校验、鉴权与行级归属拦截、字段级校验失败保留输入、`idempotencyKey` 防连点重放，以及 `NEXT_REDIRECT` 控制流异常识别重抛！
 
 ```ts
-"use server";
+// demo-05-server-action-guard.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-05-server-action-guard.ts
+// 直接运行（Node 22.6+/24）：node demo-05-server-action-guard.ts
+import assert from 'node:assert/strict';
 
-type State = {
-  ok: boolean;
-  message?: string;
-  errors?: Record<string, string>;
-};
-
-export async function createOrder(
-  _prev: State,
-  formData: FormData,
-): Promise<State> {
-  const session = await requireUser();
-
-  const parsed = orderSchema.safeParse({
-    productId: formData.get("productId"),
-    qty: formData.get("qty"),
-  });
-
-  if (!parsed.success) {
-    return {
-      ok: false,
-      errors: parsed.error.flatten().fieldErrors,
-    };
+// 1. 模拟 Next.js 内部 redirect() 抛出的控制流错误与识别函数
+class RedirectSignal extends Error {
+  readonly digest: string;
+  constructor(targetUrl: string) {
+    super('NEXT_REDIRECT');
+    this.digest = `NEXT_REDIRECT;replace;${targetUrl};303;`;
   }
-
-  await db.order.create({
-    data: { ...parsed.data, userId: session.userId },
-  });
-
-  revalidatePath("/orders");
-  redirect("/orders");
 }
-```
-
-配套的 `useFormStatus` 适合放在**表单的子组件**里读取 pending：
-
-```tsx
-"use client";
-import { useFormStatus } from "react-dom";
-
-export function SubmitButton() {
-  const { pending } = useFormStatus();
-  return <button disabled={pending}>保存</button>;
+function isRedirectError(err: unknown): err is RedirectSignal {
+  return err instanceof RedirectSignal && err.digest.startsWith('NEXT_REDIRECT;');
 }
-```
 
-注意：`useFormStatus` 必须在表单内部的子组件中使用，和 `form` 同级是拿不到的。
-
----
-
-## 契约：返回值与错误
-
-给 action 定三条规矩：
-
-1. **预期内错误用返回值**（校验失败、库存不足），不要 throw。
-2. **预期外错误才 throw**，交给 `error.tsx` 兜底，但不要泄漏堆栈。
-3. **返回值必须可序列化**，只返回 UI 需要的字段。
-
-```ts
-if (stock < qty) {
-  return { ok: false, message: "库存不足" }; // 预期内
+// 2. Origin / Host CSRF 校验（对应 Next.js 内置 + allowedOrigins 机制）
+function verifyOriginCsrf(
+  originHeader: string | null,
+  hostHeader: string,
+  allowedOrigins: readonly string[],
+): boolean {
+  if (!originHeader) return false;
+  let originHost: string;
+  try {
+    originHost = new URL(originHeader).host;
+  } catch {
+    return false;
+  }
+  return originHost === hostHeader || allowedOrigins.includes(originHost);
 }
-```
 
-`redirect()` 是靠抛异常实现的。**不要把它包在 `try/catch` 里**，否则会被吞掉：
+// 3. 生产级 Server Action 执行骨架：CSRF -> 鉴权 -> 校验 -> 幂等 -> 写库 -> Redirect
+interface Session {
+  readonly userId: string;
+  readonly tenantId: string;
+}
+interface OrderRecord {
+  readonly id: string;
+  readonly idempotencyKey: string;
+  readonly userId: string;
+  readonly productId: string;
+  readonly qty: number;
+}
+interface ActionState {
+  readonly ok: boolean;
+  readonly message?: string;
+  readonly fieldErrors?: Partial<Record<'productId' | 'qty', string>>;
+  readonly orderId?: string;
+}
 
-```ts
+function createOrderActionRuntime() {
+  const ordersByIdemKey = new Map<string, OrderRecord>();
+  let seq = 0;
+
+  return async function createOrderAction(ctx: {
+    origin: string | null;
+    host: string;
+    session: Session | null;
+    form: Record<string, string>;
+  }): Promise<ActionState> {
+    // 锁 1：CSRF Origin 校验
+    if (!verifyOriginCsrf(ctx.origin, ctx.host, ['haolo.cloud'])) {
+      return { ok: false, message: 'Forbidden: invalid origin' };
+    }
+    // 锁 2：身份鉴权
+    if (!ctx.session) {
+      return { ok: false, message: 'Unauthorized' };
+    }
+    // 锁 3：服务端入参校验（绝不信任前端表单）
+    const productId = (ctx.form['productId'] ?? '').trim();
+    const qty = Number(ctx.form['qty'] ?? '');
+    const idemKey = (ctx.form['idempotencyKey'] ?? '').trim();
+    const fieldErrors: Partial<Record<'productId' | 'qty', string>> = {};
+    if (!productId) fieldErrors.productId = '商品不能为空';
+    if (!Number.isInteger(qty) || qty < 1 || qty > 99) fieldErrors.qty = '数量必须是 1~99 的整数';
+    if (fieldErrors.productId || fieldErrors.qty) {
+      return { ok: false, fieldErrors };
+    }
+    // 锁 4：幂等去重（防止连点 10 次生成 10 笔订单）
+    const scopedKey = `${ctx.session.userId}:${idemKey}`;
+    const existing = ordersByIdemKey.get(scopedKey);
+    if (existing) {
+      return { ok: true, orderId: existing.id, message: '已复用幂等订单' };
+    }
+
+    const created: OrderRecord = {
+      id: `ORD-${++seq}`,
+      idempotencyKey: idemKey,
+      userId: ctx.session.userId,
+      productId,
+      qty,
+    };
+    ordersByIdemKey.set(scopedKey, created);
+
+    // 演示 redirect 控制流异常：如果外层 catch 抓到必须识别后重抛
+    if (ctx.form['redirectAfter'] === '1') {
+      throw new RedirectSignal(`/orders/${created.id}`);
+    }
+    return { ok: true, orderId: created.id };
+  };
+}
+
+const action = createOrderActionRuntime();
+const session: Session = { userId: 'u_1', tenantId: 't_1' };
+
+// 断言 1：跨站伪造 Origin 被拦截
+const csrfRes = await action({
+  origin: 'https://evil.example',
+  host: 'haolo.cloud',
+  session,
+  form: { productId: 'sku-1', qty: '2', idempotencyKey: 'k1' },
+});
+assert.equal(csrfRes.ok, false);
+assert.ok(csrfRes.message?.includes('invalid origin'));
+
+// 断言 2：未登录直接拒绝
+const unauthRes = await action({
+  origin: 'https://haolo.cloud',
+  host: 'haolo.cloud',
+  session: null,
+  form: { productId: 'sku-1', qty: '2', idempotencyKey: 'k1' },
+});
+assert.equal(unauthRes.message, 'Unauthorized');
+
+// 断言 3：脏参数返回字段级错误，不抛异常
+const badInputRes = await action({
+  origin: 'https://haolo.cloud',
+  host: 'haolo.cloud',
+  session,
+  form: { productId: '', qty: '999', idempotencyKey: 'k1' },
+});
+assert.equal(badInputRes.ok, false);
+assert.equal(badInputRes.fieldErrors?.productId, '商品不能为空');
+assert.equal(badInputRes.fieldErrors?.qty, '数量必须是 1~99 的整数');
+
+// 断言 4：相同 idempotencyKey 重复提交只创建 1 条订单
+const first = await action({
+  origin: 'https://haolo.cloud',
+  host: 'haolo.cloud',
+  session,
+  form: { productId: 'sku-1', qty: '2', idempotencyKey: 'req-abc' },
+});
+const second = await action({
+  origin: 'https://haolo.cloud',
+  host: 'haolo.cloud',
+  session,
+  form: { productId: 'sku-1', qty: '2', idempotencyKey: 'req-abc' },
+});
+assert.equal(first.orderId, 'ORD-1');
+assert.equal(second.orderId, 'ORD-1');
+
+// 断言 5：try/catch 中识别并重抛 redirect 控制流异常
+let caughtRedirect = false;
 try {
-  await db.order.create(...);
-  redirect("/orders"); // ❌ 被 catch 吃掉，页面不会跳
-} catch (e) {
-  return { ok: false };
+  try {
+    await action({
+      origin: 'https://haolo.cloud',
+      host: 'haolo.cloud',
+      session,
+      form: { productId: 'sku-2', qty: '1', idempotencyKey: 'req-def', redirectAfter: '1' },
+    });
+  } catch (err) {
+    if (isRedirectError(err)) throw err; // 必须重抛，不能吞掉！
+  }
+} catch (err) {
+  caughtRedirect = isRedirectError(err);
 }
-```
+assert.equal(caughtRedirect, true);
 
-正确写法是先 try 数据库操作，再在 try 外 redirect。
-
----
-
-## 安全：四道必须自己上的锁
-
-### 1. 鉴权与授权写在 action 里
-
-隐藏字段、前端禁用按钮都不算权限控制。**每个 action 的第一行都应该是身份校验**：
-
-```ts
-const session = await requireUser();
-if (order.userId !== session.userId) throw new Error("Forbidden");
-```
-
-### 2. 永远不信任客户端传值
-
-价格、用户 ID、角色、租户 ID 这类字段，能从会话推导的就不要从表单接收。必须接收的，用 zod 做类型、范围、枚举校验。
-
-### 3. 注意 CSRF 与反向代理
-
-Next.js 内置了 Origin/Host 校验。但如果前面有反向代理、CDN 或多域名，记得配置 `serverActions.allowedOrigins`，否则会出现「本地正常、线上 403」。
-
-### 4. 限流与幂等
-
-Action 是一个可以被脚本反复调用的 POST 端点：
-
-- 写操作加幂等键（如 `requestId` 唯一索引）。
-- 敏感操作加频率限制（Redis 计数器）。
-- 支付、下单这类操作，数据库层面再兜一层唯一约束。
-
----
-
-## 乐观更新
-
-点赞、勾选、排序这类高频交互，等一个来回太慢，用 `useOptimistic`：
-
-```tsx
-"use client";
-
-const [optimisticDone, setDone] = useOptimistic(todo.done);
-
-async function toggle() {
-  setDone(!optimisticDone);
-  await toggleTodo(todo.id); // 失败时 React 会自动回滚
-}
-```
-
-原则：**乐观更新只用于「失败概率低、回滚无副作用」的操作**。支付、扣库存不要乐观。
-
----
-
-## 文件上传
-
-用 `FormData` 接收，别忘记两件事：
-
-- 限制大小：`next.config.ts` 的 `experimental.serverActions.bodySizeLimit`，以及业务层的文件大小校验。
-- 校验类型与内容：不能只看扩展名，最好校验 magic number；上传后重命名、存对象存储，不要直接落本地磁盘。
-
-```ts
-const file = formData.get("avatar");
-if (!(file instanceof File)) return { ok: false };
-if (file.size > 2 * 1024 * 1024) return { ok: false, message: "超过 2MB" };
+console.log('✅ demo-05-server-action-guard 全部 5 组断言通过');
 ```
 
 ---
 
-## 常见坑
+## 7. 常见坑速查表
 
-- **在客户端 `useEffect` 里调用 action**：它是一次 POST，不是查询函数，容易重复写入。
-- **action 里返回 ORM 实体**：序列化失败或泄漏字段。
-- **忘记失效缓存**：写成功但页面不更新，用户重复提交。
-- **把 action 当读接口**：读数据请直接在 Server Component 里取，或者用 Route Handler。
-- **在 action 里做长任务**：请求会一直挂着；耗时任务应写队列，用 `after()` 做收尾。
-- **以为 `'use server'` 加了就安全**：它只标记执行位置，不做任何权限判断。
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| `redirect('/orders')` 执行了但页面纹丝不动 | 把 `redirect()` 写进了 `try/catch`，内部控制流异常被 `catch` 吞了 | 把 `redirect()` 移到 `try/catch` 外部，或判断 `isRedirectError(err)` 重抛 |
+| 本地提交正常，部署到 Nginx 后所有 Server Action 报 403 | 反代未透传原始 `Host` 或多域名场景未配置白名单 | Nginx 透传 `Host`/`X-Forwarded-Host`，并在 `next.config.ts` 配 `allowedOrigins` |
+| `useFormStatus().pending` 永远是 `false` | 把 `useFormStatus` 写在了渲染 `<form>` 的同一个组件里 | 拆出独立 `<SubmitButton />` 子组件放进 `<form>` 内部 |
+| 页面里在 `useEffect` 里调用 Server Action 拉列表，加载很慢且串行阻塞 | Server Action 是串行排队的 `POST` 写端点，不适合并发读 | 读数据一律改到 Server Component 或 `GET` Route Handler |
+| 校验失败后表单所有已填内容瞬间被 React 清空 | 非受控 `<form>` 提交后重置，且未把旧值随 `ActionState` 回传 | 失败返回值携带 `values`，输入框绑定 `defaultValue={state.values?.field}` |
+| 上传 3 MB 头像报 `Body exceeded 1 MB limit` | Server Action 默认请求体上限为 1 MB | 适度调高 `bodySizeLimit`；超过 5 MB 的大文件改走预签名直传对象存储 |
+| 删掉页面按钮却能用 `curl` 越权删除别人订单 | Action 内部未校验当前用户身份与资源归属 | 每个 Action 顶部强制 `requireUser()` + 数据库 `where: { id, userId }` |
 
 ---
 
-## 练习（带自检）
+## 8. 验收清单
 
-1. **判断**：给出三个 Server Action（一个发邮件、一个删除任务、一个读用户列表）。判断哪些必须自己鉴权、哪些必须做幂等、哪些可以被未登录用户调用——如果不确定，说出你会怎么验证。
-2. **改错**：一个 action 直接信任 `formData.get("title")` 入库，前端有 `required` 校验。指出两层问题（服务端未校验、前端校验可绕过），并给出带 zod 的修法。
-3. **做出**：用 `useActionState` 做"带字段级错误"的表单：提交失败保留用户输入、错误显示在对应字段下、按钮在提交中禁用。
-4. **量数据**：连点提交按钮 10 次，用服务端日志或数据库计数证明只写入了一条（靠禁用 + 幂等而不是运气）。
-5. **故意搞坏**：移除 action 里的权限检查，用一个低权限账号（或未登录会话）在 UI 里触发同一个 action，观察越权是否成功。这就是"把 action 当公开 API"的真实后果。
+- [ ] 每个 `'use server'` 导出函数首行都执行了身份鉴权与行级归属检查
+- [ ] 所有外部入参均经服务端 Schema 校验，金额/角色/租户 ID 绝不信任客户端传值
+- [ ] 表单使用 `useActionState` + 子组件 `useFormStatus`，校验失败保留用户输入并在字段下报错
+- [ ] 写操作具备提交中禁用态 + 服务端幂等键/唯一索引防重放
+- [ ] `redirect()` 与 `notFound()` 不被 `try/catch` 吞掉，写后成对调用 `revalidateTag` / `updateTag`
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-05-server-action-guard.ts`
 
-**自检标准**：第 1 题能说出"action 是可被直接调用的 HTTP 端点，所有写操作都必须自己校验身份"；第 5 题能复现越权，并说出补哪一层校验。
+---
 
-## 验收清单
+## 9. 练习
 
-- [ ] 每个 action 开头都有鉴权（取会话 + 判断权限），不依赖"UI 里看不到按钮"
-- [ ] 每个 action 都有服务端入参校验（zod 或等价物）
-- [ ] 写成功后有失效调用，列表页立刻看到变化
-- [ ] 表单失败时保留用户输入，错误在字段级显示
-- [ ] 提交中有禁用态，且服务端有幂等/去重
-- [ ] 文件上传限了类型和大小，且不在服务端落原始文件名
-- [ ] 知道 action 的 CSRF 保护机制与"反向代理下要开 origin 校验"
+1. **用 `curl` 模拟绕过前端 UI 攻击自己的 Action**：在浏览器 Network 面板对一次 Server Action 右键「Copy as cURL」，去掉或篡改 Cookie、改大 `qty` 或换成别人的 `orderId` 重放。  
+   **自检**：服务端必须返回 401/403 或校验失败，绝不允许修改非当前用户的数据。
+2. **修复 `try/catch` 吞掉 `redirect()` 的经典 Bug**：故意把 `redirect('/done')` 放进 `try/catch` 观察跳转失效，再将其移出 `try` 块并验证 HTTP 303 重定向正常生效。  
+   **自检**：能解释 Next.js 为什么通过抛带 `digest` 的异常实现 `redirect()`。
+3. **验证幂等键防连点**：基于 `demo-05-server-action-guard.ts` 并发发出 5 个带同一 `idempotencyKey` 的下单调用（`Promise.all`），观察订单计数。  
+   **自检**：最终生成订单数严格等于 `1`，且 5 次调用都拿到同一个 `orderId`。
+
+---
 
 ## 小结
 
-Server Action 把「表单提交」从手写 `fetch` + 状态机里解放出来，代价是把一个写接口暴露在了公网。**校验、鉴权、幂等、失效**这四件事一个都不能省。下一篇讲另一条写路径：Route Handlers，以及什么时候该用它而不是 Server Action。
+Server Action 把表单提交和「写入 + 刷新 UI」压缩成了一次类型安全的 HTTP 往返，但并没有免除任何后端安全义务。牢记四把锁：**鉴权归属、服务端校验、幂等防重、写后失效**。下一篇讲面向外部系统的正规 HTTP 接口层：Route Handlers、SSE 流式与 Webhook 验签。

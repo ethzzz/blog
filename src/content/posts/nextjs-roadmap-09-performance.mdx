@@ -8,228 +8,272 @@ draft: false
 ---
 
 > [!NOTE]
-> 性能优化只有一条正确顺序：**先度量，再定位，最后才优化**。上来就加 `memo`、把图片全设 `priority`、给所有路由加 `dynamic`，大概率是在制造新问题。
+> 性能优化只有一条正确顺序：**先拿真实用户（RUM）P75 基线 → 定位卡在哪一段（TTFB / 资源加载 / 主线程阻塞）→ 按杠杆从大到小改 → 把预算锁进 CI 防止反弹**。一上来给组件全套 `React.memo`、把所有 `<Image>` 全加 `priority`，往往越改越慢。
 
 ---
 
-## 度量：实验室数据和真实用户是两回事
+## 1. 先分清实验室分数与真实用户（RUM）P75
 
-- **实验室**：Lighthouse、PageSpeed Insights，可复现，适合定位。
-- **真实用户（RUM）**：LCP、INP、CLS 的 P75，才是业务真正体验到的。
-- **服务端**：TTFB、数据库查询耗时、缓存命中率。
+**结论**：Lighthouse 98 分不代表真实用户不卡。Chrome Core Web Vitals 官方判定的是 **真实用户第 75 百分位（P75）**——为什么绝不看「平均值」？因为 75 个 400ms 的内网光纤样本加上 25 个 6,000ms 的弱网安卓机样本，平均值看起来还行，但整整四分之一的真实用户已经在白屏流失了。
 
-Next.js 自带的 `useReportWebVitals` 可以把指标打到自己的分析端点：
+| 指标 | 度量什么 | Good 红线（P75） | Next.js 中最常见的罪魁祸首 |
+| --- | --- | --- | --- |
+| **TTFB** | 服务端发出首个字节的延迟 | 低于 800 ms | 串行 DB 瀑布、根布局动态污染、无缓存慢查询、反代开了 `proxy_buffering` |
+| **LCP** | 首屏最大可见元素（主图/大标题）渲染完成 | 低于 2.5 s | 首屏图未加 `priority`、图片走慢代理、大体积 CSS/字体阻塞 |
+| **CLS** | 累计布局偏移（页面乱跳） | 低于 0.1 | 图片/广告/骨架没预留固定宽高比、异步注入 Banner 顶下正文 |
+| **INP** | 点击/输入到下一帧绘制完成的交互延迟 | 低于 200 ms | 巨型客户端 Bundle 水合卡死主线程、未虚拟化千行列表、第三方埋点脚本 |
+
+在根布局挂一个极轻的 `useReportWebVitals` 上报器，用 `navigator.sendBeacon` 在页面切后台/卸载时零阻塞送回服务端统计 P75：
 
 ```tsx
-// app/_components/web-vitals.tsx
-"use client";
+// app/_components/WebVitalsReporter.tsx
+'use client';
+import { useReportWebVitals } from 'next/web-vitals';
 
-import { useReportWebVitals } from "next/web-vitals";
-
-export function WebVitals() {
+export function WebVitalsReporter() {
   useReportWebVitals((metric) => {
-    navigator.sendBeacon(
-      "/api/vitals",
-      JSON.stringify({
-        name: metric.name,
-        value: metric.value,
-        id: metric.id,
-        path: location.pathname,
-      }),
-    );
+    const body = JSON.stringify({
+      name: metric.name,
+      value: Math.round(metric.name === 'CLS' ? metric.value * 1000 : metric.value),
+      rating: metric.rating,
+      path: location.pathname,
+    });
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon('/api/vitals', body);
+    }
   });
   return null;
 }
 ```
 
-先在真实流量上拿到基线，再谈优化目标。没有基线的「优化」都是自我感觉。
+---
+
+## 2. 杠杆一（收益最大）：把客户端 JS Bundle 压到最低
+
+**机制**：浏览器下载 300 KB gzip JS 只是第一步，真正致命的是在低端手机 CPU 上**解析、编译并执行全树 Hydration**，这期间页面看似画出来了，点击却完全没反应（INP 飙到 1 秒以上）。
+
+四条直接见效的瘦身手段：
+1. **默认 Server Component + 叶子化 `'use client'`**：把 Markdown 渲染、代码高亮、权限过滤、日期格式化全留服务端（0 KB 发往浏览器）；
+2. **重型交互模块按需懒加载**：图表（ECharts）、富文本/代码编辑器、地图组件统一 `dynamic(() => import('./Chart'), { loading: () => <ChartSkeleton /> })`；
+3. **治理 Barrel File（桶文件）与巨型图标库**：从 `lucide-react` / `antd` / `@mui/icons-material` 导入时，在 `next.config.ts` 开启 `experimental.optimizePackageImports: ['lucide-react', 'antd', 'date-fns']`，让打包器自动把桶文件改写为精准单模块导入；
+4. **每次发版前跑 `@next/bundle-analyzer`**：盯着客户端体积前 5 大依赖，防止某天被随手引进一个 `moment` 或整包 `lodash`。
 
 ---
 
-## 最大的杠杆：少发 JS
-
-Next.js 最大的性能优势不是 SSR，而是 **Server Component 默认不进客户端 bundle**。
-
-- 页面能留在服务端就留在服务端。
-- `'use client'` 只加在真正需要交互的叶子。
-- 大依赖（图表、编辑器、地图）用 `next/dynamic` 懒加载。
-- 定期跑 bundle analyzer，看有没有意外被拖进客户端的库。
-
-```tsx
-import dynamic from "next/dynamic";
-
-const Editor = dynamic(() => import("@/components/editor"), {
-  loading: () => <EditorSkeleton />,
-});
-```
-
-一个常见的体积杀手是 barrel file：`import { Button } from "@/components"` 可能把整个组件库的导入图都带进来。按路径精确导入，或者配置 `modularizeImports` / `optimizePackageImports`。
-
----
-
-## 流式渲染：先给壳，再给数据
+## 3. 杠杆二：流式渲染 + 并行取数消灭 TTFB 瀑布
 
 ```tsx
 // app/dashboard/page.tsx
-import { Suspense } from "react";
+import { Suspense } from 'react';
+import { KpiCards } from './KpiCards';
+import { RecentOrdersTable } from './RecentOrdersTable';
 
-export default function Dashboard() {
+export default function DashboardPage() {
   return (
-    <main>
-      <Header />
-      <Suspense fallback={<StatsSkeleton />}>
-        <Stats />
+    <main className="grid gap-6">
+      {/* 两个异步 Server Component 放在各自独立的 Suspense 边界里 -> 服务端真正并行执行、谁先好谁先吐出！ */}
+      <Suspense fallback={<div className="h-32 animate-pulse rounded bg-zinc-200" />}>
+        <KpiCards />
       </Suspense>
-      <Suspense fallback={<TableSkeleton />}>
-        <RecentOrders />
+      <Suspense fallback={<div className="h-96 animate-pulse rounded bg-zinc-200" />}>
+        <RecentOrdersTable />
       </Suspense>
     </main>
   );
 }
 ```
 
-`Stats`、`RecentOrders` 是 async Server Component，各自取数、各自流式返回。注意：
-
-- **两个 Suspense 边界是并行渲染的**，不要把它们串行 `await` 在一个父组件里。
-- 骨架要和真实内容尺寸接近，否则 CLS 飙升。
-- 流式响应经过反代时，关闭 `proxy_buffering`。
-
-### 消除请求瀑布
-
-```ts
-// ❌ 串行：三步各 200ms，总共 600ms
-const user = await getUser(id);
-const orders = await getOrders(user.id);
-const stats = await getStats(user.id);
-
-// ✅ 无依赖的并行
-const [user, stats] = await Promise.all([getUser(id), getStats(id)]);
-const orders = await getOrders(user.id);
-```
-
-RSC 里一个很容易忽视的点：**同一个 `await` 链上的兄弟组件也是串行的**。独立数据源拆到独立组件、独立 Suspense 边界里。
+**两个最易踩的细节**：
+- 骨架容器必须写死与真实内容接近的**固定高度或 `aspect-ratio`**，否则真实数据流式替换进来时把下方元素猛顶下去，CLS 直接爆表；
+- 同一组件内部多个无依赖异步调用一律 `Promise.all`，绝不把两个独立查询串行 `await`。
 
 ---
 
-## 图片：LCP 的主战场
+## 4. 杠杆三：图片（LCP 主战场）与 `next/font` 自托管字体
+
+### 4.1 `next/image` 四条黄金配置
 
 ```tsx
-import Image from "next/image";
+import Image from 'next/image';
 
 <Image
-  src={cover}
-  alt={title}
+  src={article.coverUrl}
+  alt={article.title}
   width={1200}
   height={630}
   sizes="(max-width: 768px) 100vw, 800px"
-  priority={isAboveTheFold}
+  priority={isHeroImage} // 仅首屏 LCP 主图设 priority（或 preload），其余全部默认懒加载！
 />
 ```
 
-规则：
+- **绝不要把 `priority` 批量加到列表前 10 张图**：浏览器并发连接有限，10 张图抢带宽反而把真正的 LCP 主图拖慢；
+- **必须写对 `sizes`**：漏写 `sizes` 配 `fill` 时，Next.js 默认按 `100vw` 计算，手机屏幕也可能白白下载 1920px 宽的大图；
+- **自托管容器记得安装 `sharp`**：缺 `sharp` 时 Next.js 图像优化性能极差且报错，大规模高并发图床建议直接配自定义 `loader` 走云端 OSS/CDN 图片处理，解放 Node 进程 CPU。
 
-- **首屏主图加 `priority`**，其余图片不要加，否则会抢带宽。
-- 永远提供 `width` / `height` 或 `fill` + 容器尺寸，避免 CLS。
-- `sizes` 写对，否则会下载过大的图。
-- 图片走 CDN/对象存储，别让 Next 进程代理大文件。
-- 动图优先视频（`<video>`）或压缩后的 WebP/AVIF。
+### 4.2 `next/font` 零布局偏移自托管
+
+用 `next/font/google` 或 `next/font/local` 时，Next.js 会在构建期把字体文件下载到本地随静态资源一起托管（零第三方 DNS/TLS 握手），并自动生成带 **`size-adjust` 回退度量**的 fallback 字体 CSS，配合 `display: 'swap'`，既消灭 FOIT（文字隐形空白），又把字体切换引起的 CLS 压到近乎 0。
 
 ---
 
-## 字体：别让文字等字体
+## 5. 杠杆四：交互响应（INP）与第三方脚本隔离
+
+页面打开很快、但点筛选器或敲搜索框明显掉帧时，瓶颈一定在主线程：
+1. **千行以上长表格/长列表**：分页或用 `@tanstack/react-virtual` 虚拟滚动（DOM 节点控制在 1,500 个以内）；
+2. **输入即搜 / 复杂筛选**：用 React 18/19 的 `useDeferredValue` 或 `startTransition` 把昂贵列表重渲染标记为可中断的低优更新，保证输入框敲字永远 60fps；
+3. **管好第三方脚本**：统计、客服浮窗、广告 SDK 一律通过 `next/script` 设置 `strategy="afterInteractive"` 或 `strategy="lazyOnload"`，绝不放进 `<head>` 同步阻塞首屏解析。
+
+---
+
+## 6. 完整可运行 Demo：`demo-09-vitals-budget-gate.ts`
+
+保存为 `demo-09-vitals-budget-gate.ts`，同时执行 `tsc --noEmit --strict` 和 `node demo-09-vitals-budget-gate.ts`。该脚本实现了一个可直接集成到 CI 的 **Core Web Vitals P75 统计与性能预算门禁器**（附带平均数 vs P75 对比实证，以及串行瀑布 vs 并行流式总耗时对比）。
 
 ```ts
-// app/layout.tsx
-import { Noto_Sans_SC } from "next/font/google";
+// demo-09-vitals-budget-gate.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-09-vitals-budget-gate.ts
+// 直接运行（Node 22.6+/24）：node demo-09-vitals-budget-gate.ts
+import assert from 'node:assert/strict';
 
-const sans = Noto_Sans_SC({
-  subsets: ["latin"],
-  weight: ["400", "500", "700"],
-  display: "swap",
-});
+// 1. 精确 P75 百分位计算（对比算数平均，证明为什么不能只看 avg）
+function percentile(values: readonly number[], p: number): number {
+  if (values.length === 0) throw new Error('Empty sample');
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
+  return sorted[idx] ?? 0;
+}
+
+function average(values: readonly number[]): number {
+  return values.reduce((acc, v) => acc + v, 0) / values.length;
+}
+
+// 2. Core Web Vitals + Bundle 预算门禁检查器
+interface PerfSnapshot {
+  readonly lcpSamplesMs: readonly number[];
+  readonly inpSamplesMs: readonly number[];
+  readonly clsSamples: readonly number[];
+  readonly firstLoadJsKb: number;
+}
+interface PerfBudget {
+  readonly maxLcpP75Ms: number;
+  readonly maxInpP75Ms: number;
+  readonly maxClsP75: number;
+  readonly maxFirstLoadJsKb: number;
+}
+
+function evaluateBudget(snap: PerfSnapshot, budget: PerfBudget) {
+  const lcpP75 = percentile(snap.lcpSamplesMs, 75);
+  const inpP75 = percentile(snap.inpSamplesMs, 75);
+  const clsP75 = percentile(snap.clsSamples, 75);
+  const violations: string[] = [];
+
+  if (lcpP75 > budget.maxLcpP75Ms) violations.push(`LCP P75 ${lcpP75}ms > ${budget.maxLcpP75Ms}ms`);
+  if (inpP75 > budget.maxInpP75Ms) violations.push(`INP P75 ${inpP75}ms > ${budget.maxInpP75Ms}ms`);
+  if (clsP75 > budget.maxClsP75) violations.push(`CLS P75 ${clsP75} > ${budget.maxClsP75}`);
+  if (snap.firstLoadJsKb > budget.maxFirstLoadJsKb) {
+    violations.push(`FirstLoadJS ${snap.firstLoadJsKb}KB > ${budget.maxFirstLoadJsKb}KB`);
+  }
+
+  return { passed: violations.length === 0, lcpP75, inpP75, clsP75, violations };
+}
+
+// 3. 串行瀑布 vs 并行 Promise.all 耗时实测模型
+interface TaskTiming {
+  readonly name: string;
+  readonly ms: number;
+}
+function simulateWaterfallMs(tasks: readonly TaskTiming[]): number {
+  return tasks.reduce((sum, t) => sum + t.ms, 0);
+}
+function simulateParallelMs(tasks: readonly TaskTiming[]): number {
+  return Math.max(0, ...tasks.map((t) => t.ms));
+}
+
+// 执行断言 1：70% 极快光纤 + 30% 弱网用户 -> 平均值看着达标(2160ms)，P75 却高达 4200ms 严重超标！
+const skewedLcp = [900, 1000, 1100, 1200, 1200, 1300, 1400, 4200, 4500, 4800];
+assert.ok(average(skewedLcp) < 2500, '平均值被快速样本稀释掩盖了慢用户');
+assert.equal(percentile(skewedLcp, 75), 4200);
+
+const STANDARD_BUDGET: PerfBudget = {
+  maxLcpP75Ms: 2500,
+  maxInpP75Ms: 200,
+  maxClsP75: 0.1,
+  maxFirstLoadJsKb: 200,
+};
+
+const failedGate = evaluateBudget(
+  {
+    lcpSamplesMs: skewedLcp,
+    inpSamplesMs: [80, 120, 150, 260],
+    clsSamples: [0.02, 0.04, 0.08, 0.05],
+    firstLoadJsKb: 245,
+  },
+  STANDARD_BUDGET,
+);
+assert.equal(failedGate.passed, false);
+assert.equal(failedGate.violations.length, 2); // LCP + FirstLoadJS 超标
+
+const healthyGate = evaluateBudget(
+  {
+    lcpSamplesMs: [1100, 1400, 1800, 2100],
+    inpSamplesMs: [40, 80, 110, 160],
+    clsSamples: [0.01, 0.02, 0.03, 0.05],
+    firstLoadJsKb: 142,
+  },
+  STANDARD_BUDGET,
+);
+assert.equal(healthyGate.passed, true);
+
+// 执行断言 2：3 个独立查询并行后总耗时从 610ms 降到 260ms
+const queries: readonly TaskTiming[] = [
+  { name: 'user', ms: 150 },
+  { name: 'kpi', ms: 260 },
+  { name: 'orders', ms: 200 },
+];
+assert.equal(simulateWaterfallMs(queries), 610);
+assert.equal(simulateParallelMs(queries), 260);
+
+console.log('✅ demo-09-vitals-budget-gate 全部断言通过');
 ```
 
-- 用 `next/font` 自托管，避免第三方字体域名的额外连接。
-- 只加载需要的字重和子集，中文字体尤其要控制。
-- `display: "swap"` 先显示系统字体，避免 FOIT。
-- 变量字体优先，减少文件数量。
+---
+
+## 7. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 给列表前 12 张图全都加上 `priority`，LCP 反而更慢 | 多张非首屏图抢占首屏网络带宽 | 全页仅对 1 张真正首屏 LCP 主图设 `priority` |
+| 流式 `<Suspense>` 加载完页面剧烈抖动（CLS 超过 0.25） | fallback 骨架没有固定高度，真实内容撑开顶下布局 | 骨架与真实卡片对齐固定高度或 `aspect-ratio` |
+| 引入一个图标 `import { Search } from 'lucide-react'` 导致构建暴慢 | 桶文件把数千个图标模块全部扫入模块图 | 在 `next.config.ts` 配 `optimizePackageImports: ['lucide-react']` |
+| Lighthouse 99 分，客服依然反馈安卓用户点按钮卡顿 | 只看实验室加载分，未采集真实用户 INP P75 | 接入 `useReportWebVitals` 上报 RUM P75，长列表虚拟化 + `useDeferredValue` |
+| 服务端传了 2,000 条原始记录给客户端表格组件，首屏白屏很久 | 巨型 RSC Payload 阻塞 HTML 下载和 Hydration | 服务端完成分页/筛选，只下发当前页 20 条 DTO |
+| 客服浮窗和统计脚本把首屏 INP 拉到 400ms | 第三方脚本同步阻塞主线程 | 改用 `next/script` 的 `strategy="lazyOnload"` |
 
 ---
 
-## 交互性能：INP 比加载更常被忽略
+## 8. 验收清单
 
-页面加载快了，点击还是卡，问题通常在主线程：
-
-- 大列表渲染：虚拟化（`@tanstack/react-virtual`）。
-- 输入联想：`useDeferredValue` 把重渲染降级。
-- 大量状态更新：`startTransition` 标记非紧急更新。
-- 长任务：拆分为多个 `requestIdleCallback` / `scheduler` 任务。
-- 动画用 CSS transform/opacity，别在 JS 里逐帧改布局属性。
-
-```tsx
-const [query, setQuery] = useState("");
-const deferredQuery = useDeferredValue(query);
-const results = useMemo(() => search(deferredQuery), [deferredQuery]);
-```
+- [ ] 已接入真实用户指标采集（RUM），按 P75 跟踪 LCP、INP、CLS 与 TTFB
+- [ ] 首屏仅主图使用 `next/image` + `priority` + 精确 `sizes`，非首屏图默认懒加载且全部预留宽高比
+- [ ] 字体走 `next/font` 自托管 + `display: 'swap'`，无 FOIT 和字体切换剧烈跳动
+- [ ] 定期用 Bundle Analyzer 检查 First Load JS，重型编辑器/图表按需 `dynamic()` 懒加载
+- [ ] 页面内无串行异步瀑布，慢区块已放入独立 `<Suspense>` 边界流式加载
+- [ ] 已制定明确的体积与 CWV 预算并接入 CI 门禁
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-09-vitals-budget-gate.ts`
 
 ---
 
-## 缓存也是性能
+## 9. 练习
 
-- 静态资源加长缓存 + 内容哈希（Next 构建产物自带）。
-- 页面级缓存用 `use cache` / ISR，别每次请求都打数据库。
-- 接口层加 Redis 缓存时，记得设计失效，别制造「数据永远旧」的新问题。
-- CDN 缓存 HTML 要谨慎：带用户信息的页面绝不能进公共缓存。
-
----
-
-## 性能预算
-
-给团队定可执行的数字，而不是喊口号：
-
-| 指标 | 建议目标 |
-| --- | --- |
-| LCP（P75） | 小于 2.5s |
-| INP（P75） | 小于 200ms |
-| CLS（P75） | 小于 0.1 |
-| 首屏 JS（gzip） | 控制在 200KB 以内 |
-| 单页数据请求 | 关键路径不超过 3 跳 |
-
-把预算写进 CI：Lighthouse CI 或自建脚本，超过阈值就报警。性能是**守出来的**，不是某次专项优化出来的。
+1. **实测平均值与 P75 的欺骗性**：在 `demo-09-vitals-budget-gate.ts` 里调整慢用户占比，找出「平均值低于 2.0s 但 P75 超过 3.0s」的样本分布。  
+   **自检**：能用数字向业务方解释为什么性能目标必须定在 P75 而不是平均耗时。
+2. **做一次 Bundle 体积审计与瘦身**：在项目里运行 `ANALYZE=true next build`，找出客户端体积排名前 3 的依赖，将其中 1 个非首屏重依赖改成 `next/dynamic` 懒加载。  
+   **自检**：给出改前/改后 First Load JS 的精确 KB 对比数据。
+3. **验证 `useDeferredValue` 改善输入 INP**：做一个带 3,000 条本地筛选列表的搜索框，分别对比直接渲染 `query` 与使用 `useDeferredValue(query)` 时连续快打 15 个字符的帧率与卡顿感。  
+   **自检**：使用 `useDeferredValue` 后输入框回显无明显掉帧，Chrome Performance 面板长任务阻塞明显下降。
 
 ---
-
-## 常见坑
-
-- **无脑 `priority`**：首屏图片互相抢带宽，LCP 反而更差。
-- **把所有组件标成客户端**：JS 体积翻倍，流式渲染失效。
-- **只看 Lighthouse 分数**：实验室 100 分，真实用户依然卡。
-- **在客户端传巨大数组**：RSC Payload 几百 KB，序列化和 hydrate 都慢。
-- **滥用 `useMemo` / `memo`**：比较成本大于收益。
-- **忽略第三方脚本**：统计、客服、A/B 脚本经常是 INP 罪魁祸首，用 `next/script` 的 `lazyOnload` / `afterInteractive` 管好。
-
----
-
-## 练习（带自检）
-
-1. **判断**：给一个页面（大图头图、长列表、一个折叠在下面的图表）。指出 LCP 元素是什么、为什么不是头图，以及哪个元素最可能造成 CLS。
-2. **改错**：图片没写宽高导致 CLS 0.3；字体用默认加载导致文字先隐形后闪现。给出两处修法，并说明各自的代价（占位空间、`swap` 的字体跳动）。
-3. **做出**：给首屏图加 `priority`、其余图懒加载、字体做子集化。用 Lighthouse 或 web-vitals 采集改前/改后的 LCP 与 CLS。
-4. **量数据**：记录 P75（不是平均值），并说明为什么看 P75——给出你自己的两个页面各一个数字。
-5. **故意搞坏**：把整页包进一个客户端组件（顶层 `'use client'`），观察 First Load JS 与 TTI 的变化，解释"为什么这不是性能优化能救回来的"。
-
-**自检标准**：第 3 题能给出具体的秒数与分数对比；第 4 题能说出"P75 覆盖了大多数真实用户，平均值会被极快样本稀释"。
-
-## 验收清单
-
-- [ ] 首屏图用了 `next/image`、有 `priority`、有明确尺寸
-- [ ] 非首屏图片全部懒加载，且给了尺寸或宽高比
-- [ ] 字体做了子集化 + `display: swap`，没有长时间隐形文字
-- [ ] 客户端组件的体积在预算内，且知道最大的三个依赖是什么
-- [ ] 长列表做了分页或虚拟化（不是一次渲染 1000 行）
-- [ ] 采集了真实用户指标（P75），而不是只看本地 Lighthouse
-- [ ] 慢页面用流式或 PPR，首屏骨架出现时间早于数据返回
 
 ## 小结
 
-性能优化是「减少要做的事」：少发 JS、少等一次网络、少渲染一帧。Next.js 提供了流式渲染、RSC、图片与字体优化这些工具，但用不用、用在哪，取决于你有没有度量。下一篇讲另一件决定项目能不能长期运行的事：错误处理与可观测性。
+性能工程的本质是**做减法**：少发 JS（RSC 边界）、少等网络（并行 + 流式 + 缓存）、少卡主线程（虚拟化 + 延后非关键脚本），最后用 P75 度量和 CI 预算把成果守住。下一篇讲生产可观测性：错误边界、结构化日志、`instrumentation.ts` 与 SLO 告警。

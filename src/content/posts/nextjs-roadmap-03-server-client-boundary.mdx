@@ -8,194 +8,311 @@ draft: false
 ---
 
 > [!NOTE]
-> 这一篇值整个系列一半的价钱。边界划错，后面所有优化都是徒劳：要么把服务端能力打进浏览器，要么把整站退化成 SPA。
+> 这一篇决定了你写的到底是真正的现代 Next.js 应用，还是「披着 Next.js 外壳的臃肿 SPA」。边界一旦划错，后面做再多缓存、图片、分包优化都是事倍功半。
 
 ---
 
-## 两种组件，两套能力
+## 1. 两种组件的能力矩阵与最大误区澄清
 
-| 能力 | Server Component | Client Component |
+**结论**：**Client Component 同样会在服务端预渲染首屏 HTML（SSR）**，它绝不等于「关掉 SSR」！Server Component 与 Client Component 的本质区别在于：**Server Component 的代码和它依赖的重量级库（如 Markdown 解析器、语法高亮、ORM、日期库）永远不会打进浏览器 JS bundle，也不参与水合（Hydration）**。
+
+| 能力 / 代价 | Server Component（默认） | Client Component（`'use client'`） |
 | --- | --- | --- |
-| 直接查数据库 / 读文件 | ✅ | ❌ |
-| 读取密钥、服务端环境变量 | ✅ | ❌ |
-| `async` 组件 | ✅ | ❌ |
-| `useState` / `useEffect` | ❌ | ✅ |
-| 事件处理（onClick 等） | ❌ | ✅ |
-| 浏览器 API（window、localStorage） | ❌ | ✅ |
-| 进入客户端 bundle | ❌ | ✅ |
-| 首屏 HTML 中可见 | ✅ | ✅（SSR 预渲染） |
-
-关键认知：**Client Component 也会在服务端预渲染 HTML**。它只是在浏览器里 additionally hydrate 一次。所以「Client Component 等于没有 SSR」是错的；「Client Component 等于会进 bundle」才是对的。
+| 直接查数据库 / 读文件系统 / 访问内部微服务 | ✅ | ❌ |
+| 读取服务端私密环境变量（无 `NEXT_PUBLIC_` 前缀） | ✅ | ❌ |
+| 组件本身是 `async function` | ✅ | ❌（仅能通过 `use(promise)` 消费） |
+| `useState` / `useEffect` / `onClick` / 浏览器 API | ❌ | ✅ |
+| 参与首屏 HTML 预渲染（SSR） | ✅ | ✅（除显式 `ssr: false` 动态导入） |
+| **进入浏览器客户端 JS bundle** | ❌ **0 KB** | ✅ **计入 First Load JS** |
+| **需要浏览器执行 Hydration** | ❌ | ✅ |
 
 ---
 
-## `'use client'` 是模块边界，不是组件标记
+## 2. `'use client'` 是「模块依赖图边界」，不是单组件开关
 
-这行指令的含义是：**从这个模块开始，它及其静态导入的所有模块，都属于客户端图**。
+**机制**：文件顶部的 `'use client'` 指令并不会只标记这一个组件，而是在打包器（Webpack / Turbopack）构建模块图时画下一道**单向隔离墙**：
+- **向下感染**：从 `'use client'` 文件出发，它静态 `import` 的**所有子组件、工具函数和第三方 npm 包**都会自动进入客户端图，被打进浏览器 bundle（就算那些子文件里压根没写 `'use client'`！）；
+- **不能直接反向导入 Server Component**：如果一个 `'use client'` 文件直接 `import { ProductList } from './ProductList'`，而 `ProductList` 是依赖数据库的 Server Component，打包器会把 `ProductList` 也拉进客户端图并直接构建报错！
 
-```tsx
-// app/dashboard/page.tsx  （Server）
-import { Chart } from './Chart';        // Chart.tsx 顶部有 'use client'
-import { formatMoney } from '@/lib/money'; // 被 Chart 导入 → 进客户端
-
-export default async function Page() {
-  const data = await getStats();
-  return <Chart data={data} />;
-}
+```text
+app/page.tsx (Server)
+  ├── import heavy-markdown-parser     → 留在服务端（0 KB 到浏览器）
+  ├── import InteractiveDrawer.tsx     → 跨越 'use client' 边界！
+  │     └── import date-fns / chart    → 感染进客户端 bundle
+  └── <InteractiveDrawer>
+        <ServerProductList />          ← 通过 children prop 传已渲染好的 RSC 节点！
+      </InteractiveDrawer>                ServerProductList 依然 100% 留在服务端！
 ```
 
-`formatMoney` 本身没写 `'use client'`，但因为它被客户端模块导入，就会被打进浏览器 bundle。这就是为什么**共享工具库要保持纯净**：不要在 `lib/` 里随手导入数据库客户端或 `fs`。
+### 2.1 组合打洞模式（Donut Pattern）：跨边界的唯一正解
 
-反过来，客户端组件不能直接导入 Server Component：
-
-```tsx
-'use client';
-// ❌ ProductList 依赖数据库；这里导入后它会被当作客户端组件处理，直接报错
-import { ProductList } from './ProductList';
-```
-
-正确做法是**由服务端父级把服务端组件作为 `children` 传进去**。
-
----
-
-## 组合模式：用 children 打洞
-
-客户端组件只负责交互外壳，内容由服务端填充：
+只要客户端组件需要包裹一段服务端内容（比如弹窗外壳、折叠面板、Tabs、全局 `ThemeProvider`），**绝不在客户端组件内部 `import` 服务端内容，而是让服务端父组件把服务端内容作为 `children`（或命名槽位如 `header={...}`）传进去**：
 
 ```tsx
-// app/products/page.tsx（Server）
-import { FilterBar } from './FilterBar';
-import { ProductList } from './ProductList';
+// app/products/page.tsx（Server Component）
+import { FilterShell } from './FilterShell';
+import { ProductGrid } from './ProductGrid';
 
-export default function Page({ searchParams }) {
+export default async function ProductsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ q?: string }>;
+}) {
+  const { q = '' } = await searchParams;
   return (
-    <FilterBar>
-      <ProductList searchParams={searchParams} />
-    </FilterBar>
+    <FilterShell initialQuery={q}>
+      {/* ProductGrid 在服务端渲染完直接变成 RSC 节点注入，它的 DB 依赖绝不进浏览器 */}
+      <ProductGrid query={q} />
+    </FilterShell>
   );
 }
 ```
 
 ```tsx
-// app/products/FilterBar.tsx（Client）
+// app/products/FilterShell.tsx（Client Component）
 'use client';
+import { useState } from 'react';
 
-export function FilterBar({ children }: { children: React.ReactNode }) {
-  const [open, setOpen] = useState(true);
+export function FilterShell({
+  initialQuery,
+  children,
+}: {
+  initialQuery: string;
+  children: React.ReactNode;
+}) {
+  const [collapsed, setCollapsed] = useState(false);
   return (
     <section>
-      <button onClick={() => setOpen((v) => !v)}>筛选</button>
-      {open && <div className="filters">{/* 客户端筛选表单 */}</div>}
-      {children} {/* ProductList 仍由服务端渲染 */}
+      <button type="button" onClick={() => setCollapsed((v) => !v)}>
+        {collapsed ? '展开筛选' : '收起筛选'}（当前：{initialQuery || '全部'}）
+      </button>
+      {children}
     </section>
   );
 }
 ```
 
-`children` 是在服务端生成好的 RSC 节点，客户端只是把它放到某个位置。**这是跨边界组合唯一正确的姿势**，也是「客户端弹窗里放服务端内容」的标准解法。
-
 ---
 
-## 序列化边界
+## 3. RSC 跨边界序列化协议与 DTO 脱敏
 
-服务端传给客户端的 props 必须是可序列化的：
+**机制**：服务端把 props 传给 Client Component 时，必须先编码进 **RSC Flight 线协议**通过 HTTP 发到浏览器。以下类型跨边界规则必须记牢：
 
-- ✅ 原始值、数组、普通对象、`Date`、`Map`、`Set`、`BigInt`
-- ✅ Server Action（函数）
-- ❌ 类实例、DOM 节点、回调函数、Symbol、循环引用
+| 类型 | 能否从 Server 传给 Client | 说明 |
+| --- | --- | --- |
+| `string` / `number` / `boolean` / `null` / `undefined` / `BigInt` | ✅ | 原生支持 |
+| 普通纯对象 `{}` / 数组 / `Date` / `Map` / `Set` / `TypedArray` | ✅ | 注意：普通对象的原型必须是 `Object.prototype` |
+| **Promise**（流式传给客户端 `use(promise)`） | ✅ | React 19 支持把未 resolve 的 Promise 跨边界流式传到客户端 |
+| **Server Action**（`'use server'` 函数） | ✅ | 编码为 Action ID 引用，而非函数源码 |
+| 普通回调函数 `() => void` / 类实例 / ORM 实体 / `Symbol` / DOM | ❌ | 直接抛 `Only plain objects can be passed to Client Components` |
 
-把 ORM 实体直接传给客户端是个常见错误：Prisma / Drizzle 返回的对象通常带原型方法，序列化会丢字段甚至报错。**在服务端显式映射成 DTO**，顺便避免把内部字段（如 `passwordHash`）泄漏到 RSC Payload 里。
-
-```tsx
-// ✅ 显式挑选字段
-const user = await db.user.findUnique({ where: { id } });
-return <ProfileCard user={{ id: user.id, name: user.name }} />;
-```
-
----
-
-## 安全：三道容易被忽略的泄漏
-
-### 1. `NEXT_PUBLIC_` 不是「公开也没关系」的同义词
-
-任何以 `NEXT_PUBLIC_` 开头的变量都会**内联进客户端 bundle**。把 `NEXT_PUBLIC_API_SECRET` 写进去，等于把密钥发给全世界。
-
-### 2. 服务端模块要加 `server-only`
+**安全重灾区（RSC Payload 泄露敏感字段）**：千万不要把 `const user = await db.user.findUnique(...)` 整条记录直接 `<ProfileCard user={user} />`！即便 `ProfileCard` 里只渲染了 `user.name`，**整个 `user` 对象（包括 `passwordHash`、`phone`、`internalScore`）都会明文出现在页面 HTML 底部的 `self.__next_f.push(...)` 脚本里**，F12 查看网页源代码一览无余！
 
 ```ts
-// lib/db.ts
-import 'server-only';
+// ✅ 永远在服务端数据访问层（DAL）显式白名单映射 DTO
+export interface PublicUserDTO {
+  readonly id: string;
+  readonly displayName: string;
+  readonly avatarUrl: string | null;
+}
+
+export function toPublicUserDTO(row: {
+  id: string;
+  displayName: string;
+  avatarUrl: string | null;
+  passwordHash: string;
+  internalRoleNote: string;
+}): PublicUserDTO {
+  return {
+    id: row.id,
+    displayName: row.displayName,
+    avatarUrl: row.avatarUrl,
+  };
+}
 ```
 
-一旦某个客户端文件误导入它，构建会直接失败，而不是把数据库连接串打进浏览器。这个包值得每个项目都装。
+---
 
-### 3. RSC Payload 也能被看到
+## 4. 三道硬核安全锁与 Hydration 确定性规则
 
-Server Component 传给客户端的 props 会出现在网络响应里。别把「用户不该看到的字段」寄希望于「反正没渲染出来」。
+### 4.1 防止服务端代码与密钥误入浏览器
+
+1. **`import 'server-only'` 物理熔断**：在 `lib/db.ts`、`lib/auth.ts`、`lib/secrets.ts` 文件第一行放 `import 'server-only';`。任何客户端组件一旦不小心直接或间接导入它们，`next build` 当场报红失败，100% 杜绝凭证泄露；
+2. **`NEXT_PUBLIC_` 严格审查**：只有真正允许全世界公开看到的非敏感配置（如公网站点域名、统计站点 ID）才能加 `NEXT_PUBLIC_`；它会在构建期被字面量内联进客户端 JS；
+3. **工具库按纯净度分层**：`lib/format.ts`（纯函数，双端可共用）与 `lib/server/*.ts`（带 `server-only`，绝不放进同一个 `lib/index.ts` barrel 出口！——把服务端模块和工具函数混在同一个 barrel `index.ts` 里，是导致整包被打进客户端或构建崩坏的头号元凶）。
+
+### 4.2 根治 Hydration Mismatch（水合不匹配）
+
+Client Component 先在 Node 跑一次产出 HTML，再到浏览器跑一次对比 DOM。凡是**服务端与浏览器首帧求值结果必然不同**的表达式，都会触发 React Hydration 报错并导致整棵子树强制丢弃重绘：
+- `new Date().toLocaleString()`（服务端 UTC 时区 vs 用户浏览器东八区）；
+- `Math.random()` / `crypto.randomUUID()`（每次渲染值不同）；
+- 渲染阶段直接读 `window.innerWidth` 或 `localStorage.getItem(...)`。
+
+**标准解法**：
+- 响应式布局一律优先 CSS 媒体查询 / Container Queries，绝不在首屏 JS 读窗口宽度切 DOM 结构；
+- 必须依赖浏览器环境的展示值（如相对时间「3 分钟前」）统一在 `useEffect` 里挂载后更新，或从服务端传明确的固定 ISO 时间戳 + 用户时区格式化；
+- 强依赖 `window`/`document` 的第三方重型组件（如 ECharts / Monaco Editor），在客户端组件内用 `dynamic(() => import('./Editor'), { ssr: false })` 懒加载。
 
 ---
 
-## Hydration 不匹配
+## 5. 完整可运行 Demo：`demo-03-boundary-auditor.ts`
 
-Client Component 会在服务端预渲染一次、浏览器再 hydrate 一次，两次输出必须一致。以下写法会导致闪烁或警告：
+保存为 `demo-03-boundary-auditor.ts`，同时执行 `tsc --noEmit --strict` 和 `node demo-03-boundary-auditor.ts`。该脚本实现了一个**模块边界传播与 RSC 序列化审计器**——给定模块依赖图，自动计算哪些模块被 `'use client'` 感染进浏览器 bundle、立刻拦截对 `server-only` 模块的非法导入，并校验跨边界 props 是否含不可序列化对象或敏感泄露字段！
 
-```tsx
-// ❌ 服务端与浏览器结果不同
-const now = new Date().toLocaleString();
-const id = Math.random();
-const isMobile = window.innerWidth < 768;
+```ts
+// demo-03-boundary-auditor.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-03-boundary-auditor.ts
+// 直接运行（Node 22.6+/24）：node demo-03-boundary-auditor.ts
+import assert from 'node:assert/strict';
+
+interface ModuleNode {
+  readonly id: string;
+  readonly directive?: 'use client' | 'server-only';
+  readonly imports: readonly string[];
+}
+
+interface BoundaryAudit {
+  readonly clientBundleModules: readonly string[];
+  readonly serverOnlyViolations: readonly string[];
+}
+
+// 1. 模拟打包器的 'use client' 向下感染图分析 + server-only 熔断检查
+function auditModuleGraph(modules: readonly ModuleNode[]): BoundaryAudit {
+  const byId = new Map(modules.map((m) => [m.id, m]));
+  const clientSet = new Set<string>();
+  const violations: string[] = [];
+
+  function propagateClient(modId: string, chain: readonly string[]): void {
+    const mod = byId.get(modId);
+    if (!mod) return;
+    if (mod.directive === 'server-only') {
+      violations.push([...chain, modId].join(' -> '));
+      return;
+    }
+    if (clientSet.has(modId)) return;
+    clientSet.add(modId);
+    for (const dep of mod.imports) {
+      propagateClient(dep, [...chain, modId]);
+    }
+  }
+
+  for (const mod of modules) {
+    if (mod.directive === 'use client') {
+      propagateClient(mod.id, []);
+    }
+  }
+
+  return {
+    clientBundleModules: [...clientSet].sort(),
+    serverOnlyViolations: violations,
+  };
+}
+
+// 2. 跨边界 Props 序列化与敏感字段脱敏校验器
+const SENSITIVE_KEYS = new Set(['passwordHash', 'secretKey', 'sessionToken', 'apiSecret']);
+
+function validateRscProps(value: unknown, path = 'props'): string[] {
+  const issues: string[] = [];
+  if (value === null || value === undefined) return issues;
+  const t = typeof value;
+  if (t === 'string' || t === 'number' || t === 'boolean' || t === 'bigint') return issues;
+  if (t === 'function' || t === 'symbol') {
+    issues.push(`${path}: 不可序列化类型 (${t})`);
+    return issues;
+  }
+  if (value instanceof Date || value instanceof Map || value instanceof Set) return issues;
+  if (Array.isArray(value)) {
+    value.forEach((item, idx) => issues.push(...validateRscProps(item, `${path}[${idx}]`)));
+    return issues;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    issues.push(`${path}: 非纯对象类实例 (${proto?.constructor?.name ?? 'Class'})，请映射为 DTO`);
+    return issues;
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_KEYS.has(k)) {
+      issues.push(`${path}.${k}: 禁止将敏感字段传入 RSC Client Props`);
+    }
+    issues.push(...validateRscProps(v, `${path}.${k}`));
+  }
+  return issues;
+}
+
+// 场景 A：健康架构（Server Page 用 children 包裹 Server 列表，Client 仅引入纯净 format 工具）
+const cleanAudit = auditModuleGraph([
+  { id: 'app/page.tsx', imports: ['components/Drawer.tsx', 'components/ServerList.tsx', 'lib/markdown.ts'] },
+  { id: 'components/ServerList.tsx', imports: ['lib/db.ts'] },
+  { id: 'lib/db.ts', directive: 'server-only', imports: [] },
+  { id: 'lib/markdown.ts', imports: [] },
+  { id: 'components/Drawer.tsx', directive: 'use client', imports: ['lib/format.ts'] },
+  { id: 'lib/format.ts', imports: [] },
+]);
+assert.deepEqual(cleanAudit.clientBundleModules, ['components/Drawer.tsx', 'lib/format.ts']);
+assert.deepEqual(cleanAudit.serverOnlyViolations, []);
+
+// 场景 B：违规通过 barrel 出口把 server-only 模块拉进客户端图
+const brokenAudit = auditModuleGraph([
+  { id: 'components/SearchBox.tsx', directive: 'use client', imports: ['lib/index.ts'] },
+  { id: 'lib/index.ts', imports: ['lib/format.ts', 'lib/db.ts'] },
+  { id: 'lib/format.ts', imports: [] },
+  { id: 'lib/db.ts', directive: 'server-only', imports: [] },
+]);
+assert.deepEqual(brokenAudit.serverOnlyViolations, ['components/SearchBox.tsx -> lib/index.ts -> lib/db.ts']);
+
+// 场景 C：RSC Props 校验拦截 ORM 实例、回调函数与 passwordHash 泄露
+class OrmUser {
+  readonly id = 'u1';
+}
+const propIssues = validateRscProps({
+  user: new OrmUser(),
+  onSelect: () => {},
+  nested: { passwordHash: 'bcrypt$xxx' },
+});
+assert.equal(propIssues.length, 3);
+assert.deepEqual(validateRscProps({ id: 'u1', name: 'Ada', createdAt: new Date() }), []);
+
+console.log('✅ demo-03-boundary-auditor 全部断言通过');
 ```
 
-解法：
+---
 
-- 时间、随机数、`localStorage` 相关内容放到 `useEffect` 里，或使用 `suppressHydrationWarning`（仅限确实可接受差异的文本节点）。
-- 响应式布局优先用 CSS 媒体查询，不要用 JS 读宽度决定首屏结构。
-- 第三方库如果依赖 `window`，用 `next/dynamic` 关闭 SSR，但注意 `ssr: false` 只能在客户端组件里使用。
+## 6. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 只是想用一个工具函数，客户端构建却报错找不到 `node:fs` 或 `pg` | `lib/index.ts` barrel 出口把纯函数和服务端 DB 模块混在一起导出 | 彻底拆分 `lib/server/*`（加 `server-only`）与纯共享 `lib/shared/*` |
+| 整页 First Load JS 暴涨 200 KB | 把 `'use client'` 放在了 `page.tsx` 或根 `layout.tsx` | 保持页面与布局为 Server Component，只把交互叶子拆成 Client Component |
+| 传 Prisma/Drizzle 对象给客户端报 `Only plain objects can be passed` | 类实例或带原型/方法对象无法通过 Flight 序列化 | 在服务端 DAL 显式映射成纯对象 DTO |
+| 网页源码里的 `__next_f.push` 暴露了用户手机号或 `passwordHash` | 把整条数据库记录直接传给了客户端组件 prop | 严格字段白名单投影（`select` + DTO 映射），不传未展示的敏感字段 |
+| 控制台报 `Hydration failed because the server rendered HTML didn't match` | 客户端组件首帧直接用了 `Date.now()` / `Math.random()` / `window` | 依赖浏览器环境的逻辑移入 `useEffect`，响应式改用 CSS 媒体查询 |
+| 在静态页里用 `useSearchParams()` 导致 `next build` 直接失败 | 静态预渲染时不知道查询参数，缺少 Suspense 边界 | 把调用 `useSearchParams()` 的客户端叶子包在 `<Suspense>` 里 |
+| 在 Server Component 里写 `dynamic(..., { ssr: false })` 报错 | Next.js 15+ 禁止在 Server Component 中直接调用 `ssr: false` | 先建一层极薄的 `'use client'` 包装组件，在客户端组件内部 `ssr: false` |
 
 ---
 
-## 怎么划边界：一个决策流程
+## 7. 验收清单
 
-1. **需要事件、状态、浏览器 API？** → Client。
-2. **需要数据库、文件系统、密钥？** → Server。
-3. **两者都不需要？** → 默认 Server，别加 `'use client'`。
-4. **一棵大树只有叶子需要交互？** → 只把叶子做成 Client，父级保持 Server。
-5. **需要跨层级共享状态？** → Provider 是 Client，但把 `children` 从 Server 传进去，避免整棵树客户端化。
-
-一个反例：把 `ThemeProvider`、`QueryClientProvider` 放在根布局，并把整个 `body` 包进去——这本身没错，但**Provider 的 children 必须是服务端传入的节点**，否则整站都会进客户端图。
-
----
-
-## 常见坑
-
-- **根布局加 `'use client'`**：全站客户端化，Server Component 全部失效。
-- **把 `useSearchParams` 用在静态页面却不包 Suspense**：构建直接报错。
-- **在客户端组件里导入 `fs` / `pg`**：构建失败还算幸运，更糟的是被打包后在浏览器报错。
-- **为了「方便」把整个页面标成客户端**：然后疑惑为什么首屏数据要等接口。
-- **忽略 bundle 体积**：每次加 `'use client'` 都应该跑一次 bundle analyzer，看看新增了什么。
+- [ ] 根布局与所有页面默认保持 Server Component，每个 `'use client'` 边界都压到最小交互叶子
+- [ ] 客户端外壳包裹服务端内容时统一采用 `children` / 命名槽位打洞模式
+- [ ] 所有服务端敏感模块顶部已加 `import 'server-only'`，且不与前端共享工具混用同一个 barrel `index.ts`
+- [ ] 传给客户端组件的全部 props 均经显式 DTO 白名单映射，F12 查看首屏 HTML 源码无任何敏感字段泄露
+- [ ] 浏览器控制台零 Hydration mismatch 警告
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-03-boundary-auditor.ts`
 
 ---
 
-## 练习（带自检）
+## 8. 练习
 
-1. **判断**：给出一段 `import` 列表（`prisma`、`lucide-react`、一个本地 `utils.ts`、一个第三方 `dayjs`）和一个 `'use client'` 的位置。判断哪些模块最终进了客户端 bundle，并说明依据。
-2. **改错**：把一个 ORM 实例当 prop 传给客户端组件，运行时报 "Only plain objects can be passed"。解释为什么，并给出两种修法（改传纯数据 / 改在服务端调用后传结果）。
-3. **做出**：一个"搜索框 + 结果列表"：搜索框是客户端（带防抖），列表是服务端取数，两者用 URL 参数桥接。要求输入时不触发整页刷新，且刷新后筛选还在。
-4. **量数据**：对比两种写法——`'use client'` 放在 `page.tsx` 顶部 vs 只包住交互叶子——用构建输出的 First Load JS 差值说明边界位置的影响。
-5. **故意搞坏**：在根 `layout.tsx` 加 `'use client'`，观察三件事：构建输出、首屏 HTML 里还有没有内容、哪些服务端 API 开始报错。
+1. **量化「叶节点下沉」的 Bundle 收益**：准备一个带重型 Markdown 渲染 + 1 个点赞按钮的页面，分别测试 `'use client'` 放在 `page.tsx` 顶部与只包住 `<LikeButton />` 两次 `next build` 的 First Load JS 差值。  
+   **自检**：给出两次构建的精确 KB 差值，并确认 Markdown 解析库仅在叶节点方案中被完全移出客户端 chunk。
+2. **用 `curl` 审计一次 RSC Payload 数据泄露**：对一个带客户端卡片的页面运行 `curl -s http://localhost:3000/profile | grep -i password`，验证是否有不该下发的字段进入 `__next_f` 载荷。  
+   **自检**：改用 `toPublicUserDTO` 白名单投影后，HTML 源码中彻底搜不到任何内部字段。
+3. **验证 `server-only` 熔断**：在一个 `lib/server/secret.ts` 顶部加上 `import 'server-only'`，故意在某个 `'use client'` 组件中导入它并运行 `next build`。  
+   **自检**：构建必须在编译期立刻报错中断，无法产出带泄露代码的客户端产物。
 
-**自检标准**：第 2 题能说出"跨边界只能传可序列化数据"；第 4 题能给出具体数字差（通常几十 KB 到上百 KB），而不是"感觉更小"。
-
-## 验收清单
-
-- [ ] 项目里 `'use client'` 的数量可控，且每个都能说出"为什么它必须在这里"
-- [ ] 根布局和中间层布局都没有 `'use client'`
-- [ ] 传给客户端组件的 props 全部可序列化（没有 Date 以外的类实例、没有函数）
-- [ ] 客户端组件不直接 import 任何 server-only 模块（有 `server-only` 包做保险更佳）
-- [ ] 首屏可见内容在 HTML 源码里能直接搜到（`curl` 验证，不依赖 JS）
-- [ ] 交互叶子尽量小：一个页面最多一两个客户端组件入口
-- [ ] 知道 Context 不能跨边界共享，并知道用"服务端取数 + 客户端状态"分工
+---
 
 ## 小结
 
-边界的判断标准只有一条：**这段代码需不需要在浏览器里「活着」**。需要，才进客户端；不需要，就留在服务端。`'use client'` 往下传播、`children` 往上打洞，掌握这一进一出，App Router 的组件模型就通了。下一篇讲数据：什么时候取、缓存多久、谁来失效。
+划边界的唯一判据是：**这段代码需不需要在浏览器里「活着」（响应事件、持状态、碰 DOM）**。`'use client'` 向下划出客户端边界，`children` 向上打洞把服务端渲染结果塞回来，`server-only` + DTO 白名单守住安全底线。下一篇讲最容易出线上事故的一课：数据获取、四层缓存与精确重验证。

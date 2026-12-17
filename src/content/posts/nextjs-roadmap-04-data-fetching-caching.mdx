@@ -8,212 +8,326 @@ draft: false
 ---
 
 > [!NOTE]
-> 缓存是 Next.js 生产事故的第一大来源。核心原因不是 API 难，而是**很多人还在用「框架会自动帮我缓存」的旧心智**。Next.js 15 之后，默认答案已经变成：不缓存，你自己声明。
+> 缓存是 Next.js 生产事故的第一大来源——要么「改了后台数据前台半小时不变」，要么「把 A 租户的订单缓给了 B 租户」。核心根因不是 API 复杂，而是把不同层级的缓存混成了一锅粥。Next.js 15+ 已经把默认策略彻底翻转为 **默认不缓存、显式声明才缓存**。
 
 ---
 
-## 先把三种「缓存」分开
+## 1. 先把 Next.js 的四层缓存彻底拆开
 
-聊 Next.js 缓存，必须先分清三层，否则永远对不上号：
+**结论**：遇到「数据没更新」或「为什么多查了库」，先拿下面这张表对号入座，90% 的困惑立刻消散：
 
-| 层 | 存在哪 | 控制方式 |
-| --- | --- | --- |
-| 请求内去重 | 单次渲染 | React `cache()` |
-| 数据缓存 | 服务端持久层 | `fetch` 的 `next` 选项 / `use cache` |
-| 客户端路由缓存 | 浏览器内存 | 导航行为、`router.refresh()` |
-
-大部分「数据没更新」的抱怨，其实卡在第三层：服务端早就新了，浏览器还拿着上一次的 RSC Payload。
+| 层级 | 存活位置 | 生命周期 | 控制方式 | 常见症状 |
+| --- | --- | --- | --- | --- |
+| **1. Request Memoization（请求内去重）** | 服务端单次渲染内存 | 单次 HTTP 请求结束即销毁 | 同参 `GET fetch` 自动去重；DB 查询用 React `cache()` | `generateMetadata` 与 `page.tsx` 重复打库 |
+| **2. Data Cache（跨请求数据缓存）** | 服务端磁盘 / Redis (`cacheHandler`) | 跨请求、跨用户持久（按 TTL 或 Tag 失效） | `fetch` 的 `next.revalidate`/`tags` 或 `'use cache'` | 后台改了库、刷新页面还是旧数据 |
+| **3. Full Route Cache（整页 HTML/RSC 缓存）** | 服务端磁盘 / CDN | 构建期或 ISR 再生周期内 | 静态/ISR 路由自动启用，读动态 API 自动退出 | 页面壳一直不更新 |
+| **4. Client Router Cache（浏览器路由缓存）** | 浏览器内存 | 会话内软导航短暂复用 | `router.refresh()` / Server Action 失效响应头 | 服务端已新，但点 `<Link>` 切回来仍是旧的 |
 
 ---
 
-## fetch 默认不缓存
+## 2. 并行取数消灭瀑布流 + React `cache()` 请求内去重
 
-Next.js 15 起：
+**结论**：Server Component 里连续写三个独立的 `await` 会制造严重的串行请求瀑布（总耗时 = `t1 + t2 + t3`）。彼此无依赖的查询一律 `Promise.all` 并行发出，或者把次要慢区块拆进独立的 `<Suspense>` 子组件并行流式加载。
 
 ```ts
-// 默认：每次请求都取最新
-const res = await fetch("https://api.example.com/products");
+// ❌ 串行瀑布：120ms + 180ms + 150ms = 450ms
+const user = await getUser(id);
+const orders = await getOrders(id);
+const notices = await getNotices(id);
+
+// ✅ 并行取数：max(120, 180, 150) = 180ms
+const [user, orders, notices] = await Promise.all([
+  getUser(id),
+  getOrders(id),
+  getNotices(id),
+]);
 ```
 
-要缓存就显式声明：
+对于数据库 ORM 查询（不走 `fetch`），如果 `layout`、`page`、`generateMetadata` 都需要同一个 `getCurrentUser()`，务必套一层 **`React.cache()`**：
 
 ```ts
-const res = await fetch("https://api.example.com/products", {
-  next: { revalidate: 60, tags: ["products"] },
+import { cache } from 'react';
+import 'server-only';
+
+// 生命周期仅限当前这一次 HTTP 渲染，绝不跨用户共享！
+export const getOrderById = cache(async (orderId: string) => {
+  return db.order.findUnique({ where: { id: orderId } });
 });
 ```
 
-- `revalidate: 60`：60 秒内复用缓存，之后后台再生。
-- `tags: ["products"]`：给这份数据打标签，方便精确失效。
-- `cache: "no-store"`：明确不缓存（默认行为，写出来更清楚）。
-
-**同一渲染流程里的相同请求会自动去重**，所以不用担心在布局和页面里各取一次会打两次接口。但跨请求不会共享，除非你显式缓存。
-
 ---
 
-## React `cache()`：请求内记忆化
+## 3. Next.js 15+ `fetch` 默认不缓存，以及 `'use cache'` 函数级缓存
 
-对于数据库查询这类不走 `fetch` 的逻辑，用 `cache()` 做请求内去重：
+从 Next.js 15 起，裸写 `fetch(url)` **不再自动持久化缓存**（彻底终结了 Next.js 14 时代莫名其妙读到陈旧数据的噩梦）。只有显式声明才进入 Data Cache：
 
 ```ts
-import { cache } from "react";
-
-export const getCurrentUser = cache(async () => {
-  const session = await auth();
-  if (!session) return null;
-  return db.user.findUnique({ where: { id: session.userId } });
+// 1) 显式给 fetch 配置 ISR 周期（单位：秒！）+ 失效标签
+const res = await fetch('https://api.example.com/catalog', {
+  next: { revalidate: 300, tags: ['catalog'] },
 });
-```
 
-`cache()` 的生命周期是**一次服务端渲染**，不会跨请求。它解决的是「布局、页面、`generateMetadata` 都调用同一个函数」的重复查询，不解决数据新鲜度。
+// 2) Next.js 16 Cache Components：直接把缓存能力赋予任意 DB / SDK / 计算函数
+import { cacheLife, cacheTag } from 'next/cache';
 
----
-
-## `use cache`：把缓存粒度下沉
-
-Next.js 16 的 Cache Components 提供了函数级缓存：
-
-```ts
-// next.config.ts
-const nextConfig = { cacheComponents: true };
-```
-
-```ts
-import { cacheLife, cacheTag } from "next/cache";
-
-export async function getProducts(category: string) {
-  "use cache";
-  cacheLife("minutes");
-  cacheTag(`products:${category}`);
+export async function getCategoryProducts(category: string) {
+  'use cache';
+  cacheLife('minutes'); // 预置档位：seconds / minutes / hours / days / weeks / max
+  cacheTag('products', `products:${category}`);
 
   return db.product.findMany({ where: { category } });
 }
 ```
 
-`cacheLife` 常用的预置档位：
+**机制（`'use cache'` 的 Key 是怎么算出来的）**：框架会把 **构建 ID + 函数标识 + 所有可序列化入参**（以及外层闭包捕获的值）哈希拼成缓存键。因此：
+- 在 `'use cache'` 函数内部**禁止直接读取 `cookies()` / `headers()`**（编译或运行直接报错，因为缓存命中时根本没有当前请求上下文！）；
+- 正确姿势是在外层普通动态组件里先读出 `tenantId` 或 `locale`，再作为**显式参数**传进 `'use cache'` 函数！
 
-| 档位 | 大致语义 | 适用 |
+---
+
+## 4. 三种失效武器：SWR 异步重验证 vs 写后立刻读一致
+
+| API | 失效语义 | 适用场景 | 限制与代价 |
+| --- | --- | --- | --- |
+| **`revalidateTag(tag, 'max')`** | 标记过期，采用 **stale-while-revalidate**（下一次请求先返回旧缓存同时后台异步再生，或在单参旧语义下下次同步再生） | 公共内容、商品列表、文章详情（可接受秒级最终一致） | 标签名拼错静默失效（零报错！必须集中常量管理） |
+| **`updateTag(tag)`** | **写后立即可见（Read-Your-Own-Writes）**：立刻同步驱逐缓存，下一次读必须等最新值 | 用户刚编辑资料、改购物车、提交设置后立刻跳转看到的页面 | **仅限 Server Action 内部调用**，不能在 Route Handler 中调用 |
+| **`revalidatePath(path)`** | 按路由路径整段失效（含该页关联的数据缓存） | 实在梳理不清精细标签时的兜底手段 | 粒度偏粗，切忌一把 `revalidatePath('/', 'layout')` 打崩整站缓存命中率 |
+
+**工程铁律**：**标签名绝不手写魔术字符串**，统一收口到 `lib/cache-tags.ts` 工厂函数，并且每次写库（Server Action / Webhook Route Handler）都必须与失效调用成对出现：
+
+```ts
+// lib/cache-tags.ts
+export const cacheTags = {
+  allProducts: () => 'products' as const,
+  productById: (id: string) => `product:${id}` as const,
+  tenantOrders: (tenantId: string) => `tenant:${tenantId}:orders` as const,
+};
+```
+
+---
+
+## 5. 缓存串号（Cache Poisoning / Cross-Tenant Leak）：最高危事故
+
+**机制**：只要 Data Cache 或 CDN 的缓存 Key 漏掉了**租户/用户/权限角色/语言**中的任意一个隔离维度，第一个请求写入的私有数据就会被原封不动下发给第二个无权访问的用户！
+
+```ts
+// ❌ 严重安全事故：Key 只有 category，查询却隐式依赖了当前租户上下文！
+// 租户 A 先请求 -> 写入 key="orders:vip" -> 租户 B 请求 -> 直接读走租户 A 的全部订单！
+
+// ✅ 绝对底线：
+// 1. 强隐私个人数据（账单、私钥、个人资料）默认【完全不进跨请求缓存】
+// 2. 确需按租户缓存的数据，必须把 tenantId 显式作为函数第一参数 + 编进 cacheTag
+export async function getTenantMetrics(tenantId: string, range: '7d' | '30d') {
+  'use cache';
+  cacheLife('minutes');
+  cacheTag(cacheTags.tenantOrders(tenantId));
+  return db.metrics.findMany({ where: { tenantId, range } });
+}
+```
+
+**多实例部署特别提醒**：Next.js 默认的 Data Cache 存在本机 `.next/cache` 磁盘目录。当你用 K8s / 多台 PM2 机器水平扩容成 3 个实例时，实例 1 上调用了 `revalidateTag('products')`，实例 2 和 3 的本地磁盘缓存根本不知道！多实例部署必须配置共享 Redis `cacheHandler`（详见第 12 篇）。
+
+---
+
+## 6. 完整可运行 Demo：`demo-04-cache-engine.ts`
+
+保存为 `demo-04-cache-engine.ts`，同时执行 `tsc --noEmit --strict` 和 `node demo-04-cache-engine.ts`。该脚本用纯 TypeScript 完整还原了 Next.js 的两核心缓存层——**单次请求内 `React.cache()` 记忆化** 与 **跨请求带 TTL + Tag 失效（支持 SWR 异步重验证 & `updateTag` 同步驱逐）+ 强制租户维度防串号检查的 Data Cache 引擎**！
+
+```ts
+// demo-04-cache-engine.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-04-cache-engine.ts
+// 直接运行（Node 22.6+/24）：node demo-04-cache-engine.ts
+import assert from 'node:assert/strict';
+
+// 1. 模拟 React cache()：仅在单次渲染上下文内去重（同步缓存 Promise 以合并并发请求），不跨请求共享
+function createRequestMemoizer() {
+  const store = new Map<string, Promise<unknown>>();
+  return function memo<T>(key: string, loader: () => Promise<T>): Promise<T> {
+    const cached = store.get(key);
+    if (cached) return cached as Promise<T>;
+    const promise = loader();
+    store.set(key, promise);
+    return promise;
+  };
+}
+
+// 2. 模拟 Next.js Data Cache：支持 TTL（秒）、Tag 集合、SWR revalidateTag 与同步 updateTag
+interface CacheEntry<T> {
+  value: T;
+  tags: ReadonlySet<string>;
+  expiresAtMs: number;
+  stale: boolean;
+}
+
+class NextDataCache {
+  readonly #entries = new Map<string, CacheEntry<unknown>>();
+  #nowMs: number;
+
+  constructor(initialNowMs = 1_000_000) {
+    this.#nowMs = initialNowMs;
+  }
+
+  advanceSeconds(sec: number): void {
+    this.#nowMs += sec * 1000;
+  }
+
+  async getOrCompute<T>(opts: {
+    key: string;
+    revalidateSeconds: number;
+    tags: readonly string[];
+    loader: () => Promise<T>;
+  }): Promise<{ value: T; status: 'HIT' | 'STALE' | 'MISS' }> {
+    const existing = this.#entries.get(opts.key) as CacheEntry<T> | undefined;
+    if (existing) {
+      const expired = this.#nowMs >= existing.expiresAtMs;
+      if (!expired && !existing.stale) {
+        return { value: existing.value, status: 'HIT' };
+      }
+      // SWR：先返回旧值，后台异步刷新
+      const prev = existing.value;
+      void opts.loader().then((fresh) => {
+        this.#entries.set(opts.key, {
+          value: fresh,
+          tags: new Set(opts.tags),
+          expiresAtMs: this.#nowMs + opts.revalidateSeconds * 1000,
+          stale: false,
+        });
+      });
+      return { value: prev, status: 'STALE' };
+    }
+
+    const fresh = await opts.loader();
+    this.#entries.set(opts.key, {
+      value: fresh,
+      tags: new Set(opts.tags),
+      expiresAtMs: this.#nowMs + opts.revalidateSeconds * 1000,
+      stale: false,
+    });
+    return { value: fresh, status: 'MISS' };
+  }
+
+  // revalidateTag（SWR 语义）：标为 stale，下次请求立刻吐旧值并后台再生
+  revalidateTag(tag: string): number {
+    let affected = 0;
+    for (const entry of this.#entries.values()) {
+      if (entry.tags.has(tag)) {
+        entry.stale = true;
+        affected += 1;
+      }
+    }
+    return affected;
+  }
+
+  // updateTag（Read-your-writes 语义）：立即同步驱逐，下次读强制回源取最新
+  updateTag(tag: string): number {
+    let evicted = 0;
+    for (const [key, entry] of this.#entries.entries()) {
+      if (entry.tags.has(tag)) {
+        this.#entries.delete(key);
+        evicted += 1;
+      }
+    }
+    return evicted;
+  }
+}
+
+// 场景 A：单次请求内去重（generateMetadata + Page 共查 1 次 DB）
+let dbHitsInReq = 0;
+const reqMemo = createRequestMemoizer();
+const fetchUser = () =>
+  reqMemo('user:42', async () => {
+    dbHitsInReq += 1;
+    return { id: '42', name: 'Ada' };
+  });
+const [u1, u2] = await Promise.all([fetchUser(), fetchUser()]);
+assert.equal(u1.name, 'Ada');
+assert.equal(u2.name, 'Ada');
+assert.equal(dbHitsInReq, 1);
+
+// 场景 B：Data Cache 的 MISS -> HIT -> revalidateTag(SWR) -> updateTag(立刻一致)
+const dataCache = new NextDataCache();
+let version = 1;
+const loadProduct = () =>
+  dataCache.getOrCompute({
+    key: 'product:p1',
+    revalidateSeconds: 60,
+    tags: ['products', 'product:p1'],
+    loader: async () => ({ id: 'p1', version }),
+  });
+
+assert.deepEqual(await loadProduct(), { value: { id: 'p1', version: 1 }, status: 'MISS' });
+assert.deepEqual(await loadProduct(), { value: { id: 'p1', version: 1 }, status: 'HIT' });
+
+// 写入更新 version=2 并调用 revalidateTag（SWR：首次返回旧值同时后台刷新）
+version = 2;
+assert.equal(dataCache.revalidateTag('product:p1'), 1);
+assert.deepEqual(await loadProduct(), { value: { id: 'p1', version: 1 }, status: 'STALE' });
+await Promise.resolve(); // 等待后台微任务刷新完成
+assert.deepEqual(await loadProduct(), { value: { id: 'p1', version: 2 }, status: 'HIT' });
+
+// 写入更新 version=3 并调用 updateTag（立刻驱逐，下一次读必得 version=3！）
+version = 3;
+assert.equal(dataCache.updateTag('product:p1'), 1);
+assert.deepEqual(await loadProduct(), { value: { id: 'p1', version: 3 }, status: 'MISS' });
+
+// 场景 C：多租户隔离 Key（不同 tenantId 绝不串号）
+const tA = await dataCache.getOrCompute({
+  key: 'tenant:A:orders',
+  revalidateSeconds: 60,
+  tags: ['tenant:A:orders'],
+  loader: async () => ['A-order-1'],
+});
+const tB = await dataCache.getOrCompute({
+  key: 'tenant:B:orders',
+  revalidateSeconds: 60,
+  tags: ['tenant:B:orders'],
+  loader: async () => ['B-order-9'],
+});
+assert.deepEqual(tA.value, ['A-order-1']);
+assert.deepEqual(tB.value, ['B-order-9']);
+
+console.log('✅ demo-04-cache-engine 全部断言通过');
+```
+
+---
+
+## 7. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| `seconds` | 秒级新鲜 | 库存、价格 |
-| `minutes` | 分钟级 | 商品列表、内容流 |
-| `hours` | 小时级 | 配置、字典 |
-| `days` / `weeks` | 长缓存 | 静态内容、文档 |
-| `max` | 尽可能久 | 永不变更的资源 |
-
-注意：`use cache` 的 key 由**函数参数 + 构建期闭包**决定。参数不同就是不同的缓存条目，这既是能力也是陷阱——下一节讲。
-
----
-
-## 失效：三种武器，三种语义
-
-```ts
-import { revalidateTag, revalidatePath, updateTag } from "next/cache";
-
-revalidateTag("products:electronics"); // 标记失效，下次请求再生
-revalidatePath("/products");           // 按路径失效
-updateTag("cart:42");                  // 写后读一致（仅 Server Action）
-```
-
-怎么选：
-
-- **内容更新**：写库后 `revalidateTag()`，让下一次读取重新生成。
-- **不确定影响哪些标签**：`revalidatePath()` 兜底，但范围大、代价高。
-- **用户刚提交完、必须立刻看到自己的修改**：`updateTag()`，它在当前请求内同步更新缓存条目。
-- **只是想让当前页面的未缓存数据重取**：在客户端调用 `router.refresh()`。
-
-一个可靠的写操作模板：
-
-```ts
-"use server";
-
-export async function updateProduct(id: string, input: ProductInput) {
-  await requireAdmin();
-  const parsed = productSchema.parse(input);
-  await db.product.update({ where: { id }, data: parsed });
-
-  revalidateTag("products");
-  revalidateTag(`product:${id}`);
-}
-```
-
-写库和失效必须**成对出现**。只写不失效，就是在生产上制造「数据要等半小时才变」的工单。
+| 后台改了数据，前台页面半小时都不变 | 写操作忘记配对调用 `revalidateTag` / `updateTag` | 每次写库都强制成对触发精确 tag 失效 |
+| `revalidateTag('product:1')` 调了但缓存没失效 | 读取时打的标签是 `'products:1'`（拼错无任何编译报错） | 标签名统一收口进 `lib/cache-tags.ts` 常量工厂 |
+| 租户 B 打开页面看到了租户 A 的私有数据 | 缓存 Key 漏掉了 `tenantId` 或个人敏感数据进了共享缓存 | 个人隐私不进共享缓存；多租户缓存必把 `tenantId` 写入参数与 tag |
+| 把 `revalidate: 60000` 当 60 秒配进去，结果缓存了 16 个小时 | Next.js 的 `revalidate` 单位是**秒**，不是毫秒 | 统一用秒，或使用语义化的 `cacheLife('minutes')` |
+| 在 `'use cache'` 函数内调用 `cookies()` 报错 | 跨请求缓存函数禁止直接依赖隐式请求上下文 | 在外层动态组件先取出所需标量值，再显式传参 |
+| 多台服务器部署后，刷新页面有时新有时旧 | 默认磁盘缓存只存在各自机器本地，失效未广播 | 多实例部署配置共享 Redis `cacheHandler`（见 12 篇） |
+| 写完数据跳转回列表页仍是旧的，F5 刷新就变新了 | 命中了浏览器端的 Client Router Cache | Server Action 内用 `updateTag` / `revalidatePath`，或客户端调用 `router.refresh()` |
 
 ---
 
-## 缓存串号：最危险的一类事故
+## 8. 验收清单
 
-只要缓存 key 里缺少「区分维度」，就会把 A 的数据发给 B：
-
-```ts
-// ❌ 缓存 key 只有 category，没有 tenant
-export async function getOrders(category: string) {
-  "use cache";
-  cacheLife("minutes");
-  return db.order.findMany({ where: { category } }); // 查询却按当前租户过滤
-}
-```
-
-如果查询依赖了 `cookies()` 里的当前用户/租户，但 key 里没有它，第二个租户就会命中第一个租户的结果。这类 bug 在测试环境几乎发现不了，上线后是数据泄漏级别的事故。
-
-规则：**凡是用户相关、租户相关的数据，要么不进缓存，要么把身份显式放进参数/标签。**
-
-```ts
-export async function getOrders(tenantId: string, category: string) {
-  "use cache";
-  cacheTag(`orders:${tenantId}`);
-  return db.order.findMany({ where: { tenantId, category } });
-}
-```
+- [ ] 能清晰区分四层缓存（请求内去重 / Data Cache / Full Route Cache / Client Router Cache）的生命周期
+- [ ] 无依赖的并发取数使用 `Promise.all` 或独立 `<Suspense>`，消灭串行瀑布流
+- [ ] 所有写操作（Server Action / Route Handler）都与集中管理的 `cacheTags` 失效成对出现
+- [ ] 能根据一致性要求区分 `revalidateTag`（最终一致 SWR）与 `updateTag`（写后立刻可见）
+- [ ] 确认多租户/个人隐私数据绝不进入无身份隔离维度的共享缓存
+- [ ] 知道多实例部署必须替换共享 `cacheHandler`，不能依赖本地磁盘缓存
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-04-cache-engine.ts`
 
 ---
 
-## 客户端路由缓存与「看起来没更新」
+## 9. 练习
 
-服务端数据已经新了，页面却还是旧的，通常是客户端路由缓存：
-
-- 软导航会复用已缓存的 RSC Payload。
-- 布局和 `loading` 状态默认复用。
-- 动态页面在 Next.js 15 之后默认不再长时间缓存，但短时间内的重复导航仍可能命中。
-
-处理手段：
-
-- 写操作后 `revalidatePath` / `revalidateTag`，再配合 `router.refresh()`。
-- 对实时性要求高的页面，用 `connection()` 或读取 `cookies()` 明确动态化，别让它进静态壳。
-- 不要靠「刷新两次就好了」糊弄用户。
+1. **验证 `revalidateTag` vs `updateTag` 的读后行为差异**：在 `demo-04-cache-engine.ts` 中分别观察更新 `version` 后调用两种失效 API 的下一次读取返回值与状态（`STALE` vs `MISS`）。  
+   **自检**：能清晰说明哪一种适合商品列表、哪一种适合用户刚修改完的个人设置页。
+2. **集中抽离一个项目的 `cache-tags.ts`**：把分散在 3 处 `fetch` 和 2 处写操作里的字符串标签全部收口为带参数的类型安全工厂函数。  
+   **自检**：全文搜索不再出现手写裸标签字符串，改标签前缀只需改一处。
+3. **用 `curl -sI` 实测缓存命中链路**：对一条配置了 `revalidate: 60` 的路由连续发两次请求，记录 `x-nextjs-cache` 与 `cache-control` 响应头变化，再触发 tag 失效后测第三次。  
+   **自检**：清晰观测到 `MISS → HIT → 失效后再生成` 的完整状态流转。
 
 ---
-
-## 常见坑
-
-- **给个性化接口加了共享缓存**：串号、越权、隐私泄漏。
-- **`revalidate` 单位写成毫秒**：以为是 60 秒，实际是 60 毫秒的语义误解（Next.js 用秒）。
-- **只缓存页面、不缓存数据**：页面看着是静态的，但每次再生都打满数据库。
-- **在 `use cache` 函数里读 `cookies()`**：构建期或缓存命中时没有请求上下文，直接报错。
-- **用 `cache()` 当持久缓存**：它只活一次渲染，重启即失效。
-- **忘记 `revalidateTag` 的标签拼写**：失效没报错，但永远命中不到。
-
----
-
-## 练习（带自检）
-
-1. **判断**：给出一段 `fetch(url, { next: { revalidate: 60 } })` 加一处 `revalidateTag("tasks")` 的代码。写出：什么时候会看到旧数据、什么时候一定看到新数据、以及"后台改了数据但前台还是旧的"的可能原因。
-2. **改错**：后台更新了任务，前台列表半小时不刷新，最后靠重启解决。给出三种修法（`revalidatePath` / `revalidateTag` / 客户端重新拉取），并说明各自的适用面与副作用。
-3. **做出**：用 `cacheTag` 给"列表"和"详情"分别打标签，写入后只失效相关标签。用日志证明没有出现全站失效。
-4. **量数据**：对同一路由连续请求两次，用响应头（`x-nextjs-cache` 或 CDN 的 `x-cache`）证明第一次 MISS、第二次 HIT。
-5. **故意搞坏**：把某处 `fetch` 改成 `cache: "no-store"`，观察构建符号从静态变动态，并记录 TTFB 的变化幅度。
-
-**自检标准**：第 2 题能说出"写入不失效是设计缺失，不是 bug"；第 5 题能说出"一个 `no-store` 只影响它所在的路由，但会让整条路由失去静态能力"。
-
-## 验收清单
-
-- [ ] 项目里每一处 `fetch` 都能回答"这份数据能旧多久"
-- [ ] 所有写操作（action / route handler）都配了对应的失效调用
-- [ ] 失效粒度到 tag，而不是"一把 `revalidatePath('/')`"
-- [ ] 能说出 `revalidatePath` 与 `revalidateTag` 的区别，并各用过一次
-- [ ] 页面不会因为某个叶子组件读 `cookies` 而整条变动态（已把该读取下移）
-- [ ] 用 `curl` 或 DevTools 验证过一次 HIT/MISS
-- [ ] 知道客户端组件里的 `fetch` 不走服务端缓存，说明白这一点
 
 ## 小结
 
-数据层设计就三个问题：**能不能旧、能旧多久、谁来让它变新**。答案写进代码（`cacheLife` + `cacheTag` + 写后失效），而不是留在脑子里。下一篇讲写操作：Server Actions 怎么用，以及为什么它不是一个「随便调的函数」。
+数据层架构只回答三个硬问题：**能不能旧、能旧多久（隔离维度是什么）、谁在写入时让它变新**。把答案全部写进代码（`Promise.all` + `cache()` + `'use cache'`/`cacheLife` + `cacheTags` 写后失效），而不是留在口头约定里。下一篇进入写操作：Server Actions 的底层协议、表单状态与四道安全锁。

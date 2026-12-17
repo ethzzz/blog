@@ -8,227 +8,301 @@ draft: false
 ---
 
 > [!NOTE]
-> 前 15 篇讲的是页面、数据、缓存、部署，但「请求进入路由之前」还有一层：**Proxy**。
-> Next 16 把沿用多年的 `middleware.ts` 正式改名为 `proxy.ts`，并且**默认使用 Node.js 运行时**（`runtime` 配置在 Proxy 里不可用，设置会直接报错）。
-> 这一篇按 16 的写法讲，同时标注 15 及以前的差异——两个版本的项目都能对上。
+> 前 15 篇讲透了页面、数据、缓存与部署，而在所有请求真正进入 App Router 之前，还站着第一道网络前置层：**Proxy**。
+> Next.js 16 正式把沿用多年的 `middleware.ts` 更名为 **`proxy.ts`**，并将其定位明确为「**运行在 Node.js 运行时的轻量网络边界**」（不再支持配置 `config.runtime`）。本文按 Next.js 16 写法展开，同时标注 Next.js 15 `middleware.ts` 的对照差异。
 
-## 1. 它在请求链路里的位置
+---
 
-```
+## 1. 请求链路中的精确位置与职责边界
+
+```text
 浏览器
-  → CDN / nginx
-    → Proxy（proxy.ts）        ← 本文
-      → 路由匹配（app/ 或 pages/）
-        → Server Component / Route Handler / 静态文件
-          → 响应（可能被 Proxy 改写过）
+  → CDN / Nginx
+    → proxy.ts（Next.js 16；Next.js 15 为 middleware.ts） ← 路由匹配前拦截
+      → App Router（layout / page / Server Action / Route Handler）
+        → HTTP 响应（可携带 Proxy 注入的安全头、requestId、Set-Cookie）
 ```
 
-Proxy 在**路由渲染之前**执行，典型用途：
+**适合在 Proxy 做的 5 件轻活**：
+1. **乐观登录挡板**：无会话 Cookie 访问 `/dashboard/*` 直接 302 跳 `/login?next=...`，省掉后端渲染；
+2. **多租户子域名重写**：把 `acme.haolo.cloud/orders` 内部 `rewrite` 到 `/t/acme/orders`（浏览器地址栏不变）；
+3. **粘性灰度 / A/B 分流**：按稳定 Cookie 桶或 `?v=2` 调试参数重写到实验路由；
+4. **全站基础注入**：生成 `x-request-id`、安全响应头、首次访问根路径时的语言探测重定向；
+5. **旧路径 301/308 迁移**：带动态逻辑的批量重定向（静态固定重定向仍优先放 `next.config.ts#redirects`）。
 
-- 鉴权失败 → 重定向到登录页（带 `next` 回跳）；
-- 多租户域名 → 重写到 `/t/[tenant]/...`；
-- 灰度 / A/B → 按 cookie 或 header 重写到不同分支；
-- 统一加安全响应头、请求 ID、地区/语言判断；
-- 旧路径 301 到新路径。
+**严禁塞进 Proxy 的 3 件重活**：
+- 复杂多表数据库查询（会把每次导航都拖成两次串行 DB 往返）；
+- 把 Proxy 当成**唯一安全边界**（历史 CVE-2025-29927 与 matcher 遗漏教训：权威鉴权与行级权限必须在 DAL 层再校验一遍）；
+- 用进程内存 `Map` 做生产限流（多实例下完全不共享，应交给 Nginx / 网关 / Redis）。
 
-**它不适合做的事**：重业务查询、长时间 IO、可靠限流（内存计数在多实例下不共享）。Proxy 应该「轻、快、可预测」。
+---
 
-## 2. 文件约定与版本差异
+## 2. 版本差异与文件约定
 
-```ts
-// proxy.ts（与 app/ 同级；src 项目放 src/proxy.ts）
-import { NextResponse, type NextRequest } from "next/server";
+| 维度 | Next.js ≤ 15 | Next.js 16 |
+| --- | --- | --- |
+| 文件名（与 `app/` 同级） | `middleware.ts`（或 `src/middleware.ts`） | **`proxy.ts`**（或 `src/proxy.ts`） |
+| 导出函数名 | `export function middleware(req)` | **`export function proxy(req)`**（或 `default`） |
+| 默认运行时 | Edge Runtime（15.5 起实验支持 Node） | **固定 Node.js Runtime**（写 `config.runtime` 会直接报错） |
+| `config.matcher` | 支持路径、`:path*`、正则与 `missing`/`has` 条件 | 完全兼容 |
 
-export function proxy(request: NextRequest) {
-  return NextResponse.next();
-}
+---
 
-export const config = {
-  matcher: ["/dashboard/:path*", "/api/private/:path*"],
-};
-```
+## 3. `NextResponse` 的五个核心动作与 `redirect` vs `rewrite`
 
-| 版本 | 文件 | 导出 | 运行时 |
-| :-- | :-- | :-- | :-- |
-| Next ≤ 15 | `middleware.ts` | `middleware` | Edge（15.5 起可选 Node） |
-| Next 16 | `proxy.ts` | `proxy`（或 default） | **Node.js（默认，不可配 runtime）** |
+| 动作 | 浏览器地址栏是否变化 | HTTP 状态码 | 典型用途 |
+| --- | --- | --- | --- |
+| `NextResponse.next({ request: { headers } })` | 不变 | 透传下游 | 放行并向服务端下游注入/覆盖清洗后的请求头 |
+| `NextResponse.redirect(url, 307 \| 308)` | **变化** | 302/307/308 | 未登录跳 `/login`、废弃 URL 永久迁移 |
+| `NextResponse.rewrite(url)` | **不变** | 200（由目标页决定） | 子域名多租户、粘性灰度、隐藏内部路径前缀 |
+| `NextResponse.json(body, { status })` | 不变 | 401/403/429 | `/api/*` 前置拦截直接返回 JSON（绝不对 API 返回 302 HTML 登录页！） |
+| `res.cookies.set(...)` / `.delete(...)` | 不变 | 随响应 | 种下粘性灰度桶 Cookie、失效时清理坏会话 Cookie |
 
-迁移只需要两步：文件改名、导出函数改名；逻辑基本不变。`config.matcher` 仍然有效。
+**安全铁律（防止伪造内部请求头）**：如果你在 Proxy 里往 `request.headers` 写入 `x-request-id` 或 `x-tenant-slug` 传给下游，**必须先 `headers.delete('x-tenant-slug')` 清除外部客户端可能伪造的同名头，再由 Proxy 写入可信值**！
 
-> Proxy 的运行边界是「独立的服务端层」：不要依赖应用里的模块级单例/全局缓存，也不要假设它和 Route Handler 共享内存。需要传信息就用 **header / cookie / rewrite URL**。
+---
 
-## 3. `NextResponse` 的五个动作
+## 4. `matcher` 性能底线：绝不把静态资源拖进 Proxy
 
-```ts
-import { NextResponse, type NextRequest } from "next/server";
-
-export function proxy(req: NextRequest) {
-  // 1) 放行，并加请求/响应头
-  const res = NextResponse.next();
-  res.headers.set("x-request-id", crypto.randomUUID());
-
-  // 2) 重定向（浏览器地址会变）
-  // return NextResponse.redirect(new URL("/login", req.url));
-
-  // 3) 内部重写（地址不变，渲染另一个路由）
-  // return NextResponse.rewrite(new URL("/t/acme" + req.nextUrl.pathname, req.url));
-
-  // 4) 直接返回 JSON（适合 API 前置拦截）
-  // return NextResponse.json({ error: "未登录" }, { status: 401 });
-
-  // 5) 读写 cookie
-  res.cookies.set("seen", "1", { httpOnly: true, sameSite: "lax", path: "/" });
-
-  return res;
-}
-```
-
-**重定向 vs 重写**：
-
-| 动作 | 浏览器地址 | 用途 |
-| :-- | :-- | :-- |
-| `redirect` | 变化 | 登录跳转、旧链接迁移 |
-| `rewrite` | 不变 | 多租户、灰度、内部路由映射 |
-
-## 4. matcher：别把所有请求都拖进来
+不配 `matcher` 时，浏览器加载一个页面发出的 25 个 JS/CSS/字体/图标请求会**全部执行一遍 Proxy**，白白放大 25 倍冷启动与延迟！务必用负向前瞻把静态资产和预取按需排除：
 
 ```ts
+// src/proxy.ts
 export const config = {
   matcher: [
-    // 除静态资源、图片优化、favicon 之外的所有路径
-    "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)",
+    // 排除 _next/static、_next/image、favicon 及常见静态扩展名
+    '/((?!_next/static|_next/image|favicon.ico|robots.txt|sitemap.xml|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|css|js|woff2)$).*)',
   ],
 };
 ```
 
-要点：
+---
 
-- matcher 是**路径匹配**，不是完整 URL；支持 `:path*` 与正则；
-- 必须排除 `_next/static`、`_next/image`、`public` 下的大文件，否则每个静态请求都会走一遍 Proxy；
-- 用负向前瞻排除扩展名时，注意大小写；
-- 多个条件用数组（OR 关系）；
-- 匹配范围越大，冷启动与延迟影响越明显。
+## 5. 实战三大模式：登录守卫、子域名多租户、粘性灰度
 
-## 5. 登录守卫：轻校验 + 权威校验
+### 5.1 登录守卫四条防死循环纪律
+1. `/login`、`/register`、`/api/auth/*` 必须放进公开白名单，否则跳到 `/login` 后再次被拦截，浏览器报 `ERR_TOO_MANY_REDIRECTS`；
+2. 拦截 `/api/*` 路径时返回 **`401 JSON`** 而不是 `302 /login`，否则前端 `fetch().then(r => r.json())` 解析 HTML 直接炸 `SyntaxError`；
+3. 回跳参数 `next` 必须经过站内单斜杠路径清洗（防开放重定向）；
+4. 检测到过期/损坏 Token 时，在 302 响应里同步 `res.cookies.delete('session')`，彻底打破「有坏 Cookie → 跳登录 → 首页以为已登录又跳回来」的死循环。
 
-```ts
-import { NextResponse, type NextRequest } from "next/server";
-import { jwtVerify } from "jose";
+### 5.2 子域名多租户 + 粘性灰度
+- 子域名解析必须配保留子域白名单（`www`、`api`、`admin`、`static` 不能被当成租户 slug）；
+- 灰度分流必须靠**持久化 Cookie 桶或确定性哈希**实现粘性（同一用户刷新 10 次始终在同一版本），同时留好 `?v=1` / `?v=2` 强制覆盖参数方便测试验收，并给灰度页面设 `Cache-Control: private` 防止 CDN 把实验页错缓给全量用户！
 
-const PUBLIC = ["/login", "/register", "/api/public"];
+---
 
-export async function proxy(req: NextRequest) {
-  const { pathname, search } = req.nextUrl;
-  if (PUBLIC.some((p) => pathname.startsWith(p))) return NextResponse.next();
+## 6. 完整可运行 Demo：`demo-16-proxy-router.ts`
 
-  const token = req.cookies.get("session")?.value;
-  if (!token) return toLogin(req);
-
-  try {
-    const { payload } = await jwtVerify(token, new TextEncoder().encode(process.env.JWT_SECRET!));
-    // 把必要信息透传给后续路由（不要塞敏感字段）
-    const headers = new Headers(req.headers);
-    headers.set("x-user-id", String(payload.sub));
-    return NextResponse.next({ request: { headers } });
-  } catch {
-    return toLogin(req);
-  }
-}
-
-function toLogin(req: NextRequest) {
-  const url = new URL("/login", req.url);
-  url.searchParams.set("next", req.nextUrl.pathname + req.nextUrl.search);
-  const res = NextResponse.redirect(url);
-  res.cookies.delete("session");
-  return res;
-}
-```
-
-**安全边界必须说清**：
-
-- Proxy 里的 JWT 校验只适合「挡未登录用户」；**权限判断（这个用户能不能看这条数据）必须在 Route Handler / Server Component 里再做一次**；
-- 不要把 `x-user-id` 当作可信身份直接用于写操作——客户端可以伪造请求头，除非你在 Proxy 里**覆盖**（不是追加）它，且后端只信任经过 Proxy 的入口；
-- 重定向时别丢掉 `next`，否则登录后回不到原页面；
-- 登录态失效要同时清 cookie，避免「有 cookie 但永远 401」的死循环。
-
-## 6. 多租户重写与灰度
+保存为 `demo-16-proxy-router.ts`，同时执行 `tsc --noEmit --strict` 和 `node demo-16-proxy-router.ts`。该脚本实践了本篇第 9 节推崇的最佳可测试模式——把 Proxy 核心决策抽成**纯函数 `decideProxyAction(req)`**，零依赖一次性验证静态资源排除、公开白名单、API 401 vs 页面 302、防开放重定向、伪造内部头清洗、子域名多租户重写与粘性灰度！
 
 ```ts
-export function proxy(req: NextRequest) {
-  const host = req.headers.get("host") ?? "";
-  const tenant = host.split(".")[0];
+// demo-16-proxy-router.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-16-proxy-router.ts
+// 直接运行（Node 22.6+/24）：node demo-16-proxy-router.ts
+import assert from 'node:assert/strict';
 
-  // acme.example.com/orders → /t/acme/orders
-  if (tenant !== "www" && tenant !== "example") {
-    const url = req.nextUrl.clone();
-    url.pathname = `/t/${tenant}${url.pathname}`;
-    return NextResponse.rewrite(url);
+interface ProxyRequestInput {
+  readonly host: string;
+  readonly pathname: string;
+  readonly search: string;
+  readonly cookies: Readonly<Record<string, string | undefined>>;
+  readonly headers: Readonly<Record<string, string | undefined>>;
+}
+
+type ProxyDecision =
+  | { readonly type: 'bypass-static' }
+  | { readonly type: 'json'; readonly status: number; readonly body: { error: string } }
+  | { readonly type: 'redirect'; readonly location: string; readonly clearSessionCookie?: boolean }
+  | {
+      readonly type: 'rewrite';
+      readonly targetPath: string;
+      readonly setHeaders: Readonly<Record<string, string>>;
+      readonly setCookie?: { name: string; value: string };
+    }
+  | { readonly type: 'next'; readonly setHeaders: Readonly<Record<string, string>> };
+
+const STATIC_EXT_RE = /\.(?:svg|png|jpg|jpeg|gif|webp|ico|css|js|woff2)$/i;
+const PUBLIC_PATHS = ['/login', '/register', '/api/health', '/api/webhooks'];
+const RESERVED_SUBDOMAINS = new Set(['www', 'api', 'admin', 'haolo']);
+
+function sanitizeNext(pathAndQuery: string): string {
+  if (!pathAndQuery.startsWith('/') || pathAndQuery.startsWith('//') || pathAndQuery.includes('\\')) {
+    return '/';
+  }
+  return pathAndQuery;
+}
+
+function decideProxyAction(req: ProxyRequestInput): ProxyDecision {
+  // 1. 静态资源直接放行（模拟 matcher 排除）
+  if (
+    req.pathname.startsWith('/_next/static') ||
+    req.pathname.startsWith('/_next/image') ||
+    STATIC_EXT_RE.test(req.pathname)
+  ) {
+    return { type: 'bypass-static' };
   }
 
-  // 灰度：10% 用户走新首页（cookie 粘性，避免每次刷新都变）
-  const bucket = req.cookies.get("bucket")?.value ?? Math.random().toString(36).slice(2);
-  const res = bucket.startsWith("a")
-    ? NextResponse.rewrite(new URL("/home-v2", req.url))
-    : NextResponse.next();
-  res.cookies.set("bucket", bucket, { path: "/", maxAge: 60 * 60 * 24 * 30 });
-  return res;
+  // 清洗客户端可能伪造的内部透传头，统一由 Proxy 覆盖生成 requestId
+  const cleanHeaders: Record<string, string> = {
+    'x-request-id': req.headers['x-request-id'] ?? 'req-generated',
+    'x-tenant-slug': '', // 覆盖清空外部伪造值
+  };
+
+  // 2. 子域名多租户内部重写：acme.haolo.cloud/orders -> /t/acme/orders
+  const hostNoPort = req.host.split(':')[0] ?? '';
+  const parts = hostNoPort.split('.');
+  const firstLabel = parts[0] ?? '';
+  if (parts.length >= 3 && firstLabel && !RESERVED_SUBDOMAINS.has(firstLabel)) {
+    return {
+      type: 'rewrite',
+      targetPath: `/t/${firstLabel}${req.pathname}`,
+      setHeaders: { ...cleanHeaders, 'x-tenant-slug': firstLabel },
+    };
+  }
+
+  // 3. 公开路径直接放行（防止 /login 无限重定向）
+  if (PUBLIC_PATHS.some((p) => req.pathname === p || req.pathname.startsWith(`${p}/`))) {
+    return { type: 'next', setHeaders: cleanHeaders };
+  }
+
+  // 4. 鉴权挡板：API 返回 401 JSON，页面返回 302 跳登录并带安全 next 参数
+  const isProtected = req.pathname.startsWith('/dashboard') || req.pathname.startsWith('/api/private');
+  if (isProtected) {
+    const token = req.cookies['session'];
+    if (!token || token === 'expired') {
+      if (req.pathname.startsWith('/api/')) {
+        return { type: 'json', status: 401, body: { error: 'UNAUTHORIZED' } };
+      }
+      const safeNext = sanitizeNext(req.pathname + req.search);
+      return {
+        type: 'redirect',
+        location: `/login?next=${encodeURIComponent(safeNext)}`,
+        clearSessionCookie: token === 'expired',
+      };
+    }
+  }
+
+  // 5. 首页粘性灰度（支持 ?v=2 强制进入实验版，Cookie 保持粘性）
+  if (req.pathname === '/') {
+    const params = new URLSearchParams(req.search);
+    const forced = params.get('v');
+    const bucket = forced === '2' ? 'v2' : forced === '1' ? 'v1' : (req.cookies['ab_home'] ?? 'v1');
+    if (bucket === 'v2') {
+      return {
+        type: 'rewrite',
+        targetPath: '/home-v2',
+        setHeaders: cleanHeaders,
+        setCookie: { name: 'ab_home', value: 'v2' },
+      };
+    }
+  }
+
+  return { type: 'next', setHeaders: cleanHeaders };
 }
+
+// 断言 1：静态资源绕过 Proxy
+assert.deepEqual(
+  decideProxyAction({ host: 'haolo.cloud', pathname: '/_next/static/chunk.js', search: '', cookies: {}, headers: {} }),
+  { type: 'bypass-static' },
+);
+
+// 断言 2：/login 在白名单内，不触发无限重定向
+assert.equal(
+  decideProxyAction({ host: 'haolo.cloud', pathname: '/login', search: '', cookies: {}, headers: {} }).type,
+  'next',
+);
+
+// 断言 3：未登录访问私有 API 返回 401 JSON（绝不返回 302 HTML）
+assert.deepEqual(
+  decideProxyAction({ host: 'haolo.cloud', pathname: '/api/private/orders', search: '', cookies: {}, headers: {} }),
+  { type: 'json', status: 401, body: { error: 'UNAUTHORIZED' } },
+);
+
+// 断言 4：过期 Cookie 访问受保护页面 -> 302 跳登录 + 保留 query + 清理过期 Cookie
+const redir = decideProxyAction({
+  host: 'haolo.cloud',
+  pathname: '/dashboard/orders',
+  search: '?tab=2',
+  cookies: { session: 'expired' },
+  headers: {},
+});
+assert.deepEqual(redir, {
+  type: 'redirect',
+  location: '/login?next=%2Fdashboard%2Forders%3Ftab%3D2',
+  clearSessionCookie: true,
+});
+
+// 断言 5：子域名多租户内部重写，且覆盖外部伪造的 x-tenant-slug
+const tenantRes = decideProxyAction({
+  host: 'acme.haolo.cloud',
+  pathname: '/orders',
+  search: '',
+  cookies: {},
+  headers: { 'x-tenant-slug': 'evil_spoof' },
+});
+assert.equal(tenantRes.type, 'rewrite');
+if (tenantRes.type === 'rewrite') {
+  assert.equal(tenantRes.targetPath, '/t/acme/orders');
+  assert.equal(tenantRes.setHeaders['x-tenant-slug'], 'acme');
+}
+
+// 断言 6：灰度强制参数 ?v=2 重写到 /home-v2 并写粘性 Cookie
+const abRes = decideProxyAction({
+  host: 'haolo.cloud',
+  pathname: '/',
+  search: '?v=2',
+  cookies: {},
+  headers: {},
+});
+assert.equal(abRes.type, 'rewrite');
+if (abRes.type === 'rewrite') {
+  assert.equal(abRes.targetPath, '/home-v2');
+  assert.deepEqual(abRes.setCookie, { name: 'ab_home', value: 'v2' });
+}
+
+console.log('✅ demo-16-proxy-router 全部 6 组决策断言通过');
 ```
 
-灰度的几个原则：
+---
 
-- **粘性**：同一个用户多次访问要落在同一分支（cookie/用户 ID 哈希），否则体验与埋点都乱；
-- **可退出**：加 `?v=1` 或内部 header 强制指定，方便排查；
-- **不改变公开 URL**：用 rewrite，不用 redirect；
-- **缓存注意**：CDN 若缓存了重写结果，灰度比例会失真；必要时 `Cache-Control: private` 或按 cookie 分 key。
+## 7. 常见坑速查表
 
-## 7. Edge 与 Node：别再混着写
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 页面访问直接报浏览器 `ERR_TOO_MANY_REDIRECTS` | `/login` 或公共静态路径未放进白名单，被 Proxy 自己反复重定向 | 配置精确 `PUBLIC_PATHS` 白名单，且失效时同步清除坏 Cookie |
+| 前端调用 `/api/private/...` 报 `SyntaxError: Unexpected token '<'` | Proxy 对 `/api/*` 路径也返回了 `302 /login` HTML 重定向 | 识别 `/api/` 前缀直接返回 `NextResponse.json(..., { status: 401 })` |
+| 全站加载变慢、静态图片和 JS 全进了 Proxy 日志 | 没配 `config.matcher` 负向前瞻排除 `_next/static` 与静态扩展名 | 用负向前瞻精确跳过静态资产路径 |
+| 客户端手工伪造 `x-user-id: admin` 绕过身份判断 | 下游直接信任请求头而 Proxy 未覆盖清理 | Proxy 永远先删除/覆盖内部透传头，且数据层 DAL 必须独立二次验签 |
+| 灰度用户每次 F5 刷新都在新旧首页之间反复横跳 | 每次请求 `Math.random()` 重新摇号，或 CDN 把重写结果公网缓存了 | 种下持久化粘性 Cookie，并配 `Cache-Control: private` 或按 Cookie 拆分缓存键 |
+| 在 Next.js 16 的 `proxy.ts` 里写了 `export const config = { runtime: 'edge' }` 直接构建报错 | Next.js 16 规定 `proxy.ts` 固定运行在 Node.js，禁止配 `runtime` | 删掉 `runtime` 字段；如确需升级迁移，将 `middleware.ts` 改名为 `proxy.ts` 并改导出名 `proxy` |
 
-Next 16 的 Proxy 默认 Node.js 运行时，这解决了很多历史痛点，但边界仍要清楚：
+---
 
-| 能力 | Next ≤15 Edge | Next 16 Proxy（Node） |
-| :-- | :-- | :-- |
-| Node API（`fs`、`crypto` 原生、`Buffer`） | 受限/不可用 | 可用 |
-| 数据库直连 | 不推荐 | 技术上可行，但仍不建议 |
-| 冷启动 | 有 | 较低 |
-| 部署位置 | 可上 CDN | 通常随 Node 服务 |
-| `config.runtime` | 可设 edge/node | **不可设置，设置会报错** |
+## 8. 验收清单
 
-就算 Node 运行时可用，也建议 Proxy 只做**轻量、无共享状态**的判断：它可能被独立部署、独立扩缩容，业务查询放这里会让「一次页面请求」变成两次数据库访问。
+- [ ] 明确当前项目版本的文件约定（Next.js 16 用 `proxy.ts` 导出 `proxy`，Next.js 15 用 `middleware.ts` 导出 `middleware`）
+- [ ] `config.matcher` 已排除 `_next/static`、`_next/image` 与常见静态资源扩展名
+- [ ] 登录守卫对页面走 302（带清洗后的 `next` 参数）且对 `/api/*` 走 401 JSON，无重定向死循环
+- [ ] 所有 Proxy 注入给下游的内部请求头均先覆盖清除客户端伪造值，且业务数据层仍做权威鉴权
+- [ ] 灰度与多租户采用 `rewrite`（保持地址栏不变）并保证 Cookie 粘性与 CDN 私有缓存隔离
+- [ ] 将 Proxy 核心路由决策抽成纯函数覆盖单元测试，本地通过 `tsc --noEmit --strict` 和 `node demo-16-proxy-router.ts`
 
-## 8. 常见坑
+---
 
-| 现象 | 原因 | 处理 |
-| :-- | :-- | :-- |
-| 静态资源 404/变慢 | matcher 没排除 `_next/static` | 加负向前瞻 |
-| 无限重定向 | `/login` 也被守卫拦截 | PUBLIC 白名单 + 精确匹配 |
-| 登录后回不到原页 | 重定向丢 `next` | 登录页读取并校验站内路径 |
-| 客户端伪造 `x-user-id` | 直接信任请求头 | Proxy 覆盖头 + 服务端二次鉴权 |
-| 灰度比例不准 | CDN 缓存 / 每次随机 | cookie 粘性 + 私有缓存 |
-| 本地正常线上 401 | Proxy 与 Route 读取的 cookie 域/路径不一致 | 统一 `path=/`、域名、SameSite |
-| 多实例限流失效 | 内存计数不共享 | 用 Redis/网关限流，Proxy 只做粗筛 |
-| 改完不生效 | 缓存/构建产物 | 重启 dev、清 `.next`，确认版本（15/16 文件名不同） |
+## 9. 练习
 
-## 9. 测试与观测
+1. **验证 Proxy 决策纯函数的 6 类边界**：往 `demo-16-proxy-router.ts` 新增一条「`/api/public/status` 公开接口」与「`www.haolo.cloud` 保留主域不触发租户重写」的断言用例。  
+   **自检**：`www.haolo.cloud/pricing` 返回 `type: 'next'` 而非 `/t/www/pricing`，`api.haolo.cloud` 同理不被误判为租户。
+2. **排查一次无限重定向死循环**：在 `demo-16-proxy-router.ts` 里暂时注释掉 `PUBLIC_PATHS` 判断并模拟访问 `/login`，观察结果；恢复后再测试过期 Cookie 访问 `/dashboard` 是否同时下发 `clearSessionCookie: true`。  
+   **自检**：能清晰说明为什么不清理坏 Cookie 会导致登录页与后台之间死循环。
+3. **验证客户端伪造内部请求头防护**：向 `decideProxyAction` 传入 `host: 'haolo.cloud'` 与恶意头 `headers: { 'x-tenant-slug': 'victim' }` 访问 `/dashboard`。  
+   **自检**：决策输出的 `setHeaders['x-tenant-slug']` 必须被覆盖清空为 `''`，绝不把恶意头透传给下游。
 
-- 把「要不要拦、重写到哪」抽成纯函数 `decide(reqInfo): Action`，单测覆盖 10 个分支，Proxy 只做编排；
-- E2E 用 Playwright 验证：未登录访问 `/dashboard` → 302 到 `/login?next=...`；登录后回跳；
-- 线上加 `x-request-id` 与耗时日志，区分「Proxy 慢」还是「页面慢」；
-- 灰度上线前先 `rewrite` 到内部路径做冒烟，再放比例。
+---
 
 ## 小结
 
-- Next 16 的 `proxy.ts` 就是原来的 middleware，默认 Node 运行时，`runtime` 配置不可用；
-- Proxy 是「路由之前的轻量网络层」：鉴权挡板、重写、灰度、响应头，别放重业务；
-- `redirect` 改地址、`rewrite` 不改地址；cookie 粘性是灰度正确性的前提；
-- matcher 必须排除静态资源；
-- Proxy 的身份判断只是第一道闸，数据级权限必须在服务端再做一次。
-
-## 练习
-
-1. 把项目里的 `middleware.ts` 迁移到 `proxy.ts`，验证登录跳转、静态资源与 API 拦截三条路径。
-2. 实现「未登录访问 `/dashboard/orders?tab=2` → 登录后原样回跳」，并防止 `next` 指向外站。
-3. 用 rewrite 实现多租户：`acme.example.com` → `/t/acme`，并让站内链接保持原域名。
-4. 做一个 10% 灰度：cookie 粘性、可 `?v=2` 强制、埋点能区分分支。
-5. 给 Proxy 加 `x-request-id` 与耗时 header，在 Route Handler 里读出并写入日志。
-6. 写一个单测覆盖「公开路径 / 无 token / token 过期 / token 合法 / next 参数非法」五种情况。
+- Next.js 16 的 `proxy.ts`（原 `middleware.ts`）是路由前的轻量 Node.js 网络层，专攻乐观登录挡板、子域名重写、粘性灰度与统一请求头；
+- `redirect` 改浏览器地址、`rewrite` 保持地址不变；`matcher` 必须排除静态资源；
+- Proxy 永远只是第一道优化挡板，数据归属与权限裁决必须在服务端 DAL 层独立执行。

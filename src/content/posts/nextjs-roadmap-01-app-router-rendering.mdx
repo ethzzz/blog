@@ -8,152 +8,302 @@ draft: false
 ---
 
 > [!NOTE]
-> 这篇是整个系列的地基。如果你只记住一句话：**App Router 里「服务端渲染」不等于「服务端组件」**。前者是 HTML 生成方式，后者是组件执行位置。两者可以组合，但不是一个维度的事。
+> 这篇是整个系列的地基。如果只记住一句话：**App Router 里「服务端渲染（SSR）」不等于「服务端组件（RSC）」**。前者决定 HTML 在什么时机生成（构建期还是请求期），后者决定组件代码在哪个环境执行、进不进浏览器 JS bundle。两者正交组合，绝不是同一维度的概念。
 
 ---
 
-## 从 Pages Router 到 App Router
+## 1. 从 Pages Router 到 App Router：三层架构的彻底重构
 
-Pages Router 的模型很好理解：每个 `pages/*.tsx` 是一个页面，`getServerSideProps` 在服务端取数，`getStaticProps` 在构建期取数，组件最终都会 hydrate 成客户端 React。
+**结论**：Pages Router 是「页面级数据加载 + 全量客户端 React 水合（Hydration）」；App Router 把整套模型拆成了**路由层、执行层、传输层**三层协同，核心目标是把不参与交互的组件留在服务端、把首屏 JS 体积和串行等待压到最低。
 
-App Router 换了三层结构：
+**机制**：一次 App Router 访问涉及两份输出产物：
+1. **首屏硬导航（浏览器地址栏回车 / 刷新）**：服务端先跑完 Server Component 树得到 **RSC Flight Payload**（一种按行流式传输的组件树序列化协议），再紧接着用它把 Client Component 一并做传统 SSR 渲染成完整 HTML 流发给浏览器；浏览器拿到 HTML 立即首屏绘制，随后只对 `'use client'` 子树执行水合；
+2. **站内软导航（`<Link>` / `router.push`）**：浏览器**不再重新下载整页 HTML**，而是带 `RSC: 1` 请求头向服务端拉取增量 RSC Flight Payload，React 在客户端原地把新旧组件树做 Diff 合并，持久布局（`layout.tsx`）内的输入框、滚动条、弹窗状态完全不丢！
 
-- **路由层**：目录即路由，`page.tsx` 是页面，`layout.tsx` 是持久布局。
-- **渲染层**：默认所有组件都是 Server Component，只在需要交互的文件顶部写 `'use client'`。
-- **传输层**：服务端不再只发 HTML，还发一份 **RSC Payload**（描述服务端组件树的序列化数据），客户端用它增量更新。
-
-所以一次导航可能发生三件事：服务端渲染 RSC Payload、客户端渲染 Client Component、必要时再补一次 HTML 流。
+| 维度 | Pages Router | App Router |
+| --- | --- | --- |
+| 数据获取入口 | 集中在页面顶部 `getServerSideProps` / `getStaticProps` | 任意嵌套 Server Component 内直接 `await`（就近取数） |
+| 组件默认归属 | 全部是客户端组件，全部打进 JS bundle | 默认全为 Server Component（0 KB 客户端 JS），按需 `'use client'` |
+| 持久化布局 | 切换路由需要手工 `getLayout` 包装 | 原生嵌套 `layout.tsx`，导航时保持挂载 |
+| 流式输出 | 基本靠整页等待最慢接口 | 原生基于 `<Suspense>` 与 `loading.tsx` 分块流式 flush |
 
 ---
 
-## 一次请求的完整生命周期
+## 2. 一次请求的完整生命周期与流式传输前提
 
-以一个生产环境的动态页面为例：
+以生产环境访问 `/orders/123` 为例，请求会按以下严格链路穿过每一层：
 
+```text
+浏览器 GET /orders/123
+  → CDN / Nginx（注意：必须配置 proxy_buffering off，否则流式分块会被攒成整包！）
+  → Next.js Server
+      ├─ 1. proxy.ts（Next.js 16 命名；Next.js 15 为 middleware.ts）：轻量重写、重定向、乐观 Cookie 探测
+      ├─ 2. 匹配路由段树：root layout → orders layout → [id]/page.tsx
+      ├─ 3. 执行 Server Components（支持并行 Promise.all 与 Suspense 边界拆分）
+      │    ├─ const { id } = await params         // Next.js 15+ 必须 await！
+      │    ├─ 读 cookies() / headers() / searchParams → 触发动态渲染标记
+      │    └─ 查 DB / 调用内部 API
+      ├─ 4. 立刻 flush 静态外壳与 Suspense fallback（TTFB 降到几十毫秒）
+      └─ 5. 异步查询完成后，通过同一条 HTTP Chunked 连接追加 <script> 片段原地替换占位符
+  → 浏览器边收边渲染，仅对 'use client' 岛屿执行 Hydration
 ```
-浏览器请求 /orders/123
-  → nginx / CDN
-  → Next.js server
-      ├─ proxy.ts（原 middleware）做重写 / 鉴权预处理
-      ├─ 匹配 app/orders/[id]/page.tsx
-      ├─ 执行 layout → page 的 Server Components
-      │    ├─ await params
-      │    ├─ 读 cookies / headers（标记为动态）
-      │    └─ fetch / DB 查询
-      ├─ 生成 RSC Payload + HTML 流
-      └─ 按 Suspense 边界分块 flush
-  → 浏览器先渲染骨架，再 hydrate Client Components
-```
 
-注意两个细节：
-
-1. **`params` 和 `searchParams` 都是 Promise**（Next.js 15 起）。不 `await` 直接访问会拿到警告甚至错误。
-2. **HTTP 响应是流式的**。只要页面里有 `loading.tsx` 或 `Suspense`，服务端就可以先发壳、后发数据。这也是为什么反代必须关闭响应缓冲。
+**关键变化（Next.js 15+ 异步请求 API）**：`params`、`searchParams`、`cookies()`、`headers()`、`draftMode()` 全部改为**异步 Promise**。这么改的底层原因是为了给 PPR（Partial Prerendering）铺路——框架必须在真正调用 `await` 的那一刻才知道哪一个 Suspense 洞触发了动态请求数据，而不是一开始进入页面就把整页标成动态。
 
 ```tsx
 // app/orders/[id]/page.tsx
-export default async function OrderPage({
-  params,
-}: {
+import { Suspense } from 'react';
+import { OrderSummary } from './OrderSummary';
+import { OrderTimeline } from './OrderTimeline';
+
+interface PageProps {
   params: Promise<{ id: string }>;
-}) {
+  searchParams: Promise<{ tab?: string }>;
+}
+
+export default async function OrderPage({ params, searchParams }: PageProps) {
   const { id } = await params;
-  const order = await getOrder(id);
-  return <OrderDetail order={order} />;
+  const { tab = 'overview' } = await searchParams;
+
+  return (
+    <main>
+      {/* 主体摘要优先渲染 */}
+      <OrderSummary orderId={id} activeTab={tab} />
+      {/* 慢查询物流轨迹放进 Suspense 洞，绝不阻塞首字节 */}
+      <Suspense fallback={<p>加载物流轨迹中…</p>}>
+        <OrderTimeline orderId={id} />
+      </Suspense>
+    </main>
+  );
 }
 ```
 
 ---
 
-## 五种渲染结果
+## 3. 五种渲染结果与 `next build` 符号速查
 
-不要背名词，按「HTML 什么时候生成」来分：
+不要背缩写，按 **HTML 在何时生成** 和 **`next build` 终端图标** 一一对应：
 
-| 形态 | HTML 生成时机 | 数据新鲜度 | 典型场景 |
-| --- | --- | --- | --- |
-| 静态（SSG） | 构建期 | 随构建更新 | 官网、博客、文档 |
-| 增量静态（ISR） | 构建期 + 后台再生 | `revalidate` 秒级/按标签 | 商品详情、内容站 |
-| 服务端渲染（SSR） | 每次请求 | 实时 | 控制台、订单、个性化页面 |
-| 客户端渲染（CSR） | 浏览器 | 请求时 | 图表、编辑器、强交互模块 |
-| 流式 + PPR | 静态壳 + 动态洞 | 混合 | 首页、仪表盘 |
+| `next build` 符号 | 形态 | HTML 生成时机 | 数据新鲜度 | 适用页面 |
+| --- | --- | --- | --- | --- |
+| **`○` (Static)** | 纯静态（SSG） | `next build` 构建期 | 随部署更新 | 官网落地页、隐私政策、关于页 |
+| **`●` (SSG)** | 预生成动态路由 + ISR | 构建期按 `generateStaticParams` 批量生成，到期或按 tag 后台再生 | 秒级～天级 | 博客文章、商品详情、文档站 |
+| **`ƒ` (Dynamic)** | 每次请求服务端渲染（SSR） | 每次 HTTP 请求实时渲染 | 实时 | 控制台、订单详情、用户个人中心 |
+| **`◐` (Partial Prerender)** | 部分预渲染（PPR） | 构建期生成静态壳 + 请求期并行流式填充 `<Suspense>` 动态洞 | 静态壳秒开 + 洞内实时 | 电商商品页（静态详情 + 动态库存/购物车） |
+| 浏览器内 | 客户端渲染（CSR） | 浏览器加载 JS 后拉接口渲染 | 实时 | 富文本编辑器、复杂 Canvas/WebGL 画布 |
 
-**PPR（Partial Prerendering）** 是这套模型的终点：整页先按静态壳预渲染，动态部分用 Suspense 留洞，请求时只渲染洞里的内容。Next.js 16 里通过 `cacheComponents` 开启，仍属于要谨慎评估的选项——它会把「哪些部分能静态」这个问题暴露得非常彻底。
+**PPR 的核心价值**：传统方案逼你在「整页静态（无法展示登录态/个性化）」和「整页动态（TTFB 变慢、CDN 缓存命中率归零）」之间二选一；PPR 把整页外框、导航、商品图文在构建期直接打成静态 HTML 放到 CDN 边缘秒出，只把顶部头像和库存角标放进 `<Suspense>` 洞里请求期实时流式注入。
 
 ---
 
-## 静态还是动态，谁说了算
+## 4. 静态 vs 动态的判定规则，以及「动态污染」怎么治
 
-框架的判定规则可以粗暴概括为：**只要读取了请求相关的东西，这条路由就是动态的**。
+**结论**：Next.js 编译器会自动跟踪整条路由树的渲染过程——**只要树上任意一个节点（哪怕是根布局角落里的一个小角标组件）读取了请求上下文 API，整条路由就会立刻从静态退化为动态**。
 
-会触发动态的常见 API：
+### 4.1 会触发动态渲染的 5 类动态 API（Dynamic APIs）
 
-- `cookies()`、`headers()`、`draftMode()`
-- `searchParams`（页面级）
-- `connection()`（显式声明「我需要请求上下文」）
-- 未缓存的 `fetch` 或数据库查询本身不会让路由变动态，但会让渲染变慢
+1. `await cookies()` / `await headers()` / `await draftMode()`；
+2. 页面接收并读取 `await searchParams`；
+3. `await connection()`（Next.js 15+ 显式声明「从这里往下必须等真实请求到达」，取代旧的 `unstable_noStore()`）；
+4. 显式调用未缓存的 `fetch(..., { cache: 'no-store' })` 或段配置 `export const dynamic = 'force-dynamic'`；
+5. Next.js 15+ 中，任意不带缓存指令的 `fetch()` 默认即 `no-store`（除非处于 `'use cache'` 边界内或显式配 `revalidate`）。
 
-很多团队遇到「为什么全站都是动态渲染」，答案往往是在某个共享组件里读了一次 `cookies()`。这叫**动态污染**：一个叶子节点的需求，把整棵路由树拖下水。
+### 4.2 生产高频事故：根布局「动态污染」毁掉全站静态化
 
 ```tsx
-// ❌ 一个共享的 Header 读了 cookie，所有引用它的页面都变动态
-export async function Header() {
-  const theme = (await cookies()).get("theme")?.value ?? "light";
-  return <nav data-theme={theme} />;
+// ❌ 反例：app/layout.tsx 里的全局 Navbar 读了 cookies()，导致旗下 200 篇文档页全部从 ○ 变成 ƒ！
+import { cookies } from 'next/headers';
+
+export async function RootNavbar() {
+  const theme = (await cookies()).get('theme')?.value ?? 'light';
+  return <header data-theme={theme}>NoteLab</header>;
 }
 ```
 
-解法不是硬写 `export const dynamic = "force-static"`（那会让 `cookies()` 直接报错），而是把动态需求**下沉到 Suspense 洞里**，或者让客户端读取这类偏好。
+**三种正确解法（绝不是硬写 `export const dynamic = 'force-static'`，那会让 `cookies()` 直接报错或永远返回空值！）**：
+1. **偏好类数据（主题/侧边栏折叠）**：移交客户端组件 + 首帧内联脚本读 `localStorage`/cookie，不碰服务端 `cookies()`；
+2. **登录态角标**：在开启 PPR / Cache Components 时，把 `<UserBadge />` 下沉到独立的 `<Suspense fallback={<LoginSkeleton />}>` 洞内，外壳保持静态；
+3. **拆路由组**：用 `(marketing)/layout.tsx`（纯静态零 cookie）和 `(dashboard)/layout.tsx`（动态鉴权壳）物理隔离，详见第 02 篇。
 
 ---
 
-## 段配置还有没有用
+## 5. 路由段配置（Segment Config）的正确定位
 
-`export const dynamic`、`revalidate`、`fetchCache` 这些路由段配置仍然有效，但它们更像是「兜底开关」：
-
-- `dynamic = "force-dynamic"`：明确要每次请求渲染，适合控制台。
-- `dynamic = "force-static"`：明确要静态，任何动态 API 都会报错，适合内容页。
-- `revalidate = 60`：段级默认再生时间。
-
-真正推荐的姿势是 **`use cache` + `cacheLife` + `cacheTag`**：把缓存粒度从「整页」下沉到「函数/组件」，再用标签精确失效。第 04 篇展开。
-
----
-
-## 常见坑
-
-- **在 `layout.tsx` 里读 `cookies()` 做鉴权**：所有子路由全部动态，且布局不会随导航重新渲染，权限变化可能不生效。鉴权应在 `proxy.ts`（原 middleware）+ 页面/数据层双重校验。
-- **以为 `generateStaticParams` 一写就全静态**：页面里只要有 `searchParams` 或 `cookies()`，照样动态。
-- **把 `loading.tsx` 放在根布局**：整站导航都进同一个 loading，体验反而更差。放在需要等待的段上。
-- **`export const revalidate` 与 `fetch` 级缓存混用**：以为是 AND，实际是各管一层，调起来非常痛苦。
-- **用 `next start` 验证 standalone 产物**：两者目录结构不同，验证结论不可迁移。
+| 配置项 | 合法取值 | 真实作用与边界 |
+| --- | --- | --- |
+| `export const dynamic` | `'auto'` \| `'force-dynamic'` \| `'force-static'` \| `'error'` | `'error'` 是给纯内容站上锁的利器：一旦有人误加 `cookies()`，构建直接失败报警 |
+| `export const revalidate` | `false` \| `0` \| 正整数秒数 | 路由段默认 ISR 刷新周期；与函数级 `'use cache'` + `cacheLife` 混用时容易心智混乱，新项目优先细粒度 `'use cache'` |
+| `export const dynamicParams` | `true`（默认） \| `false` | 配合 `generateStaticParams`：设为 `false` 时未预生成的 slug 直接 404，防止恶意爬虫刷爆回源 |
+| `export const runtime` | `'nodejs'`（默认） \| `'edge'` | 95% 业务坚持 `'nodejs'`（支持完整 Node API、数据库连接池、原生库），仅极轻代理用 `'edge'` |
 
 ---
 
-## 练习（带自检）
+## 6. 完整可运行 Demo：`demo-01-rendering-classifier.ts`
 
-1. **判断**：一个页面里有 `cookies()`、一个 `'use client'` 子组件、和一个不传 `cache` 的 `fetch`。`next build` 会给这条路由打什么符号？写出你的判定链路。
-2. **改错**：整个站本来可以静态化，但构建日志里全是 `ƒ`。列出三种最常见的"偷偷引入动态"的写法（提示：请求期 API、动态段配置、第三方库读 `window`），并给出各自的替代方案。
-3. **做出**：给同一份内容做两条路由——一条纯静态，一条读 `searchParams`。用 `next build` 的输出对照两行的符号，并对比两者的首屏 HTML 字节数。
-4. **量数据**：用 `curl -sI` 分别请求两条路由，记录 `cache-control` 与 `x-nextjs-cache`，说明哪个能被 CDN 缓存、为什么。
-5. **故意搞坏**：在根布局加 `export const dynamic = "force-dynamic"`，记录哪些路由从 `○` 变成 `ƒ`，并用 `curl -w "%{time_starttransfer}"` 对比 TTFB 变化。
+保存为 `demo-01-rendering-classifier.ts`，同时执行 `tsc --noEmit --strict` 和 `node demo-01-rendering-classifier.ts`。该脚本用纯 TypeScript 实现了一个**App Router 路由静态/动态判定与动态污染诊断器**——输入页面与布局的组件树、所用 API 和 Suspense 边界，精确输出 `○` / `●` / `ƒ` / `◐` 渲染模式，并指出是哪个共享组件污染了整棵路由树！
 
-**自检标准**：第 1 题能说出"用了 `cookies`/`headers`/`searchParams` 就进 Dynamic"；第 5 题能说明"段配置会向下继承，一行配置能毁掉整站静态化"。
+```ts
+// demo-01-rendering-classifier.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-01-rendering-classifier.ts
+// 直接运行（Node 22.6+/24）：node demo-01-rendering-classifier.ts
+import assert from 'node:assert/strict';
 
-## 验收清单
+type DynamicApi = 'cookies' | 'headers' | 'searchParams' | 'connection' | 'no-store-fetch';
+type BuildSymbol = '○ Static' | '● SSG/ISR' | 'ƒ Dynamic' | '◐ PPR';
 
-- [ ] 能看着一段页面代码，说出它在构建期、请求期还是浏览器执行
-- [ ] 能解释 `○`、`●`、`ƒ` 三个符号的差别，并在自己项目里找出各一处
-- [ ] 本地 `next build` 的输出里，首页是静态、详情页是动态，且理由说得通
-- [ ] 静态路由的响应头里有可被 CDN 复用的 `cache-control`
-- [ ] 知道"读 `cookies()` 会让整条路由变动态"，并能给出下移到客户端组件的改法
-- [ ] 能说出 `export const dynamic` 与 `export const revalidate` 的区别与优先级
-- [ ] 流式路由在浏览器里能看到"先出现骨架、后填充内容"
+interface ComponentNode {
+  readonly name: string;
+  readonly usesDynamicApis?: readonly DynamicApi[];
+  readonly wrappedInSuspense?: boolean;
+  readonly children?: readonly ComponentNode[];
+}
+
+interface RouteConfig {
+  readonly path: string;
+  readonly hasStaticParams?: boolean;
+  readonly pprEnabled?: boolean;
+  readonly dynamicConfig?: 'auto' | 'force-dynamic' | 'force-static' | 'error';
+  readonly tree: ComponentNode;
+}
+
+interface ClassificationResult {
+  readonly symbol: BuildSymbol;
+  readonly unguardedDynamicSources: readonly string[];
+  readonly pprDynamicHoles: readonly string[];
+}
+
+function classifyRoute(route: RouteConfig): ClassificationResult {
+  const unguarded: string[] = [];
+  const holes: string[] = [];
+
+  function walk(node: ComponentNode, insideSuspense: boolean): void {
+    const inHole = insideSuspense || Boolean(node.wrappedInSuspense);
+    for (const api of node.usesDynamicApis ?? []) {
+      const label = `${node.name}(${api})`;
+      if (inHole && route.pprEnabled) {
+        holes.push(label);
+      } else {
+        unguarded.push(label);
+      }
+    }
+    for (const child of node.children ?? []) {
+      walk(child, inHole);
+    }
+  }
+
+  walk(route.tree, false);
+
+  if (route.dynamicConfig === 'error' && (unguarded.length > 0 || holes.length > 0)) {
+    throw new Error(
+      `Route ${route.path} marked dynamic='error' but accessed dynamic APIs: ${[...unguarded, ...holes].join(', ')}`,
+    );
+  }
+  if (route.dynamicConfig === 'force-dynamic' || unguarded.length > 0) {
+    return { symbol: 'ƒ Dynamic', unguardedDynamicSources: unguarded, pprDynamicHoles: holes };
+  }
+  if (route.pprEnabled && holes.length > 0) {
+    return { symbol: '◐ PPR', unguardedDynamicSources: [], pprDynamicHoles: holes };
+  }
+  return {
+    symbol: route.hasStaticParams ? '● SSG/ISR' : '○ Static',
+    unguardedDynamicSources: [],
+    pprDynamicHoles: [],
+  };
+}
+
+// 1. 静态博客页：无动态 API + generateStaticParams => ● SSG/ISR
+const blogRes = classifyRoute({
+  path: '/posts/[slug]',
+  hasStaticParams: true,
+  tree: { name: 'RootLayout', children: [{ name: 'PostPage' }] },
+});
+assert.equal(blogRes.symbol, '● SSG/ISR');
+
+// 2. 动态污染事故：RootNavbar 读了 cookies，把整条原本静态的文档页拖成 ƒ Dynamic
+const pollutedRes = classifyRoute({
+  path: '/docs/intro',
+  tree: {
+    name: 'RootLayout',
+    children: [
+      { name: 'RootNavbar', usesDynamicApis: ['cookies'] },
+      { name: 'DocsPage' },
+    ],
+  },
+});
+assert.equal(pollutedRes.symbol, 'ƒ Dynamic');
+assert.deepEqual(pollutedRes.unguardedDynamicSources, ['RootNavbar(cookies)']);
+
+// 3. 修复：开启 PPR 并把登录态角标下沉进 Suspense 洞 => ◐ PPR
+const pprRes = classifyRoute({
+  path: '/docs/intro',
+  pprEnabled: true,
+  tree: {
+    name: 'RootLayout',
+    children: [
+      { name: 'UserBadge', wrappedInSuspense: true, usesDynamicApis: ['cookies'] },
+      { name: 'DocsPage' },
+    ],
+  },
+});
+assert.equal(pprRes.symbol, '◐ PPR');
+assert.deepEqual(pprRes.pprDynamicHoles, ['UserBadge(cookies)']);
+
+// 4. 用 dynamic='error' 守护纯静态页，误用动态 API 直接构建报错
+assert.throws(
+  () =>
+    classifyRoute({
+      path: '/pricing',
+      dynamicConfig: 'error',
+      tree: { name: 'PricingPage', usesDynamicApis: ['headers'] },
+    }),
+  /PricingPage\(headers\)/,
+);
+
+console.log('✅ demo-01-rendering-classifier 全部 4 组场景断言通过');
+```
+
+---
+
+## 7. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 整站文档页在 `next build` 里全都变成 `ƒ Dynamic` | 根布局或共享导航栏调用了 `cookies()` / `headers()` 造成动态污染 | 拆分静态/动态路由组、偏好下沉客户端，或用 PPR + `<Suspense>` 隔离动态洞 |
+| 页面里写了 `loading.tsx` 和 `<Suspense>`，但线上永远等 2 秒一次性整页吐出 | Nginx 反代默认开启 `proxy_buffering on`，把流式块全攒齐才发 | 在对应 `location` 配 `proxy_buffering off`（见 12 篇） |
+| 升级 Next.js 15+ 后访问 `params.id` 报运行时错误或警告 | `params` / `searchParams` / `cookies()` 均已改为异步 Promise | 统一 `const { id } = await params;` |
+| 在 `layout.tsx` 里读 `cookies()` 做鉴权，用户退出登录后还能看到后台壳 | 软导航时 `layout.tsx` 不重新执行，权限状态滞后 | `proxy.ts` 乐观拦截 + 每个页面/数据访问层（DAL）独立鉴权（见 07 篇） |
+| 写了 `generateStaticParams` 却还是每次回源查库 | 页面内读取了 `searchParams` 或调用了未缓存的 `fetch` | 静态页不读 `searchParams`，给数据层补 `'use cache'` 或 `revalidate` |
+| 给纯静态页面强加 `export const dynamic = 'force-static'` 后登录态永远为空 | `force-static` 强行把 `cookies()` / `headers()` 置空返回 | 切忌用 `force-static` 掩盖动态污染；改用 `dynamic = 'error'` 在构建期暴露误用 |
+
+---
+
+## 8. 验收清单
+
+- [ ] 能清晰区分 Server Component（执行位置）与 SSR/SSG/ISR/PPR（HTML 生成时机）两个维度
+- [ ] 能读懂 `next build` 终端里的 `○`、`●`、`ƒ`、`◐` 符号，并能定位每条路由变动态的具体根因
+- [ ] 知道 Next.js 15+ 所有请求期 API（`params`/`searchParams`/`cookies`/`headers`）都必须 `await`
+- [ ] 能识别并治理根布局的「动态污染」，不会为了压错而乱写 `force-static`
+- [ ] 知道流式渲染依赖反代关闭 `proxy_buffering`，能在浏览器 Network 面板观察到分块填充
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-01-rendering-classifier.ts`
+
+---
+
+## 9. 练习
+
+1. **排查一条真实路由的构建符号**：在自己的 Next.js 项目里运行 `pnpm build`，挑出 1 条 `○`、1 条 `●`、1 条 `ƒ` 路由，逐一列出让它呈现该符号的代码依据。  
+   **自检**：能精确指出哪一行 API 调用（或哪条段配置）决定了每条路由的渲染符号。
+2. **复现并修复一次根布局动态污染**：在根 `layout.tsx` 临时加入 `await cookies()` 并跑 `next build`，记录有多少原本 `○` 的路由瞬间变成 `ƒ`；再把读取挪到客户端组件或独立路由组复测。  
+   **自检**：修复后原静态路由在 `next build` 输出中全部恢复 `○`，且响应头出现 `x-nextjs-cache: HIT`。
+3. **验证 Nginx / 本地流式 TTFB 收益**：写一个带 `await new Promise(r => setTimeout(r, 800))` 的子组件，分别对比直接 `await` 和放进 `<Suspense fallback={<Skeleton />}>` 时 `curl -w "ttfb=%{time_starttransfer}\n"` 的耗时。  
+   **自检**：加 `<Suspense>` 后 TTFB 必须低于 100ms（而非 800ms+），且响应头含 `transfer-encoding: chunked`。
+
+---
 
 ## 小结
 
 记住三句话：
+1. **Server Component 决定代码在哪跑，SSR/SSG/PPR 决定 HTML 何时生成。**
+2. **动态 API 会沿路由树向上污染**，动态需求必须下沉到 `<Suspense>` 洞或按路由组隔离。
+3. **Next.js 15 起缓存默认关闭、请求 API 全部异步**，所有缓存与动态边界都要显式声明。
 
-1. **Server Component 决定代码在哪跑，SSR/SSG 决定 HTML 何时生成。**
-2. **动态 API 会沿着路由树向上污染**，动态需求要下沉到 Suspense 边界。
-3. **缓存默认关闭，显式声明才生效**，这是 Next.js 15 之后最大的行为变化。
-
-下一篇讲路由与文件约定，把 `layout`、`route group`、并行路由这些「目录即架构」的东西一次理清。
+下一篇讲路由与文件约定，把 `layout`、`template`、路由组、并行路由与拦截路由这些「目录即架构」的机制一次理清。

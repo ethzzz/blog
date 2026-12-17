@@ -8,230 +8,298 @@ draft: false
 ---
 
 > [!NOTE]
-> 在 Server Component 里直接查库很爽，但「能查」和「查得对、查得快、查得安全」是三件事。这一篇讲的是把前端工程师真正变成全栈工程师的那部分。
+> 在 Server Component 里直接查库开发效率极高，但「能查通」和「高并发不爆连接池、列表不藏 N+1、并发下单不超卖、上线迁移不锁表」是完全不同的工程水位。这一篇讲的就是从「前端写 SQL」迈向「生产级全栈数据层」的关键纪律。
 
 ---
 
-## 数据层放在哪
+## 1. 数据层目录收敛：永远不让页面直接拼 ORM
 
-```
-src/
-├── app/                 # 路由与页面
-├── lib/
-│   ├── db.ts            # 连接与客户端
-│   ├── auth/            # 会话与权限
-│   └── repositories/    # 查询与写入
-└── components/
-```
+**结论**：把数据库连接收口到 `src/lib/db.ts`（第一行必写 `import 'server-only'`），把所有查询与写入收口到 `src/lib/repositories/*.ts` 或业务 Service 层，**禁止在 `app/**/page.tsx` 里直接散落 `db.order.findMany(...)`**。
 
-规则：
-
-- `lib/db.ts` 第一行写 `import "server-only"`，从物理上阻止被客户端导入。
-- 页面和组件**不要直接拼 ORM 查询**，收敛到 repository / service。否则同一个查询会在五个页面里各写一遍，加索引时找不到全貌。
-- Repository 返回 DTO，不返回 ORM 实体。序列化边界和数据泄漏都在这里挡住。
+三大工程收益：
+1. **统一租户/软删兜底**：`where: { tenantId, deletedAt: null }` 集中一处，不会漏在 15 个页面里的某一个；
+2. **统一 DTO 白名单投影**：Repository 只吐出干净纯对象 DTO，顺手堵住 RSC 序列化报错与敏感字段泄露；
+3. **索引调优有全貌**：想加联合索引或排查慢 SQL 时，查一个目录就能看到这张表所有的访问模式。
 
 ---
 
-## Prisma、Drizzle 还是手写 SQL
+## 2. ORM / 查询构建器选型对比
 
-| 方案 | 适合 | 注意 |
-| --- | --- | --- |
-| Prisma | 团队协作、schema 驱动、迁移完整 | 生成客户端体积、复杂 SQL 表达力有限 |
-| Drizzle | 喜欢 SQL、类型推导轻量 | 迁移与生态要自己补 |
-| Kysely | 类型安全的查询构建器 | 偏底层，样板略多 |
-| 手写 SQL | 复杂分析、极致性能 | 参数化、映射、维护成本 |
-
-没有银弹。**中后台 + 关系模型清晰，Prisma 很省心；分析型查询多、SQL 复杂，Drizzle 或手写更顺。**
+| 工具 | 核心优势 | 真实代价 | 推荐场景 |
+| --- | --- | --- | --- |
+| **Prisma** | 声明式 Schema、迁移生态成熟、新手上手极快 | 复杂多表聚合/CTE SQL 仍要落 `$queryRaw` | 关系清晰的中后台、SaaS、多人协作团队 |
+| **Drizzle ORM** | 贴近原生 SQL、极轻量（无重量级二进制引擎）、Serverless 冷启动快 | 复杂关系嵌套略显繁琐，迁移工具较新 | 熟悉 SQL、偏好透明查询、Edge/Serverless 项目 |
+| **Kysely** | 极致类型安全的纯 SQL 查询构建器 | 不负责 Schema 迁移与关系魔法，需配独立迁移工具 | 复杂分析查询、已有 SQL 迁移体系的团队 |
 
 ---
 
-## 连接池：本地和线上是两套问题
+## 3. 连接池：本地 HMR 泄漏 vs Serverless 爆连接
 
-长时间运行的 Node 服务（自托管、PM2、Docker）：
+### 3.1 长驻 Node 服务（Docker / PM2 自托管）
+
+开发态 Next.js 每次热更新（HMR）都会重新求值模块。如果不把 `PrismaClient` / `pg.Pool` 缓存在 `globalThis` 上，改 20 次代码就会建出 20 个连接池，直接把本地 PostgreSQL/MySQL 打爆成 `too many connections`：
 
 ```ts
-// lib/db.ts
-import "server-only";
-import { PrismaClient } from "@prisma/client";
+// src/lib/db.ts
+import 'server-only';
+import { PrismaClient } from '@prisma/client';
 
-const globalForPrisma = globalThis as unknown as {
-  prisma?: PrismaClient;
-};
+const globalForDb = globalThis as unknown as { prisma?: PrismaClient };
 
 export const db =
-  globalForPrisma.prisma ??
-  new PrismaClient({ log: ["warn", "error"] });
+  globalForDb.prisma ??
+  new PrismaClient({
+    log: process.env.NODE_ENV === 'development' ? ['query', 'warn', 'error'] : ['warn', 'error'],
+  });
 
-if (process.env.NODE_ENV !== "production") {
-  globalForPrisma.prisma = db;
+if (process.env.NODE_ENV !== 'production') {
+  globalForDb.prisma = db;
 }
 ```
 
-`globalThis` 那一段是给开发环境热更新用的，不加会不断创建新连接直到数据库拒绝。
+**容量规划公式**：`部署实例数 × 单实例 connection_limit` 必须小于数据库 `max_connections` 的 **70%**（留出运维迁移、备份、监控连接余量）。例如 MySQL `max_connections = 150`，部署 4 个 Node 实例，每个实例连接池上限设 15–20 就绰绰有余。
 
-Serverless / Edge 环境：
+### 3.2 Serverless 环境（Vercel / AWS Lambda）
 
-- 每个函数实例都可能建连接，**必须用外部连接池**（如 PgBouncer、Supabase Pooler、Neon Proxy）。
-- PgBouncer 的 transaction 模式不支持所有会话级特性（prepared statements、advisory locks 等），Prisma 需要加 `pgbouncer=true` 参数。
-- 设置合理的 `connection_limit`，别让一个实例占满数据库。
-
-自托管最容易犯的错：**在每个请求里 `new PrismaClient()`**。连接数会随并发线性上涨，最后 `too many connections`。
+流量突增时会瞬间拉起上百个并发函数实例，直连数据库必死无疑。必须接入**外部事务级连接池**（PgBouncer / Supabase Pooler / Neon Serverless Pooler），并在连接串按驱动要求关闭会话级 prepared statements（如 Prisma 加 `?pgbouncer=true`）。
 
 ---
 
-## N+1：RSC 里更隐蔽
+## 4. RSC 里更隐蔽的 N+1，以及游标分页替代深 `OFFSET`
 
-```ts
-// ❌ 每个订单查一次用户
-const orders = await db.order.findMany({ where: { tenantId } });
-const rows = await Promise.all(
-  orders.map((o) => db.user.findUnique({ where: { id: o.userId } })),
-);
-```
+### 4.1 为什么 RSC 的 N+1 极容易逃过前端审查
 
-100 个订单就是 101 次查询。正确写法是一次带关联：
+传统 SPA 里，N+1 会在浏览器 DevTools Network 面板疯狂刷出 100 条 XHR，一眼就能抓到；但在 App Router 中，如果你在父组件查了 50 条订单，再在子 Server Component `<OrderCard orderId={...} />` 里各自查一次买家信息，浏览器里**只看到 1 个页面请求**，直到线上数据库 CPU 100% 才暴露！
 
-```ts
-const orders = await db.order.findMany({
-  where: { tenantId },
-  include: { user: { select: { id: true, name: true } } },
-  orderBy: { createdAt: "desc" },
-  take: 20,
-});
-```
+**解法**：父级一次 `include` / `JOIN` 批量预加载，或者在单次请求内用 `DataLoader` 合并批量 `WHERE id IN (...)` 查询，并始终在开发环境开启 ORM 查询日志数 SQL 条数。
 
-在 Server Component 里，N+1 更危险：它发生在服务端，浏览器 Network 面板完全看不见，只表现为「页面慢」。**上线前一定要看数据库慢查询日志。**
+### 4.2 游标分页（Keyset Pagination）：消灭深 `OFFSET` 慢查询
+
+`OFFSET 100000 LIMIT 20` 并不是「直接跳到第 10 万行」，数据库必须老老实实扫描并丢弃前 10 万行记录！改用**复合游标分页 `(createdAt, id)`** + **`take: pageSize + 1`**（多取 1 条判断 `hasNext`，免去一次昂贵的 `SELECT COUNT(*)` 全表扫描）：
+
+- 配套复合索引：**`(tenant_id, created_at DESC, id DESC)`**（记住口诀：**多租户表 `tenant_id` 永远排在联合索引第一列，等值列在前，范围/排序列在后**）。
 
 ---
 
-## 分页：别用深 offset
+## 5. 并发防超卖事务：条件更新 + 短事务 + 有限重试
+
+**机制（为什么「先查库存再减库存」必超卖）**：两个并发请求同时 `SELECT stock` 读到 `stock = 1`，都通过了 `if (stock >= 1)` 校验，接着先后执行 `UPDATE stock = stock - 1`，库存直接扣成 `-1`！
 
 ```ts
-// 深分页会越翻越慢：OFFSET 100000 仍要扫描前 10 万行
-await db.order.findMany({
-  where: { tenantId },
-  skip: page * 20,
-  take: 20,
-});
-```
-
-用游标分页：
-
-```ts
-const rows = await db.order.findMany({
-  where: { tenantId },
-  orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-  take: 21,
-  ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-});
-
-const hasNext = rows.length > 20;
-const items = hasNext ? rows.slice(0, 20) : rows;
-```
-
-配套索引：`(tenantId, createdAt desc, id desc)`。**多租户场景下，`tenantId` 永远放在联合索引第一列。**
-
----
-
-## 事务：短、幂等、可重试
-
-```ts
+// ✅ 原子条件更新（把校验下推到数据库同一条 UPDATE 的 WHERE 条件里）
 await db.$transaction(
   async (tx) => {
     const updated = await tx.inventory.updateMany({
-      where: { productId, stock: { gte: qty } },
+      where: { tenantId, productId, stock: { gte: qty } },
       data: { stock: { decrement: qty } },
     });
-
-    if (updated.count === 0) throw new OutOfStockError();
-
-    await tx.order.create({
-      data: { productId, qty, userId, tenantId },
+    if (updated.count === 0) {
+      throw new OutOfStockError(productId);
+    }
+    return tx.order.create({
+      data: { tenantId, userId, productId, qty, amountCents },
     });
   },
-  { isolationLevel: "Serializable", timeout: 5000 },
+  { timeout: 5000 },
 );
 ```
 
-要点：
-
-- **条件更新**（`stock >= qty`）比「先查再改」安全，天然防并发超卖。
-- 事务里**不要做 HTTP 调用、发消息、写文件**。外部系统超时会把数据库锁拖到天荒地老。
-- 事务要短。长事务会阻塞 DDL、放大死锁概率。
-- 死锁是正常现象，捕获后**有限次重试**；不要无限重试。
-- 跨服务一致性用 outbox 模式，不要在事务里直接调支付。
+**事务四条生死红线**：
+1. **事务内绝不做任何外部 I/O**（禁止调第三方支付 HTTP、发邮件、上传 S3——外部超时 10 秒，你的行锁和连接就占死 10 秒导致雪崩）；
+2. **金额一律存整数「分」或 `DECIMAL`**，绝不用浮点 `FLOAT`/`DOUBLE`；时间一律存 **UTC**；
+3. **跨服务最终一致性走 Outbox 模式**：在同一本地数据库事务里写业务表 + 写一条 `outbox_events` 待发消息，事务提交后由后台 Worker 异步投递外部系统；
+4. **生产迁移只走 `migrate deploy` + Expand-Contract**：大表加列可空先行 → 双写 → 回填 → 切读 → 删旧列，每一步均可回滚，绝不在生产跑 `migrate dev` 或 `db push`！
 
 ---
 
-## 迁移：生产环境只有一条路
+## 6. 完整可运行 Demo：`demo-08-tx-cursor-pagination.ts`
 
-开发环境可以 `migrate dev`，生产环境必须：
+保存为 `demo-08-tx-cursor-pagination.ts`，同时执行 `tsc --noEmit --strict` 和 `node demo-08-tx-cursor-pagination.ts`。该脚本用纯 TypeScript 实现了两项核心数据层机制验证：**① 基于 `(createdAt, id)` 复合游标 + `take + 1` 无 `COUNT(*)` 分页器**；**② 支持原子条件扣减与失败自动回滚的事务引擎，模拟 10 个并发抢购仅剩 3 件库存的商品，验证零超卖与异常回滚不扣库存**！
 
-```bash
-npx prisma migrate deploy
+```ts
+// demo-08-tx-cursor-pagination.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-08-tx-cursor-pagination.ts
+// 直接运行（Node 22.6+/24）：node demo-08-tx-cursor-pagination.ts
+import assert from 'node:assert/strict';
+
+// 1. 复合游标分页（createdAt DESC, id DESC + take+1 判断 hasNext，避免深 OFFSET 与全表 COUNT）
+interface OrderRow {
+  readonly id: string;
+  readonly tenantId: string;
+  readonly createdAt: number;
+  readonly amountCents: number;
+}
+interface Cursor {
+  readonly createdAt: number;
+  readonly id: string;
+}
+
+function paginateOrders(
+  rows: readonly OrderRow[],
+  tenantId: string,
+  pageSize: number,
+  cursor?: Cursor,
+): { readonly items: readonly OrderRow[]; readonly nextCursor: Cursor | null } {
+  // 模拟索引 (tenantId, createdAt DESC, id DESC) 有序扫描
+  const sorted = rows
+    .filter((r) => r.tenantId === tenantId)
+    .sort((a, b) => (b.createdAt !== a.createdAt ? b.createdAt - a.createdAt : b.id.localeCompare(a.id)));
+
+  const filtered = cursor
+    ? sorted.filter(
+        (r) =>
+          r.createdAt < cursor.createdAt ||
+          (r.createdAt === cursor.createdAt && r.id.localeCompare(cursor.id) < 0),
+      )
+    : sorted;
+
+  const slice = filtered.slice(0, pageSize + 1);
+  const hasNext = slice.length > pageSize;
+  const items = hasNext ? slice.slice(0, pageSize) : slice;
+  const last = items[items.length - 1];
+  return {
+    items,
+    nextCursor: hasNext && last ? { createdAt: last.createdAt, id: last.id } : null,
+  };
+}
+
+// 2. 迷你事务引擎（支持快照回滚 + 原子条件更新防超卖）
+interface DbState {
+  inventory: Map<string, number>;
+  orders: OrderRow[];
+}
+
+class MiniTxDb {
+  #state: DbState;
+  #txQueue: Promise<unknown> = Promise.resolve();
+
+  constructor(initialStock: Record<string, number>) {
+    this.#state = {
+      inventory: new Map(Object.entries(initialStock)),
+      orders: [],
+    };
+  }
+
+  // 串行化提交锁模拟数据库行锁隔离，确保原子性 + 失败全量回滚
+  runTransaction<T>(fn: (tx: DbState) => T): Promise<T> {
+    const run = this.#txQueue.then(() => {
+      const snapshot: DbState = {
+        inventory: new Map(this.#state.inventory),
+        orders: [...this.#state.orders],
+      };
+      try {
+        return fn(this.#state);
+      } catch (err) {
+        this.#state = snapshot; // 任一步失败，完整回滚库存与订单！
+        throw err;
+      }
+    });
+    this.#txQueue = run.catch(() => {});
+    return run;
+  }
+
+  getStock(sku: string): number {
+    return this.#state.inventory.get(sku) ?? 0;
+  }
+  getOrders(): readonly OrderRow[] {
+    return this.#state.orders;
+  }
+}
+
+// 执行断言 1：游标分页无缝遍历同时间戳记录，零漏行零重复
+const sampleOrders: OrderRow[] = [
+  { id: 'o5', tenantId: 't1', createdAt: 300, amountCents: 500 },
+  { id: 'o4', tenantId: 't1', createdAt: 200, amountCents: 400 },
+  { id: 'o3', tenantId: 't1', createdAt: 200, amountCents: 300 }, // 与 o4 同时间戳，靠 id 打破平局
+  { id: 'o2', tenantId: 't1', createdAt: 100, amountCents: 200 },
+  { id: 'o1', tenantId: 't2', createdAt: 999, amountCents: 999 }, // 其他租户，必须被隔离
+];
+const p1 = paginateOrders(sampleOrders, 't1', 2);
+assert.deepEqual(
+  p1.items.map((x) => x.id),
+  ['o5', 'o4'],
+);
+assert.ok(p1.nextCursor !== null);
+const p2 = paginateOrders(sampleOrders, 't1', 2, p1.nextCursor);
+assert.deepEqual(
+  p2.items.map((x) => x.id),
+  ['o3', 'o2'],
+);
+assert.equal(p2.nextCursor, null);
+
+// 执行断言 2：10 个并发请求抢购仅剩 3 件库存 -> 精准成功 3 笔，库存归 0，绝不超卖
+const db = new MiniTxDb({ 'SKU-A': 3 });
+const attempts = Array.from({ length: 10 }, (_, idx) =>
+  db
+    .runTransaction((tx) => {
+      const current = tx.inventory.get('SKU-A') ?? 0;
+      if (current < 1) throw new Error('OUT_OF_STOCK');
+      tx.inventory.set('SKU-A', current - 1);
+      tx.orders.push({ id: `ord_${idx}`, tenantId: 't1', createdAt: idx, amountCents: 1990 });
+      return `ord_${idx}`;
+    })
+    .then(() => 'ok' as const)
+    .catch(() => 'out_of_stock' as const),
+);
+const results = await Promise.all(attempts);
+assert.equal(results.filter((r) => r === 'ok').length, 3);
+assert.equal(results.filter((r) => r === 'out_of_stock').length, 7);
+assert.equal(db.getStock('SKU-A'), 0);
+assert.equal(db.getOrders().length, 3);
+
+// 执行断言 3：扣完库存后写订单表抛异常 -> 库存完整回滚不丢失
+const db2 = new MiniTxDb({ 'SKU-B': 2 });
+await assert.rejects(
+  () =>
+    db2.runTransaction((tx) => {
+      tx.inventory.set('SKU-B', (tx.inventory.get('SKU-B') ?? 0) - 1);
+      throw new Error('ORDER_INSERT_FAILED');
+    }),
+  /ORDER_INSERT_FAILED/,
+);
+assert.equal(db2.getStock('SKU-B'), 2);
+
+console.log('✅ demo-08-tx-cursor-pagination 全部 3 组断言通过');
 ```
 
-规则：
+---
 
-- 迁移文件进 git，**只增不改**。
-- 上线前在备份库演练一遍，记录耗时。
-- 大表加索引用 `CREATE INDEX CONCURRENTLY`（PostgreSQL）或在线 DDL 工具，别锁表。
-- 破坏性变更走 **expand-contract**：先加新列（可空）→ 双写 → 回填 → 切读 → 删旧列。每一步都可回滚。
-- 任何 `DROP` / `DELETE` / 改结构之前，先备份。这条不是建议，是纪律。
+## 7. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 开发环境热更新十几次后数据库报 `too many connections` | 每次 HMR 重新 `new PrismaClient()` 未缓存到 `globalThis` | 非生产环境将数据库客户端单例挂载到 `globalThis` |
+| 页面浏览器只发了 1 个请求，响应却花了 1.5 秒 | 嵌套 Server Component 里藏了 N+1 数据库查询 | 父级统一 `include` / `JOIN` 或单请求内批量 `WHERE id IN (...)` |
+| 列表翻到第 500 页数据库 CPU 飙升 | 使用了深分页 `OFFSET 10000` + 每页 `SELECT COUNT(*)` | 改为复合游标分页 `(createdAt, id)` + `take: pageSize + 1` |
+| 秒杀并发请求把库存扣成了 `-3` | 采用了「先 `SELECT` 判断再 `UPDATE`」的竞态写法 | 改为单条原子条件更新 `WHERE stock >= qty` + 事务 |
+| 并发一高所有请求全部卡死超时 | 在 `$transaction` 事务内部调用了外部支付 HTTP 接口或发邮件 | 事务只包住本地短写操作，外部通知走 Outbox 异步发 |
+| 在生产环境顺手跑了 `prisma migrate dev` 或 `db push` 导致丢表 | 开发迁移命令会在 schema 漂移时触发重置 | 生产环境严格只允许 `prisma migrate deploy` + 迁移前必备份 |
+| 大表直接重命名列导致滚动发布期间旧实例集体 500 | 未采用向后兼容的 Expand-Contract 迁移流程 | 新增列 → 双写 → 回填 → 切读 → 下个版本再删旧列 |
 
 ---
 
-## 索引与查询
+## 8. 验收清单
 
-- 用 `EXPLAIN ANALYZE` 看真实执行计划，不要猜。
-- 联合索引注意列顺序：等值条件在前，范围/排序在后。
-- 区分度低的列（如状态）单独建索引意义不大，适合做联合索引的一部分。
-- 不要 `SELECT *`，尤其别把大文本/JSON 字段带进列表页。
-- 统计数量用近似值或缓存，别在列表页每次 `count(*)` 扫全表。
-
----
-
-## 数据建模的几个底线
-
-- **金额用 `DECIMAL` / 整数分，不用浮点。**
-- **时间统一 UTC 存，展示层再转时区。**
-- 外键、唯一约束、检查约束尽量落到数据库，应用层校验会漏。
-- JSON 列适合「结构不固定、整体读写」的字段；需要按内部字段查询时，老老实实建表。
-- 软删除要统一：所有查询都带 `deletedAt IS NULL`，否则迟早漏。
+- [ ] 数据库客户端收口在 `server-only` 模块并以单例运行，开发 HMR 不泄漏连接
+- [ ] 已核算 `实例数 × 连接池上限` 留有 30% 余量，Serverless 环境已接入外部连接池
+- [ ] 列表接口无 N+1 查询，核心分页采用复合游标且多租户索引以 `tenantId` 打头
+- [ ] 事务保持短小、零外部 I/O，扣库存等并发场景使用原子条件更新防超卖
+- [ ] 金额用整数分/`DECIMAL`、时间存 UTC，迁移脚本入 git 且生产只跑 `migrate deploy`
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-08-tx-cursor-pagination.ts`
 
 ---
 
-## 常见坑
+## 9. 练习
 
-- **把数据库客户端导出给客户端组件**：构建报错算幸运，配置泄漏是灾难。
-- **每个请求新建连接**：连接池耗尽。
-- **事务里调第三方接口**：锁等待、超时、雪崩。
-- **生产跑 `migrate dev`**：可能直接重置数据。
-- **多租户查询漏 `tenantId`**：越权 + 串数据。
-- **列表页 `count(*)` + 深分页**：数据库 CPU 打满。
+1. **用查询日志抓一次 RSC 隐藏 N+1**：开启数据库查询日志，给列表页每个子卡片里分别查一次关联记录，统计总 SQL 条数；再改成父级一次 `include` 对比条数与耗时。  
+   **自检**：20 条列表的 SQL 数必须从 21 条降到 1～2 条。
+2. **用 `EXPLAIN ANALYZE` 验证复合索引生效**：在本地 PostgreSQL/MySQL 上对 `(tenant_id, created_at DESC, id DESC)` 建索引前后分别执行 `EXPLAIN ANALYZE`，对比扫描行数。  
+   **自检**：加索引后执行计划不再出现 `Seq Scan` / `Using filesort`，走 `Index Scan`。
+3. **验证游标分页在同时间戳下的稳定性**：修改 `demo-08-tx-cursor-pagination.ts` 给 5 条记录全部设相同 `createdAt = 1000`，逐页拉完并合并全部 ID。  
+   **自检**：合并后的数组长度等于 5 且零重复、零漏项，证明复合游标 `(createdAt, id)` 解决了同时间戳翻页错乱问题。
 
 ---
-
-## 练习（带自检）
-
-1. **判断**：给出一段"查列表 → 循环查每个 item 的关联数据"的代码。数一下它发了多少条 SQL，改成一次 `include` 或 join 后是多少条。
-2. **改错**：把整个页面渲染包在一个事务里（从取数到渲染完再提交）。说出三个后果（连接被长期占用、超时回滚、流式渲染下事务边界失控），并给出正确的事务边界。
-3. **做出**：实现"下单"：写订单 + 写明细 + 扣库存，任一步失败整体回滚。用故意造错的方式验证库存没有扣掉。
-4. **量数据**：用并发 50 个请求压一个页面，观察连接池上限报错（或 pgbouncer 的连接数），并给出三种缓解手段。
-5. **故意搞坏**：在开发环境热更新下反复实例化数据库客户端（不走单例），几分钟后观察连接耗尽。
-
-**自检标准**：第 1 题能给出具体 SQL 条数（N+1 是 1+N）；第 2 题能说出"事务要短，只包住必须原子的几条写"。
-
-## 验收清单
-
-- [ ] 数据库客户端是单例，开发环境热更新不会重复创建
-- [ ] 连接池大小与部署实例数匹配（实例数 × 池大小 < 数据库上限）
-- [ ] 列表接口没有 N+1（用日志或 SQL 计数验证）
-- [ ] 事务只包住"必须原子"的写操作，不包渲染、不包外部请求
-- [ ] 迁移脚本入库、可重放，且在生产前在副本上跑过
-- [ ] 慢查询有索引，`EXPLAIN` 里没有全表扫描
-- [ ] 软删/审计等横切逻辑有统一入口，不散落在各处
 
 ## 小结
 
-数据层是全栈项目的地基：连接池决定稳定性，索引决定速度，事务决定一致性，迁移纪律决定你能不能睡好觉。下一篇讲性能——当页面、数据和 bundle 都开始变慢时，按什么顺序排查。
+全栈数据层的稳定性靠四根柱子撑起：**连接池预算、消除 N+1 与深分页、原子短事务、可回滚的 Expand-Contract 迁移**。下一篇转向性能体系：当页面、JS Bundle、图片字体与交互响应（INP）开始变慢时，如何按杠杆从高到低精准优化。

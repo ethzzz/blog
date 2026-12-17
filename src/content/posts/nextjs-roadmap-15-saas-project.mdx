@@ -8,43 +8,38 @@ draft: false
 ---
 
 > [!NOTE]
-> 这是系列的收官。我们不再讲单个 API，而是把认证、数据、缓存、Action、部署串成一个能卖钱的产品：**多租户 SaaS**。核心只有一句话：**任何一次读写，都必须能回答「当前租户是谁、凭什么允许」。**
+> 这是整条 Next.js 路线的综合收官实战——把前 14 篇的渲染模型、组件边界、缓存失效、Server Actions、Webhook、认证鉴权、数据库事务和部署运维全部串进一个真正能收钱的产品：**多租户 B2B SaaS**。贯穿全篇的唯一铁律：**每一次读和写，都必须能回答「当前租户是谁、从哪来、凭什么允许、改完失效哪张缓存」。**
 
 ---
 
-## 需求与边界
+## 1. 租户架构与路由形态选型
 
-一个最小可用的多租户 SaaS：
+一个最小生产级多租户 SaaS 需覆盖六大闭环：组织与成员关系、RBAC 权限隔离、一次性邀请入组、服务端权威计费订阅、同事务审计日志、以及按租户缓存与噪声邻居限流。
 
-- 用户可以属于多个组织（租户）。
-- 每个组织有成员、角色、订阅计划。
-- 支持邀请成员、角色变更、强制下线。
-- 按订阅计划限制席位与功能。
-- 关键操作有审计日志。
-- 数据严格隔离，A 租户永远看不到 B 租户。
+| 租户识别形态 | 示例 URL | 优势 | 代价与推荐阶段 |
+| --- | --- | --- | --- |
+| **路径前缀（推荐起步）** | `https://haolo.cloud/t/acme/orders` | 单张 SSL 证书、Cookie 零跨域折腾、分享链接自带租户上下文 | URL 多一段前缀；**90% SaaS 起步首选** |
+| **子域名（企业进阶）** | `https://acme.haolo.cloud/orders` | 租户品牌隔离感强，可配合 `proxy.ts` 内部 rewrite 到 `/t/acme/...` | 需要泛域名证书、跨子域 Cookie 域配置与保留字黑名单（`www`/`api`/`admin`） |
+| **纯会话切换** | `https://haolo.cloud/dashboard` | URL 最简洁 | 复制链接给同事发错租户，无法同时开两个标签页对比不同组织 |
 
-路由形态选择：
-
-| 方案 | 例子 | 取舍 |
-| --- | --- | --- |
-| 子域名 | `acme.app.com` | 隔离感强，Cookie/证书配置复杂 |
-| 路径前缀 | `app.com/acme/...` | 实现简单，分享链接直观 |
-| 会话内切换 | `app.com/dashboard` | 最灵活，但链接无法定位租户 |
-
-建议从路径前缀开始，`app/[tenant]/...`，等真有企业客户要求独立域名再升级。
+**最佳演进路径**：目录结构一开始就按 `app/t/[tenant]/...` 搭建；将来大客户要求独立子域名时，在 `proxy.ts` 加 10 行内部 `rewrite` 即可平滑升级，业务页面代码一行不用改！
 
 ---
 
-## 数据模型
+## 2. 核心数据模型与隔离底线
 
 ```prisma
+enum Plan { FREE PRO ENTERPRISE }
+enum Role { OWNER ADMIN MEMBER VIEWER }
+
 model Tenant {
-  id        String   @id @default(cuid())
-  slug      String   @unique
-  name      String
-  plan      Plan     @default(FREE)
-  createdAt DateTime @default(now())
-  members   Membership[]
+  id          String       @id @default(cuid())
+  slug        String       @unique
+  name        String
+  plan        Plan         @default(FREE)
+  seatLimit   Int          @default(5)
+  deletedAt   DateTime?
+  memberships Membership[]
 }
 
 model Membership {
@@ -53,262 +48,271 @@ model Membership {
   tenantId String
   role     Role   @default(MEMBER)
   tenant   Tenant @relation(fields: [tenantId], references: [id])
-  user     User   @relation(fields: [userId], references: [id])
 
   @@unique([userId, tenantId])
   @@index([tenantId, role])
 }
 ```
 
-几个关键约束：
-
-- `Membership` 的联合唯一键防止重复加入。
-- 所有业务表都带 `tenantId`，并且**以它作为联合索引第一列**。
-- 角色用枚举，不要在字符串里写 `"admin"`。
-- 删除租户用软删除 + 延迟清理，别级联删掉审计数据。
+四条数据建模铁律：
+1. **所有业务表（订单、文档、邀请、审计）全部带 `tenantId`，且 `tenantId` 永远排在联合索引第一位**；
+2. **`Membership` 配 `@@unique([userId, tenantId])`**，数据库层彻底杜绝重复加入同一组织；
+3. **租户删除一律软删（`deletedAt`）+ 异步脱敏归档**，禁止 `ON DELETE CASCADE` 一把把财务账单与审计日志删光；
+4. **永远不信任请求头 `x-tenant-id` 或表单隐藏域里的 `tenantId`**——租户 ID 必须由服务端从 `slug` + 当前会话 `Membership` 查表核验产出！
 
 ---
 
-## 租户解析：只信服务端
+## 3. 租户守卫、一次性邀请与席位防超卖
 
 ```ts
-// lib/tenant.ts
-import "server-only";
-import { cache } from "react";
-import { notFound } from "next/navigation";
+// features/tenant/server.ts
+import 'server-only';
+import { cache } from 'react';
+import { notFound } from 'next/navigation';
 
 export const getTenantBySlug = cache(async (slug: string) => {
   const tenant = await db.tenant.findUnique({ where: { slug } });
   if (!tenant || tenant.deletedAt) notFound();
   return tenant;
 });
-```
 
-页面里从路由参数拿 slug：
-
-```tsx
-// app/[tenant]/layout.tsx
-export default async function TenantLayout({
-  children,
-  params,
-}: {
-  children: React.ReactNode;
-  params: Promise<{ tenant: string }>;
-}) {
-  const { tenant: slug } = await params;
-  await requireMembership(slug, "tenant:view");
-  return <TenantShell>{children}</TenantShell>;
-}
-```
-
-**绝不允许**从请求头、查询参数或表单里直接取 `tenantId` 当权限依据。slug 只能用来定位租户，是否允许访问由会话 + membership 决定。
-
----
-
-## 权限：一次校验，处处复用
-
-```ts
-// lib/auth/guard.ts
-export async function requireMembership(slug: string, permission: Permission) {
-  const user = await requireUser();
+export async function requireTenantPermission(slug: string, perm: Permission) {
+  const session = await requireSession();
   const tenant = await getTenantBySlug(slug);
-
   const membership = await db.membership.findUnique({
-    where: {
-      userId_tenantId: { userId: user.id, tenantId: tenant.id },
-    },
+    where: { userId_tenantId: { userId: session.userId, tenantId: tenant.id } },
   });
-
-  if (!membership) forbidden();
-  if (!roleCan(membership.role, permission)) forbidden();
-
-  return { user, tenant, membership };
+  // 注意：非本租户成员直接返回 404（而不是 403），防止枚举企业 slug 是否存在！
+  if (!membership) notFound();
+  if (!roleHasPermission(membership.role, perm)) throw new ForbiddenError(perm);
+  return { session, tenant, membership };
 }
 ```
 
-调用点：
-
-```ts
-const { tenant, user } = await requireMembership(slug, "order:read");
-const orders = await db.order.findMany({
-  where: { tenantId: tenant.id },
-  take: 20,
-});
-```
-
-规则：
-
-- **每个 Server Action / Route Handler 都重新校验**，不能依赖布局已经检查过。
-- 权限判断用常量联合类型，避免拼写错误。
-- 对象级权限（这条订单属于当前租户）在查询条件里带上 `tenantId`，查不到就是 404，不要先查再判断。
+**邀请入组防漏洞四步**：
+1. 生成 32 字节随机邀请码，数据库只存 `SHA-256(token)` + 72 小时过期时间 + `usedAt`；
+2. 接受邀请时校验「登录用户邮箱 === 被邀请邮箱」（防止转发链接被无关账号截胡）；
+3. **在同一事务内**检查当前成员数是否达到 `tenant.seatLimit` → 创建 `Membership` → 原子标记 `usedAt = NOW()`（条件更新 `WHERE used_at IS NULL` 防止并发双点用两次同一张邀请）；
+4. 完成后写入审计日志并失效 `tenant:${tenant.id}:members` 缓存标签。
 
 ---
 
-## 邀请流程
+## 4. 订阅计费、同事务审计、多租户缓存与噪声邻居限流
 
-邀请是最容易做出漏洞的功能之一：
-
-1. 管理员输入邮箱，服务端校验席位余量。
-2. 生成**随机 token**，库里只存哈希，设置 24–72 小时过期。
-3. 邮件链接携带 token。
-4. 接受时校验：未过期、未使用、邮箱匹配、租户仍有席位。
-5. 在事务里创建 membership 并标记 token 已用。
-
-```ts
-await db.$transaction(async (tx) => {
-  const invite = await tx.invitation.findFirst({
-    where: { tokenHash, usedAt: null, expiresAt: { gt: new Date() } },
-  });
-  if (!invite) throw new InvalidInviteError();
-
-  await tx.membership.create({
-    data: { userId: user.id, tenantId: invite.tenantId, role: invite.role },
-  });
-
-  await tx.invitation.update({
-    where: { id: invite.id },
-    data: { usedAt: new Date() },
-  });
-});
-```
-
-席位并发要防：两个人同时接受最后一张邀请时，必须在事务里锁租户或做条件更新，否则会超卖。
+| 关键模块 | 正确架构做法 | 常见反模式 |
+| --- | --- | --- |
+| **订阅与功能门禁** | 支付 Webhook（原始字节验签 + `event.id` 幂等表）更新 `tenant.plan` 与 `seatLimit`，服务端每次敏感操作校验 `planAllows(tenant.plan, feature)` | 相信前端支付成功跳转页 `?paid=1` 或只在 UI 隐藏导出按钮 |
+| **审计日志** | 业务写入与 `auditLog.create` 放进**同一数据库事务**（同成同败），表结构仅追加（Append-only），按 `(tenantId, createdAt DESC)` 建索引 | 业务提交后异步发日志丢失，或允许后台修改审计记录 |
+| **多租户缓存** | `tenantId` 显式作为 `'use cache'` 参数与 `cacheTag('tenant:' + tenantId + ':stats')`，写后精准失效该租户标签 | 缓存 Key 漏写 `tenantId` 导致跨租户串数据 |
+| **噪声邻居治理** | 按 `tenantId` + 套餐档位配置独立令牌桶限流（如 FREE 60 req/min、PRO 600 req/min）；大导出走异步任务队列 | 所有租户共用无隔离资源池，1 个免费租户写死循环脚本把付费大客户拖挂 |
 
 ---
 
-## 订阅与计费
+## 5. 完整可运行 Demo：`demo-15-multitenant-saas-core.ts`
 
-支付平台的 Webhook 是订阅状态的**唯一真相源**，不是前端回调：
+保存为 `demo-15-multitenant-saas-core.ts`，同时执行 `tsc --noEmit --strict` 和 `node demo-15-multitenant-saas-core.ts`。这份 120 行的迷你多租户 SaaS 内核一次性跑通了全套 5 个生产闭环：**① 租户与 RBAC 行级隔离（非成员 404）**、**② 哈希一次性邀请 + 席位上限拦截**、**③ 幂等计费 Webhook 升级套餐解锁高级导出门禁**、**④ 不可变审计日志记录**、**⑤ 按租户隔离的噪声邻居限流器**！
 
 ```ts
-// app/api/webhooks/billing/route.ts
-export async function POST(request: Request) {
-  const raw = await request.text();
-  if (!verifySignature(raw, request.headers.get("x-signature"))) {
-    return new Response("invalid signature", { status: 401 });
+// demo-15-multitenant-saas-core.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-15-multitenant-saas-core.ts
+// 直接运行（Node 22.6+/24）：node demo-15-multitenant-saas-core.ts
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+
+type Plan = 'FREE' | 'PRO';
+type Role = 'OWNER' | 'ADMIN' | 'MEMBER';
+type Feature = 'basic' | 'advanced-export';
+
+interface Tenant {
+  readonly id: string;
+  readonly slug: string;
+  plan: Plan;
+  seatLimit: number;
+}
+interface Invitation {
+  readonly tokenHash: string;
+  readonly tenantId: string;
+  readonly email: string;
+  readonly role: Role;
+  readonly expiresAtMs: number;
+  used: boolean;
+}
+interface AuditEntry {
+  readonly tenantId: string;
+  readonly actorId: string;
+  readonly action: string;
+  readonly target: string;
+}
+
+const PLAN_FEATURES: Record<Plan, ReadonlySet<Feature>> = {
+  FREE: new Set(['basic']),
+  PRO: new Set(['basic', 'advanced-export']),
+};
+const PLAN_RPM_LIMIT: Record<Plan, number> = { FREE: 2, PRO: 10 };
+
+class MiniMultiTenantSaaS {
+  readonly #tenants = new Map<string, Tenant>();
+  readonly #members = new Map<string, Map<string, Role>>(); // tenantId -> (userId -> Role)
+  readonly #invites = new Map<string, Invitation>();
+  readonly #processedWebhooks = new Set<string>();
+  readonly #auditLogs: AuditEntry[] = [];
+  readonly #rateBuckets = new Map<string, number>();
+
+  createTenant(id: string, slug: string, ownerId: string): Tenant {
+    const tenant: Tenant = { id, slug, plan: 'FREE', seatLimit: 2 };
+    this.#tenants.set(slug, tenant);
+    this.#members.set(id, new Map([[ownerId, 'OWNER']]));
+    return tenant;
   }
 
-  const event = JSON.parse(raw);
+  #requireRole(slug: string, userId: string, allowed: readonly Role[]): Tenant {
+    const tenant = this.#tenants.get(slug);
+    if (!tenant) throw new Error('404_NOT_FOUND');
+    const role = this.#members.get(tenant.id)?.get(userId);
+    if (!role) throw new Error('404_NOT_FOUND'); // 非成员返回 404 防枚举
+    if (!allowed.includes(role)) throw new Error('403_FORBIDDEN');
+    return tenant;
+  }
 
-  const inserted = await db.billingEvent.createMany({
-    data: [{ id: event.id, type: event.type, payload: event }],
-    skipDuplicates: true,
-  });
-  if (inserted.count === 0) return Response.json({ ok: true });
+  // 1. 签发一次性哈希邀请
+  createInvitation(slug: string, actorId: string, email: string, role: Role, nowMs: number): string {
+    const tenant = this.#requireRole(slug, actorId, ['OWNER', 'ADMIN']);
+    const rawToken = crypto.randomBytes(24).toString('base64url');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    this.#invites.set(tokenHash, {
+      tokenHash,
+      tenantId: tenant.id,
+      email: email.toLowerCase(),
+      role,
+      expiresAtMs: nowMs + 86_400_000,
+      used: false,
+    });
+    this.#auditLogs.push({ tenantId: tenant.id, actorId, action: 'invite.created', target: email });
+    return rawToken;
+  }
 
-  await applySubscriptionEvent(event);
-  return Response.json({ ok: true });
+  // 2. 接受邀请（校验哈希、邮箱匹配、有效期、一次性消费与席位上限）
+  acceptInvitation(rawToken: string, userId: string, userEmail: string, nowMs: number): void {
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const invite = this.#invites.get(tokenHash);
+    if (!invite || invite.used || nowMs >= invite.expiresAtMs) throw new Error('INVALID_INVITE');
+    if (invite.email !== userEmail.toLowerCase()) throw new Error('EMAIL_MISMATCH');
+
+    const tenant = [...this.#tenants.values()].find((t) => t.id === invite.tenantId);
+    if (!tenant) throw new Error('404_NOT_FOUND');
+    const memberMap = this.#members.get(tenant.id)!;
+    if (memberMap.size >= tenant.seatLimit) throw new Error('SEAT_LIMIT_EXCEEDED');
+
+    invite.used = true;
+    memberMap.set(userId, invite.role);
+    this.#auditLogs.push({ tenantId: tenant.id, actorId: userId, action: 'member.joined', target: userId });
+  }
+
+  // 3. 幂等计费 Webhook 升级套餐（服务端唯一真相源）
+  handleBillingWebhook(event: { id: string; tenantSlug: string; newPlan: Plan; newSeats: number }): boolean {
+    if (this.#processedWebhooks.has(event.id)) return false; // 幂等跳过
+    const tenant = this.#tenants.get(event.tenantSlug);
+    if (!tenant) throw new Error('404_NOT_FOUND');
+    this.#processedWebhooks.add(event.id);
+    tenant.plan = event.newPlan;
+    tenant.seatLimit = event.newSeats;
+    this.#auditLogs.push({
+      tenantId: tenant.id,
+      actorId: 'system:billing',
+      action: 'plan.upgraded',
+      target: event.newPlan,
+    });
+    return true;
+  }
+
+  // 4. 服务端功能门禁 + 租户级限流（防噪声邻居）
+  runExport(slug: string, userId: string): string {
+    const tenant = this.#requireRole(slug, userId, ['OWNER', 'ADMIN', 'MEMBER']);
+    const used = this.#rateBuckets.get(tenant.id) ?? 0;
+    if (used >= PLAN_RPM_LIMIT[tenant.plan]) throw new Error('429_RATE_LIMITED');
+    if (!PLAN_FEATURES[tenant.plan].has('advanced-export')) throw new Error('403_PLAN_REQUIRED');
+    this.#rateBuckets.set(tenant.id, used + 1);
+    return `exported:${tenant.slug}`;
+  }
+
+  getAuditLogs(tenantId: string): readonly AuditEntry[] {
+    return this.#auditLogs.filter((l) => l.tenantId === tenantId);
+  }
 }
+
+// 执行全链路断言
+const app = new MiniMultiTenantSaaS();
+const now = 1_700_000_000_000;
+const acme = app.createTenant('t_acme', 'acme', 'u_owner');
+app.createTenant('t_beta', 'beta', 'u_beta_owner');
+
+// 1) 跨租户越权尝试 -> 404（不泄露租户存在性）
+assert.throws(() => app.runExport('acme', 'u_beta_owner'), /404_NOT_FOUND/);
+
+// 2) FREE 套餐禁止高级导出
+assert.throws(() => app.runExport('acme', 'u_owner'), /403_PLAN_REQUIRED/);
+
+// 3) 邀请成员 + 邮箱不匹配拦截 + 一次性消费 + 席位上限拦截（FREE 仅 2 席位）
+const inv1 = app.createInvitation('acme', 'u_owner', 'dev@acme.io', 'MEMBER', now);
+assert.throws(() => app.acceptInvitation(inv1, 'u_hacker', 'evil@x.io', now), /EMAIL_MISMATCH/);
+app.acceptInvitation(inv1, 'u_dev', 'dev@acme.io', now);
+assert.throws(() => app.acceptInvitation(inv1, 'u_dev', 'dev@acme.io', now), /INVALID_INVITE/); // 一次性
+
+const inv2 = app.createInvitation('acme', 'u_owner', 'qa@acme.io', 'MEMBER', now);
+assert.throws(() => app.acceptInvitation(inv2, 'u_qa', 'qa@acme.io', now), /SEAT_LIMIT_EXCEEDED/); // 超 2 席位
+
+// 4) 幂等 Webhook 升级 PRO（10 席位）-> 重复投递跳过，邀请 2 通过，高级导出解锁！
+assert.equal(app.handleBillingWebhook({ id: 'wh_1', tenantSlug: 'acme', newPlan: 'PRO', newSeats: 10 }), true);
+assert.equal(app.handleBillingWebhook({ id: 'wh_1', tenantSlug: 'acme', newPlan: 'PRO', newSeats: 10 }), false);
+app.acceptInvitation(inv2, 'u_qa', 'qa@acme.io', now);
+assert.equal(app.runExport('acme', 'u_dev'), 'exported:acme');
+
+// 5) 审计日志完整留痕且租户间完全隔离
+assert.equal(app.getAuditLogs(acme.id).length, 5);
+assert.equal(app.getAuditLogs('t_beta').length, 0);
+
+console.log('✅ demo-15-multitenant-saas-core 全链路 5 组闭环断言通过');
 ```
-
-状态机要覆盖：
-
-- 试用、活跃、逾期、取消但未到期、已取消。
-- 支付失败后的宽限期。
-- 降级时超出限额的数据如何处理（只读、不可新建）。
-
-功能门禁放在服务端：
-
-```ts
-if (!planAllows(tenant.plan, "advanced-export")) {
-  throw new ForbiddenError("当前套餐不支持导出");
-}
-```
-
-前端的按钮隐藏只是体验优化，不构成限制。
 
 ---
 
-## 审计日志
+## 6. 常见坑速查表
 
-关键操作与业务写入放在同一事务：
-
-```ts
-await db.$transaction(async (tx) => {
-  const order = await tx.order.create({ data: { ...input, tenantId } });
-
-  await tx.auditLog.create({
-    data: {
-      tenantId,
-      actorId: user.id,
-      action: "order.created",
-      targetId: order.id,
-      meta: { amount: order.amount },
-    },
-  });
-});
-```
-
-审计表只追加、不修改；查询按 `tenantId + createdAt` 建索引；敏感字段做脱敏。保留周期按合规要求定，别无限膨胀。
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 攻击者改请求头 `x-tenant-id: t_other` 直接读走了别的公司数据 | 信任客户端传入的租户 ID | 租户只能由服务端 `slug` + 当前会话 `Membership` 查表推导 |
+| 两个人同时点开最后一张席位邀请，免费版 5 席位变成了 6 人 | 席位判断和创建成员不在原子事务锁内 | 在数据库事务内锁租户行或做条件更新后再写 `Membership` |
+| 邀请链接被员工转发给外部人员直接注册进公司后台 | 接受邀请未校验当前账号邮箱与被邀请邮箱一致 | 强制 `session.email === invite.email`，且 Token 存哈希一次性作废 |
+| 支付成功后前端回调失败，用户付了钱套餐却没升级 | 把前端回跳当成计费状态源 | 以服务端验签 + 幂等的支付 Webhook 作为订阅唯一真相源 |
+| 一个免费测试账号疯狂刷导出接口把整个 SaaS 拖垮 | 缺少按 `tenantId` 隔离的限流与异步队列 | 按租户 + 套餐分级限流，大导出走异步任务池 |
+| 删除离职租户把财务历史审计日志一并级联删没了 | 外键配了 `ON DELETE CASCADE` | 租户软删除 + 审计表仅追加独立保留周期 |
 
 ---
 
-## 多租户缓存
+## 7. 上线验收清单
 
-缓存 key 必须带租户：
-
-```ts
-export async function getDashboardStats(tenantId: string) {
-  "use cache";
-  cacheTag(`tenant:${tenantId}:dashboard`);
-  cacheLife("minutes");
-  return db.order.aggregate({ where: { tenantId }, ... });
-}
-```
-
-写操作后：
-
-```ts
-revalidateTag(`tenant:${tenantId}:dashboard`);
-```
-
-千万不能出现「只按资源 ID 缓存」而查询又依赖当前租户的写法——那是跨租户数据泄漏。
+- [ ] 所有业务表查询必带服务端推导的 `tenantId`，且联合索引以 `tenantId` 为第一列
+- [ ] 每个 Server Component、Server Action、Route Handler 均独立执行 `requireTenantPermission`
+- [ ] 非本租户成员访问其他租户资源返回 404，已通过自动化跨租户越权回归测试
+- [ ] 邀请链接存 Token 哈希、带有效期、校验邮箱、一次性消费且并发不超卖席位
+- [ ] 订阅计费 Webhook 原始字节验签 + 幂等去重，所有套餐门禁在服务端强制执行
+- [ ] 关键写操作与审计日志在同一数据库事务提交，多租户缓存 Key 与 Tag 均含 `tenantId`
+- [ ] 按租户配置了限流配额，大任务异步化防噪声邻居
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-15-multitenant-saas-core.ts`
 
 ---
 
-## 噪声邻居与配额
+## 8. 练习
 
-多租户系统最怕一个大客户拖垮所有人：
-
-- 按租户做 API 限流（Redis 令牌桶）。
-- 重任务进队列，按租户配额调度。
-- 大导出、报表生成异步化，提供任务状态页。
-- 数据库慢查询按租户维度监控。
-
----
-
-## 上线检查清单
-
-- [ ] 所有业务查询都带 `tenantId`，并有联合索引。
-- [ ] 每个 Action / Route Handler 都做身份与权限校验。
-- [ ] 邀请 token 只存哈希、一次性、有有效期。
-- [ ] Webhook 验签 + 幂等 + 快速返回。
-- [ ] 订阅状态以服务端 Webhook 为准。
-- [ ] 缓存 key 含租户，失效按租户标签。
-- [ ] 审计日志覆盖关键写操作。
-- [ ] 越权测试：A 租户用户访问 B 租户资源必须 404/403。
-- [ ] 限流、配额、异步任务已配置。
-- [ ] 备份、迁移回滚、监控告警已就绪。
+1. **阶段 1 · 租户隔离与防枚举**：搭建 `Tenant` + `Membership` + `Order` 三表和 `requireTenantPermission`，用租户 A 账号请求租户 B 的订单 ID。  
+   **自检**：返回 404（不返回 403 泄露存在性），且数据库 SQL 日志里清晰可见 `WHERE tenant_id = ?`。
+2. **阶段 2 · 邀请与席位并发压测**：在 `demo-15-multitenant-saas-core.ts` 上把 `seatLimit` 设为 2，构造两张邀请并并发调用 `acceptInvitation`。  
+   **自检**：最多只能有 1 位新成员成功入组，另一人必报 `SEAT_LIMIT_EXCEEDED`，绝不允许成员数突破 `seatLimit`。
+3. **阶段 3 · 计费幂等与噪声邻居演练**：向同一租户连续发送 5 次相同 `event.id` 的 Webhook，并验证超出套餐配额后的请求触发 `429_RATE_LIMITED` 且不影响另一个租户正常调用。  
+   **自检**：审计日志里 `plan.upgraded` 严格只有 1 条，租户 B 的请求全程 200 不受租户 A 限流牵连。
 
 ---
-
-## 练习（带自检）
-
-分三段交付，**每段都要能跑起来再往下**——一次做完全部，中间出错很难定位是哪层的问题。
-
-1. **阶段 1 · 骨架与租户隔离**
-   建租户与成员表、从子域名或路径解析租户、所有查询强制带 `tenantId`。做完要能证明：用 A 租户的账号猜 B 租户的资源 id，读不到。
-2. **阶段 2 · 权限与邀请**
-   角色（owner/admin/member）、一次校验处处复用的 `requireRole`、邀请链接（带过期与一次性）。做完要能证明：member 调 admin 的 action 会被拒，邀请链接用过一次就失效。
-3. **阶段 3 · 计费、审计与配额**
-   订阅 webhook（含验签与幂等）、审计日志（谁在什么时候改了什么）、按租户限流。做完要能证明：重复投递同一个 webhook 不会重复计费；超配额时返回明确错误而不是崩。
-4. **量数据**：记录三条数字——单个租户 10 万行数据时列表页的 P75 响应时间、跨租户越权测试的通过/失败次数、webhook 重复投递 5 次后的账目一致性。
-5. **故意搞坏**：把租户解析改成"信请求头里的 `x-tenant-id`"，再用手工构造的请求越权。这是多租户系统最常见的漏洞形态，**必须亲手复现一次**才知道为什么要"只信服务端"。
-
-**自检标准**：第 1 题的越权尝试返回 404（而不是 403 泄露"存在但无权"）；第 5 题能说明"任何来自客户端的租户标识都不可信，必须由会话或域名推导"。
 
 ## 小结
 
-多租户 SaaS 把前面 13 篇全部用上了：渲染模型决定页面怎么出，组件边界决定代码在哪跑，缓存决定数据新不新，认证与权限决定谁能看，数据库与事务决定数据对不对，部署与可观测性决定它能不能活。
-
-真正的分水岭不是「会不会用 Next.js」，而是**每一次读写都能说清租户、身份、权限和失效策略**。做到这一点，框架换不换，你都是那个能对生产负责的工程师。
+多租户 SaaS 是检验全栈工程师水位的终极试金石：当你能为每一次请求清晰回答「**租户从哪推导、权限在哪裁决、事务怎么防超卖、缓存怎么防串号、限流怎么防噪声邻居**」，换任何后端框架你都具备独立负责生产系统的底气。下一篇补全请求最前端的一层：Next.js 16 的 `proxy.ts`（原 `middleware.ts`）。
