@@ -791,7 +791,7 @@ dist/
 
 ### Q15b: 前端错误监控 SDK 怎么设计？压缩堆栈怎么还原？⭐⭐⭐ 🔥
 
-**答：** 错误采集比埋点难在**「错误的种类决定采集方式」**，一张表说清：
+**答：** 错误采集比埋点难在「**错误的种类决定采集方式**」，一张表说清：
 
 | 错误类型 | 采集手段 | 注意点 |
 |:--|:--|:--|
@@ -853,6 +853,40 @@ CI:   map + 版本号上传错误平台 → 产物里删除 map
 **Q：静态资源带 hash 发布，HTML 与 JS 的发布顺序怎么定？回滚为什么常常「回滚了个寂寞」？**
 
 答：原则是**不可变资源先上、入口最后切**：先传带 hash 的 JS / CSS（新文件名，不影响在线页面），再替换 `index.html`，最后刷 CDN 的 HTML 缓存。反过来先切 HTML，用户拿着旧 HTML 去请求已被删掉的旧 chunk，就是 `chunk load failed` 白屏。回滚同理，只回滚 HTML 不够：① CDN 边缘节点缓存 HTML，回滚后部分用户仍拿到新入口；② 已经打开的旧页面在跑，按新清单去取已清理的资源会 404；③ Service Worker 的旧缓存优先级高于网络。所以完整回滚 = HTML 回退 + CDN 刷新 + 上一版资源至少保留一个发布周期，并把 chunk 加载失败单独识别成「提示重载」而不是普通报错。
+
+---
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+|:--|:--|:--|
+| 本地能跑，换台机器或 CI 报 `Cannot find module` | npm/yarn 扁平 `node_modules` 放过了幽灵依赖 | 切到 pnpm 严格依赖树，所有直接 import 的包写进自身 `package.json` |
+| Monorepo 增量构建命中缓存，但线上产物还是旧逻辑 | 任务 `inputs` 漏配根配置或 `.env`，或 `dependsOn` 漏了 `^build` | 用 `turbo run build --dry=json` 查哈希输入，补齐全局依赖与 `outputs` |
+| 微前端子应用切换后样式串扰或定时器继续狂刷 | 选择器前缀隔离挡不住 `:root` / `body` / `fixed`，且 `unmount` 漏清理副作用 | 全局重置收口到容器前缀，严格在 `unmount` 销毁监听、定时器与全局事件 |
+| Shadow DOM 隔离下 React 16 子应用点击事件失灵 | Shadow DOM 对事件做 retarget，且旧版 React 把事件委托挂在 `document` 上 | 升级 React 17+ 并将 root 挂载在 Shadow Root 内部 |
+| 组件库发了个 minor 版本，业务方深路径 import 全挂 | 在 `package.json` 新增 `exports` 字段收紧了子路径暴露 | 把 `exports` 收口按 major 破坏性变更发布，提前留迁移窗口和兼容导出 |
+| 上线瞬间大批用户报 `ChunkLoadError` 白屏 | 先覆盖 `index.html` 或同时清掉了旧版带 hash 的 chunk | 静态资源先上传且保留至少一个周期，最后切 HTML 并对 `ChunkLoadError` 做兜底重载 |
+| 线上错误监控清一色只剩 `Script error.` 没堆栈 | 跨域 CDN 脚本缺少 CORS 配置，浏览器屏蔽了错误详情 | `<script crossorigin="anonymous">` 配合 CDN 返回 `Access-Control-Allow-Origin` |
+| 404 图片/脚本错误没有进错误监控 | 资源加载错误不冒泡，`window.onerror` 监听冒泡阶段接不到 | 使用 `window.addEventListener('error', handler, true)` 在捕获阶段采集 |
+| 监控平台反解出的源码行号对不上 | 构建上传的 `.map` 与前端上报的 `release` 版本号不一致 | 构建期统一注入 commit SHA 作为 `release`，CI 绑定上传 `.map` 后从公网产物剔除 |
+| CI 跑完测试还是把恶意或漂移依赖装进了生产 | CI 用了普通 `install` 而非锁文件强校验 | CI 强制 `--frozen-lockfile` / `npm ci`，叠加 `audit` 与白名单审计 |
+
+---
+
+## 自测清单（能答上 10 条算过关）
+
+1. pnpm 的硬链接 + 符号链接结构怎么同时做到省磁盘和防幽灵依赖？
+2. Turborepo 增量缓存失效或「假命中」最常见的三个配置漏项是什么？怎么排查？
+3. qiankun、Module Federation、无界三种微前端方案的核心原理与隔离代价对比？
+4. 为什么说微前端的「隔离」必须先拆清样式隔离、运行时隔离和部署隔离？
+5. 组件库如何同时支持 ESM/CJS、Tree Shaking 按需引入和运行时主题切换？`sideEffects` 配错会引发什么事故？
+6. `package.json` 里 `main` / `module` / `types` / `exports` 的优先级关系？为什么给已有库加 `exports` 属于 breaking change？
+7. 如何在不频繁发 major 的前提下平滑演进组件库破坏性变更？
+8. 本地 `husky + lint-staged` 为什么不能替代 CI 门禁？测试金字塔各层占比与 ROI 怎么权衡？
+9. 静态资源带 hash 发布时，HTML 与 JS/CSS 的上传顺序是什么？完整回滚需要同时处理哪三处缓存？
+10. 灰度发布如何按流量/用户/版本号分桶？为什么要求同一批次只变一个变量？
+11. 前端错误监控覆盖哪六类错误？资源加载错误与未捕获 Promise 错误各自靠什么采集？
+12. Sourcemap 怎么做到「能还原线上堆栈但不把源码暴露到公网」？上报风暴靠哪四件套防住？
 
 ---
 

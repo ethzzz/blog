@@ -870,6 +870,40 @@ const bigSum = (a, b) => (BigInt(a) + BigInt(b)).toString();
 
 ---
 
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+|:--|:--|:--|
+| 防抖/节流回调里 `this` 指向 `window` 或 `undefined` | 用了箭头函数定义返回包装函数，或 `setTimeout` 里没保存外层 `this` | 外层用普通 `function` 接 `this` 和 `args`，内部用 `fn.apply(this, args)` 透传 |
+| 深拷贝遇到循环引用直接 `Maximum call stack size exceeded` | 递归完子节点之后才把结果放进 `WeakMap` | 创建空容器后**立刻** `cache.set(target, result)`，再递归拷贝子属性 |
+| `Object.keys` 深拷贝后 Symbol 键和不可枚举属性丢失 | `Object.keys` 只返回自身可枚举字符串键 | 需要完整保真时改用 `Reflect.ownKeys` 配合 `Object.getOwnPropertyDescriptors` |
+| 手写 `Promise.all([])` 永远处于 pending 状态 | 循环体一次没进，没有提前处理空可迭代对象 | 遍历结束后若计数为 0 立即 `resolve([])` |
+| `Promise.all` 返回数组顺序与输入不一致 | 按完成顺序 `result.push(val)` 而不是按索引回填 | 固定写入 `result[i] = val`，单独维护完成计数器 `completed` |
+| 手写 `bind` 后用 `new` 调用，实例拿不到原函数原型方法 | 忽略了 `new` 优先级高于 `bind`，或直接让 `bound.prototype = fn.prototype` 导致原型污染 | 内部用 `this instanceof Bound` 判定 `new` 调用，并用 `Object.create(fn.prototype)` 中转原型 |
+| 手写 `asyncPool` 偶尔超出并发上限或吞掉失败 | `executing.delete` 放在 `then` 回调里滞后于 `Promise.race`，或 `catch` 把错误吞进结果数组 | 改用固定 `limit` 个 worker 共享游标拉取任务的消费者模型 |
+| 手写 `reduce` 在空数组无初始值时返回 `undefined` | 漏掉了规范要求的边界抛错，或没跳过稀疏数组空位 | 无初始值且找不到首个有效元素时直接 `throw new TypeError`；遍历前判断 `i in arr` |
+| 发布订阅在 `emit` 期间调用 `off` 导致后续监听者被跳过 | 边遍历原数组边 `splice` 引起下标错位 | 用 `Set` 存回调并在 `emit` 时遍历浅拷贝 `[...handlers]` |
+| 大数相加 `99 + 1` 算出 `00` 丢掉最高位 | 循环条件只写了 `i >= 0 || j >= 0` | 循环条件必须补上 `|| carry > 0` |
+
+---
+
+## 自测清单（能答上 10 条算过关）
+
+1. 防抖的 `immediate` 模式和 `cancel` 方法分别怎么写？为什么返回函数不能用箭头函数？
+2. 时间戳版和定时器版节流在「首触发 / 尾触发」上的行为差异是什么？
+3. 深拷贝处理循环引用为什么用 `WeakMap` 而不是 `Map`？`Map` / `Set` / `Date` / `RegExp` 分别怎么拷贝？
+4. `structuredClone` 的能力边界在哪？哪四类值会让它抛出 `DataCloneError`？
+5. 手写 `Promise.all` 哪三个边界最容易漏（空输入、非 Promise 项、顺序与取消语义）？
+6. `Promise.all` 某个任务 reject 后，其余正在发出的 `fetch` 请求会停吗？真要取消该怎么设计？
+7. 手写 `call` / `apply` / `bind` 时，传入 `null` 或原始值 `1` 作为 `context` 分别怎么处理？
+8. `new` 操作符的四步执行过程是什么？构造函数显式 `return` 原始值 vs 对象（含函数、`null`）各怎么表现？
+9. 用固定并发池调度 100 个异步任务并保持结果顺序，为什么消费者模型比 `Promise.race` 更稳？
+10. `EventEmitter` 里 `once` 怎么支持在触发前被 `off(event, fn)` 正确取消？
+11. LRU 缓存的 `Map` 实现与「哈希表 + 双向链表」实现各自的时间复杂度与适用边界？为什么普通对象不能替代 `Map`？
+12. 手写 `Array.prototype.reduce` 时，如何区分「显式传入 `undefined` 作为初始值」与「未传初始值」？
+
+---
+
 ## 复习卡片
 
 > [!TIP]
