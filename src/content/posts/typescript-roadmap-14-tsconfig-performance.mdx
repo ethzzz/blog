@@ -7,183 +7,291 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## 先说结论：慢 = 一定会被绕过
+## 1. 先说结论：慢的门禁一定会被团队绕过
 
-`tsc --noEmit` 跑 90 秒的团队，最终一定会发生三件事：
+**结论**：只要 `tsc --noEmit` 单次耗时超过 45 秒，团队里三个月内一定会陆续发生三件事：① 本地 pre-commit 被 `--no-verify` 跳过；② CI 把 typecheck 改成 `continue-on-error: true`；③ 类型报错像滚雪球一样堆到几百条没人敢动。所以 **类型检查性能不是锦上添花，而是类型门禁能否活下来的生死线**。
 
-1. 本地 pre-commit 注释掉它；
-2. CI 里它单独一个 job，红了几次之后被允许"不阻塞合并"；
-3. 类型错误在代码里堆积到没人敢修。
+经验目标：
+- 中型单应用（低于 5 万行源码）：全量检查控制在 **20 秒以内**，增量检查控制在 **3 秒以内**；
+- 大型 Monorepo：改动单个业务包，增量检查控制在 **5 秒以内**。
 
-所以**性能不是优化项，是门禁能否存在的前提**。目标：5 万行项目 ≤ 20 秒。
-
-> 与[工程化 05](/blog/posts/engineering-roadmap-05-babel-typescript/) 的分工：那边讲"类型检查在流水线里的位置"，这里讲"怎么让它跑得快、组织得多包"。
+> 与[工程化 05 篇](/blog/posts/engineering-roadmap-05-babel-typescript/)的分工：那边讲类型检查在流水线里的位置，这篇讲怎么量化诊断 `tsc` 瓶颈并把它压下来。
 
 ---
 
-## 慢的四个原因
+## 2. 先量再改：用 `--diagnostics` 与 `--generateTrace` 找真正慢点
 
-| 原因 | 表现 | 解法 |
-| --- | --- | --- |
-| **每次都全量分析** | 改一行也要从头检查 | `incremental` + `tsBuildInfoFile` |
-| **把 node_modules 的 d.ts 也检查了** | `tsc` 时间大头在 `@types` | `skipLibCheck: true` |
-| **一个巨型项目** | 任何改动都要重查全部 | `project references` 拆项目 |
-| **类型过于复杂** | 单个文件编译就几秒 | 减少深递归/巨大联合，见 09 篇 |
-
-诊断手段：
+不要盲猜「是不是代码太多了」，先用编译器自带的诊断参数拿真实数据：
 
 ```bash
-# 总耗时 + 各阶段耗时
-npx tsc --noEmit --diagnostics
+# 1. 看各阶段精确耗时与类型实例化数量
+npx tsc --noEmit --extendedDiagnostics
 
-# 生成 Chrome 可打开的 trace（看哪个文件/类型最慢）
-npx tsc --noEmit --generateTrace ./trace
+# 2. 生成 Perfetto / Chrome Tracing 可直接打开的火焰图 JSON
+npx tsc --noEmit --generateTrace ./ts-trace
+
+# 3. 用官方分析工具直接找出最慢的 10 个文件与热点类型
+npx @typescript/analyze-trace ./ts-trace
 ```
 
-`--diagnostics` 会输出 `Files`、`Types`、`Instantiations`（类型实例化次数）等指标。**`Instantiations` 超过百万级**基本可以确定是类型体操写太狠了。
+看懂 `--extendedDiagnostics` 里的 5 个关键数字：
+
+| 指标 | 正常健康区间 | 危险信号与根因 |
+| --- | --- | --- |
+| `Files` | 与你的 `src/` + 必要 `@types` 匹配 | 莫名多出上千个文件 → `include` 卷进了 `dist/`、`coverage/` 或全量未裁剪 `@types` |
+| `Check time` | 占总耗时 40%–60% | 飙升到几十秒 → 巨型联合、深递归条件类型或超大 ORM/样式库类型展开 |
+| `Instantiations` | 十万级以内 | **超过 1,000,000（百万级）** → 几乎必然存在热点类型爆炸（常见于复杂 Zod 嵌套、Tailwind/Emotion 巨型联合或无限递归映射） |
+| `Memory used` | 低于 1 GB | 飙到 2–4 GB 报 OOM → Monorepo 未拆 Project References |
+| `I/O Read time` | 低于 1 秒 | 偏高 → 防病毒软件扫 `node_modules` 或网络盘、符号链接环 |
 
 ---
 
-## `incremental`：最便宜的一档提速
+## 3. 四档提速杠杆（按投入产出比从低成本到高收益排）
+
+### 杠杆 1：`skipLibCheck: true` + 显式收窄 `include` / `types`（5 分钟见效，砍 30%–50%）
 
 ```jsonc
 {
   "compilerOptions": {
+    "skipLibCheck": true,
+    "types": ["node"] // Monorepo 里按需白名单，避免前端包白白加载几十个无关 @types/*
+  },
+  "include": ["src"],
+  "exclude": ["dist", "build", "coverage", "node_modules"]
+}
+```
+
+### 杠杆 2：`incremental: true` + `tsBuildInfoFile`（二次运行直接快 5–10 倍）
+
+**机制**：开启 `incremental` 后，`tsc` 会把每个文件的语义哈希和模块依赖图序列化存进 `.tsbuildinfo`。下次执行时，只重新分析**内容发生变化的源文件及其受影响的下游闭包**，未受影响的文件直接跳过。注意：从 TS 4.0 起，`incremental: true` **已经完全兼容 `noEmit: true`**！
+
+```jsonc
+{
+  "compilerOptions": {
+    "noEmit": true,
     "incremental": true,
-    "tsBuildInfoFile": "./node_modules/.cache/tsconfig.tsbuildinfo"
+    "tsBuildInfoFile": "./node_modules/.cache/tsc/tsconfig.tsbuildinfo"
   }
 }
 ```
 
-- 首次构建慢，之后只重查变化的文件与其依赖；
-- `.tsbuildinfo` 里存了文件哈希与符号信息，**不要提交到 git**（放 `node_modules/.cache` 或 `dist`）；
-- 用法要点：**必须使用同一个 `tsconfig`**，换了配置等价于全量。
+**CI 提速秘诀**：在 GitHub Actions / GitLab CI 中把 `node_modules/.cache/tsc/` 放进 `actions/cache`（key 绑定分支与 `pnpm-lock.yaml` 哈希），CI 的类型检查耗时同样能从 60 秒骤降到 8–12 秒。切记把 `.tsbuildinfo` 加入 `.gitignore`，绝不提交进仓库。
 
-实测收益（3 万行项目，无引用拆分）：90s → 12–18s。
+### 杠杆 3：`project references` + `tsc -b`（Monorepo 唯一正解）
 
----
-
-## `project references`：多包项目的唯一正解
-
-单仓多包（Monorepo）时不拆项目，等于每次改动都重查全部包。拆法：
+单仓多包如果没有配置 Project References，改 `apps/web` 一行代码却要连 `packages/ui`、`packages/sdk`、`packages/utils` 全部从源码重算一遍。拆成 Project References 后，下游只消费上游的 `.d.ts` 边界摘要：
 
 ```jsonc
-// packages/ui/tsconfig.json
+// packages/core/tsconfig.json（被依赖的子包）
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "composite": true,           // 必须：产出 .d.ts + tsbuildinfo
+    "composite": true,       // 硬性前提：强制声明 rootDir + 生成 .d.ts + .tsbuildinfo
     "declaration": true,
-    "outDir": "dist",
-    "rootDir": "src"
+    "declarationMap": true,  // 让编辑器「跳转到定义」直接跳进 .ts 源码，而不是冰冷的 .d.ts！
+    "emitDeclarationOnly": true, // 若 JS 构建交给 tsup/Vite，tsc 只产出 .d.ts 速度翻倍！
+    "rootDir": "src",
+    "outDir": "dist"
   },
   "include": ["src"]
 }
 ```
 
 ```jsonc
-// apps/web/tsconfig.json
+// apps/web/tsconfig.json（消费端应用）
 {
   "extends": "../../tsconfig.base.json",
-  "compilerOptions": { "composite": true },
-  "references": [{ "path": "../../packages/ui" }]   // 声明依赖
+  "compilerOptions": {
+    "composite": true,
+    "noEmit": true
+  },
+  "references": [{ "path": "../../packages/core" }],
+  "include": ["src"]
 }
 ```
 
 ```jsonc
-// 根 tsconfig.json（只是一个"总目录"，不参与编译）
+// 根目录 tsconfig.json（Solution-style 总索引，自身不编译任何文件）
 {
   "files": [],
   "references": [
-    { "path": "packages/ui" },
+    { "path": "packages/core" },
     { "path": "apps/web" }
   ]
 }
 ```
 
-```bash
-npx tsc -b            # 按依赖顺序构建，已构建的跳过
-npx tsc -b --clean    # 清理所有产物与 tsbuildinfo
+命令行统一跑 **`npx tsc -b`**（或开发期 `npx tsc -b --watch`），清理缓存跑 `npx tsc -b --clean`。
+
+### 杠杆 4：显式标注导出函数返回类型 + TS 5.5 `isolatedDeclarations`
+
+**机制**：当你省略一个大型导出函数的返回类型时，编译器必须把函数体内部所有分支、外部依赖和中间变量全部求值展开，才能拼出返回类型签名；而一旦你**显式标注了公共导出函数的返回类型**，所有依赖它的下游文件完全不需要进入函数体内部，直接读签名即可！
+
+TS 5.5 正式引入了 **`isolatedDeclarations: true`**——强制所有导出符号具备足够显式的类型注解，从而让 **oxc / SWC / Rolldown** 这类 Rust 原生工具能够**并行逐文件秒级生成全部 `.d.ts`**，无需等待单线程的 `tsc`！在超大型 Monorepo 中，这直接把 `.d.ts` 构建时间砍掉 80% 以上。
+
+---
+
+## 4. 编辑器（`tsserver`）卡顿排查速查
+
+| 症状 | 最可能原因 | 立竿见影的处理 |
+| --- | --- | --- |
+| 打开特定 1 个文件卡 5 秒，其他文件流畅 | 该文件存在热点泛型展开或巨型联合 | 跑 `--generateTrace` + `analyze-trace` 定位具体行号并显式标注返回类型 |
+| 整个工作区跳转/补全迟钝，内存飙过 2 GB | `include` 覆盖了产物目录，或 `tsserver` 默认堆上限不足 | 收紧 `include`；VS Code 设置 `"typescript.tsserver.maxTsServerMemory": 4096` |
+| 改了上游包代码，下游编辑器还是旧类型红线 | Project References 未运行 `tsc -b --watch` 刷新 `.d.ts` | 启动 `tsc -b --watch` 并配置 `declarationMap: true` |
+| 切分支后莫名报不存在的缓存错误 | `tsserver` 或 `.tsbuildinfo` 状态陈旧 | 命令面板执行 `TypeScript: Restart TS Server` 或 `tsc -b --clean` |
+
+---
+
+## 5. 一份「从 90 秒压到 15 秒」的实战操作清单
+
+1. 先跑 `tsc --noEmit --extendedDiagnostics` 留一份基线数字（`Files`、`Check time`、`Instantiations`、`Memory`）；
+2. 开启 `skipLibCheck: true`，把 `include` 精确收到 `["src"]` 并显式排除构建/测试产物目录；
+3. 开启 `incremental: true` + `tsBuildInfoFile` 指向 `node_modules/.cache/`，并在 CI 缓存该目录；
+4. 用 `--generateTrace` 找出耗时 Top 5 文件，给复杂导出函数补齐显式返回类型、拆掉超大交叉/深递归类型；
+5. Monorepo 上 `project references` + `composite: true` + `emitDeclarationOnly: true` + `declarationMap: true`；
+6. 升级 TypeScript 到最新 5.x（TS 5.0–5.8 自身持续优化了内存与检查速度）；
+7. 再次跑 `--extendedDiagnostics` 对比前后数字，把新耗时写进团队文档。
+
+---
+
+## 6. 完整可运行 Demo：`demo-14-tsconfig-performance.ts`
+
+保存为 `demo-14-tsconfig-performance.ts`，同时执行严格类型检查与 Node 原生运行。这是一个零依赖的 **`tsconfig.json` 性能与严格度审计脚本**——可以直接检查项目 `tsconfig` 是否漏开关键提速项、是否误把 `.tsbuildinfo` 放进源码目录、以及 Monorepo 子包是否正确配齐 `composite`/`declaration`/`declarationMap`！
+
+```ts
+// demo-14-tsconfig-performance.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-14-tsconfig-performance.ts
+// 直接运行（Node 22.6+/24）：node demo-14-tsconfig-performance.ts
+import assert from 'node:assert/strict';
+
+interface TsConfigLike {
+  readonly files?: readonly string[];
+  readonly include?: readonly string[];
+  readonly references?: readonly { readonly path: string }[];
+  readonly compilerOptions?: {
+    readonly strict?: boolean;
+    readonly skipLibCheck?: boolean;
+    readonly incremental?: boolean;
+    readonly tsBuildInfoFile?: string;
+    readonly composite?: boolean;
+    readonly declaration?: boolean;
+    readonly declarationMap?: boolean;
+    readonly noUncheckedIndexedAccess?: boolean;
+  };
+}
+
+interface AuditFinding {
+  readonly severity: 'error' | 'warn';
+  readonly rule: string;
+  readonly message: string;
+}
+
+function auditTsConfig(cfg: TsConfigLike, isMonorepoPackage = false): AuditFinding[] {
+  const findings: AuditFinding[] = [];
+  const co = cfg.compilerOptions ?? {};
+
+  // Solution-style 根配置（files: [] + references）不直接包含源码检查项
+  const isSolutionRoot = Array.isArray(cfg.files) && cfg.files.length === 0 && (cfg.references?.length ?? 0) > 0;
+  if (isSolutionRoot) {
+    return findings;
+  }
+
+  if (co.strict !== true) {
+    findings.push({ severity: 'error', rule: 'strict', message: '未开启 strict: true，类型防线存在大面积盲区' });
+  }
+  if (co.skipLibCheck !== true) {
+    findings.push({ severity: 'warn', rule: 'skipLibCheck', message: '未开启 skipLibCheck: true，node_modules/@types 会拖慢检查 30%~50%' });
+  }
+  if (co.incremental !== true && co.composite !== true) {
+    findings.push({ severity: 'warn', rule: 'incremental', message: '未开启 incremental: true，每次检查都从零全量分析' });
+  }
+  if (co.tsBuildInfoFile && !co.tsBuildInfoFile.includes('node_modules/.cache') && !co.tsBuildInfoFile.includes('dist')) {
+    findings.push({ severity: 'warn', rule: 'tsBuildInfoFile', message: 'tsBuildInfoFile 建议放进 node_modules/.cache 或 dist，避免误提交 git' });
+  }
+  if (!cfg.include || cfg.include.length === 0) {
+    findings.push({ severity: 'warn', rule: 'include', message: '未显式限定 include（如 ["src"]），可能误扫描构建或脚本目录' });
+  }
+  if (isMonorepoPackage) {
+    if (co.composite !== true || co.declaration !== true) {
+      findings.push({ severity: 'error', rule: 'project-references', message: 'Monorepo 被引用子包必须同时开启 composite 与 declaration' });
+    }
+    if (co.declarationMap !== true) {
+      findings.push({ severity: 'warn', rule: 'declarationMap', message: '建议开启 declarationMap: true，支持 IDE 跳转直达 .ts 源码' });
+    }
+  }
+  return findings;
+}
+
+// 1. 审计一份「慢且不严格」的典型问题配置
+const slowConfig: TsConfigLike = {
+  compilerOptions: {
+    strict: false,
+    tsBuildInfoFile: './tsconfig.tsbuildinfo',
+  },
+};
+const slowFindings = auditTsConfig(slowConfig, true);
+assert.equal(slowFindings.some((f) => f.rule === 'strict' && f.severity === 'error'), true);
+assert.equal(slowFindings.some((f) => f.rule === 'skipLibCheck'), true);
+assert.equal(slowFindings.some((f) => f.rule === 'incremental'), true);
+assert.equal(slowFindings.some((f) => f.rule === 'project-references' && f.severity === 'error'), true);
+
+// 2. 审计一份「达标优化版」Monorepo 子包配置
+const fastPkgConfig: TsConfigLike = {
+  include: ['src'],
+  compilerOptions: {
+    strict: true,
+    noUncheckedIndexedAccess: true,
+    skipLibCheck: true,
+    composite: true,
+    declaration: true,
+    declarationMap: true,
+    tsBuildInfoFile: './node_modules/.cache/tsc/pkg.tsbuildinfo',
+  },
+};
+assert.deepEqual(auditTsConfig(fastPkgConfig, true), []);
+
+// 3. Solution-style 根配置不应误报
+const solutionRoot: TsConfigLike = {
+  files: [],
+  references: [{ path: './packages/core' }, { path: './apps/web' }],
+};
+assert.deepEqual(auditTsConfig(solutionRoot), []);
+
+console.log('✅ demo-14-tsconfig-performance 全部断言通过');
 ```
 
-三个坑：
-
-1. **`composite: true` 是硬要求**，否则 reference 直接报错；
-2. 被引用的包必须**能产出 `.d.ts`**（`declaration: true`），类型来自产物而非源码；
-3. 改了被引用包的源码后，**必须 `tsc -b`** 才会更新产物——编辑器有时看到的是旧类型，这是最常见的"我改了啊怎么没生效"。
-
 ---
 
-## `skipLibCheck`：账面收益
-
-| 项目规模 | `skipLibCheck: false` | `true` | 差额 |
-| --- | --- | --- | --- |
-| 3 千行 | 6s | 4s | 小 |
-| 3 万行 | 48s | 22s | 大 |
-| 10 万行 + 重依赖 | 3min+ | 60s | 巨大 |
-
-代价前面说过：**不会发现第三方 d.ts 之间的冲突**。所以配套要做的是"依赖版本收敛"（`pnpm.overrides` / `catalog`），把冲突从源头消掉。
-
----
-
-## 编辑器卡顿怎么办
-
-编辑器用的是 tsserver，卡顿原因与 `tsc` 不完全相同：
-
-| 现象 | 排查 |
-| --- | --- |
-| 打开某个文件就卡 | 该文件里有巨大联合/深递归类型，用 `--generateTrace` 定位 |
-| 全局卡 | `include` 范围太大（把 `dist`、测试产物、生成代码也包进来了） |
-| 补全变慢 | 项目里 `any` 与重载过多；或没开 `skipLibCheck` |
-| 内存涨到 2G+ | TS 版本过旧（5.x 有明显改善）；或 tsconfig 项目过多 |
-
-实用命令：VS Code 命令面板 → `TypeScript: Restart TS Server`（重启后第一次分析会慢，之后正常）。
-
----
-
-## 一份"从 90 秒到 15 秒"的清单
-
-按投入产出排序，逐项做、逐项量：
-
-1. **开 `skipLibCheck`**（可能直接砍一半）；
-2. **开 `incremental`**（第二次起几乎瞬时）；
-3. 把 `include` 收窄到 `src`（别把 `scripts/`、`dist/`、生成代码包进来）；
-4. 多包项目上 **project references**；
-5. 减少巨型联合与深递归（09 篇的红线）；
-6. 升级 TS 到最新 minor（编译器本身也在变快）；
-7. 把 `typecheck` 与 `test` 拆成并行 job（CI 层面，见工程化 08）。
-
----
-
-## 常见坑
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 改了包源码，引用方类型没更新 | 没跑 `tsc -b`，产物是旧的 | 开发用 `tsc -b --watch` |
-| `.tsbuildinfo` 提交进 git，天天冲突 | 放错位置 | 移到 `node_modules/.cache` 并 gitignore |
-| `tsc -b` 报 composite 相关错误 | 缺 `composite` / `declaration` | 补齐两个开关与 `rootDir` |
-| 增量后报"找不到模块" | tsbuildinfo 损坏或配置变了 | `tsc -b --clean` 重来 |
-| 编辑器与命令行为不同步 | tsserver 缓存 | 重启 TS Server |
-| CI 里比本地慢 3 倍 | 没有缓存 `.tsbuildinfo` | CI 缓存该文件（key 含 lock 哈希） |
+| 根 `tsconfig.json` 写了 `"files": []` + `references`，跑 `tsc --noEmit` 0.1 秒秒过且漏报错 | `tsc --noEmit` 不遍历 `references` | 改用 `tsc -b --noEmit`（或 `tsc -b`） |
+| 改了上游共享包代码，下游应用 `tsc` 没感知到新字段 | 未重新触发上游包的 `.d.ts` 构建 | 开发期并行运行 `tsc -b --watch` |
+| IDE 对上游包符号「跳转到定义」跳进了 `.d.ts` 看不到实现 | 忘了开启 `declarationMap: true` | 在被引用包 `tsconfig.json` 中开启 `declarationMap: true` |
+| `.tsbuildinfo` 频繁出现在 `git status` 并引发合并冲突 | 缓存文件默认落在项目根目录 | 配置 `tsBuildInfoFile: "./node_modules/.cache/tsc/tsconfig.tsbuildinfo"` |
+| CI 比本地慢 3 倍 | CI 每次都是冷启动，没有缓存 `.tsbuildinfo` | 把 `.tsbuildinfo` 目录加入 CI cache |
+| 某个文件一打开 VS Code 就 CPU 100% | 复杂递归条件类型或超大联合引起百万级 `Instantiations` | 用 `--generateTrace` + `@typescript/analyze-trace` 精准定位热点并显式标返回类型 |
+| 换了一套 CLI 参数跑增量构建结果报莫名缺失模块 | `.tsbuildinfo` 与新配置失配 | 执行 `tsc -b --clean` 或删除缓存文件后重跑 |
 
 ---
 
-## 验收清单
+## 8. 验收清单
 
-- [ ] `typecheck` 在 5 万行以内 ≤ 20 秒（有实测数字）
-- [ ] 开了 `skipLibCheck`，并有依赖版本收敛策略
-- [ ] 开了 `incremental`，`.tsbuildinfo` 不进 git
-- [ ] 多包项目用 `project references`，`tsc -b` 能增量构建
-- [ ] 知道怎么用 `--diagnostics` / `--generateTrace` 定位慢点
-- [ ] CI 缓存了 tsbuildinfo，与本地行为一致
+- [ ] 用 `tsc --noEmit --extendedDiagnostics` 测过当前项目的 `Files`、`Check time`、`Instantiations` 基线
+- [ ] 已开启 `skipLibCheck: true` 与 `incremental: true`，且 `.tsbuildinfo` 放在缓存目录不入 git
+- [ ] `include` 精确覆盖源码目录，没有意外卷入 `dist`、测试报告或临时脚本
+- [ ] Monorepo 项目已配置 `project references`（`composite` + `declaration` + `declarationMap`），统一用 `tsc -b` 构建
+- [ ] 会用 `--generateTrace` + `@typescript/analyze-trace` 定位单个慢文件或类型爆炸点
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-14-tsconfig-performance.ts`
 
 ---
 
-## 练习
+## 9. 练习
 
-1. **量一次增量收益**：同一项目测三次——首次、无 incremental 的第二次、有 incremental 的第二次，记录耗时。  
-   *自检*：能解释"增量检查的是变化文件的依赖闭包，而不是全部"。
-2. **拆一个 project reference**：把 `utils` 拆成独立包并让 app 引用，比较改动 `utils` 后的检查耗时。  
-   *自检*：能说明"没变的下游包被跳过"是收益来源。
-3. **定位一次类型爆炸**：故意写一个 5 层递归的条件类型，用 `--diagnostics` 看 `Instantiations` 飙升。  
-   *自检*：能给出"超过多少就该重构类型"的经验值。
+1. **给自己当前项目拍一张性能体检单**：在手头 TS 项目里运行 `npx tsc --noEmit --extendedDiagnostics`，记录 `Files`、`Check time`、`Instantiations`、`Memory used` 四个数字。  
+   **自检**：对比开关 `incremental: true` 后第二次执行的 `Check time`，确认增量耗时明显下降。
+2. **用 `--generateTrace` 捉一次类型热点**：新建一个临时文件，构造一个 50 个字面量联合 × 50 个字面量联合的模板字面量类型并对其做映射，分别跑 `--extendedDiagnostics` 对比删掉前后的 `Instantiations`。  
+   **自检**：能亲眼看到 `Instantiations` 飙升并在 trace JSON 里找到该文件路径。
+3. **验证 `declarationMap` 对跳转源码的改善**：在一个最小双包 Project Reference 示例里分别关闭和开启 `declarationMap: true`，在下游按 `F12` 跳转上游函数定义。  
+   **自检**：关闭时跳进 `dist/*.d.ts`，开启时直达 `src/*.ts` 源码行。

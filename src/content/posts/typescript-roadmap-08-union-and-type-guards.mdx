@@ -7,209 +7,263 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## 判别联合：把"非法状态"变成不可表达
+## 1. 判别联合：把「非法状态」从类型系统里直接消灭
 
-反面教材（真实见得多）：
+**结论**：**判别联合（Discriminated Union）+ `never` 穷尽检查**是整个 TypeScript 里投入产出比最高的工程模式。它用极低成本把运行时的「状态不同步、空指针、漏分支」全部提前到编译期拦截。
+
+**机制（为什么布尔标志组合一定会腐烂）**：看下面最常见的异步请求状态写法：
 
 ```ts
-interface State {
+// ❌ 反例：4 个松散字段产生 2^3 = 8 种组合，其中 5 种是非法状态（如 loading: true 且同时有 error 与 data）
+interface BadAsyncState<T> {
   loading: boolean;
-  data?: User;
+  data?: T;
   error?: string;
 }
+
+// ✅ 正例：代数数据类型（ADT）——每个合法状态是一个独立分支，共享唯一的字面量判别键 status
+type AsyncState<T> =
+  | { readonly status: 'idle' }
+  | { readonly status: 'loading'; readonly startedAt: number }
+  | { readonly status: 'success'; readonly data: T }
+  | { readonly status: 'error'; readonly error: string; readonly retryable: boolean };
 ```
 
-这四个字段的组合有 2³ = 8 种，其中 5 种是非法的：`loading: false` 且既没 `data` 也没 `error`；`loading: true` 且同时有 `data`……但类型系统一个都不拦。
-
-正例：
+在 `AsyncState<T>` 下，你**根本不可能构造出**「正在 loading 但又带了 `error`」的非法对象；而且进入 `case 'success':` 分支后，`state.data` 直接是非空的 `T`，整段 UI 渲染代码里**零个 `?.`、零个 `!`**：
 
 ```ts
-type State =
-  | { status: 'idle' }
-  | { status: 'loading' }
-  | { status: 'success'; data: User }
-  | { status: 'error'; error: string };
-```
+function assertNever(x: never): never {
+  throw new Error(`Unhandled state: ${JSON.stringify(x)}`);
+}
 
-现在：
-
-```ts
-function render(s: State) {
-  switch (s.status) {
-    case 'idle':     return '未开始';
-    case 'loading':  return '加载中';
-    case 'success':  return s.data.name;   // ✅ 这里一定有 data
-    case 'error':    return s.error;       // ✅ 这里一定有 error
+function renderState(state: AsyncState<{ title: string }>): string {
+  switch (state.status) {
+    case 'idle':
+      return '等待触发';
+    case 'loading':
+      return `加载中(${state.startedAt})`;
+    case 'success':
+      return state.data.title; // ✅ 直接访问，无 undefined 风险
+    case 'error':
+      return state.retryable ? `可重试: ${state.error}` : `失败: ${state.error}`;
     default:
-      const _exhaustive: never = s;        // ✅ 新增分支忘了处理，这里报错
-      return _exhaustive;
+      // 未来若新增 { status: 'empty' }，所有漏改的 switch 都会在编译期精准红线报错！
+      return assertNever(state);
   }
 }
 ```
 
-**`never` 穷尽检查是整个 TS 里投入产出比最高的一招**：以后有人给 `State` 加了 `{ status: 'empty' }`，所有没处理的 switch 立刻编译报错，而不是线上显示空白。
+---
 
-> 团队实践：给这类 switch 加一条 ESLint 规则或 code review 检查项——"带 `default` 的 switch 必须做穷尽断言"。
+## 2. 控制流分析（CFA）如何收窄联合类型，以及何时「收窄会失效」
+
+**机制**：TypeScript 编译器会对每个函数体构建一张控制流图（Control Flow Graph），遇到 `if`、`switch`、`typeof`、`instanceof`、`in`、`===`、`??`、`throw`、`return` 等节点时，沿每条分支更新变量的当前类型集合。
+
+但有两个真实边界，会让控制流收窄「看似合理却突然失效」：
+
+### 边界 1：收窄结果不会跨过异步回调或嵌套普通函数闭包
+
+```ts
+function processUser(user: { name: string } | null) {
+  if (!user) return;
+  // 这里 user 是 { name: string }
+  const tasks = [1, 2].map(() => {
+    // ✅ 如果 user 是 const 或从未被重新赋值，TS 5.4+ 在闭包的最后一次赋值之后能保持收窄！
+    return user.name;
+  });
+
+  // ⚠️ 但如果变量是可变的 let，且可能在回调执行前被改回 null，回调内收窄就会立刻失效：
+  let mutableUser: { name: string } | null = user;
+  const reader = () => {
+    // mutableUser.name; // ❌ TS 拒绝保证回调执行时 mutableUser 仍非空！
+    return mutableUser?.name ?? '';
+  };
+  mutableUser = null;
+  return [tasks, reader()];
+}
+```
+
+### 边界 2：对对象属性解构后再判别（TS 4.6+ 已支持）
+
+在现代 TS 中，先把判别联合解构成 `const { status, data } = ...`（针对共同/关联解构）后做 `if (status === 'success')` 可以正常联动收窄；但**如果你把条件表达式抽到一个普通布尔变量后再 `if (isOk)`**，仅在 TS 4.4+ 的 `const isOk = s.status === 'success'` 有限场景下有效，复杂逻辑建议直接内联或写成类型守卫函数。
 
 ---
 
-## 联合上的操作必须先收窄
+## 3. 五类类型守卫与 TS 5.5 推断类型谓词
+
+| 守卫类别 | 语法 | 适用场景 | 核心注意事项 |
+| --- | --- | --- | --- |
+| 1. `typeof` | `typeof v === 'string'` | 原始类型与函数 | `typeof null === 'object'`，判对象必须补 `v !== null` |
+| 2. `instanceof` | `v instanceof Error` | 类实例与内置错误 | 跨 iframe / `node:vm` 失效，判数组永远用 `Array.isArray` |
+| 3. `in` 操作符 | `'data' in res` | 区分无公共 `kind` 键的联合分支 | 会检查原型链；对象含可选属性时 `'k' in obj` 仍可能为 `true` |
+| 4. 自定义谓词 | `function isX(v: unknown): v is X` | 可复用的校验、`arr.filter(isX)` | 编译器信任你的返回声明，写漏字段不会报警 |
+| 5. 断言函数 | `function assertX(v: unknown): asserts v is X` | 前置契约（不合法直接 `throw`） | 必须用函数声明或显式注解变量，不能靠箭头函数自动推断 |
+
+### 3.1 TS 5.5 重磅进化：`.filter()` 自动推断类型谓词！
+
+在 TS 5.5 之前，`[1, null, 2, undefined].filter((x) => x !== null && x !== undefined)` 推断出的类型依然是 `(number | null | undefined)[]`，逼得所有人到处手写 `.filter((x): x is number => x != null)`。
+从 **TypeScript 5.5** 起，只要过滤回调是一个单表达式返回布尔值的纯判断函数，编译器会**自动把它推断为类型谓词 `x is number`**！
 
 ```ts
-type Shape = { kind: 'circle'; r: number } | { kind: 'rect'; w: number; h: number };
+const mixed: Array<string | null | undefined> = ['ts', null, 'js', undefined];
 
-function area(s: Shape) {
-  // s.r;                        // ❌ circle 有，rect 没有
-  if (s.kind === 'circle') return Math.PI * s.r ** 2;   // ✅ 收窄
-  return s.w * s.h;                                      // ✅ 剩下的只能是 rect
-}
-```
-
-三个常被误解的点：
-
-1. **联合类型的"公共字段"才能直接访问**：`s.kind` 能访问（都存在），`s.r` 不行。
-2. **收窄是靠控制流分析**：`if`、`switch`、`&&`、`??`、`throw` 都会影响；函数调用一般不会（除非是断言函数/类型守卫）。
-3. **`|` 是"或"，`&` 是"且"**：`A | B` 的变量只能是其中一种形状；`A & B` 必须同时满足两者（见 03 篇"不可能的交叉"）。
-
----
-
-## 四类类型守卫
-
-### 1. `typeof`（原始类型）
-
-```ts
-if (typeof v === 'string') v.toUpperCase();
-if (typeof v === 'function') v();
-```
-
-注意 `typeof null === 'object'`——判断对象时一定要加 `v !== null`。
-
-### 2. `instanceof`（类实例）
-
-```ts
-if (err instanceof TypeError) err.message;
-```
-
-跨 iframe / 跨 realm 会失效（`Array` 构造函数不是同一个），此时用 `Array.isArray`。
-
-### 3. `in`（字段存在性，适合判别联合的变体）
-
-```ts
-type Result = { data: User } | { error: string };
-if ('data' in result) result.data.name;
-```
-
-### 4. 自定义守卫（返回 `x is T`）
-
-```ts
-function isUser(v: unknown): v is User {
-  return typeof v === 'object' && v !== null && 'id' in v && typeof (v as User).id === 'string';
-}
-
-if (isUser(payload)) payload.name;    // ✅ 收窄成功
-```
-
-⚠️ **守卫是"你向编译器保证"**，它不做运行时校验的额外检查。写错一个条件，类型就是假的：
-
-```ts
-// ❌ 危险：只查了 id 是 string，但 User 还有必填的 name
-function isUser(v: unknown): v is User { ... }
-```
-
-所以：**外部数据不要手写守卫，用 schema 库**（11 篇），它同时产出类型和校验。
-
----
-
-## 断言函数：让"调用即收窄"
-
-```ts
-function assertIsUser(v: unknown): asserts v is User {
-  if (!isUser(v)) throw new TypeError('不是合法 User');
-}
-
-function handle(payload: unknown) {
-  assertIsUser(payload);
-  payload.name;          // ✅ 之后都是 User（因为不合法就抛了）
-}
-```
-
-与守卫的取舍：
-
-| | 类型守卫 `v is T` | 断言函数 `asserts v is T` |
-| --- | --- | --- |
-| 返回值 | `boolean` | `void`（不合法就抛） |
-| 用法 | 必须写在 `if` 里 | 直接调用，后续自动收窄 |
-| 适合 | 可失败的判断 | 合约式前置条件（"这里必须满足"） |
-
----
-
-## 联合的几个坑
-
-### 坑 1：可选属性 vs 联合
-
-```ts
-// A：字段可选 —— 允许"既没有 a 也没有 b"的非法状态
-type A = { a?: string; b?: number };
-
-// B：联合 —— 只能是其中一种
-type B = { a: string } | { b: number };
-```
-
-能用 B 就用 B。A 那种写法最后一定会在某处写 `a!` 或 `a ?? ''`。
-
-### 坑 2：`Object.keys` 丢失键类型
-
-```ts
-const obj = { a: 1, b: 2 };
-Object.keys(obj).forEach((k) => obj[k]);   // ❌ k 是 string，不是 'a' | 'b'
-```
-
-内置签名返回 `string[]`（因为运行时可能有多余键）。要精确键，写：
-
-```ts
-function keysOf<T extends object>(o: T): (keyof T)[] {
-  return Object.keys(o) as (keyof T)[];
-}
-```
-
-### 坑 3：`Exclude` 不等于"删字段"
-
-```ts
-type T = Exclude<'a' | 'b' | 'c', 'a'>;   // 'b' | 'c'（删的是联合成员）
-type O = Omit<User, 'age'>;                // 删的是对象字段
+// ✅ TS 5.5+ 自动收窄为 string[]，不再需要手写 (s): s is string => ...
+const clean: string[] = mixed.filter((s) => s !== null && s !== undefined);
 ```
 
 ---
 
-## 常见坑
+## 4. 联合类型的四个高频坑
+
+### 坑 1：互斥字段写成「全都可选」而不是联合
+
+```ts
+// ❌ 允许同时都不传或同时都传
+type BadTarget = { userId?: string; email?: string };
+
+// ✅ 精确表达二选一（甚至可以禁止同时传两个）
+type GoodTarget =
+  | { userId: string; email?: never }
+  | { email: string; userId?: never };
+```
+
+加上 `email?: never` 后，调用方如果同时传 `{ userId: '1', email: 'a@b.com' }` 会直接编译报错，实现真正的**严格异或（XOR）对象**！
+
+### 坑 2：为什么 `Object.keys(obj)` 故意返回 `string[]` 而不是 `(keyof T)[]`
+
+这不是 TypeScript 偷懒，而是**结构化类型下的类型安全必然**！因为任何带多余字段的宽对象（`{ a: 1, b: 2, secret: 3 }`）都可以合法赋给 `{ a: 1, b: 2 }`，运行时 `Object.keys(obj)` 真的会返回 `'secret'`——它不在 `keyof T` 里！
+只有在**你明确控制对象字面量来源、确保无多余键**的局部场景，才封装一个受控的 `typedKeys` 或用 `Object.entries` 配合 `Map`。
+
+### 坑 3：`Exclude` vs `Omit` 混用
+
+- **`Exclude<Union, Members>`**：从**联合类型**中删成员（`Exclude<'a' | 'b' | 'c', 'a'>` → `'b' | 'c'`）；
+- **`Omit<Obj, Keys>`**：从**对象类型**中删字段（`Omit<{ a: 1; b: 2 }, 'a'>` → `{ b: 2 }`）。
+
+### 坑 4：联合类型上的方法调用报「This expression is not callable」
+
+当两个联合成员都有 `.map`（如 `string[] | number[]`），TS 早期版本或复杂回调签名下直接调用会报「各成员调用签名不兼容」。解法要么先按分支收窄，要么把统一行为提升到公共数组类型 `(string | number)[]`。
+
+---
+
+## 5. 完整可运行 Demo：`demo-08-union-and-type-guards.ts`
+
+保存为 `demo-08-union-and-type-guards.ts`，同时执行严格类型检查与 Node 原生运行，验证判别联合 + `never` 穷尽检查、XOR 互斥参数、TS 5.5 自动推断 `.filter()` 类型谓词、`in` 守卫、以及自定义守卫与断言函数的协作。
+
+```ts
+// demo-08-union-and-type-guards.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-08-union-and-type-guards.ts
+// 直接运行（Node 22.6+/24）：node demo-08-union-and-type-guards.ts
+import assert from 'node:assert/strict';
+
+// 1. 判别联合 + never 穷尽检查
+type PaymentEvent =
+  | { type: 'created'; orderId: string; amountCents: number }
+  | { type: 'succeeded'; orderId: string; paidAt: number }
+  | { type: 'failed'; orderId: string; reason: string; retryable: boolean };
+
+function assertNever(val: never): never {
+  throw new Error(`Unhandled event: ${JSON.stringify(val)}`);
+}
+
+function summarizeEvent(ev: PaymentEvent): string {
+  switch (ev.type) {
+    case 'created':
+      return `CREATED:${ev.orderId}:${ev.amountCents}`;
+    case 'succeeded':
+      return `PAID:${ev.orderId}@${ev.paidAt}`;
+    case 'failed':
+      return `FAILED:${ev.orderId}:${ev.reason}(retry=${ev.retryable})`;
+    default:
+      return assertNever(ev);
+  }
+}
+
+// 2. 严格互斥（XOR）对象联合：只能二选一，不能都传或都不传
+type LookupKey =
+  | { readonly userId: string; readonly email?: never }
+  | { readonly email: string; readonly userId?: never };
+
+function formatLookup(key: LookupKey): string {
+  if ('userId' in key && key.userId !== undefined) {
+    return `id=${key.userId}`;
+  }
+  return `email=${key.email}`;
+}
+
+// 3. TS 5.5+ 自动推断 filter 类型谓词
+const rawTags: ReadonlyArray<string | null | undefined> = ['ts', null, 'guard', undefined, 'union'];
+const validTags: string[] = rawTags.filter((item) => item !== null && item !== undefined);
+
+// 4. 完整校验的自定义类型守卫 + 断言函数
+interface WebhookPayload {
+  id: string;
+  event: string;
+}
+function isWebhookPayload(v: unknown): v is WebhookPayload {
+  if (typeof v !== 'object' || v === null) return false;
+  const rec = v as Record<string, unknown>;
+  return typeof rec['id'] === 'string' && typeof rec['event'] === 'string';
+}
+function assertWebhookPayload(v: unknown): asserts v is WebhookPayload {
+  if (!isWebhookPayload(v)) {
+    throw new TypeError('Invalid webhook payload');
+  }
+}
+
+function handleWebhook(raw: unknown): string {
+  assertWebhookPayload(raw);
+  // 此处 raw 已收窄为 WebhookPayload
+  return `${raw.event}#${raw.id}`;
+}
+
+// 执行断言
+assert.equal(summarizeEvent({ type: 'created', orderId: 'O1', amountCents: 500 }), 'CREATED:O1:500');
+assert.equal(
+  summarizeEvent({ type: 'failed', orderId: 'O1', reason: 'timeout', retryable: true }),
+  'FAILED:O1:timeout(retry=true)',
+);
+assert.equal(formatLookup({ userId: 'u_9' }), 'id=u_9');
+assert.equal(formatLookup({ email: 'a@b.com' }), 'email=a@b.com');
+assert.deepEqual(validTags, ['ts', 'guard', 'union']);
+assert.equal(handleWebhook({ id: 'wh_1', event: 'order.paid' }), 'order.paid#wh_1');
+assert.throws(() => handleWebhook({ id: 123 }), TypeError);
+
+console.log('✅ demo-08-union-and-type-guards 全部断言通过');
+```
+
+---
+
+## 6. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| switch 加了新分支但老代码不报错 | 没有 `never` 穷尽检查 | `default: const _x: never = s` |
-| `s.status` 判了还是报错 | 只判了 `if (s.status === 'x')` 的一部分 | 用 `switch` 或提前 `return` 收窄 |
-| 自定义守卫写错导致线上崩 | 守卫是"声明"不是"校验" | 外部数据用 schema（11 篇） |
-| `typeof v === 'object'` 后访问属性报错 | `null` 也是 object | 加 `v !== null &&` |
-| 联合类型上调用方法报"没有共同签名" | 方法签名不一致 | 先判别联合再调用 |
-| `Object.keys` 遍历取值报错 | 键被推成 `string` | 用 `keysOf` 泛型包装或 `as` 局部断言 |
+| 业务新增一种状态后老 `switch` 没报错、上线渲染空白 | `switch` 缺少 `default: return assertNever(state)` 穷尽检查 | 所有判别联合 `switch` 一律配 `assertNever` |
+| 用 `loading / data / error` 三个可选字段导致满屏 `?.` 和 `!` | 松散布尔标志允许大量非法中间状态 | 改造成共享 `status` 字面量键的判别联合 |
+| 手写 `isUser(v): v is User` 少查了一个必填字段导致线上崩 | 编译器不证明类型谓词函数体的正确性 | 外部数据统一用 Zod/Valibot Schema 校验（11 篇），手写守卫必写单测 |
+| `Object.keys(obj).map((k) => obj[k])` 报 `string` 不能索引 `obj` | 结构化类型下运行时对象可能含多余键，故 `Object.keys` 返回 `string[]` | 用 `Object.entries`、确定来源时用受控 `keysOf` 包装或改用 `Map` |
+| `if (typeof x === 'object') x.id` 依然报可能为 `null` | JS 中 `typeof null === 'object'` | 必须写成 `typeof x === 'object' && x !== null` |
+| 把 `let` 变量收窄后在 `setTimeout` 回调里又变宽报错 | `let` 可能在回调触发前被重新赋值 | 用局部 `const narrowed = x` 冻结引用再进回调 |
+| 混用 `Exclude` 与 `Omit` 导致结果不符合预期 | `Exclude` 操作联合成员，`Omit` 操作对象属性键 | 删联合用 `Exclude`，删对象字段用 `Omit` / `StrictOmit` |
 
 ---
 
-## 验收清单
+## 7. 验收清单
 
-- [ ] 状态类类型用判别联合，而不是"多个布尔字段"
-- [ ] 所有对联合的 `switch` 都有 `never` 穷尽断言
-- [ ] 没有 `a?: X` + `b?: Y` 这种"半可选"的组合（除非业务真的允许）
-- [ ] 外部数据的收窄靠 schema，而不是手写 `v is T`
-- [ ] 能说清守卫（返回 boolean）与断言函数（抛错）的使用边界
-- [ ] 知道 `Exclude`（删联合成员）与 `Omit`（删对象字段）的区别
+- [ ] 异步状态、事件消息、弹窗模式等场景均采用判别联合，告别多布尔标志拼接
+- [ ] 每个判别联合的 `switch` 都带有 `never` 穷尽断言
+- [ ] 需要二选一互斥参数时，会用 `field?: never` 构造严格 XOR 联合
+- [ ] 清楚 TS 5.5 `.filter()` 自动推断类型谓词，减少手写 `is T` 样板代码
+- [ ] 理解为什么 `Object.keys` 返回 `string[]` 是健全的类型设计而非缺陷
+- [ ] 外部不可信数据不依赖手写残缺守卫，而是走 Schema 校验（11 篇）
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-08-union-and-type-guards.ts`
 
 ---
 
-## 练习
+## 8. 练习
 
-1. **给一个真实组件加穷尽检查**：把 `if/else` 状态渲染改成 `switch` + `never`，然后给联合加一个新成员，确认编译报错。  
-   *自检*：报错位置应精确指向 `const _x: never = s`，而不是运行时报错。
-2. **手写一个守卫并故意写错**：`isUser` 只检查 `id`，传入 `{ id: 'x' }` 通过守卫，然后在 `payload.name.toUpperCase()` 处崩。  
-   *自检*：能说明"守卫是编译期假设，不是运行时保证"。
-3. **对比两种状态建模**：用"三个可选字段"和"判别联合"各写一个 loading 组件，统计需要 `?.` 和 `!` 的次数。  
-   *自检*：联合版本的非空断言次数应该是 0。
+1. **改造一个多布尔状态对象**：把 `{ isLoading: boolean; isError: boolean; data?: Item[]; errorMsg?: string }` 重构为 4 分支判别联合 `ListState<Item>`，实现 `renderList(s)` 并附带 `assertNever`。  
+   **自检**：整个 `renderList` 函数体内 `?.` 与 `!` 出现次数均为 `0`；向联合临时加第 5 分支 `{ status: 'empty' }` 时，`tsc` 立刻在 `assertNever` 处报错。
+2. **验证严格 XOR 对象联合**：在 `demo-08-union-and-type-guards.ts` 中尝试调用 `formatLookup({ userId: 'u1', email: 'a@b.com' })` 和 `formatLookup({})`。  
+   **自检**：两种非法调用都必须在编译期报错拦截。
+3. **测试 `let` vs `const` 在闭包内的收窄保持**：写一个接收 `user: { name: string } | null` 的函数，分别在 `if (!user) return;` 后用原始 `const` 参数和可变 `let` 变量进入 `() => ...` 回调，观察 `tsc` 行为。  
+   **自检**：能清晰说明为什么 `const` 可以跨闭包保持收窄而重新赋值过的 `let` 不行。

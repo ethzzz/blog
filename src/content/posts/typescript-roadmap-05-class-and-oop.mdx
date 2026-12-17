@@ -7,173 +7,358 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## 类在 TS 里是"两样东西"
+## 1. 类在 TypeScript 里同时存在于「值空间」与「类型空间」
 
-一个 `class` 同时提供：
-
-- **类型**（描述实例的形状）；
-- **值**（运行时的构造函数）。
+**结论**：声明一个 `class User {}`，TypeScript 会同时创建两个同名符号——在**类型空间**里，`User` 代表**实例的形状**；在**值空间**里，`User` 代表**运行时的构造函数**。要引用「构造函数本身的类型」，必须写 **`typeof User`** 或构造签名 `new (...args) => User`。
 
 ```ts
-class User { constructor(public name: string) {} }
+class User {
+  static readonly version = 1;
+  readonly name: string;
 
-const u: User = new User('a');   // User 作类型
-const c: typeof User = User;      // typeof User 才是"构造函数类型"
+  constructor(name: string) {
+    this.name = name;
+  }
+}
+
+const instance: User = new User('Ada');  // User = 实例类型
+const Ctor: typeof User = User;          // typeof User = 构造函数类型（包含 static 成员）
+console.log(Ctor.version, instance.name);
 ```
 
-搞不清这一点，就会在"想给类本身加约束"时卡住（比如"传一个类进来而不是实例"）。
+**机制（结构化类型下的类）**：和其他对象一样，TS 对类依然采用**结构化类型（Duck Typing）**——只要一个普通对象字面量拥有 `User` 的全部 `public` 成员，就可以直接赋给 `User` 类型！**唯一例外**：只要类里包含任意一个 `private` 或 `protected` 成员（或 `#` 私有字段），TS 就会切换为**名义校验**，只允许该类及其合法子类的实例兼容，普通对象字面量哪怕字段一模一样也会被拒绝。
+
+```ts
+class TokenA {
+  private readonly raw: string;
+  constructor(raw: string) {
+    this.raw = raw;
+  }
+}
+class TokenB {
+  private readonly raw: string;
+  constructor(raw: string) {
+    this.raw = raw;
+  }
+}
+// ❌ 尽管两个类字段完全一致，但各自的 private 声明来源不同，TS 拒绝混用！
+// const t: TokenA = new TokenB('abc');
+```
 
 ---
 
-## 修饰符：编译期 vs 运行时
+## 2. 访问修饰符：编译期 `private` vs 运行时 `#field` 与 `erasableSyntaxOnly`
+
+| 修饰符 | 编译期外部可见性 | 运行时保护 | `JSON.stringify` / `Object.keys` 能否看到 | Node 原生直跑（`erasableSyntaxOnly`） |
+| --- | --- | --- | --- | --- |
+| `public`（默认） | 可见 | 无保护 | ✅ 可见 | ✅ 兼容 |
+| `protected` | 仅自身与子类可见 | 无保护（仍是普通属性） | ✅ 可见 | ✅ 兼容 |
+| `private` | 仅自身类体可见 | ❌ **擦除后仍是普通属性**，`obj['x']` 或 `as any` 可读写 | ✅ **会被序列化泄露！** | ✅ 兼容 |
+| **`#field`（ES 私有字段）** | 仅自身类体可见 | ✅ **真隔离**（语言级私有槽，外部/Proxy/`Reflect.ownKeys` 均不可见） | ❌ **彻底隐藏** | ✅ 标准 ES 语法，完全兼容 |
+| 参数属性 `constructor(public x: string)` | 自动声明属性 | TS 需注入 `this.x = x` | ✅ 可见 | ❌ **不可擦除语法，Node 直跑报错** |
 
 ```ts
-class Account {
-  public owner: string;         // 默认就是 public，一般省略
-  private balance = 0;          // 编译期私有：运行时仍可 obj['balance'] 访问
-  protected currency = 'CNY';   // 子类可见
-  readonly id: string;          // 只能构造时赋值
-  #secret = 'x';                // 运行时真私有（ES 私有字段）
+class SecretVault {
+  private softSecret = 'exposed-at-runtime';
+  #hardSecret: string;
 
-  constructor(public readonly name: string, id: string) {
-    this.id = id;               // 参数属性简写：自动声明 + 赋值
+  constructor(secret: string) {
+    this.#hardSecret = secret;
+  }
+
+  verify(candidate: string): boolean {
+    return this.#hardSecret === candidate;
+  }
+}
+
+const vault = new SecretVault('top-secret');
+// 运行时 Object.keys(vault) 里能看到 'softSecret'，绝对看不到 '#hardSecret'！
+console.log(Object.keys(vault)); // ['softSecret']
+```
+
+**实践决策**：
+- 业务内部类不需要防恶意绕过，用 `private` 或 `#` 均可；
+- **对外发布的 SDK、含敏感凭证/Token 的类、需要 `JSON.stringify` 安全输出的类**：一律用 **`#field`**；
+- 如果项目启用了 `erasableSyntaxOnly: true`（或计划用 Node 22.6+/24 直接运行 `.ts`），不要使用 `constructor(public x: string)` 参数属性简写，老老实实写显式字段声明。
+
+### 2.1 `strictPropertyInitialization` 与确定赋值断言 `!`
+
+在 `strict: true` 下，每个实例字段都必须在声明处或 `constructor` 内完成初始化，否则报 `TS2564`。如果某个字段确实只在 `init()` 生命周期方法里异步赋值，宁可用 **`client: HttpClient | null = null`** 显式表达未初始化状态，也尽量少用 `client!: HttpClient`——一旦有人忘了先调 `init()`，`!` 会把编译期拦截变成线上空指针。
+
+---
+
+## 3. `abstract`、`implements`、`override` 与 `useDefineForClassFields`
+
+```ts
+interface Disposable {
+  dispose(): void;
+}
+
+abstract class BaseStore<T> implements Disposable {
+  protected readonly items = new Map<string, T>();
+
+  // 抽象方法：强制所有子类必须实现
+  abstract validate(item: T): void;
+
+  // 模板方法：公共骨架收口在基类，子类只填校验细节
+  save(id: string, item: T): void {
+    this.validate(item);
+    this.items.set(id, item);
+  }
+
+  get(id: string): T | undefined {
+    return this.items.get(id);
+  }
+
+  dispose(): void {
+    this.items.clear();
+  }
+}
+
+class UserStore extends BaseStore<{ name: string }> {
+  // 开启 noImplicitOverride: true 后，覆写父类方法必须写 override
+  override validate(item: { name: string }): void {
+    if (!item.name.trim()) {
+      throw new Error('name cannot be empty');
+    }
   }
 }
 ```
 
-| 修饰符 | 编译期 | 运行时 | 何时用 |
-| --- | --- | --- | --- |
-| `private` | 外部不可访问 | **仍可访问**（`obj['x']`） | 团队内部约定，够用 |
-| `#field` | 外部不可访问 | 真不可访问（语法层面） | 需要防"有人绕过"（库/SDK） |
-| `protected` | 子类可见 | 可访问 | 有继承体系时 |
-| `readonly` | 不可重新赋值 | 可改（浅层） | 不可变字段 |
-
-**实践**：业务代码用 `private` 足够；对外发布的类用 `#`，因为使用者可能用 `as any` 或下标绕过。
+三个必须搞透的细节：
+1. **`implements` 不提供任何类型推断**：写成 `class Foo implements Bar { handle(x) {} }` 时，参数 `x` **不会**自动继承 `Bar.handle` 的参数类型，而是报 `implicit any`！`implements` 只是纯检查器，不会帮你填实现或推导参数；
+2. **`override` 是重构护城河**：开启 `noImplicitOverride: true` 后，如果基类删掉或重命名了 `validate` 为 `check`，子类里的 `override validate` 会立刻编译失败，不会默默变成一个没人调用的死方法；
+3. **`useDefineForClassFields`（TS `target >= ES2022` 默认开启）**：标准 ES 类字段使用 `Object.defineProperty` 在子类构造期间初始化，会**覆盖**父类 `constructor` 里给同名属性赋的值，或屏蔽父类原型上的 setter！如果子类仅仅是为了给父类已有属性收窄 TS 类型，必须加 **`declare`** 关键字（`declare data: SpecificData;`），告诉编译器「只细化类型，不要生成运行时字段覆盖」。
 
 ---
 
-## abstract / implements / override
+## 4. 继承 vs 组合：单继承是语言给你的架构提醒
+
+**结论**：TypeScript / JavaScript 只允许单继承（`extends` 一个父类），却允许 `implements` 任意多个接口。这是一个很明确的信号：**用小接口（`Logger`、`Cache`、`Transport`）定义能力契约，用构造函数依赖注入把能力组合进类里，而不是搭三四层基类金字塔**。
 
 ```ts
-abstract class Repository<T> {
-  abstract findById(id: string): Promise<T | null>;   // 只声明，不实现
+interface Logger {
+  info(msg: string): void;
+}
+interface Clock {
+  now(): number;
+}
 
-  async exists(id: string): Promise<boolean> {         // 模板方法：公共逻辑放在基类
-    return (await this.findById(id)) !== null;
+// ✅ 组合注入：业务类只依赖最小接口，单测直接传假时钟与内存日志，零副作用
+class AuditService {
+  readonly #logger: Logger;
+  readonly #clock: Clock;
+
+  constructor(deps: { logger: Logger; clock: Clock }) {
+    this.#logger = deps.logger;
+    this.#clock = deps.clock;
+  }
+
+  record(action: string): string {
+    const entry = `[${this.#clock.now()}] ${action}`;
+    this.#logger.info(entry);
+    return entry;
   }
 }
-
-interface Cacheable { cacheKey(): string; }
-
-class UserRepo extends Repository<User> implements Cacheable {
-  override async findById(id: string) { return db.users.find(id); }
-  cacheKey() { return 'user'; }
-}
 ```
-
-三个要点：
-
-1. **`abstract` 是"契约 + 部分实现"**：适合模板方法模式（基类定流程，子类填细节）。
-2. **`implements` 只检查形状，不继承实现**：一个类可以实现多个接口，但只能 `extends` 一个类。
-3. **`override` 必须写**（`noImplicitOverride: true` 时）：防止基类改方法名后，子类悄悄变成一个"没人调用的新方法"。
 
 ---
 
-## 继承 vs 组合：TS 只给你单继承，这是提醒
+## 5. 装饰器（Legacy vs Stage 3）：读懂框架源码不迷路
 
-```ts
-// ❌ 继承链一深，改基类就全员地震
-class Base { log() {} }
-class ApiClient extends Base {}
-class GithubClient extends ApiClient {}     // 只为了复用 log
+**结论**：TypeScript 生态同时存在**两套互不兼容的装饰器规范**。新业务代码仍不推荐为了酷炫滥用装饰器（隐藏控制流、堆栈难读），但看懂 NestJS / Angular / TypeORM / MobX 源码必须分清两套签名：
 
-// ✅ 组合：把能力做成独立对象
-const logger = { log: (m: string) => console.log(m) };
-class GithubClient {
-  constructor(private deps: { logger: typeof logger }) {}
-}
-```
-
-判断标准：**"is-a" 用继承，"has-a / can-do" 用组合**。前端业务里 90% 的情况是组合。
-
----
-
-## 装饰器：只为"读懂框架"
-
-TypeScript 有两套装饰器，混用会踩坑：
-
-| | Legacy（`experimentalDecorators`） | Stage 3（TS 5.0+，默认） |
+| 维度 | Legacy（`experimentalDecorators: true`） | TC39 Stage 3（TS 5.0+ 默认） |
 | --- | --- | --- |
-| 开启方式 | `"experimentalDecorators": true` | 无需配置 |
-| 参数形态 | `(target, key, descriptor)` | `(value, context)` |
-| 谁在用 | Angular、NestJS、TypeORM、老 MobX | 新库、TC39 标准 |
-| 能否加新字段 | 能（改 descriptor） | 只能返回替换值 |
-
-**新项目不要主动用装饰器**（它是元编程，调试栈难读）。但读框架源码必须认得：
-
-```ts
-// Legacy：方法装饰器（NestJS 的 @Get() 就是这个形态）
-function Log(target: unknown, key: string, descriptor: PropertyDescriptor) {
-  const original = descriptor.value;
-  descriptor.value = function (...args: unknown[]) {
-    console.log(`→ ${key}`, args);
-    return original.apply(this, args);
-  };
-  return descriptor;
-}
-
-class UserService {
-  @Log
-  find(id: string) { return { id }; }
-}
-```
+| 开启条件 | `tsconfig` 必须显式开 `"experimentalDecorators": true` | TS 5.0+ 默认可用，无需开关 |
+| 方法装饰器签名 | `(target, propertyKey, descriptor)` | `(value, context: ClassMethodDecoratorContext)` |
+| 参数装饰器（如 `@Param('id')`） | ✅ 支持（NestJS 依赖此特性 + `emitDecoratorMetadata`） | ❌ **标准规范不支持参数装饰器** |
+| 初始化钩子 | 无原生钩子，常靠修改原型 | 提供 `context.addInitializer(fn)` |
+| 典型使用者 | NestJS、Angular、TypeORM、老 MobX | Lit、现代标准库与新框架 |
 
 ```ts
-// Stage 3：同样的需求，形态完全不同
-function logged<This, Args extends unknown[], R>(
-  value: (this: This, ...args: Args) => R,
-  context: ClassMethodDecoratorContext,
+// 1) Legacy 方法装饰器形态（NestJS / TypeORM 常见）
+// function LegacyTimed(_target: object, key: string, desc: PropertyDescriptor) {
+//   const origin = desc.value as (...args: unknown[]) => unknown;
+//   desc.value = function (this: unknown, ...args: unknown[]) {
+//     return origin.apply(this, args);
+//   };
+// }
+
+// 2) Stage 3 标准方法装饰器形态（TS 5.0+ 默认，强类型保留原签名）
+function timed<This, Args extends unknown[], Ret>(
+  target: (this: This, ...args: Args) => Ret,
+  context: ClassMethodDecoratorContext<This, (this: This, ...args: Args) => Ret>,
 ) {
-  return function (this: This, ...args: Args): R {
-    console.log(`→ ${String(context.name)}`, args);
-    return value.apply(this, args);
+  const methodName = String(context.name);
+  return function (this: This, ...args: Args): Ret {
+    const start = performance.now();
+    try {
+      return target.apply(this, args);
+    } finally {
+      void (performance.now() - start);
+      void methodName;
+    }
   };
 }
 ```
-
-判断你项目用的是哪套：看 `tsconfig.json` 有没有 `experimentalDecorators`，以及依赖里有没有 `reflect-metadata`。
 
 ---
 
-## 常见坑
+## 6. 完整可运行 Demo：`demo-05-class-oop.ts`
+
+保存为 `demo-05-class-oop.ts`，同时执行严格类型检查与 Node 原生运行，验证值空间 vs 类型空间、`#field` 真私有隐藏（对比 `private` 运行时可见）、`abstract` 模板方法 + `override` + `implements`、以及组合依赖注入的可测试性。
+
+```ts
+// demo-05-class-oop.ts
+// 类型检查：npx tsc --noEmit --strict --noImplicitOverride --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-05-class-oop.ts
+// 直接运行（Node 22.6+/24）：node demo-05-class-oop.ts
+import assert from 'node:assert/strict';
+
+// 1. 编译期 private vs 运行时 #field
+class CredentialBox {
+  private readonly hint: string;
+  #token: string;
+
+  constructor(hint: string, token: string) {
+    this.hint = hint;
+    this.#token = token;
+  }
+
+  getHint(): string {
+    return this.hint;
+  }
+
+  matches(input: string): boolean {
+    return this.#token === input;
+  }
+}
+
+const box = new CredentialBox('prod-key', 'sk-secret-999');
+// private 编译后仍是普通自有属性，而 #token 彻底不可枚举也不可反射读取
+assert.deepEqual(Object.keys(box), ['hint']);
+assert.equal(Reflect.ownKeys(box).includes('#token'), false);
+assert.equal(box.getHint(), 'prod-key');
+assert.equal(box.matches('sk-secret-999'), true);
+assert.equal(box.matches('wrong'), false);
+
+// 2. abstract 模板方法 + implements + override
+interface Identifiable {
+  readonly id: string;
+}
+
+abstract class BaseRepository<T extends Identifiable> {
+  readonly #records = new Map<string, T>();
+
+  abstract validate(entity: T): void;
+
+  save(entity: T): void {
+    this.validate(entity);
+    this.#records.set(entity.id, entity);
+  }
+
+  findById(id: string): T | undefined {
+    return this.#records.get(id);
+  }
+
+  count(): number {
+    return this.#records.size;
+  }
+}
+
+interface Article extends Identifiable {
+  readonly title: string;
+}
+
+class ArticleRepository extends BaseRepository<Article> {
+  override validate(entity: Article): void {
+    if (entity.title.trim().length === 0) {
+      throw new Error('Article title cannot be empty');
+    }
+  }
+}
+
+const repo = new ArticleRepository();
+repo.save({ id: 'a1', title: 'TypeScript OOP' });
+assert.equal(repo.findById('a1')?.title, 'TypeScript OOP');
+assert.equal(repo.count(), 1);
+assert.throws(() => repo.save({ id: 'a2', title: '   ' }), /cannot be empty/);
+
+// 3. 构造签名 typeof Class 传递类本身
+function spawnRepository<T extends BaseRepository<Article>>(Ctor: new () => T): T {
+  return new Ctor();
+}
+const repo2 = spawnRepository(ArticleRepository);
+assert.equal(repo2 instanceof ArticleRepository, true);
+
+// 4. 组合与依赖注入：零副作用确定性单测
+interface Logger {
+  log(line: string): void;
+}
+interface Clock {
+  now(): number;
+}
+
+class JobRunner {
+  readonly #logger: Logger;
+  readonly #clock: Clock;
+
+  constructor(deps: { logger: Logger; clock: Clock }) {
+    this.#logger = deps.logger;
+    this.#clock = deps.clock;
+  }
+
+  run(jobName: string): number {
+    const ts = this.#clock.now();
+    this.#logger.log(`${ts}:${jobName}`);
+    return ts;
+  }
+}
+
+const logs: string[] = [];
+const runner = new JobRunner({
+  logger: { log: (line) => logs.push(line) },
+  clock: { now: () => 1700000000 },
+});
+assert.equal(runner.run('sync'), 1700000000);
+assert.deepEqual(logs, ['1700000000:sync']);
+
+console.log('✅ demo-05-class-oop 全部断言通过');
+```
+
+---
+
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 子类重写方法后行为没变 | 基类方法名改了，子类成了新方法 | 开 `noImplicitOverride`，写 `override` |
-| `private` 字段被外部改了 | `private` 只是编译期 | 用 `#` 字段 |
-| 装饰器报 `Unable to resolve signature` | 两套装饰器混用 | 检查 `experimentalDecorators` 与 TS 版本 |
-| `this` 丢失 | 方法被解构传递 | 用箭头函数属性，或 `bind` |
-| 抽象类被直接 `new` | 忘了 `abstract` | 加 `abstract class` |
-| 类作为值传递时类型写错 | 用了实例类型而非 `typeof Class` | 用 `typeof X` 或 `new () => X` |
+| `JSON.stringify(instance)` 把 `private password` 打进了日志 | `private` 只在编译期生效，运行时仍是普通可枚举属性 | 敏感字段改用 ES 原生 `#password`，或实现自定义 `toJSON()` |
+| 基类把方法名改了，子类同名方法却没有报错变成了死代码 | 未开启 `noImplicitOverride` | 在 `tsconfig.json` 开启 `noImplicitOverride: true` 并强制写 `override` |
+| `class A implements B { fn(x) {} }` 里 `x` 报隐式 `any` | `implements` 只校验兼容性，不会给方法参数做上下文类型推断 | 在类方法上显式标注参数类型 |
+| 传类构造函数做参数时写 `ctor: MyClass` 报错 | `MyClass` 在类型空间是实例类型，不是构造函数 | 改写为 `ctor: typeof MyClass` 或 `new (...args) => MyClass` |
+| 子类只为了细化父类属性类型重声明了 `data: SubData;`，结果运行时被重置成 `undefined` | `useDefineForClassFields` 为子类字段生成了 `Object.defineProperty(..., undefined)` | 仅做类型细化时加 `declare`：`declare data: SubData;` |
+| 复制网上装饰器代码报 `Unable to resolve signature of method decorator` | Legacy 与 Stage 3 两套装饰器混用 | 检查 `tsconfig.json` 的 `experimentalDecorators` 开关是否与框架匹配 |
+| 开启 `erasableSyntaxOnly` 或用 Node 直跑 `.ts` 时 `constructor(public x: number)` 报错 | 参数属性属于需要生成运行时代码的 TS 专有语法 | 改写为显式属性声明 + 构造函数内赋值 |
 
 ---
 
-## 验收清单
+## 8. 验收清单
 
-- [ ] 对外暴露的类，敏感字段用 `#` 而不是 `private`
-- [ ] 开了 `noImplicitOverride`，子类重写都写 `override`
-- [ ] 能说出 `implements` 与 `extends` 的差别（一个查形状、一个继承实现）
-- [ ] 继承层级不超过 2 层，超出的部分改成组合
-- [ ] 能判断项目用的是哪一套装饰器（看 tsconfig 与依赖）
-- [ ] 没有为了"复用一行代码"而建立继承关系
+- [ ] 清楚区分 `MyClass`（实例类型）与 `typeof MyClass`（构造函数类型），以及 `private` 成员如何触发名义兼容性校验
+- [ ] 能说出 `private` 与 `#field` 在运行时隔离、`JSON.stringify` 和反射上的本质差别，对外 SDK / 敏感字段优先使用 `#`
+- [ ] 已开启 `noImplicitOverride: true`，子类覆写统一写 `override`
+- [ ] 理解 `implements` 不推断参数类型，以及 `declare` 字段避免 `useDefineForClassFields` 覆盖父类值
+- [ ] 优先使用接口组合 + 依赖注入，将继承深度控制在 2 层以内
+- [ ] 能一眼识别 Legacy 与 Stage 3 两套装饰器的签名差异
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-05-class-oop.ts`
 
 ---
 
-## 练习
+## 9. 练习
 
-1. **验证 `private` 与 `#` 的差别**：写一个 `private x` 和一个 `#y`，用 `obj['x']` 和 `obj['y']` 分别访问。  
-   *自检*：能说明"为什么给外部用的 SDK 要用 `#`"（编译期约束拦不住 `as any`）。
-2. **写一个 legacy 方法装饰器**：给方法加上"耗时统计"，不改变原方法签名。  
-   *自检*：能解释 `descriptor.value` 被替换后，`this` 为什么必须用 `apply` 传递。
-3. **重构一段继承**：把"三个子类都继承了一个带 `log()` 的基类"改成组合注入 logger。  
-   *自检*：能说出重构后"新增一个类不需要再改基类"的好处。
+1. **验证 `private` 名义隔离与 `#field` 真私有**：写两个字段一模一样的类 `Meter` 和 `Second`（各含 `private value: number`），验证不能互赋；再对比 `private` 与 `#` 在 `JSON.stringify` 与 `Object.keys` 里的输出。  
+   **自检**：`const m: Meter = new Second(1)` 报 TS2322；`JSON.stringify` 暴露 `private` 字段但完全隐藏 `#` 字段。
+2. **复现并修复 `useDefineForClassFields` 覆盖陷阱**：父类 `constructor` 里执行 `this.info = 'from-base'`，子类写 `info: 'from-base';`（不带 `declare`），观察 `new Sub().info` 的值，再改成 `declare info: 'from-base';` 对比。  
+   **自检**：不带 `declare` 时在 ES2022 目标下变成 `undefined`，加上 `declare` 后恢复为 `'from-base'`。
+3. **把三层继承服务改成接口组合**：构造一个依赖 `Logger` + `Cache` + `Clock` 三个小接口的 `RateLimitService` 类，并写一个不依赖真实时间和 Redis 的纯内存断言测试。  
+   **自检**：能在 5ms 内通过注入假时钟验证限流窗口放行、超限拒绝与窗口过期恢复三种状态。

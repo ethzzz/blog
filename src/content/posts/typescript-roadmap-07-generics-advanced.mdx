@@ -7,178 +7,299 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## 四个基础算子
+## 1. 四个基础类型算子：所有工具类型的积木
 
-工具类型不是魔法，全部由这四个算子拼出来：
-
-```ts
-interface User { id: string; name: string; age: number }
-
-type Keys = keyof User;              // "id" | "name" | "age"
-type NameType = User['name'];        // string（索引访问）
-type AgeOrName = User['age' | 'name']; // number | string
-
-const u: User = { id: '1', name: 'a', age: 1 };
-type UserType = typeof u;            // { id: string; name: string; age: number }（值 → 类型）
-```
-
-`typeof` 的实战价值：**从运行时对象反推类型，避免写两份**。
+**结论**：TypeScript 标准库里的二十多个内置工具类型不是编译器黑魔法，全部由 **4 个基础算子**（`keyof`、`typeof`、索引访问 `T[K]`、映射类型 `{ [K in ...]: ... }`）组合而成。
 
 ```ts
-const ROUTES = { home: '/', post: '/p/:id' } as const;
-type RouteName = keyof typeof ROUTES;        // "home" | "post"
-type RoutePath = (typeof ROUTES)[RouteName]; // "/" | "/p/:id"
+const HTTP_CODES = {
+  ok: 200,
+  created: 201,
+  notFound: 404,
+} as const;
+
+// 1) typeof：从「值空间」提取类型（单一真相源，绝不手写两份！）
+type HttpCodeMap = typeof HTTP_CODES;
+
+// 2) keyof：取出类型的所有属性键组成的联合
+type HttpCodeName = keyof HttpCodeMap;          // 'ok' | 'created' | 'notFound'
+
+// 3) 索引访问 T[K]：按键集合取出对应值的联合
+type HttpCodeValue = HttpCodeMap[HttpCodeName]; // 200 | 201 | 404
+
+// 4) 数组/元组按 number 索引取元素类型
+const ROLES = ['admin', 'editor', 'viewer'] as const;
+type Role = (typeof ROLES)[number];             // 'admin' | 'editor' | 'viewer'
 ```
+
+**机制**：索引访问 `T[K]` 里的 `K` 必须是一个**类型**（不是运行时变量名）。当 `K` 是联合类型时，`T[K1 | K2]` 会自动展开为 `T[K1] | T[K2]`。
 
 ---
 
-## 映射类型：在类型上做循环
+## 2. 映射类型（Mapped Types）：在类型层面做 `for...in`
+
+**结论**：映射类型 `{ [K in Keys]: ValueType }` 就是类型空间里的循环。它自带两项核心武器：**同态修饰符增删（`+`/`-` `readonly` / `?`）** 和 **键重映射（Key Remapping via `as`，TS 4.1+）**。
 
 ```ts
-type Mapped = {
-  [K in keyof User]: User[K] | null;    // 每个字段都允许 null
-};
+interface User {
+  readonly id: string;
+  name: string;
+  bio?: string;
+}
 
-// 带修饰符：去掉可选（-?）、加只读（+readonly）
-type Required<T> = { [K in keyof T]-?: T[K] };
-type ReadonlyDeep<T> = { +readonly [K in keyof T]: T[K] };
+// 1) 同态映射（in keyof T）：自动保留原属性的可选性与 readonly，可用 +/- 精确改写
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+type StrictRequired<T> = { [K in keyof T]-?: T[K] };
 
-// 键重映射（TS 4.1+）：改名 / 过滤
+// 2) 键重映射（as 子句）：批量改名（生成 Getter 接口）
 type Getters<T> = {
   [K in keyof T as `get${Capitalize<string & K>}`]: () => T[K];
 };
-// { getId: () => string; getName: () => string; ... }
+// 结果：{ getId: () => string; getName: () => string; getBio?: () => string | undefined }
 
-type OnlyStrings<T> = {
-  [K in keyof T as T[K] extends string ? K : never]: T[K];
+// 3) 键重映射返回 never = 精准剔除该属性！
+type PickByValue<T, ValueType> = {
+  [K in keyof T as T[K] extends ValueType ? K : never]: T[K];
 };
+type StringFields = PickByValue<User, string>; // { readonly id: string; name: string }
 ```
 
-`as` 子句里返回 `never` 就是**删除这个键**——这是"按值类型筛字段"的标准手法。
+**机制（为什么写 `string & K`）**：`keyof T` 的上界是 `string | number | symbol`，而模板字面量 `` `get${...}` `` 和 `Capitalize<...>` 不接受 `symbol`。写成 `string & K` 会把 `symbol` 交叉成 `never` 自动过滤掉，只留下字符串键。
 
 ---
 
-## 内置工具类型：先手写再背
+## 3. 内置工具类型源码级拆解（先手写再查表）
+
+全部 12 个高频内置工具类型的实现都在 1～2 行之内，手写一遍就能彻底告别死记硬背：
 
 ```ts
-type MyPartial<T>  = { [K in keyof T]?: T[K] };
+type MyPartial<T> = { [K in keyof T]?: T[K] };
 type MyRequired<T> = { [K in keyof T]-?: T[K] };
 type MyReadonly<T> = { readonly [K in keyof T]: T[K] };
+type MyRecord<K extends PropertyKey, V> = { [P in K]: V };
 type MyPick<T, K extends keyof T> = { [P in K]: T[P] };
-type MyOmit<T, K extends keyof any> = MyPick<T, Exclude<keyof T, K>>;
-type MyRecord<K extends keyof any, V> = { [P in K]: V };
-
-type MyExclude<T, U> = T extends U ? never : T;        // 条件类型的雏形（09 篇）
+type MyExclude<T, U> = T extends U ? never : T;
 type MyExtract<T, U> = T extends U ? T : never;
-type MyNonNullable<T> = T & {};                        // 或 T extends null | undefined ? never : T
+type MyOmit<T, K extends PropertyKey> = MyPick<T, MyExclude<keyof T, K>>;
+type MyNonNullable<T> = T & {};
 
-type MyReturnType<F> = F extends (...args: any[]) => infer R ? R : never;
-type MyParameters<F> = F extends (...args: infer P) => any ? P : never;
+// 进阶：条件类型 + infer（09 篇深入）
+type MyReturnType<F extends (...args: never[]) => unknown> =
+  F extends (...args: never[]) => infer R ? R : never;
+type MyParameters<F extends (...args: never[]) => unknown> =
+  F extends (...args: infer P) => unknown ? P : never;
 ```
 
-**为什么值得手写一遍**：面试会问，更重要的是——遇到"内置类型不够用"时（下面三个自研例子），你知道怎么改。
+### 3.1 内置 `Omit` 的两个著名设计缺陷
+
+1. **键名拼错不报错**：标准库 `Omit<T, K extends keyof any>` 故意没有把 `K` 约束为 `keyof T`，所以写 `Omit<User, 'naem'>` 编译全绿！如果你要严格防拼写，团队可以封装一条 `type StrictOmit<T, K extends keyof T> = Omit<T, K>;`；
+2. **会破坏判别联合**：对联合类型 `type U = { a: 1; x: string } | { b: 2; x: string }` 直接套 `Omit<U, 'x'>`，因为 `keyof U` 只取公共键 `'x'`，结果会变成 `{}` 把 `a` 和 `b` 全抹没了！遇到联合必须用分布式版本 `type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;`。
 
 ---
 
-## 模板字面量类型：把字符串规则编码进类型
+## 4. 模板字面量类型：把字符串协议写进编译器
+
+TypeScript 内置了四个字符串大小写算子：`Uppercase<S>`、`Lowercase<S>`、`Capitalize<S>`、`Uncapitalize<S>`。配合模板字符串与联合笛卡尔积，可以把 CSS 单位、事件名、API 路由参数全部纳入静态检查：
 
 ```ts
-type EventName = 'click' | 'focus';
-type HandlerName = `on${Capitalize<EventName>}`;   // "onClick" | "onFocus"
+// 1) 联合笛卡尔积：2 x 3 = 6 种合法组合
+type Size = 'sm' | 'md' | 'lg';
+type Tone = 'primary' | 'danger';
+type ButtonVariant = `${Tone}-${Size}`;
+// 'primary-sm' | 'primary-md' | 'primary-lg' | 'danger-sm' | 'danger-md' | 'danger-lg'
 
-// 实用场景：给对象批量加前缀
-type Prefixed<T, P extends string> = {
-  [K in keyof T as `${P}${string & K}`]: T[K];
-};
-type Api = Prefixed<{ list: () => void; get: () => void }, 'api'>;
-// { apilist: ...; apiget: ... }
+// 2) 从 REST 路径提取动态参数名（Express / Hono / TanStack Router 同款核心原理）
+type ExtractRouteParams<Path extends string> =
+  Path extends `${string}:${infer Param}/${infer Rest}`
+    ? Param | ExtractRouteParams<`/${Rest}`>
+    : Path extends `${string}:${infer Param}`
+      ? Param
+      : never;
 
-// 解析路径参数（路由库常用）
-type PathParams<P extends string> =
+type OrderParams = ExtractRouteParams<'/orgs/:orgId/orders/:orderId'>; // 'orgId' | 'orderId'
+type OrderParamMap = Record<OrderParams, string>;                      // { orgId: string; orderId: string }
+```
+
+**坑与边界**：切勿对两个大型联合做笛卡尔积（例如 50 个色值 × 50 个前缀 × 20 个状态 = 50,000 个成员），TS 会立刻报 `TS2590: Expression produces a union type that is too complex to represent`，或让编辑器卡死。
+
+---
+
+## 5. 四个真正高频实用的自研工具类型
+
+### 5.1 `DeepPartial<T>`（一定要跳过函数、Date、RegExp！）
+
+很多网上的简陋 `DeepPartial` 只写 `T extends object`，结果把 `Date` 和函数属性全递归炸成空对象！正确版必须显式放行原子对象：
+
+```ts
+type Primitive = string | number | boolean | bigint | symbol | null | undefined;
+type BuiltinAtomic = Primitive | Date | RegExp | ((...args: never[]) => unknown);
+
+type DeepPartial<T> = T extends BuiltinAtomic
+  ? T
+  : T extends readonly (infer U)[]
+    ? readonly DeepPartial<U>[]
+    : T extends object
+      ? { [K in keyof T]?: DeepPartial<T[K]> }
+      : T;
+```
+
+### 5.2 `MakeOptional<T, K>` 与 `MakeRequired<T, K>`
+
+比一刀切的 `Partial<T>` / `Required<T>` 精确得多——例如「创建文章 DTO」只需把 `id` 和 `createdAt` 设为可选，其余字段保持必填：
+
+```ts
+type Prettify<T> = { [K in keyof T]: T[K] } & {};
+
+type MakeOptional<T, K extends keyof T> = Prettify<Omit<T, K> & Partial<Pick<T, K>>>;
+type MakeRequired<T, K extends keyof T> = Prettify<Omit<T, K> & Required<Pick<T, K>>>;
+```
+
+注意上面那个 **`Prettify<T>`**：IDE 悬停看 `Omit<User, 'id'> & Partial<Pick<User, 'id'>>` 时往往显示一大坨交叉公式，包一层 `Prettify<T>` 后，编辑器会立刻展开成清爽的扁平对象 `{ id?: string; name: string; age: number }`，对库作者和团队协作体验提升巨大！
+
+---
+
+## 6. 完整可运行 Demo：`demo-07-generics-advanced.ts`
+
+保存为 `demo-07-generics-advanced.ts`，同时执行严格类型检查与 Node 原生运行，验证 `DeepPartial` 跳过 `Date`/函数、`MakeOptional` + `Prettify`、`PickByValue`、`DistributiveOmit` 保留判别联合，以及强类型路径模板参数填充器 `buildPath`。
+
+```ts
+// demo-07-generics-advanced.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-07-generics-advanced.ts
+// 直接运行（Node 22.6+/24）：node demo-07-generics-advanced.ts
+import assert from 'node:assert/strict';
+
+// 1. Prettify + StrictOmit + MakeOptional + PickByValue
+type Prettify<T> = { [K in keyof T]: T[K] } & {};
+type StrictOmit<T, K extends keyof T> = Omit<T, K>;
+type MakeOptional<T, K extends keyof T> = Prettify<StrictOmit<T, K> & Partial<Pick<T, K>>>;
+type PickByValue<T, V> = { [K in keyof T as T[K] extends V ? K : never]: T[K] };
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+
+interface Article {
+  id: string;
+  title: string;
+  views: number;
+  publishedAt: Date;
+}
+
+type CreateArticleInput = MakeOptional<Article, 'id' | 'publishedAt'>;
+type NumericFields = PickByValue<Article, number>;
+
+function createArticle(input: CreateArticleInput): Article {
+  return {
+    id: input.id ?? 'auto-1',
+    title: input.title,
+    views: input.views,
+    publishedAt: input.publishedAt ?? new Date('2026-10-01T00:00:00Z'),
+  };
+}
+
+function sumNumericFields(obj: NumericFields): number {
+  return obj.views;
+}
+
+// 2. 跳过 Date / 函数的 DeepPartial
+type BuiltinAtomic = string | number | boolean | bigint | symbol | null | undefined | Date | RegExp | ((...args: never[]) => unknown);
+type DeepPartial<T> = T extends BuiltinAtomic
+  ? T
+  : T extends object
+    ? { [K in keyof T]?: DeepPartial<T[K]> }
+    : T;
+
+interface AppSettings {
+  server: { host: string; port: number };
+  updatedAt: Date;
+}
+function mergeSettings(base: AppSettings, patch: DeepPartial<AppSettings>): AppSettings {
+  return {
+    server: {
+      host: patch.server?.host ?? base.server.host,
+      port: patch.server?.port ?? base.server.port,
+    },
+    updatedAt: patch.updatedAt ?? base.updatedAt,
+  };
+}
+
+// 3. 模板字面量强类型路由构造器
+type ExtractRouteParams<P extends string> =
   P extends `${string}:${infer Param}/${infer Rest}`
-    ? Param | PathParams<`/${Rest}`>
+    ? Param | ExtractRouteParams<`/${Rest}`>
     : P extends `${string}:${infer Param}`
       ? Param
       : never;
 
-type Params = PathParams<'/user/:id/post/:postId'>;   // "id" | "postId"
-```
-
-这已经接近"类型体操"了——**够用就停**，别为了炫技写没人看得懂的类型。
-
----
-
-## 三个真用得上的自研工具类型
-
-### 1. `DeepPartial`（配置覆盖场景）
-
-```ts
-type DeepPartial<T> = T extends object
-  ? { [K in keyof T]?: DeepPartial<T[K]> }
-  : T;
-
-const defaults = { a: { b: 1, c: 2 } };
-function withDefaults(override: DeepPartial<typeof defaults>) {
-  return { ...defaults, ...override, a: { ...defaults.a, ...override.a } };
+function buildPath<P extends string>(
+  template: P,
+  params: Record<ExtractRouteParams<P>, string>,
+): string {
+  return template.replace(/:([A-Za-z0-9_]+)/g, (_m, key: string) => {
+    const val = (params as Record<string, string | undefined>)[key];
+    if (val === undefined) throw new Error(`Missing param: ${key}`);
+    return encodeURIComponent(val);
+  });
 }
+
+// 4. DistributiveOmit 保留判别联合结构
+type ApiEvent =
+  | { kind: 'click'; x: number; traceId: string }
+  | { kind: 'input'; value: string; traceId: string };
+type StrippedEvent = DistributiveOmit<ApiEvent, 'traceId'>;
+function describeEvent(e: StrippedEvent): string {
+  return e.kind === 'click' ? `x=${e.x}` : `v=${e.value}`;
+}
+
+// 执行断言
+const article = createArticle({ title: 'Mapped Types', views: 120 });
+assert.equal(article.id, 'auto-1');
+assert.equal(sumNumericFields({ views: article.views }), 120);
+
+const merged = mergeSettings(
+  { server: { host: 'localhost', port: 3000 }, updatedAt: new Date('2026-01-01T00:00:00Z') },
+  { server: { port: 8080 } },
+);
+assert.equal(merged.server.host, 'localhost');
+assert.equal(merged.server.port, 8080);
+
+const url = buildPath('/orgs/:orgId/posts/:postId', { orgId: 'acme', postId: '42' });
+assert.equal(url, '/orgs/acme/posts/42');
+
+assert.equal(describeEvent({ kind: 'click', x: 12 }), 'x=12');
+assert.equal(describeEvent({ kind: 'input', value: 'hi' }), 'v=hi');
+
+console.log('✅ demo-07-generics-advanced 全部断言通过');
 ```
-
-内置 `Partial` 只做一层，嵌套对象还得全部给——`DeepPartial` 才能写"只覆盖一半"。
-
-### 2. `PickByValue`（按值类型挑字段）
-
-```ts
-type PickByValue<T, V> = {
-  [K in keyof T as T[K] extends V ? K : never]: T[K];
-};
-
-type User = { id: string; name: string; age: number; vip: boolean };
-type StringFields = PickByValue<User, string>;   // { id: string; name: string }
-```
-
-表单场景很实用："只取所有字符串字段做输入框"。
-
-### 3. `MakeOptional`（部分字段可选）
-
-```ts
-type MakeOptional<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
-
-type UserPatch = MakeOptional<User, 'id' | 'name'>;  // 新建时这两个可以不传
-```
-
-比 `Partial<T>` 精确：只把"确实可选"的字段放宽。
 
 ---
 
-## 常见坑
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| `keyof` 拿到 `string \| number \| symbol` | 对象有索引签名 | 用 `Record<'a' \| 'b', X>` 收窄，或 `Exclude` 掉 |
-| `Pick<T, 'a'>` 报"不存在" | `'a'` 不在 `keyof T` | 检查字段名拼写与可选性 |
-| 映射类型把函数/数组也展开了 | 没做分支判断 | `T extends object ? ... : T`，并排除 `Function` |
-| `Capitalize<K>` 报错 | `K` 可能是 `string \| number \| symbol` | `Capitalize<string & K>` |
-| 工具类型嵌套三层后报错看不懂 | 类型太复杂 | 抽成命名的中间类型，报错会定位到具体那层 |
-| `Omit` 掉一个不存在的键不报错 | `Omit<T, K extends keyof any>` 过于宽松 | 自己写 `StrictOmit<T, K extends keyof T>` |
+| `Omit<User, 'naem'>` 拼错字段名居然零报错 | 标准库 `Omit` 的 `K` 约束是宽泛的 `keyof any` | 封装并使用 `StrictOmit<T, K extends keyof T>` |
+| 对判别联合套用 `Omit<Union, 'id'>` 后丢失所有分支特有字段 | `keyof Union` 只保留公共键，直接压扁了联合 | 改用 `DistributiveOmit<T, K>` |
+| `DeepPartial<Config>` 把 `Date` 或回调函数变成 `{}` | 递归条件只判断了 `T extends object` 未放行内置原子对象 | 递归前先拦截 `Date \| RegExp \| Function` |
+| `Capitalize<K>` 报 `symbol` 不能赋给 `string` | `keyof T` 包含 `symbol` 与 `number` | 写成 `Capitalize<string & K>` 过滤非字符串键 |
+| 模板字面量笛卡尔积报 `TS2590` 联合过于复杂 | 多层大联合相乘超过 TS 联合容量上限 | 缩小单个联合维度，或改用运行时校验函数 |
+| 悬停提示显示一长串 `Omit<A, ...> & Partial<Pick<...>>` 看不懂 | 交叉与映射嵌套未强制求值展平 | 外层套一层 `Prettify<T>` 改善 IDE 提示可读性 |
 
 ---
 
-## 验收清单
+## 8. 验收清单
 
-- [ ] 能默写 `Partial` / `Pick` / `Omit` / `Record` 的实现
-- [ ] 项目里至少有一个自研工具类型解决重复（而不是到处复制对象结构）
-- [ ] 会用 `as const` + `keyof typeof` 从常量表推导联合类型
-- [ ] 键重映射（`as` + `never`）用过一次（按值筛字段）
-- [ ] 能说清 `typeof` 用在"值→类型"、`keyof` 用在"类型→键"的区别
-- [ ] 没有写超过 3 层嵌套的工具类型（可读性红线）
+- [ ] 熟练用 `as const` + `typeof` + `keyof` + `[number]` 实现运行时常量与类型单一真相源
+- [ ] 能默写 `Partial` / `Required` / `Readonly` / `Pick` / `StrictOmit` / `Record` / `Exclude` 的实现
+- [ ] 会用键重映射 `as` + `never` 实现 `PickByValue`，并理解 `string & K` 的必要性
+- [ ] 知道内置 `Omit` 在拼写检查与判别联合上的两个坑，并知道 `StrictOmit` 与 `DistributiveOmit`
+- [ ] 写递归映射类型（如 `DeepPartial`）时记得跳过函数、`Date`、`RegExp`
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-07-generics-advanced.ts`
 
 ---
 
-## 练习
+## 9. 练习
 
-1. **手写一遍再对比**：不看文档写出 `MyOmit`，然后用 `tsd` 或 `expect-type` 断言与内置 `Omit` 行为一致。  
-   *自检*：能说出 `Omit` 为什么是 `Pick + Exclude`。
-2. **做 `PickByValue`**：给一个混合类型的对象，挑出所有 `number` 字段，用于"只读数值字段"的场景。  
-   *自检*：故意让某个字段类型是 `number | undefined`，确认它是否被选中（取决于 `extends` 判定）。
-3. **解析路由参数**：用模板字面量类型从 `'/user/:id/post/:postId'` 提取 `"id" | "postId"`。  
-   *自检*：能解释递归为什么终止（最后一段不含 `/`）。
+1. **验证内置 `Omit` 破坏判别联合并修复**：定义 `type Shape = { kind: 'circle'; r: number; id: string } | { kind: 'rect'; w: number; id: string }`，分别对比 `Omit<Shape, 'id'>` 和 `DistributiveOmit<Shape, 'id'>` 的悬停结果。  
+   **自检**：前者只剩 `{ kind: 'circle' | 'rect' }`（`r` 和 `w` 全丢失），后者完整保留两个分支的 `r` 与 `w`。
+2. **实现 `OmitByValue<T, V>`**：与 `PickByValue` 相反，剔除所有值类型可赋给 `V` 的字段（例如从模型里剔除所有函数方法得到纯数据快照 `DataOnly<T>`）。  
+   **自检**：对含 `id: string`、`age: number`、`save(): void` 的类实例，`DataOnly<Instance>` 只保留 `{ id: string; age: number }`。
+3. **扩展 `buildPath` 支持可选查询串**：让 `buildPath('/users/:id', { id: '7' }, { tab: 'posts' })` 在缺传 `id` 或多传无关路径键时均编译报错，并正确拼接 `?tab=posts`。  
+   **自检**：`buildPath('/users/:id', { id: '7' }, { tab: 'posts' })` 输出 `'/users/7?tab=posts'`，把 `{ id: '7' }` 改成 `{ uid: '7' }` 报编译错。

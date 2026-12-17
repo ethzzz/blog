@@ -7,192 +7,360 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## 先立一条：参数由调用方给，返回值由实现方定
+## 1. 先立一条核心直觉：参数由调用方给，返回值由实现方定
 
-这句话解释了函数类型里 80% 的报错：
-
-- **参数**：调用方传什么，实现方就得能接住 → 所以参数类型是**逆变**（实现方可以更宽）；
-- **返回值**：实现方给什么，调用方就得能用 → 所以返回值是**协变**（实现方可以更窄）。
-
-记不住没关系，记住一个例子就够（下面"回调逆变"一节）。
+**结论**：函数类型兼容性里 80% 的反直觉报错，都能靠这一句话瞬间想通：
+- **返回值是协变的（Covariant）**：契约要求返回「动物（宽）」，你的实现返回「猫（窄）」完全安全——调用方拿去当动物用不会出任何问题；
+- **参数是逆变的（Contravariant）**：契约承诺会传进来「任意动物（宽）」，你的实现如果只接收「猫（窄）」就极度危险——万一传进来一只狗，你调用 `animal.meow()` 立刻崩溃！所以你的实现参数必须**一样宽或更宽**。
 
 ---
 
-## 基础写法
+## 2. 函数签名的基础写法与 `void` 返回值的隐藏特例
 
 ```ts
-// 函数声明
-function add(a: number, b: number): number { return a + b; }
+// 1) 导出的公共函数：强烈建议显式标注返回类型
+// 好处：防止内部重构不小心改了返回值却一路把报错甩到 10 个调用点，也显著加快 tsc 推断速度
+export function calcTotal(price: number, qty: number, taxRate = 0.06): number {
+  return Math.round(price * qty * (1 + taxRate) * 100) / 100;
+}
 
-// 函数表达式（返回类型可省，让 TS 推断）
-const sub = (a: number, b: number) => a - b;
+// 2) 独立类型别名（用于回调契约）
+type EventHandler = (eventName: string, payload?: unknown) => void;
 
-// 类型别名（推荐：可复用、报错好看）
-type Handler = (event: string, payload?: unknown) => void;
-
-// 对象里的方法简写
-interface Service {
-  fetch(id: string): Promise<void>;
+// 3) 可选参数必须在必选参数之后；参数超过 3 个一律改成对象配置参数
+interface RetryOptions {
+  maxAttempts: number;
+  delayMs?: number;
+  onRetry?: (attempt: number, error: unknown) => void;
 }
 ```
 
-可选参数与默认值：
+### 2.1 `() => void` 为什么允许传入「有返回值的函数」？
+
+这是一个几乎每个人都会困惑一次的 TS 特例：
 
 ```ts
-function greet(name: string, greeting = '你好'): string   // greeting?: string 由默认值推断
-function retry<T>(fn: () => T, times?: number): T          // 可选 → number | undefined
+type VoidCallback = () => void;
+
+// ✅ 合法！当函数类型注解返回 void 时，TS 允许实现返回任意值（语义是：调用方会忽略返回值）
+const cb: VoidCallback = () => 123;
+
+// 这就是为什么下面这行经典代码在 TS 里不会报错：
+const dst: number[] = [];
+[1, 2, 3].forEach((n) => dst.push(n)); // Array.prototype.push 返回 number，而 forEach 回调要求 void！
+
+// ⚠️ 但直接在函数声明体上写 `: void` 返回值注解时，显式 return 非 undefined 值依然报错：
+function strictVoid(): void {
+  // return 123; // ❌ TS2322: Type 'number' is not assignable to type 'void'
+}
 ```
 
-⚠️ 可选参数必须在必选参数之后（`(a?: string, b: number)` 非法）——这是 JS 的调用语义决定的。
+**机制**：`() => void` 作为回调契约时，表达的是「**调用方不关心、也不会使用你的返回值**」，而不是「你绝不能返回东西」。如果你真的要禁止回调返回任何值，只能写 `() => undefined`。
 
 ---
 
-## 重载：只在"输入输出强相关"时才用
+## 3. 函数重载：什么时候真需要，以及三个更好的替代方案
 
-重载（overload）适合这种场景：**参数类型决定返回类型**，且实现内部要做判别。
+**结论**：函数重载（Overload）用来表达「**不同形态的输入精确对应不同形态的输出**」。但重载的维护成本很高，工程上按下面优先级能不用就不用：
+
+| 优先级 | 方案 | 适用场景 | 例子 |
+| --- | --- | --- | --- |
+| 1 | **可选参数 / 联合参数** | 返回类型不随参数变化 | `function pad(s: string, len?: number): string` |
+| 2 | **泛型 + 索引/条件类型** | 输入输出有映射表或数学关系 | `function get<K extends keyof Store>(k: K): Store[K]` |
+| 3 | **判别联合参数** | 参数本身带 `kind`/`type` 字段 | `(req: { type: 'id'; id: number } \| { type: 'slug'; slug: string })` |
+| 4 | **函数重载** | 无法用上面三者简洁表达（如兼容多套旧 API） | `parse(s: string): Obj; parse(o: Obj): string;` |
 
 ```ts
-// 输入是 string → 输出对象；输入是对象 → 输出 string
-function parse(input: string): Record<string, unknown>;
-function parse(input: Record<string, unknown>): string;
-function parse(input: string | Record<string, unknown>) {
-  return typeof input === 'string' ? JSON.parse(input) : JSON.stringify(input);
+// 重载的三条硬规则：
+// 1. 最具体的重载签名必须写在最前面（TS 按从上到下第一个匹配命中）
+// 2. 最后一个「实现签名」对外部调用方完全不可见！
+// 3. 实现签名的参数和返回值必须兼容上面所有重载签名
+function serializeOrParse(input: string): Record<string, unknown>;
+function serializeOrParse(input: Record<string, unknown>): string;
+function serializeOrParse(
+  input: string | Record<string, unknown>,
+): string | Record<string, unknown> {
+  if (typeof input === 'string') {
+    const parsed: unknown = JSON.parse(input);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new TypeError('Expected JSON object');
+    }
+    return parsed as Record<string, unknown>;
+  }
+  return JSON.stringify(input);
 }
+
+const obj = serializeOrParse('{"ok":true}'); // 精确推断为 Record<string, unknown>
+const str = serializeOrParse({ ok: true });  // 精确推断为 string
+// 注意：直接把一个 string | Record<string, unknown> 联合变量传进去会报错！
+// 因为重载不会自动对联合入参做分发（除非你再补一条联合重载或改用条件类型）
 ```
-
-三个替代方案，优先级从高到低：
-
-| 方案 | 适用 | 例子 |
-| --- | --- | --- |
-| **泛型 + 条件类型** | 关系可以用类型表达 | `function first<T>(arr: T[]): T` |
-| **判别联合参数** | 输入有 `kind` 之类的标记 | `(arg: { kind: 'a'; a: number } \| { kind: 'b'; b: string })` |
-| **真重载** | 上述都不行（如库的兼容签名） | `parse` 上面那个 |
-
-重载的**代价**：每个签名都要手写一遍，且实现签名对调用方不可见——**能用泛型就别用重载**。
 
 ---
 
-## `this` 参数：只在写回调/工具函数时需要
+## 4. `this` 伪参数：让编译器守住你的调用方式
+
+**结论**：TypeScript 允许把 `this: Context` 写在函数形参列表的**第一位**。它不是运行时的真实参数（编译后会被完全擦除，`fn.length` 也不算它），而是用来告诉编译器「调用我时，`this` 必须是什么类型」。
 
 ```ts
-function bindLabel(this: HTMLElement, text: string) {
-  this.textContent = text;
+interface CounterCtx {
+  count: number;
 }
 
-const btn = document.querySelector('button')!;
-bindLabel.call(btn, '提交');   // ✅ this 被检查为 HTMLElement
-bindLabel('提交');             // ❌ 没有 this 绑定，编译报错
-```
+function incrementBy(this: CounterCtx, step: number): number {
+  this.count += step;
+  return this.count;
+}
 
-`this` 参数是**编译期的假参数**（运行时不占位）。日常业务代码很少需要；常见于 jQuery 风格的工具函数与 Vue 2 的 options API 类型。
+const state: CounterCtx = { count: 10 };
+incrementBy.call(state, 5); // ✅ 合法，返回 15
+// incrementBy(5);          // ❌ TS2684: The 'this' context of type 'void' is not assignable to 'CounterCtx'
+
+// 也可以显式声明 this: void，禁止在回调里意外引用 this
+function onReady(callback: (this: void, ts: number) => void) {
+  callback(Date.now());
+}
+```
 
 ---
 
-## 回调逆变：为什么"我传了个更具体的函数反而报错"
+## 5. 回调逆变与「函数属性 vs 方法简写」的惊人差异
+
+**结论**：开启 `strictFunctionTypes: true`（包含在 `strict` 内）后，函数参数采用**逆变检查**——但有一个至关重要的规范特例：**`interface` 里的「函数属性语法」是逆变的，「方法简写语法」依然保持双变（Bivariant）**！
 
 ```ts
-type Listener = (e: Event) => void;
+interface BaseEvent {
+  type: string;
+}
+interface ClickEvent extends BaseEvent {
+  clientX: number;
+}
 
-function on(event: string, listener: Listener) {}
+// 1) 函数属性语法（strictFunctionTypes 下严格逆变，安全！）
+interface StrictBus {
+  on: (handler: (e: BaseEvent) => void) => void;
+}
 
-// ❌ 报错：Type '(e: MouseEvent) => void' is not assignable to type '(e: Event) => void'
-on('click', (e: MouseEvent) => {});
+// 2) 方法简写语法（故意保持双变，为了兼容 Array<T> 等内置标准库接口）
+interface LooseBus {
+  on(handler: (e: BaseEvent) => void): void;
+}
 
-// ✅ 反方向可以
-const l: (e: MouseEvent) => void = (e: Event) => {};
+const handleClick = (e: ClickEvent) => e.clientX;
+
+// 为什么严格模式下 StrictBus 会拒绝 handleClick？
+// 因为 StrictBus 可能触发一个只有 { type: 'keydown' } 的 BaseEvent，
+// 此时 handleClick 读取 e.clientX 就会变成 undefined！
+declare const strictBus: StrictBus;
+declare const looseBus: LooseBus;
+// strictBus.on(handleClick); // ❌ 逆变拦截，安全防住运行时隐患！
+looseBus.on(handleClick);     // ⚠️ 双变放行（存在类型漏洞）
 ```
 
-原因：`on` 承诺"我会用**任意** Event 调用你的 listener"，而你的函数只能处理 `MouseEvent`；万一它传进来的是 `KeyboardEvent`，你的函数就会在 `e.clientX` 上炸。
-
-**这就是"参数逆变"的实际含义**：作为参数传入的函数，其参数类型必须**更宽或相等**。
-
-日常怎么绕：
-
-```ts
-// 1. 在回调内部自己收窄（最推荐）
-on('click', (e) => {
-  const ev = e as MouseEvent;   // 或 if (e instanceof MouseEvent)
-});
-
-// 2. 让库的签名更精确（自己写的库）
-function on<E extends Event>(event: string, listener: (e: E) => void) {}
-```
-
-规则：`strictFunctionTypes` 打开时，**函数类型的位置**（作为参数）才做逆变检查，**方法简写**位置（`obj.method(e: Event)`）仍按双变处理——这是 TS 为兼容 JS 生态留的口子。
+**工程解法**：
+- 写你自己的事件总线/回调 API 时，如果不希望丢失类型安全，优先用**函数属性语法**或**泛型映射表** `on<K extends keyof EventMap>(name: K, cb: (e: EventMap[K]) => void)`；
+- 消费第三方宽泛回调（如 `(e: Event) => void`）时，在回调内部用 `instanceof` 或类型守卫收窄，不要用 `as` 盲转。
 
 ---
 
-## 返回 `never`：让"不可能"变成类型
+## 6. 返回 `never`、类型谓词与断言函数（`asserts x is T`）
+
+TypeScript 提供三种专门影响 **控制流分析**（Control Flow Analysis）的函数返回类型：
+
+1. **`: never`**：告诉编译器「调用完这个函数后，后面的代码永远不可能到达」，常用于抛错封装函数 `fail(msg): never`；
+2. **`: x is T`（类型谓词 Type Predicate）**：返回 `boolean`，用于 `if (isUser(v))` 或 `arr.filter(isNonNull)` 精确收窄；
+3. **`: asserts x is T` / `: asserts cond`（断言函数 Assertion Function）**：如果不满足条件就 `throw`，一旦正常返回，**后续整块作用域里 `x` 自动收窄为 `T`**，无需写 `if` 嵌套！
 
 ```ts
-// 1. 永不返回（抛错/死循环）
-function fail(msg: string): never {
-  throw new Error(msg);
+// 1) 断言函数必须使用「函数声明」或带显式类型注解的 const，否则 TS 报 TS2775
+function assertIsRecord(val: unknown, label = 'value'): asserts val is Record<string, unknown> {
+  if (typeof val !== 'object' || val === null || Array.isArray(val)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
 }
 
-// 2. 断言函数：调用后，TS 相信参数是某类型
-function assertIsString(v: unknown): asserts v is string {
-  if (typeof v !== 'string') throw new TypeError('期望 string');
+// 2) 配合条件断言 asserts condition
+function assertDefined<T>(val: T | null | undefined, name: string): asserts val is T {
+  if (val === null || val === undefined) {
+    throw new Error(`Missing required field: ${name}`);
+  }
 }
 
-function handle(v: unknown) {
-  assertIsString(v);
-  v.toUpperCase();      // ✅ 之后 v 是 string
+function extractUserName(raw: unknown): string {
+  assertIsRecord(raw, 'payload');
+  // 从这一行起，raw 已经自动收窄为 Record<string, unknown>！
+  const name = raw['name'];
+  if (typeof name !== 'string') throw new TypeError('name must be string');
+  return name.trim();
 }
 ```
 
-`asserts x is T` 是**唯一能让"函数调用"改变类型收窄**的手段（普通类型守卫返回 boolean，必须写在 `if` 里）。校验库（zod 的 `parse`、Node 的 `assert`）都靠这个机制。
+**坑与边界**：TypeScript **不会验证断言函数内部逻辑写得对不对**！如果你在 `assertIsString(x)` 里忘了 `throw` 就返回了，编译器会傻傻相信 `x` 已经是 `string`，线上照样崩。断言函数属于高信任基础设施，必须配齐单元测试。
 
 ---
 
-## 调用签名与构造签名
+## 7. 调用签名、构造签名与可复用高阶签名
+
+当一个值「既是函数又有挂在自身上的属性」（如 Express 的 `app`、带 `.cancel()` 的 `debounce` 函数），或需要把「类构造函数本身」当参数传入工厂函数时，使用**调用签名**和**构造签名**：
 
 ```ts
-// 可调用对象
-interface Callable {
-  (x: number): string;
-  description: string;      // 还能带属性
+// 带额外属性的可调用对象
+interface DebouncedFn<Args extends unknown[]> {
+  (...args: Args): void;
+  cancel(): void;
 }
 
-// 可 new 的对象
-interface Constructable {
-  new (x: number): { value: number };
+// 构造签名：接收一个可用 new 调用的类（含抽象构造签名 abstract new）
+type Constructor<T, Args extends unknown[] = unknown[]> = new (...args: Args) => T;
+
+function instantiate<T, Args extends unknown[]>(Ctor: Constructor<T, Args>, ...args: Args): T {
+  return new Ctor(...args);
 }
 ```
 
-这类写法主要在**描述第三方库**（如 `express()` 既能调用又有属性）时用，业务代码几乎不需要。
+---
+
+## 8. 完整可运行 Demo：`demo-04-function-types.ts`
+
+保存为 `demo-04-function-types.ts`，同时执行严格类型检查与 Node 原生运行，验证重载、泛型映射替代重载、`this` 伪参数校验、`asserts x is T` 断言收窄、`DebouncedFn` 调用签名与 `Constructor<T>` 构造签名。
+
+```ts
+// demo-04-function-types.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-04-function-types.ts
+// 直接运行（Node 22.6+/24）：node demo-04-function-types.ts
+import assert from 'node:assert/strict';
+
+// 1. 函数重载：输入输出强相关
+function codec(input: string): Record<string, unknown>;
+function codec(input: Record<string, unknown>): string;
+function codec(input: string | Record<string, unknown>): string | Record<string, unknown> {
+  if (typeof input === 'string') {
+    const parsed: unknown = JSON.parse(input);
+    assertIsPlainObject(parsed, 'json');
+    return parsed;
+  }
+  return JSON.stringify(input);
+}
+
+// 2. 断言函数 asserts val is T（调用即收窄后续作用域）
+function assertIsPlainObject(val: unknown, label: string): asserts val is Record<string, unknown> {
+  if (typeof val !== 'object' || val === null || Array.isArray(val)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+}
+
+// 3. 泛型映射替代冗长重载：类型安全且只需写 1 个签名
+interface ConfigSchema {
+  port: number;
+  host: string;
+  debug: boolean;
+}
+const DEFAULT_CONFIG: ConfigSchema = { port: 8080, host: '127.0.0.1', debug: false };
+function getConfig<K extends keyof ConfigSchema>(key: K): ConfigSchema[K] {
+  return DEFAULT_CONFIG[key];
+}
+
+// 4. this 伪参数校验
+interface Accumulator {
+  total: number;
+}
+function addToTotal(this: Accumulator, delta: number): number {
+  this.total += delta;
+  return this.total;
+}
+
+// 5. 带附加属性的调用签名 + 构造签名工厂
+interface CancellableRunner<T> {
+  (): T | null;
+  cancel(): void;
+  readonly cancelled: boolean;
+}
+function makeOnceRunner<T>(fn: () => T): CancellableRunner<T> {
+  let cancelled = false;
+  const runner = (() => (cancelled ? null : fn())) as CancellableRunner<T>;
+  runner.cancel = () => {
+    cancelled = true;
+  };
+  Object.defineProperty(runner, 'cancelled', {
+    get: () => cancelled,
+    enumerable: true,
+  });
+  return runner;
+}
+
+type Constructor<T, Args extends unknown[]> = new (...args: Args) => T;
+function createInstance<T, Args extends unknown[]>(Ctor: Constructor<T, Args>, ...args: Args): T {
+  return new Ctor(...args);
+}
+
+class Greeter {
+  readonly name: string;
+  constructor(name: string) {
+    this.name = name;
+  }
+  hi(): string {
+    return `Hi, ${this.name}`;
+  }
+}
+
+// 执行断言
+const decoded = codec('{"role":"admin"}');
+assert.equal(decoded['role'], 'admin');
+assert.equal(codec({ role: 'admin' }), '{"role":"admin"}');
+
+const port: number = getConfig('port');
+const host: string = getConfig('host');
+assert.equal(port, 8080);
+assert.equal(host, '127.0.0.1');
+
+const acc: Accumulator = { total: 10 };
+assert.equal(addToTotal.call(acc, 5), 15);
+
+const onceRun = makeOnceRunner(() => 42);
+assert.equal(onceRun(), 42);
+onceRun.cancel();
+assert.equal(onceRun.cancelled, true);
+assert.equal(onceRun(), null);
+
+const g = createInstance(Greeter, 'TS');
+assert.equal(g.hi(), 'Hi, TS');
+
+console.log('✅ demo-04-function-types 全部断言通过');
+```
 
 ---
 
-## 常见坑
+## 9. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 传 `(e: MouseEvent) => void` 给 `(e: Event) => void` 报错 | 参数逆变 | 回调参数标成 `Event`，内部收窄 |
-| 重载写了 5 个签名还是报错 | 实现签名与重载签名不兼容 | 实现签名用联合类型（对调用方不可见） |
-| `this` 在回调里是 `any` | 没标 `this` 参数 | 用箭头函数，或显式声明 `this: T` |
-| 函数返回 `void`，但里面 `return value` | `void` 允许返回任意值被忽略 | 需要返回值就别标 void |
-| 可选参数放在必选参数前 | 语法限制 | 调整顺序，或用对象参数 `{ a?, b }` |
-| 断言函数用 `boolean` 返回 | 返回 boolean 不是断言 | 改成 `asserts x is T` 且**不返回值** |
+| 传 `(e: MouseEvent) => void` 给 `(e: Event) => void` 报 TS2345 | 函数参数严格逆变，更窄的参数不安全 | 回调参数按契约写 `Event`，内部用 `instanceof` 收窄，或将库改为泛型映射 |
+| 把联合变量 `string \| Record<string, unknown>` 传给重载函数报错 | TS 重载按单条签名匹配，不会自动对联合入参做分发 | 补一条联合重载，或优先改用泛型 + 条件类型 |
+| 断言函数写成 `const assertOk = (x: unknown): asserts x is string => ...` 报 TS2775 | 箭头函数变量若未显式标注完整函数类型，TS 拒绝参与控制流分析 | 用 `function assertOk(...): asserts x is string {}` 函数声明 |
+| 标了 `() => void` 的回调里 `return 123` 居然不报错 | 回调签名返回 `void` 表示「忽略返回值」 | 这是有意设计；若确实禁止返回值需改标 `() => undefined` |
+| 重载实现签名里加了额外参数但调用方用不到 | 实现签名对调用方完全隐藏，只有上面的重载签名可见 | 所有允许外部调用的组合都必须列出重载签名 |
+| 写接口时用了方法简写 `on(cb: ...): void` 漏掉了不安全回调 | 方法简写默认双变，绕开了 `strictFunctionTypes` | 需要严格逆变检查的回调 API 改用函数属性语法 `on: (cb: ...) => void` |
+| 断言函数忘了 `throw` 导致运行时空指针 | TS 信任断言函数声明，不会证明函数体真的抛了错 | 为每个断言函数编写正向 + 抛错单元测试 |
 
 ---
 
-## 验收清单
+## 10. 验收清单
 
-- [ ] 公共函数都有显式返回类型（避免"改实现悄悄改了 API"）
-- [ ] 没有为了兼容而写 5 个以上重载（能用泛型/判别联合就换掉）
-- [ ] 回调参数类型与库签名一致（不靠 `as` 硬塞）
-- [ ] 校验类函数用 `asserts x is T`，而不是返回 boolean 让人手写 if
-- [ ] 能解释"为什么把更具体的回调传进去会报错"
-- [ ] 参数超过 3 个的函数，考虑改成对象参数（可读性 + 可选字段）
+- [ ] 能用「调用方给参数（逆变）、实现方给返回值（协变）」解释函数子类型兼容性
+- [ ] 公共导出函数均显式标注返回类型，超过 3 个参数使用对象配置参数
+- [ ] 知道 `() => void` 作为回调契约为何允许返回非 `undefined` 值
+- [ ] 能用泛型映射或判别联合替代不必要的函数重载，避免重载泛滥
+- [ ] 清楚 `interface` 里方法简写（双变）与函数属性（严格逆变）的安全差别
+- [ ] 能规范编写 `this` 伪参数、`: never` 兜底与 `asserts x is T` 断言函数
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-04-function-types.ts`
 
 ---
 
-## 练习
+## 11. 练习
 
-1. **复现一次逆变报错**：写 `function on(cb: (e: Event) => void)`，传入 `(e: MouseEvent) => void`，读报错原文。  
-   *自检*：能用自己的话说明"为什么这个赋值不安全"。
-2. **把重载改成泛型**：把 `function get(key: 'a'): A; function get(key: 'b'): B;` 改成 `function get<K extends 'a' | 'b'>(key: K): Map[K]` 的形式。  
-   *自检*：调用方仍能拿到精确类型，且少写了两行签名。
-3. **写一个断言函数并验证收窄**：`assertIsArray(v): asserts v is unknown[]`，在调用后直接 `v.map`，确认不再报错。  
-   *自检*：能解释"断言函数必须抛错或返回，否则类型是假的"。
+1. **对比方法简写与函数属性的逆变检查**：定义两个接口 `StrictListenerBox { set: (fn: (x: string | number) => void) => void }` 和 `LooseListenerBox { set(fn: (x: string | number) => void): void }`，尝试向两者都传入 `(x: string) => x.toUpperCase()`。  
+   **自检**：`StrictListenerBox` 必须在编译期报错拦截，`LooseListenerBox` 不报错，并能说出运行时传 `42` 进去会发生什么。
+2. **用泛型索引消除 4 条重载**：把一个按 `'string' | 'number' | 'boolean' | 'date'` 四个键返回不同默认值的 4 重载函数，重构成 1 个泛型映射函数 `getDefault<K extends keyof Defaults>(k: K): Defaults[K]`。  
+   **自检**：`getDefault('date')` 依然精确推断为 `Date`，且函数签名从 5 行减为 1 行。
+3. **写一个带单元测试的断言函数 `assertNonEmptyString`**：检查 `unknown` 值是去空白后非空的 `string`，否则抛出 `TypeError`。  
+   **自检**：分别传入 `'  ok  '`、`'   '`、`123`、`null` 四个用例，只有第一个通过且后续代码可直接调用 `.toUpperCase()` 无需再判类型。

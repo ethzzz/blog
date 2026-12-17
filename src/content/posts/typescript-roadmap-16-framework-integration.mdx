@@ -7,224 +7,277 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## 通用心法：类型要"取"，不要"抄"
+## 1. 跨框架通用心法：类型永远要「取」，不要「抄」
 
-新手最常见的做法是把别人的类型抄一遍：
+**结论**：不管是 React、Vue 还是 Node 后端，集成第三方组件库或 SDK 时最致命的坏习惯，就是手动把对方的 props 或选项类型重抄一遍。只要上游升级改了一个属性名或加了一个新变体，你手抄的那份立刻过时。
 
-```ts
-// ❌ 抄：组件库改了 props，你的类型不会跟着变
-interface ButtonProps {
-  type?: 'primary' | 'default';
-  size?: 'small' | 'large';
-  onClick?: (e: React.MouseEvent) => void;
-}
-```
-
-正确做法是从源类型**推导**：
-
-```ts
-// ✅ 取：源组件加了 props，你自动获得
-type ButtonProps = React.ComponentProps<typeof Button>;
-```
-
-这条心法适用于 90% 的"包装现有组件"场景，也适用于第三方库（`Parameters<typeof fn>`、`ReturnType<typeof fn>`）。
+正确姿势是**永远从源符号通过工具类型反向提取**：
+- **包装 React 组件**：`React.ComponentPropsWithoutRef<typeof BaseButton>` / `React.ComponentProps<'input'>`；
+- **包装任意函数/API**：`Parameters<typeof fn>`、`ReturnType<typeof fn>`、`Awaited<ReturnType<typeof asyncFn>>`；
+- **包装表单/校验对象**：`z.infer<typeof Schema>`；
+- **扩展而非覆盖冲突字段**：`Omit<React.ComponentPropsWithoutRef<'input'>, 'size'> & { size?: 'sm' | 'md' | 'lg' }`（原生 `<input>` 有 `size: number`，不先 `Omit` 直接 `&` 会把 `size` 交叉成 `never`！）。
 
 ---
 
-## React
+## 2. React + TypeScript 现代最佳实践（React 18 / 19）
 
-### 组件的类型该怎么写
+### 2.1 为什么现代 React 代码不再推荐 `React.FC`
+
+1. **无法表达泛型组件**：`const List: React.FC<ListProps<T>>` 语法上根本写不出来；
+2. **默认 `children` 历史包袱与多余类型噪声**：普通函数声明直接写 props 与显式 `children?: React.ReactNode` 更清晰、报错栈更短；
+3. **React 19 重大简化**：`ref` 已经直接成为普通 prop（不再需要笨重的 `forwardRef` 泛型体操！），配合 `React.ComponentPropsWithRef<'button'>` 即可同时透传 `ref` 与全部原生按钮属性。
 
 ```tsx
-// 1) 普通函数组件：不用 React.FC（它曾隐式带 children，且不利于泛型）
-function Card({ title, children }: { title: string; children?: React.ReactNode }) {
-  return <section><h3>{title}</h3>{children}</section>;
+// 1) 普通组件 + 透传原生属性（用 Omit 避开与原生属性同名的冲突）
+type FieldInputProps = Omit<React.ComponentPropsWithRef<'input'>, 'size'> & {
+  label: string;
+  size?: 'sm' | 'md' | 'lg';
+};
+
+export function FieldInput({ label, size = 'md', ref, ...rest }: FieldInputProps) {
+  return (
+    <label data-size={size}>
+      <span>{label}</span>
+      <input ref={ref} {...rest} />
+    </label>
+  );
 }
 
-// 2) 需要透传原生属性
-type InputProps = React.ComponentPropsWithoutRef<'input'> & { label: string };
-
-// 3) 需要 ref
-type FancyProps = React.ComponentPropsWithRef<'button'>;
-```
-
-### 事件类型：三条规律
-
-```tsx
-// 1. 原生事件：React.XxxEvent<元素>
-const onChange = (e: React.ChangeEvent<HTMLInputElement>) => e.target.value;
-
-// 2. 直接内联：从参数位置"取"类型，最省事
-<button onClick={(e) => { /* e 自动是 MouseEvent<HTMLButtonElement> */ }} />
-
-// 3. 自定义事件的载荷：自己定义
-type SelectEvent = { value: string; source: 'click' | 'keyboard' };
-```
-
-⚠️ `e.target` 与 `e.currentTarget` 的区别：`target` 是事件源头（可能是子元素，类型宽），`currentTarget` 是绑定元素（类型准）。**取值用 `currentTarget`**。
-
-### 泛型组件
-
-```tsx
-interface ListProps<T> {
-  items: T[];
-  renderItem: (item: T, index: number) => React.ReactNode;
+// 2) 泛型组件：用普通 function 声明，T 从 items 自动推导并联动到 renderItem 与 keyExtractor
+interface DataListProps<T> {
+  readonly items: readonly T[];
+  readonly keyExtractor: (item: T) => string;
+  readonly renderItem: (item: T) => React.ReactNode;
 }
 
-// 注意写法：函数声明 + 泛型参数，别用 React.FC<T>
-function List<T>({ items, renderItem }: ListProps<T>) {
-  return <ul>{items.map((it, i) => <li key={i}>{renderItem(it, i)}</li>)}</ul>;
-}
-
-// 推断正确：T 从 items 推出
-<List items={users} renderItem={(u) => u.name} />
-```
-
-`React.FC<T>` 无法表达泛型，这是它在新代码里被弃用的主要原因之一。
-
-### Context
-
-```tsx
-type Theme = { mode: 'light' | 'dark'; setMode: (m: Theme['mode']) => void };
-
-const ThemeCtx = React.createContext<Theme | null>(null);
-
-export function useTheme(): Theme {
-  const v = React.useContext(ThemeCtx);
-  if (!v) throw new Error('useTheme 必须在 ThemeProvider 内使用');
-  return v;      // ✅ 返回非空类型，调用方不用判空
+export function DataList<T>({ items, keyExtractor, renderItem }: DataListProps<T>) {
+  return (
+    <ul>
+      {items.map((item) => (
+        <li key={keyExtractor(item)}>{renderItem(item)}</li>
+      ))}
+    </ul>
+  );
 }
 ```
 
-这个"内部判空 + 对外非空"的包装，能消掉全项目里成百上千个 `ctx?.`。
+### 2.2 事件处理器：`currentTarget` 永远比 `target` 准确
+
+```tsx
+// ✅ 内联回调自动获得精确事件类型，不需要手背事件名
+// 如需抽成独立函数，从绑定元素的角度选型，并用 currentTarget（不是 target！）
+function handleInputChange(e: React.ChangeEvent<HTMLInputElement>) {
+  // e.currentTarget 精确是 HTMLInputElement；e.target 可能是内部子元素（EventTarget）
+  return e.currentTarget.value.trim();
+}
+```
+
+### 2.3 Context 的「内部判空 + 对外非空 Hook」工厂
+
+不要让全项目 50 个消费组件每次 `useContext(AuthCtx)` 之后都写 `if (!auth) return null` 或 `auth!.user`。把判空收口进一个通用工厂，全项目消费点直接拿到非空精确类型：
+
+```ts
+// 一次封装，全项目所有 Context 复用
+function createSafeContext<T>(displayName: string) {
+  const Ctx = React.createContext<T | null>(null);
+  Ctx.displayName = displayName;
+
+  function useSafeContext(): T {
+    const value = React.useContext(Ctx);
+    if (value === null) {
+      throw new Error(`use${displayName} must be used within ${displayName}.Provider`);
+    }
+    return value;
+  }
+
+  return [Ctx.Provider, useSafeContext] as const;
+}
+```
 
 ---
 
-## Vue 3
+## 3. Vue 3 + TypeScript（`<script setup lang="ts">`，Vue 3.3–3.5）
+
+Vue 3.3+ 已经全面支持泛型组件（`<script setup lang="ts" generic="T extends { id: string }">`）、元组 `defineEmits`、`defineSlots` 与 Vue 3.5 的**响应式 Props 解构**（不再需要啰嗦的 `withDefaults`！）和 `useTemplateRef`：
 
 ```vue
-<script setup lang="ts">
-// defineProps：两种写法，泛型写法更简洁
-const props = defineProps<{
-  title: string;
-  items?: Item[];
-  mode?: 'list' | 'grid';
+<script setup lang="ts" generic="T extends { id: string }">
+import { useTemplateRef } from 'vue';
+
+// 1) Vue 3.5+ 响应式解构直接给默认值，无需 withDefaults 包装
+const { items, emptyText = '暂无数据' } = defineProps<{
+  items: readonly T[];
+  emptyText?: string;
 }>();
 
-// 需要默认值：withDefaults
-const props2 = withDefaults(defineProps<{ size?: number }>(), { size: 1 });
-
-// defineEmits：用类型签名，事件名与载荷一起约束
+// 2) 元组签名 defineEmits：事件名与参数个数/类型严格联动
 const emit = defineEmits<{
-  select: [id: string];              // 3.3+ 元组语法
-  'update:modelValue': [v: string];
+  select: [item: T, index: number];
+  clear: [];
 }>();
 
-emit('select', 'a');                 // ✅
-emit('select');                      // ❌ 缺参数
+// 3) Vue 3.4+ defineModel：一行搞定 v-model 双向绑定类型
+const keyword = defineModel<string>('keyword', { default: '' });
+
+// 4) Vue 3.5+ useTemplateRef：精确绑定模板 ref 元素类型
+const listEl = useTemplateRef<HTMLUListElement>('list-el');
 </script>
 ```
 
-运行时 props（需要复杂默认值或校验时）：
+**注意事项**：Vue 项目做 CI 类型检查必须跑 **`vue-tsc --noEmit`**，而不是裸 `tsc --noEmit`——因为原生 `tsc` 不认识 `.vue` 单文件组件模板里的表达式与 `defineProps` 宏！
+
+---
+
+## 4. Node.js 服务端集成：环境变量、HTTP 请求与框架扩充
+
+1. **必备基础包**：安装 `@types/node`（主版本号尽量对齐当前运行时的 Node LTS 主版本，如 Node 22 对齐 `@types/node@^22`），否则会用出目标运行环境不存在的新 API；
+2. **`process.env` 统一收口到 `src/env.ts`**：绝不在业务代码里散落 `process.env.REDIS_HOST!`，而是启动时集中校验并导出强类型只读常量对象 `env`；
+3. **Web 标准 Fetch / Request / Response 优先**：Node 20+ 原生内置 `fetch`、`Request`、`Response`、`AbortSignal.timeout`、`URL`，新服务优先使用 Hono / Fastify 等自带一级 TS 推导的框架（无需手写复杂的 Express Module Augmentation）。
+
+---
+
+## 5. 完整可运行 Demo：`demo-16-framework-integration.ts`
+
+保存为 `demo-16-framework-integration.ts`，同时执行严格类型检查与 Node 原生运行。脚本用零依赖方式完整演示了框架集成的四项核心模式：① 用 `Parameters`/`ReturnType` 与 `Omit` 从上游「取」类型而不手抄；② 框架无关的「内部判空、对外非空」Context 封装；③ 泛型列表渲染器（对应 React 泛型组件 / Vue `generic="T"` 推导原理）；④ Node 启动期强类型 `parseEnv` 收口。
 
 ```ts
-import type { PropType } from 'vue';
-const props = defineProps({
-  items: { type: Array as PropType<Item[]>, required: true },
-  mode: { type: String as PropType<'list' | 'grid'>, default: 'list' },
+// demo-16-framework-integration.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-16-framework-integration.ts
+// 直接运行（Node 22.6+/24）：node demo-16-framework-integration.ts
+import assert from 'node:assert/strict';
+
+// 1. 「取」类型而不「抄」类型：模拟包装上游 Button（用 Omit 避开 size 冲突）
+interface BaseButtonProps {
+  readonly label: string;
+  readonly disabled?: boolean;
+  readonly size?: number; // 假设上游是数字像素
+}
+function renderBaseButton(props: BaseButtonProps): string {
+  return `[btn:${props.label}:sz=${props.size ?? 14}:dis=${props.disabled ?? false}]`;
+}
+
+// 包装组件直接提取上游 Props，并安全覆写 size 语义
+type BaseExtracted = Parameters<typeof renderBaseButton>[0];
+type AppButtonProps = Omit<BaseExtracted, 'size'> & {
+  readonly size?: 'sm' | 'md' | 'lg';
+};
+const SIZE_MAP = { sm: 12, md: 16, lg: 20 } as const;
+
+function renderAppButton({ size = 'md', ...rest }: AppButtonProps): string {
+  return renderBaseButton({ ...rest, size: SIZE_MAP[size] });
+}
+
+// 2. 泛型组件 / 渲染器：T 从 items 自动正向推导到 keyOf 与 renderItem
+interface ListProps<T> {
+  readonly items: readonly T[];
+  readonly keyOf: (item: T) => string;
+  readonly renderItem: (item: T, index: number) => string;
+}
+function renderList<T>({ items, keyOf, renderItem }: ListProps<T>): string[] {
+  return items.map((item, idx) => `${keyOf(item)}=>${renderItem(item, idx)}`);
+}
+
+// 3. 「内部判空、对外非空」的 Context 封装模式（与 React createSafeContext 同构）
+function createScopedContext<T>(name: string) {
+  let current: T | null = null;
+  return {
+    provide<R>(value: T, run: () => R): R {
+      const prev = current;
+      current = value;
+      try {
+        return run();
+      } finally {
+        current = prev;
+      }
+    },
+    use(): T {
+      if (current === null) {
+        throw new Error(`use${name} must be called inside ${name} provider`);
+      }
+      return current;
+    },
+  };
+}
+
+// 4. Node 环境变量启动收口解析器（替代散落全仓的 process.env.X!）
+interface AppEnv {
+  readonly NODE_ENV: 'development' | 'production' | 'test';
+  readonly PORT: number;
+  readonly API_BASE: string;
+}
+function parseEnv(raw: Readonly<Record<string, string | undefined>>): AppEnv {
+  const mode = raw['NODE_ENV'] ?? 'development';
+  if (mode !== 'development' && mode !== 'production' && mode !== 'test') {
+    throw new Error(`Invalid NODE_ENV: ${mode}`);
+  }
+  const port = Number(raw['PORT'] ?? '3000');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid PORT: ${raw['PORT']}`);
+  }
+  const apiBase = raw['API_BASE'];
+  if (!apiBase || !apiBase.startsWith('https://')) {
+    throw new Error('API_BASE must be a valid https URL');
+  }
+  return { NODE_ENV: mode, PORT: port, API_BASE: apiBase };
+}
+
+// 执行断言
+assert.equal(renderAppButton({ label: 'Save', size: 'lg' }), '[btn:Save:sz=20:dis=false]');
+
+const rendered = renderList({
+  items: [
+    { id: 'u1', name: 'Ada' },
+    { id: 'u2', name: 'Grace' },
+  ],
+  keyOf: (u) => u.id,
+  renderItem: (u, i) => `${i}:${u.name}`,
 });
-```
+assert.deepEqual(rendered, ['u1=>0:Ada', 'u2=>1:Grace']);
 
-`ref` 的泛型要写清楚：
+const ThemeCtx = createScopedContext<{ mode: 'light' | 'dark' }>('Theme');
+assert.throws(() => ThemeCtx.use(), /inside Theme provider/);
+const insideMode = ThemeCtx.provide({ mode: 'dark' }, () => ThemeCtx.use().mode);
+assert.equal(insideMode, 'dark');
 
-```ts
-const list = ref<Item[]>([]);        // ✅ Ref<Item[]>
-const el = ref<HTMLDivElement>();    // 没写会让后续 el.value.xxx 报错
+const env = parseEnv({ NODE_ENV: 'production', PORT: '8080', API_BASE: 'https://haolo.cloud/api' });
+assert.deepEqual(env, { NODE_ENV: 'production', PORT: 8080, API_BASE: 'https://haolo.cloud/api' });
+assert.throws(() => parseEnv({ API_BASE: 'http://insecure' }), /https URL/);
+
+console.log('✅ demo-16-framework-integration 全部断言通过');
 ```
 
 ---
 
-## Node
-
-```bash
-pnpm add -D @types/node
-```
-
-```ts
-// 环境变量：手动收窄，别直接 process.env.X
-const PORT: number = Number(process.env.PORT ?? 3000);
-if (!Number.isInteger(PORT)) throw new Error('PORT 必须是整数');
-
-// 或者用一个 schema（推荐，见 11 篇）
-const EnvSchema = z.object({ PORT: z.coerce.number().int().default(3000) });
-```
-
-### ESM / CJS 双出口的类型
-
-```jsonc
-{
-  "type": "module",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs"
-    }
-  }
-}
-```
-
-坑：`import` 与 `require` 指向不同的 `.d.ts`（`.d.ts` / `.d.cts`）时，**两份类型必须签名一致**，否则同一份代码在 ESM 与 CJS 下类型行为不同。这也是 `attw` 主要检查的内容。
-
----
-
-## 扩展第三方类型（主题/配置）
-
-```ts
-// src/types/theme.d.ts
-import 'some-ui-lib';
-
-declare module 'some-ui-lib' {
-  interface ThemeVars {
-    brandColor: string;       // 给组件库的主题加自定义变量
-  }
-}
-```
-
-前提：库把它导出为 `interface`（`type` 无法合并）。
-
----
-
-## 常见坑
+## 6. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 包装组件后 props 类型对不上 | 手抄了 props | `ComponentProps<typeof X>` |
-| `e.target.value` 报错 | `target` 类型宽（可能是任意元素） | 用 `currentTarget` |
-| 泛型组件用 `React.FC<T>` 报错 | FC 不支持泛型 | 用函数声明 + 泛型参数 |
-| `useContext` 返回值到处判空 | Context 默认值给了 `null` | 封装 hook，内部判空并抛错 |
-| Vue 的 `emit('x')` 不报缺参 | 用了字符串数组形式的 emits | 用 3.3+ 的元组签名语法 |
-| `process.env.X` 是 `string \| undefined` 到处报错 | 没做收窄 | 显式转换 + 校验（schema） |
-| 库的类型扩不上 | 库把它定义成了 `type` | 只能等库改成 `interface`，或用包装类型 |
+| 包装原生 `<input>` 并自定义 `size?: 'sm' \| 'lg'` 时 `size` 变成 `never` | 原生 `HTMLInputElement` 已有 `size?: number`，直接交叉冲突 | 先 `Omit<ComponentPropsWithRef<'input'>, 'size'>` 再交叉 |
+| 写泛型组件套了 `React.FC<Props<T>>` 报语法/推导错 | `React.FC` 不支持直接表达函数级泛型参数 | 改用普通函数声明 `function Table<T>(props: TableProps<T>)` |
+| 事件回调里读 `e.target.value` 报 `Property 'value' does not exist on type 'EventTarget'` | `target` 是事件触发源（可能是内部 `<span>`），类型更宽 | 改用 `e.currentTarget`（精确绑定当前元素类型） |
+| Vue 3 项目 CI 跑 `tsc --noEmit` 全绿，但模板里传错 Props 没报错 | 原生 `tsc` 不解析 `.vue` SFC 模板 | CI 必须改跑 `vue-tsc --noEmit` |
+| 全仓到处写 `useContext(Ctx)!` 或 `process.env.KEY!` | 未在边界集中做非空收窄 | Context 用 `createSafeContext` 工厂；env 集中收口到 `src/env.ts` |
+| `@types/node` 版本远高于线上 Node 版本导致运行时报 `xxx is not a function` | 类型允许了高版本才有的新 API（如 `Array.prototype.at` / `import.meta.dirname`） | `@types/node` 主版本严格锁定到生产运行时的 Node LTS 主版本 |
 
 ---
 
-## 验收清单
+## 7. 验收清单
 
-- [ ] 包装第三方组件时用 `ComponentProps<typeof X>`，没有手抄 props
-- [ ] 泛型组件用函数声明，不用 `React.FC<T>`
-- [ ] Context 的消费 hook 对外返回非空类型
-- [ ] Vue 的 `defineEmits` 用元组签名（事件名与载荷一起约束）
-- [ ] `process.env` 的读取有收窄或 schema 校验
-- [ ] 自己包装的元素事件用 `currentTarget`（不是 `target`）
+- [ ] 包装第三方组件或函数时通过 `ComponentProps` / `Parameters` / `ReturnType` 推导，消灭手抄类型
+- [ ] 覆盖原生 HTML 冲突属性（如 `size`/`onChange`/`color`）前先用 `Omit` 剔除原属性
+- [ ] React 泛型组件采用函数声明，不再使用 `React.FC`，事件读取优先 `currentTarget`
+- [ ] Context 通过自定义 Hook 在内部判空抛错，对外返回非空类型
+- [ ] Vue 3 项目使用类型化 `defineProps`/`defineEmits` 并在 CI 中执行 `vue-tsc --noEmit`
+- [ ] Node 项目锁齐 `@types/node` 主版本，所有 `process.env` 收口到启动校验模块
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-16-framework-integration.ts`
 
 ---
 
-## 练习
+## 8. 练习
 
-1. **改造一个包装组件**：把一个手写 props 的 `MyButton` 改成 `ComponentProps<typeof Button>`，然后给原组件加一个新 prop，确认 MyButton 自动获得。  
-   *自检*：能说明"取类型"与"抄类型"在库升级时的差别。
-2. **写一个泛型组件**：`List<T>` 用 `renderItem` 推导 T，故意传错类型看报错位置。  
-   *自检*：能指出 `React.FC` 版本为什么做不到。
-3. **给 Context 加非空 hook**：把 `useTheme()` 改成内部抛错的版本，统计调用方删掉了多少个 `?.`。  
-   *自检*：能说明"边界判空一次，优于随处判空"。
+1. **修复一次 Props 同名冲突**：基于 `BaseButtonProps`（含 `size?: number` 和 `onClick?: (id: number) => void`），写出一个覆盖 `size` 为 `'sm' | 'lg'` 且覆盖 `onClick` 为 `(id: string) => void` 的包装组件类型 `CustomButtonProps`。  
+   **自检**：传入 `size="sm"` 和 `onClick={(id) => id.toUpperCase()}` 均编译通过，不会出现 `never`。
+2. **给 `renderList` 增加泛型约束与默认 `keyOf`**：要求当 `T extends { id: string }` 时 `keyOf` 可省略（默认取 `item.id`），否则必填。  
+   **自检**：传入 `{ id: '1', title: 'hi' }[]` 时不传 `keyOf` 也能跑通并保留 `item.title` 推断。
+3. **检查你当前项目的 `@types/node` 与 `process.env` 卫生度**：核对 `package.json` 的 `@types/node` 主版本是否与线上 `node -v` 一致，并搜索全仓 `process.env.` 检查是否散落在业务文件里。  
+   **自检**：列出一份待收口到 `env.ts` 的环境变量清单，确保业务代码里 0 处 `process.env.X!`。

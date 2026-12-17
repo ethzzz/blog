@@ -7,172 +7,287 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## 别停摆，也别大爆炸
+## 1. 为什么大爆炸式迁移几乎必然失败
 
-两种失败方式：
-
-- **"等有人重构时一起改"**：永远不开始；
-- **"一次性全改"**：三周后 800 个错误，PR 大到没人敢 review，最后关掉 `strict` 收场。
-
-可行的是第三条：**共存 + 按顺序啃 + 用数字管理进度**。
+**结论**：把一个 5 万行存量 JS 仓库迁到 TypeScript，只有**两条死路**和**一条活路**：
+- **死路 A（等大重构）**：业务永远排满，半年后还停在 0%；
+- **死路 B（全量停工改后缀）**：一口气冒出 1,200 个报错，PR 改了 300 个文件没人敢审，最后为了合进去把 `strict` 关掉、满屏贴 `as any`，迁完不如不迁；
+- **唯一活路（共存 + 边界先行 + 棘轮门禁）**：JS 与 TS 长期共存，**新文件第一天就是 `strict: true`**，老文件按收益从高到低逐目录迁移，用自动化脚本锁死「`any` 和 `@ts-ignore` 只减不增」。
 
 ---
 
-## 第一步：让 JS 与 TS 共存
+## 2. 第一步：搭好「新严旧宽」的共存配置
+
+**核心决策**：千万不要为了迁就老 JS 文件把 `strict` 设为 `false`！设置 `allowJs: true` + `checkJs: false` + `strict: true` 后，存量 `.js` 文件暂时不触发海量报错，而**每一个新写或刚改名成 `.ts` 的文件从第一天起就享受全套严格检查**：
 
 ```jsonc
-// tsconfig.json
+// tsconfig.json（共存阶段）
 {
   "compilerOptions": {
-    "allowJs": true,          // 允许 .js 参与编译
-    "checkJs": false,         // 暂不检查 JS（先别开，会瞬间爆红）
-    "strict": true,           // 新写的 TS 直接严格（别为了兼容老代码关掉）
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowJs": true,       // 允许 .ts 导入存量 .js，无需等对方先迁
+    "checkJs": false,      // 暂不对全量 .js 报错，单文件可用 // @ts-check 精准开启
+    "strict": true,        // 所有 .ts / .tsx 从第一天起严格！
+    "noUncheckedIndexedAccess": true,
+    "skipLibCheck": true,
     "noEmit": true
   },
   "include": ["src"]
 }
 ```
 
-关键决策：**`strict` 保持 true**。老 JS 文件因为 `checkJs: false` 不参与严格检查，新 TS 文件从第一天就严格——这比"先关 strict 以后开"好得多。
-
 ---
 
-## 第二步：用 JSDoc 给 JS 文件"半类型"
+## 3. 第二步：对核心老 JS 用 `// @ts-check` + 现代 JSDoc 零改名加固
 
-`checkJs: true` 后，JS 文件里的 JSDoc 注解会被真正检查：
+对于暂时不敢改后缀（比如被老构建脚本直接引用）的核心 JS 文件，可以在文件第一行加 `// @ts-check`，用 TS 5.x 完整支持的 JSDoc 语法（`@type`、`@typedef`、`@template`、`@satisfies`）直接拿到 90% 的类型安全：
 
 ```js
+// @ts-check
+
 /**
- * @param {string} id
- * @param {{ retries?: number }} [opts]
- * @returns {Promise<import('./types').User | null>}
+ * @typedef {{ readonly id: string; readonly email: string }} User
  */
-export async function fetchUser(id, opts = {}) {
-  // 这里 id 已经是 string，opts.retries 是 number | undefined
+
+/**
+ * @template T
+ * @param {readonly T[]} list
+ * @param {(item: T) => boolean} predicate
+ * @returns {T | null}
+ */
+export function findFirst(list, predicate) {
+  for (const item of list) {
+    if (predicate(item)) return item;
+  }
+  return null;
 }
+
+/** @satisfies {Record<string, number>} */
+export const RETRY_LIMITS = {
+  fast: 1,
+  standard: 3,
+};
 ```
 
-JSDoc 的价值：**不用改文件名就能拿到类型保护**，适合"这个文件半年内不会重写，但现在老出 bug"的情况。
-
-局限：表达能力有限（复杂泛型基本写不出来），所以它只是过渡，不是终点。
+**边界**：JSDoc 适合过渡和零构建脚本，不适合复杂判别联合和深层类型运算（写起来比原生 `.ts` 啰嗦三倍）。一旦模块进入活跃迭代期，直接 `git mv` 转成 `.ts`。
 
 ---
 
-## 第三步：按这个顺序迁移
+## 4. 第三步：迁移顺序决定 ROI——永远「先边界，后页面」
 
 ```text
-1. 类型定义（types/）        ← 先有词汇表
-2. 边界层（api/、store/）    ← 数据入口收口，收益最大
-3. 工具函数（utils/）        ← 纯函数，最容易测
-4. 组件（components/）       ← 数量多、改动风险高，放最后
-5. 页面/路由                ← 顺手改
+第 1 层：领域类型与常量（src/types/、src/constants/）  ← 先建统一词汇表
+第 2 层：数据边界（src/api/、src/store/、src/env.ts）  ← 收益最高！入口定型后下游立刻有提示
+第 3 层：纯工具函数（src/utils/、src/lib/）            ← 依赖少、单测齐、改完零回归
+第 4 层：基础公共组件（src/components/ui/）            ← 复用率高，给业务页提供 Props 提示
+第 5 层：业务页面（src/pages/、src/features/）         ← 顺手改，随需求迭代自然清零
 ```
 
-**为什么边界优先**：改了 `api/` 的类型，所有调用方立刻获得提示；而且边界是"运行时校验 + 类型"最该落地的地方（11 篇）。
-
-反例：从组件开始改。组件依赖的 API 返回类型还是 `any`，你只是给 `any` 加了个名字。
+**反面教材**：从业务页面组件开始改。此时组件调的 `api.getUser()` 还是未迁移的 `.js`（返回 `any`），你在页面里写满类型注解其实是在给 `any` 贴假标签，等以后 `api/` 迁完还得返工重修一遍。
 
 ---
 
-## 第四步：`any` 预算 + 错误治理
+## 5. 第四步：用「棘轮门禁（Ratchet）」锁死技术债只减不增
 
-先给现状拍个数：
+光靠口头号召「大家以后别写 `any`」，三个月后 `any` 只会翻倍。成熟团队会把三个指标写入 CI 门禁脚本（基线存进仓库的 `.ts-migration-budget.json`）：
 
-```bash
-# any 出现次数
-grep -rn ": any\|<any>\|as any" src --include=*.ts --include=*.tsx | wc -l
-
-# TS 文件占比
-find src -name "*.ts" -o -name "*.tsx" | wc -l
-find src -name "*.js" -o -name "*.jsx" | wc -l
-```
-
-把这两个数字**每周记一次**，贴在 PR 模板里。迁移的本质是"这两个数字朝一个方向走"，不需要精确的里程碑。
-
-### `@ts-expect-error` vs `@ts-ignore`
+1. **禁止任何新增 `@ts-ignore`**：ESLint 开启 `@typescript-eslint/ban-ts-comment`，强制全部改用 **`@ts-expect-error` + 至少 8 字原因描述与 Issue 编号**；
+2. **`any` 计数棘轮**：每次 PR 如果 `any` 总数比基线增加，CI 直接红灯；如果减少了，提示更新基线往下锁紧；
+3. **TS 文件占比趋势**：每周自动汇报 `tsFiles / (tsFiles + jsFiles)`，用可视化数字向团队和管理层证明迁移在稳步推进。
 
 ```ts
-// ❌ 永远不会报错，即使错误已经修好（技术债无声堆积）
+// ❌ 禁止：错误修好后静默残留成僵尸注释
 // @ts-ignore
-foo();
+legacyCall(payload);
 
-// ✅ 如果这行不再报错，TS 会告诉你"多余的错误抑制"
-// @ts-expect-error 待后端修 OpenAPI 后移除 (issue #123)
-foo();
+// ✅ 规范：一旦底层类型修好，TS 立刻报 TS2578「未使用的 @ts-expect-error」，逼你删掉它！
+// @ts-expect-error legacy-sdk@1.2 缺重载定义，升级 2.0 后移除 (#418)
+legacyCall(payload);
 ```
 
-规矩：**仓库里只允许 `@ts-expect-error`，并且必须带原因与 issue 号**。`@ts-ignore` 可以直接加 ESLint 规则禁掉（`@typescript-eslint/ban-ts-comment`）。
+### 5.1 存量超大 TS 项目如何分批开 `strictNullChecks`
 
-### 分批开严格项
+如果接手的是一个已经迁完 `.ts`、但历史上关掉了 `strict` 的老仓库，千万别一次性把 `"strict": true` 拍上去（几千个报错会直接瘫痪团队）。标准拆解法：
+1. 第一步先开报错最少的：`noImplicitThis` → `strictBindCallApply` → `noImplicitAny`；
+2. 第二步单独建一份 **`tsconfig.strict.json`**（继承主配置并开启 `strict: true`），`include` 只放新目录和刚治好的目录，CI 同时跑 `tsc --noEmit` 和 `tsc -p tsconfig.strict.json --noEmit`；
+3. 每周把一个旧目录挪进 `tsconfig.strict.json` 的 `include`，直到覆盖全仓，再合并回主 `tsconfig.json`。
 
-`strict` 是一组开关，可以逐个开：
+---
 
-```jsonc
-{
-  "strict": false,
-  "noImplicitAny": true,        // 第一批：先禁掉隐式 any
-  "strictNullChecks": false,    // 最后开（错误最多）
-  "noImplicitThis": true,
-  "alwaysStrict": true
+## 6. 第五步：单文件迁移的 5 步安全 SOP（保留 `git blame` 历史）
+
+1. **分开提交「纯改名」与「修类型」**：先 `git mv foo.js foo.ts` 单独 commit（或至少确保改名比例低），这样 `git log --follow` 完整保留历史作者与 blame 记录；
+2. **先跑 `tsc --noEmit` 看净增量报错**：不要手痒顺手重构业务逻辑；
+3. **按安全优先级修报错**：参数补精确类型 → 可空处加显式判空（禁用 `!`）→ 外部数据补 Schema 校验；
+4. **立刻跑关联单元测试**：防止在「顺手加 `??` / 改可选链」时意外改变原有运行时分支语义；
+5. **缩小迁移粒度**：每个 PR 控制在 1–5 个文件，Review 耗时不超过 10 分钟。
+
+---
+
+## 7. 完整可运行 Demo：`demo-13-js-migration.ts`
+
+保存为 `demo-13-js-migration.ts`，同时执行严格类型检查与 Node 原生运行。这是一份可以直接拿进你真实仓库 CI 的**零依赖迁移进度与棘轮门禁扫描脚本**——它会在临时目录构造一个模拟混合 JS/TS 仓库，统计 TS 占比、显式 `any` 数量、非法 `@ts-ignore`、缺少原因说明的 `@ts-expect-error`，并验证棘轮预算判定！
+
+```ts
+// demo-13-js-migration.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-13-js-migration.ts
+// 直接运行（Node 22.6+/24）：node demo-13-js-migration.ts
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+interface MigrationReport {
+  readonly jsFiles: number;
+  readonly tsFiles: number;
+  readonly tsRatioPercent: number;
+  readonly explicitAnyCount: number;
+  readonly tsIgnoreViolations: readonly string[];
+  readonly bareExpectErrorViolations: readonly string[];
+}
+
+interface RatchetBudget {
+  readonly maxExplicitAny: number;
+  readonly allowTsIgnore: boolean;
+}
+
+function collectFiles(rootDir: string): string[] {
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+    const full = path.join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectFiles(full));
+    } else if (/\.(m?[jt]sx?)$/.test(entry.name)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function scanMigration(rootDir: string): MigrationReport {
+  const files = collectFiles(rootDir);
+  let jsFiles = 0;
+  let tsFiles = 0;
+  let explicitAnyCount = 0;
+  const tsIgnoreViolations: string[] = [];
+  const bareExpectErrorViolations: string[] = [];
+
+  for (const file of files) {
+    const rel = path.relative(rootDir, file).replace(/\\/g, '/');
+    const isTs = /\.m?tsx?$/.test(file) && !file.endsWith('.d.ts');
+    const isJs = /\.m?jsx?$/.test(file);
+    if (isTs) tsFiles += 1;
+    if (isJs) jsFiles += 1;
+
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+    lines.forEach((line, idx) => {
+      const lineNo = idx + 1;
+      if (isTs) {
+        const anyMatches = line.match(/:\s*any\b|\bas\s+any\b|<any>/g);
+        if (anyMatches) explicitAnyCount += anyMatches.length;
+      }
+      if (/@ts-ignore\b/.test(line)) {
+        tsIgnoreViolations.push(`${rel}:${lineNo}`);
+      }
+      const expectMatch = line.match(/@ts-expect-error(.*)$/);
+      if (expectMatch && (expectMatch[1] ?? '').trim().length < 6) {
+        bareExpectErrorViolations.push(`${rel}:${lineNo}`);
+      }
+    });
+  }
+
+  const total = jsFiles + tsFiles;
+  return {
+    jsFiles,
+    tsFiles,
+    tsRatioPercent: total === 0 ? 100 : Math.round((tsFiles / total) * 100),
+    explicitAnyCount,
+    tsIgnoreViolations,
+    bareExpectErrorViolations,
+  };
+}
+
+function checkRatchet(report: MigrationReport, budget: RatchetBudget): string[] {
+  const failures: string[] = [];
+  if (report.explicitAnyCount > budget.maxExplicitAny) {
+    failures.push(`explicit any 超出预算: ${report.explicitAnyCount} > ${budget.maxExplicitAny}`);
+  }
+  if (!budget.allowTsIgnore && report.tsIgnoreViolations.length > 0) {
+    failures.push(`发现禁止的 @ts-ignore: ${report.tsIgnoreViolations.join(', ')}`);
+  }
+  if (report.bareExpectErrorViolations.length > 0) {
+    failures.push(`@ts-expect-error 缺少原因说明: ${report.bareExpectErrorViolations.join(', ')}`);
+  }
+  return failures;
+}
+
+// 构造临时混合仓库验证扫描与门禁
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-migrate-demo-'));
+try {
+  fs.mkdirSync(path.join(tmpDir, 'api'));
+  fs.mkdirSync(path.join(tmpDir, 'legacy'));
+
+  fs.writeFileSync(
+    path.join(tmpDir, 'api/user.ts'),
+    `export function parse(raw: any) {\n  // @ts-expect-error 等待后端补齐文档 (#102)\n  return raw.id;\n}\n`,
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, 'api/order.ts'),
+    `export function idOf(x: { id: string }): string {\n  // @ts-ignore\n  return x.id;\n}\n`,
+  );
+  fs.writeFileSync(path.join(tmpDir, 'legacy/old.js'), `export const legacy = 1;\n`);
+
+  const report = scanMigration(tmpDir);
+  assert.equal(report.tsFiles, 2);
+  assert.equal(report.jsFiles, 1);
+  assert.equal(report.tsRatioPercent, 67);
+  assert.equal(report.explicitAnyCount, 1);
+  assert.deepEqual(report.tsIgnoreViolations, ['api/order.ts:2']);
+  assert.deepEqual(report.bareExpectErrorViolations, []);
+
+  const failures = checkRatchet(report, { maxExplicitAny: 1, allowTsIgnore: false });
+  assert.equal(failures.length, 1);
+  assert.ok(failures[0]?.includes('@ts-ignore'));
+
+  console.log('✅ demo-13-js-migration 全部断言通过 | TS占比:', `${report.tsRatioPercent}%`);
+} finally {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 ```
 
-推荐顺序：`noImplicitAny` → `strictFunctionTypes` → `strictNullChecks`。最后这项错误量最大，建议按目录推进：
-
-```jsonc
-// 用多个 tsconfig 分目录治理（或 ESLint 的 overrides 只对某些目录严格）
-{ "include": ["src/features/new-**"], "compilerOptions": { "strict": true } }
-```
-
 ---
 
-## 第五步：改文件名的正确姿势
-
-```bash
-# 一次只改一个目录，保证 PR 可 review
-git mv src/utils/date.js src/utils/date.ts
-npx tsc --noEmit   # 只看这个文件带来的错误
-```
-
-改完立刻修三类错误（按频率）：
-
-| 错误 | 修法 |
-| --- | --- |
-| `Parameter implicitly has an 'any' type` | 补参数类型（能从调用方反推的先看调用方） |
-| `Object is possibly 'undefined'` | 加判空，**不要 `!`** |
-| `Property does not exist` | 补接口字段，或用判别联合 |
-
----
-
-## 常见坑
+## 8. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 迁移后构建变慢一倍 | `.js` 也进了类型检查 | `checkJs` 按目录选择性开 |
-| 混用 `.js`/`.ts` 后 import 报错 | 扩展名推断规则不一致 | 统一 `moduleResolution: bundler`；或导入时不写扩展名 |
-| 老代码 `require` 与 ESM 冲突 | 模块系统混用 | 分阶段：先统一 ESM（`"type": "module"`），再迁类型 |
-| 一次性开 `strictNullChecks` 全爆 | 错误量太大 | 按目录/模块分批，配 `// @ts-expect-error` 过渡 |
-| 迁移中功能退化 | 类型改了运行时没同步 | 每次迁移一个文件就跑一次相关单测 |
-| 进度不可见 | 没有度量 | 每周记录 any 数与 TS 文件比例 |
+| 迁完 TS 后满屏 `as any` 反而比 JS 时代更难维护 | 一次性全量改名且没控制 PR 规模，被迫贴膏药交差 | 坚持 `allowJs` 共存 + 每次只迁 1 个小目录 + 棘轮门禁 |
+| 先迁 UI 组件导致类型全是 `any`，后来全部返工 | 迁移顺序倒挂，上游 `api/` 与 `store/` 还是 JS | 严格按「类型 → 边界 → 工具 → 公共组件 → 页面」推进 |
+| 存量代码里留了几十条 `@ts-ignore`，报错早修好了也没人删 | `@ts-ignore` 不会在错误消失时报警 | ESLint 禁用 `@ts-ignore`，全部改用带原因的 `@ts-expect-error` |
+| 改名后 `git blame` 全部变成迁移者本人，找不到原始作者 | 改名和大规模改代码混在同一个 commit，超出 git rename 相似度阈值 | 纯 `git mv` 单独 commit，再在下一个 commit 补类型 |
+| `allowJs: true` + `checkJs: true` 一起开导致构建暴慢并爆千条错 | 全量旧 JS 被拉进语义检查 | 保持 `checkJs: false`，只对核心 JS 文件顶部按需加 `// @ts-check` |
+| 迁移过程悄悄改坏了原有业务逻辑 | 修 `possibly undefined` 时顺手改变了边界默认值或早退条件 | 迁移前后必须跑完关联单测，不混入无关业务重构 |
 
 ---
 
-## 验收清单
+## 9. 验收清单
 
-- [ ] `allowJs: true` + `strict: true` 共存，新代码全严格
-- [ ] 迁移顺序从"类型定义 → 边界 → 工具 → 组件"，有明确的下一步目标目录
-- [ ] 仓库里没有 `@ts-ignore`，只有带原因和 issue 的 `@ts-expect-error`
-- [ ] `any` 数量与 TS 文件占比有周度记录，且在下降
-- [ ] 每个迁移 PR 都跑相关单测，功能无回归
-- [ ] 能说出"哪些文件暂时不迁"及原因（而不是无限期搁置）
+- [ ] `tsconfig.json` 已配好 `allowJs: true`、`checkJs: false`、`strict: true`（新严旧宽）
+- [ ] 制定了清晰的「边界优先」目录迁移顺序，并能列出下一周要迁的具体目录
+- [ ] 仓库已通过 ESLint 或 CI 脚本禁掉 `@ts-ignore`，只允许带原因和 Issue 号的 `@ts-expect-error`
+- [ ] 有自动化指标（如 `demo-13-js-migration.ts`）跟踪 `any` 数量与 TS 文件占比并设棘轮上限
+- [ ] 单次迁移 PR 规模可控、保留 `git mv` 历史，且每次迁移均通过单测回归
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-13-js-migration.ts`
 
 ---
 
-## 练习
+## 10. 练习
 
-1. **给一个 JS 文件加 JSDoc 并开 `checkJs`**：选一个常出 bug 的工具文件，加 JSDoc 后打开检查，记录新增的错误数。  
-   *自检*：能从错误里找出至少 1 个真实 bug（比如参数可能为 null）。
-2. **做一次"边界优先"验证**：只改 `api/` 的类型，看看有多少调用方立刻出现类型提示。  
-   *自检*：能对比"从组件开始改"的收益差（没有类型来源，提示全是 any）。
-3. **清理一处 `@ts-ignore`**：换成 `@ts-expect-error`，如果 TS 报"未使用"，说明那个错误其实已经不存在了。  
-   *自检*：能说出 `@ts-expect-error` 的"自校验"价值。
+1. **给一个老 JS 工具文件做零改名 `@ts-check` 加固**：挑一个 50 行左右的 JS 工具函数文件，顶部加 `// @ts-check` 并用 `@param` / `@returns` / `@typedef` 补齐类型。  
+   **自检**：运行 `tsc --noEmit --allowJs` 0 报错，且故意传错参数类型给该函数时编译器立即报红。
+2. **实测 `@ts-expect-error` 的自校验特性**：在任意 `.ts` 文件里对一句已经完全合法的代码上方写 `// @ts-expect-error test`，运行 `tsc --noEmit`。  
+   **自检**：编译器必须报 `TS2578: Unused '@ts-expect-error' directive`，确认它能在技术债解决后自动提醒清理。
+3. **用 `demo-13-js-migration.ts` 扫描你的真实项目目录**：把 `scanMigration` 指向你手头一个仓库的 `src/` 目录，产出当前的 TS 占比与 `any` 基线报告。  
+   **自检**：拿到精确的 4 个量化基线数字，并制定一个合理的下周下降目标。

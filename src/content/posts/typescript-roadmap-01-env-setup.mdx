@@ -7,41 +7,60 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## 先分清三个角色
+## 1. 先分清三个角色：类型检查、转译、运行
 
-新手最常见的混乱：以为 `tsc` 就是"运行 TS 的东西"。实际上是三个角色的分工：
+**结论**：TypeScript 工具链最常见的误解，是以为「只要 `vite dev` / `tsx` / `node` 跑起来了，就说明类型没问题」。实际上现代 TS 工程把工作拆成了**三个互相独立的角色**——绝大多数快工具为了速度，故意不做类型检查。
 
-| 角色 | 谁做 | 干什么 | 是否检查类型 |
-| --- | --- | --- | --- |
-| **类型检查** | `tsc --noEmit` | 语义分析、报错 | ✅ |
-| **转译** | esbuild / swc / babel / `tsc` | 删类型、降语法 | ❌（esbuild/swc/babel 不检查） |
-| **运行** | `tsx` / `node --experimental-strip-types` / 打包后产物 | 真正跑起来 | ❌ |
+| 角色 | 常见工具 | 干什么 | 是否检查类型 | 典型耗时 |
+| --- | --- | --- | --- | --- |
+| **类型检查** | `tsc --noEmit` / `vue-tsc --noEmit` | 构建完整模块图、跨文件类型推导与语义校验 | ✅ **唯一权威** | 几秒～数十秒 |
+| **语法转译** | esbuild / SWC / Babel / `tsc` | 擦除类型注解、降级语法到目标 ECMAScript | ❌（除 `tsc` 外均不检查） | 几十毫秒 |
+| **直接运行** | Node 22.6+ 原生运行 / `tsx` / Bun / Deno | 边擦除类型（或即时转译）边执行 | ❌（均不阻塞运行） | 毫秒级 |
 
-所以四种常见组合：
+**机制（为什么 esbuild / SWC / Node 类型剥离这么快）**：
+- `tsc` 必须先读取整棵依赖树（包括 `node_modules/@types`），把所有泛型、重载、声明合并在内存里展开成一个完整的 Program，才能判断某一行有没有类型错误；
+- esbuild / SWC / Node 原生 Type Stripping 则是**逐文件无状态扫描**——看到 `: string` 或 `interface Foo {}` 直接用空格抹掉，不看任何其他文件！所以它快了 50～100 倍，但也因此**绝不可能发现跨文件甚至单文件内的类型不匹配**。
 
-```bash
-# A. 只写类型，构建交给打包器（前端项目最常见）
-"dev": "vite"                    # esbuild 转译，不检查
-"build": "tsc --noEmit && vite build"   # 构建前补一次检查
-
-# B. Node 脚本 / CLI 工具，直接跑 TS
-npx tsx src/cli.ts               # 转译 + 运行，快，不检查类型
-
-# C. 纯 tsc 项目（库、老项目）
-"build": "tsc -p tsconfig.build.json"   # 编译并产出 d.ts
-
-# D. Node 22+ 原生类型剥离（实验/简单脚本）
-node --experimental-strip-types src/x.ts # 只能删类型，不支持 enum/namespace
+```json
+// package.json：四种主流项目的标准脚本分工
+{
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "run:script": "node scripts/seed.ts"
+  }
+}
 ```
 
-**判断标准**：`tsx`、`vite dev`、`node --strip-types` 都**不会告诉你类型错了**。所以 `typecheck` 必须作为一个独立命令存在（见 14 篇）。
+### 1.1 四种运行路径的适用边界
+
+```bash
+# 路径 A：现代前端应用（Vite / Next.js / Webpack）
+# 开发期秒级 HMR 靠 esbuild/SWC，提交和构建门禁靠独立 tsc --noEmit
+pnpm run typecheck && pnpm run build
+
+# 路径 B：Node 22.6+ / Node 24 原生直接跑 .ts 脚本（零依赖）
+# 只要源码只用「可擦除类型语法」（不用 enum / namespace / 参数属性），直接运行
+node src/cli.ts
+
+# 路径 C：需要运行含 enum 或路径别名的 Node 脚本 / 服务
+npx tsx src/server.ts
+
+# 路径 D：发布 npm 类库（既要 JS 产物又要 .d.ts 声明文件）
+tsc -p tsconfig.build.json
+```
+
+**坑与边界**：Node 22.6+ 默认支持 **Type Stripping（类型剥离）**，Node 23.6+ 更是默认免 flag 直接 `node app.ts`，但它**只擦除纯类型语法**。遇到 `enum`、`namespace`、构造函数参数属性 `constructor(public a: string)` 这类需要生成额外 JS 运行时代码的 TS 语法，Node 会直接报错（除非加 `--experimental-transform-types`）。TS 5.8 专门新增了编译器开关 **`erasableSyntaxOnly: true`**，打开后 `tsc` 会在编译期禁止一切不可擦除语法，保证代码 100% 兼容 Node 原生直跑。
 
 ---
 
-## 最小可用的 tsconfig
+## 2. 最小可用且高价值的 `tsconfig.json`
+
+**结论**：不要从网上抄一份 60 行自己都看不懂的 `tsconfig.json`，也不要把 `strict` 留到「以后再开」。下面这份 20 行配置覆盖了 90% 现代项目的最佳实践：
 
 ```jsonc
-// tsconfig.json
+// tsconfig.json（现代前端 / Vite / 打包器项目）
 {
   "compilerOptions": {
     "target": "ES2022",
@@ -49,113 +68,230 @@ node --experimental-strip-types src/x.ts # 只能删类型，不支持 enum/name
     "module": "ESNext",
     "moduleResolution": "bundler",
 
-    // 第一天就开，别等代码长起来
+    // 1. 严格度底线：第一天就开
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true,
+    "exactOptionalPropertyTypes": false,
 
-    "isolatedModules": true,       // 兼容 esbuild/swc 的"单文件转译"
-    "esModuleInterop": true,
-    "skipLibCheck": true,          // 不检查 node_modules 里的 d.ts（否则慢到不可用）
+    // 2. 单文件转译与模块规范对齐（esbuild / SWC / Node 必需）
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "erasableSyntaxOnly": true,
+
+    // 3. 工程效率与跨平台一致
+    "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
-
-    "noEmit": true                 // 前端项目：只检查，不产出
+    "noEmit": true
   },
   "include": ["src"]
 }
 ```
 
-三个必讲项：
-
-### `strict: true` 必须第一天开
-
-它不是一个开关，是一组规则（`noImplicitAny`、`strictNullChecks`、`strictFunctionTypes`、`strictBindCallApply`、`noImplicitThis`、`useUnknownInCatchVariables`…）。
-
-**后开的代价是线性的**：新项目开 `strict` 是 0 成本；3 万行项目再开，一次冒出几百个错，团队会选择"关掉一半"，最后等于没开。
-
-### `noUncheckedIndexedAccess` 是照妖镜
-
-```ts
-const arr = ['a', 'b'];
-const first = arr[0];      // 类型是 string | undefined，不是 string
-first.toUpperCase();       // ❌ 编译报错，必须处理 undefined
-```
-
-它把"数组/字典可能取不到"这件事显式化。线上崩溃的大头在这里。
-
-### `moduleResolution` 选错会连环报错
-
-| 场景 | 值 | 后果 |
-| --- | --- | --- |
-| Vite/Webpack 前端 | `bundler` | 可省略扩展名，支持 `exports` 字段 |
-| Node 原生 ESM | `node16` / `nodenext` | **必须写 `.js` 扩展名**（相对导入） |
-| 老项目/CommonJS | `node10`（旧名 `node`） | 不认 `exports`，容易找不到模块 |
-
----
-
-## 目录与 include
-
-```text
-src/
-  index.ts
-test/
-  *.test.ts
-tsconfig.json          # 主配置，include: ["src"]
-tsconfig.build.json    # 发布用，exclude 测试
-```
+如果是 **Node.js 原生 ESM 服务或 CLI**，只需要改动 4 个字段：
 
 ```jsonc
-// tsconfig.build.json —— 库项目常见拆分
+// tsconfig.node.json（Node 22+ 原生 ESM）
 {
-  "extends": "./tsconfig.json",
-  "compilerOptions": { "noEmit": false, "declaration": true, "outDir": "dist" },
-  "exclude": ["test", "**/*.test.ts"]
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["src"]
 }
 ```
 
-`include`/`exclude` 写错最典型的症状：**编辑器里 `tsc` 报"文件不在项目内"**（因为该文件没被 include，TS 只能把它当独立文件处理，拿不到全局类型）。
+### 2.1 `strict: true` 背后到底打开了哪 8 个开关
+
+`strict: true` 不是单一规则，而是 TS 严格模式全家桶的总开关：
+
+| 子开关 | 防住的真实 Bug |
+| --- | --- |
+| `noImplicitAny` | 禁止漏标类型时悄悄退化成 `any` |
+| `strictNullChecks` | `null` / `undefined` 不能直接赋给 `string`/`number`，彻底干掉 70% 的 `Cannot read properties of undefined` |
+| `strictFunctionTypes` | 强制函数参数按逆变检查，防止不安全的回调注入 |
+| `strictBindCallApply` | 校验 `.call()` / `.apply()` / `.bind()` 的实参类型 |
+| `strictPropertyInitialization` | 强制类实例属性在声明处或 `constructor` 内初始化 |
+| `noImplicitThis` | 禁止独立函数内未声明的隐式 `this: any` |
+| `useUnknownInCatchVariables` | 把 `catch (err)` 的类型从 `any` 收紧为 `unknown` |
+| `alwaysStrict` | 为每个产出文件启用严格模式语义 |
+
+### 2.2 为什么必须额外加开 `noUncheckedIndexedAccess`
+
+即便开了 `strict: true`，TypeScript 默认仍认为「数组下标访问和字典按键取值永远有值」。这在生产环境极其危险：
+
+```ts
+const roles = ['admin', 'editor'];
+const third = roles[2];
+// 未开 noUncheckedIndexedAccess：third 被错判为 string，下面这行编译全绿、线上直接崩！
+// 开启 noUncheckedIndexedAccess：third 类型为 string | undefined，强制判空！
+if (third !== undefined) {
+  console.log(third.toUpperCase());
+}
+
+const counters: Record<string, number> = { login: 1 };
+const next = (counters['missing'] ?? 0) + 1; // 迫使你处理键不存在的边界
+```
+
+### 2.3 `moduleResolution` 选型矩阵
+
+| 运行/构建环境 | 推荐 `module` + `moduleResolution` | 相对导入写法 | 是否支持 `package.json#exports` |
+| --- | --- | --- | --- |
+| Vite / Webpack / Next.js / Rollup | `ESNext` + `bundler` | 可省扩展名（`./utils`） | ✅ |
+| Node 20/22/24 原生 ESM | `NodeNext` + `NodeNext` | 必须写运行时扩展名（`./utils.js` 或开启 `rewriteRelativeImportExtensions` 写 `./utils.ts`） | ✅ |
+| 遗留 CJS 老项目 | `CommonJS` + `node10`（旧名 `node`） | 可省扩展名 | ❌（经常找不到现代新包） |
 
 ---
 
-## 编辑器与命令行为什么会不一致
+## 3. 目录拆分：`tsconfig.json` vs `tsconfig.build.json` vs `tsconfig.test.json`
 
-同一份配置下仍可能出现"编辑器绿、命令行红"，常见三个原因：
+**结论**：`include` 决定**哪些文件属于同一个编译上下文**；生产构建、测试、脚本往往对 `lib` 和 `noEmit` 要求不同，应该通过 `extends` 继承一份公共基座，而不是把所有目录混进一个 `tsconfig.json`。
 
-1. **编辑器用的是自己的 TS 版本**：VS Code 自带的 TS 可能比项目里 `typescript` 旧。解决：命令面板 → `TypeScript: Select TypeScript Version` → 选 `node_modules/typescript`。
-2. **编辑器打开的是单个文件，没加载 tsconfig**：文件不在 `include` 范围内，但编辑器仍会按"孤立文件"给它类型。
-3. **构建走的是 esbuild**（不检查），而编辑器走了 tsserver（检查）——这类"编辑器红、构建绿"是预期的，说明你缺 `typecheck` 命令。
+```text
+project/
+├── src/
+│   └── index.ts
+├── test/
+│   └── index.test.ts
+├── tsconfig.base.json    # 共享 strict、moduleResolution 等核心规则
+├── tsconfig.json         # IDE 默认读取：包含 src + test（noEmit: true）
+└── tsconfig.build.json   # 构建发布专用：只编译 src，排除 test，产出 dist + .d.ts
+```
+
+```jsonc
+// tsconfig.build.json
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "declarationMap": true,
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src"],
+  "exclude": ["src/**/*.test.ts", "src/**/*.spec.ts"]
+}
+```
+
+**坑与边界**：如果 `tsconfig.json` 里写了 `"files": []`（常见于 Vite 模板里的 Solution-style tsconfig，把配置拆成 `tsconfig.app.json` 和 `tsconfig.node.json`），直接运行 `tsc --noEmit` 什么都不会检查！此时命令行必须跑 **`tsc -b --noEmit`**（或 `tsc -p tsconfig.app.json --noEmit`）。
 
 ---
 
-## 常见坑
+## 4. 为什么经常出现「编辑器绿、命令行红」或「编辑器红、构建绿」
+
+| 症状 | 背后真正原因 | 一分钟排查与修复 |
+| --- | --- | --- |
+| 编辑器无报错，CI 跑 `tsc --noEmit` 报错 | VS Code 使用了内置 TS 版本，或编辑器里用了 Solution-style 的不同子 tsconfig | 命令面板选 `TypeScript: Select TypeScript Version` → `Use Workspace Version`；检查底部状态栏当前文件命中了哪份 `tsconfig` |
+| 编辑器一片红，`vite build` 却成功 | Vite 用 esbuild 纯转译，根本没调 `tsc` | 把 `package.json` 的 `build` 改为 `tsc --noEmit && vite build` |
+| 打开某个脚本文件报找不到全局类型 / 路径别名失效 | 该文件不在任何 `tsconfig.json` 的 `include` 范围内，TS 按孤立文件默认配置解析 | 把脚本目录纳入 `tsconfig.node.json` 或主配置 `include` |
+| macOS 本地构建通过，Linux CI 报 `Cannot find module './UserCard'` | macOS 文件系统默认大小写不敏感，实际文件名是 `userCard.ts` | 开启 `forceConsistentCasingInFileNames: true` |
+| 装了包还报 `Could not find a declaration file` | 纯 JS 包没自带类型，且未装 `@types/<pkg>` | 安装 `@types/<pkg>`，或在 `src/types/` 补最小 `.d.ts`（见 12 篇） |
+
+---
+
+## 5. 完整可运行 Demo：`demo-01-env-setup.ts`
+
+下面的脚本同时验证 `strictNullChecks`、`noUncheckedIndexedAccess`、`useUnknownInCatchVariables`、`verbatimModuleSyntax` 和 `erasableSyntaxOnly` 五项核心规则。保存为 `demo-01-env-setup.ts`，你可以同时用 `tsc` 做严格类型检查、用 Node 22.6+/24 直接运行：
+
+```ts
+// demo-01-env-setup.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --verbatimModuleSyntax --target ES2022 --module NodeNext --moduleResolution NodeNext demo-01-env-setup.ts
+// 直接运行（Node 22.6+/24）：node demo-01-env-setup.ts
+import assert from 'node:assert/strict';
+
+interface AppConfig {
+  readonly env: 'dev' | 'staging' | 'prod';
+  readonly port: number;
+  readonly features: readonly string[];
+}
+
+// 1. 演示 noUncheckedIndexedAccess：数组与字典索引结果必含 undefined，必须显式判空
+function getPrimaryFeature(cfg: AppConfig): string {
+  const first = cfg.features[0];
+  if (first === undefined) {
+    return 'default-feature';
+  }
+  return first.toUpperCase();
+}
+
+function incrementCounter(bucket: Record<string, number>, key: string): number {
+  const current = bucket[key] ?? 0;
+  const next = current + 1;
+  bucket[key] = next;
+  return next;
+}
+
+// 2. 演示 useUnknownInCatchVariables：catch 变量是 unknown，必须先收窄再读属性
+function safeParsePort(raw: string): { ok: true; port: number } | { ok: false; reason: string } {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'number' || !Number.isInteger(parsed) || parsed <= 0 || parsed > 65535) {
+      throw new RangeError(`invalid port: ${raw}`);
+    }
+    return { ok: true, port: parsed };
+  } catch (err: unknown) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason };
+  }
+}
+
+// 3. 验证断言
+const config: AppConfig = { env: 'prod', port: 8080, features: ['ssr', 'cache'] };
+assert.equal(getPrimaryFeature(config), 'SSR');
+assert.equal(getPrimaryFeature({ env: 'dev', port: 3000, features: [] }), 'default-feature');
+
+const counts: Record<string, number> = {};
+assert.equal(incrementCounter(counts, 'hits'), 1);
+assert.equal(incrementCounter(counts, 'hits'), 2);
+
+assert.deepEqual(safeParsePort('8080'), { ok: true, port: 8080 });
+const bad = safeParsePort('{broken');
+assert.equal(bad.ok, false);
+
+console.log('✅ demo-01-env-setup 全部断言通过');
+```
+
+---
+
+## 6. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| `Cannot find module 'fs'` | 没装 `@types/node` | `pnpm add -D @types/node` |
-| `Cannot find module './x'`（Node ESM） | `moduleResolution: node16` 下必须写 `.js` | 导入写 `./x.js`（指向编译后文件名） |
-| 用了 `Array.prototype.at` 报不存在 | `lib` 没含对应版本 | `lib` 补 `ES2022` |
-| 改了类型但编辑器不更新 | 编辑器用了内置 TS 版本 | 切到 workspace 版本 |
-| `tsc` 报一堆 `node_modules` 的错 | 没开 `skipLibCheck` | 打开（代价见 12 篇） |
-| `enum` 在 esbuild 下行为异常 | `isolatedModules` 下 const enum 不支持 | 改用联合字面量（02 篇） |
+| `vite build` 绿灯，上线却炸低级类型错 | Vite / esbuild 只转译不做类型检查 | CI 与 `build` 脚本强制串联 `tsc --noEmit` |
+| Vite 模板项目跑 `tsc --noEmit` 零报错但其实啥也没查 | 根 `tsconfig.json` 里是 `"files": []` + `references` | 改跑 `tsc -b --noEmit`（或指定 `-p tsconfig.app.json`） |
+| `NodeNext` 下写 `import { a } from './a'` 报错 | Node 原生 ESM 要求相对导入带扩展名 | 写 `./a.js`（或 TS 5.7+ 开启 `rewriteRelativeImportExtensions` 写 `./a.ts`） |
+| 用 `Object.hasOwn` / `Array.prototype.toSorted` 报属性不存在 | `lib` 版本过旧（仍停留在 `ES2020`） | 将 `lib` 升级到 `ES2023` 或 `ES2024` |
+| `node app.ts` 报不支持 `enum` / 参数属性 | Node 原生 Type Stripping 只擦除纯类型语法 | 开启 `erasableSyntaxOnly: true`，用 `as const` 联合替代 `enum` |
+| `Cannot find module 'node:fs'` | 缺少 Node 类型定义包 | 安装 `pnpm add -D @types/node` |
+| `tsc` 报 `node_modules` 里某个三方库 `.d.ts` 语法冲突 | 未开启 `skipLibCheck` 或依赖版本间 `@types` 冲突 | 开启 `skipLibCheck: true`（自身源码检查完全不受影响） |
+| 仅引入类型却在运行时触发了模块副作用或打包报错 | 未开启 `verbatimModuleSyntax`，打包器无法区分值导入与类型导入 | 开启 `verbatimModuleSyntax: true`，纯类型一律写 `import type` |
 
 ---
 
-## 验收清单
+## 7. 验收清单
 
-- [ ] 项目里有独立的 `typecheck` 命令（`tsc --noEmit`），且 `build` 会调用它
-- [ ] `strict: true`，且没有用 `// @ts-nocheck` 关掉整个文件
-- [ ] 知道 `tsx` / `vite dev` / `tsc --noEmit` 三者谁检查、谁不检查
-- [ ] 编辑器里的 TS 版本指向 `node_modules/typescript`（不是内置版）
-- [ ] `include` 覆盖了所有源码，`.d.ts` 不会被误当源码编译
-- [ ] 能说出你这套 `moduleResolution` 为什么选它
+- [ ] 清楚区分「类型检查（`tsc --noEmit`）」「语法转译（esbuild/SWC）」「直接运行（Node/`tsx`）」三个角色
+- [ ] 项目 `package.json` 具备独立 `typecheck` 脚本，且 CI 与生产构建必过该门禁
+- [ ] `tsconfig.json` 已开启 `strict: true`、`noUncheckedIndexedAccess: true`、`verbatimModuleSyntax: true`、`forceConsistentCasingInFileNames: true`
+- [ ] 编辑器 VS Code 已切换至 Workspace 内 `node_modules/typescript` 版本，避免编辑器与 CLI 行为分裂
+- [ ] 清楚 `bundler` 与 `NodeNext` 两种 `moduleResolution` 的适用场景与相对路径扩展名规则
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-01-env-setup.ts` 验证
 
 ---
 
-## 练习
+## 8. 练习
 
-1. **验证"构建不检查类型"**：写 `const n: number = 'abc'`，跑 `vite build`（或 `tsx` 运行），确认不报错；再跑 `tsc --noEmit`，确认报错。  
-   *自检*：能解释 esbuild 为什么不做类型检查（纯转译、追求速度、不做跨文件语义分析）。
-2. **制造一次"文件不在项目内"**：把一个 `.ts` 移到 `include` 之外，在编辑器里打开看是否报 `Cannot find name`。  
-   *自检*：能说出 `include` 决定的是"项目成员"，不是"能否被打开"。
-3. **切换编辑器 TS 版本**：把 workspace TS 降到大版本（如 4.9），看新语法（`satisfies`）是否报错。  
-   *自检*：能指出"编辑器版本 ≠ 项目版本"是团队里最常见的假报错来源。
+1. **亲手验证「转译器不检查类型」**：在 `demo-01-env-setup.ts` 末尾故意加一句 `const bad: number = 'abc';`，分别执行 `node demo-01-env-setup.ts` 与 `npx tsc --noEmit --strict ...`。  
+   **自检**：`node` 依然能跑通并打印结果（仅剥离类型），而 `tsc` 必须报 `TS2322: Type 'string' is not assignable to type 'number'`，证明必须单独运行 `typecheck`。
+2. **对比 `noUncheckedIndexedAccess` 开关差异**：写一段读取 `arr[0].trim()` 的函数，分别在开启和关闭 `--noUncheckedIndexedAccess` 下执行 `tsc --noEmit --strict`。  
+   **自检**：关闭时 0 报错，开启时必须报 `TS18048: 'arr[0]' is possibly 'undefined'`，并能用守卫或 `??` 消除。
+3. **检查一个现有项目的真实配置健康度**：打开你手头任意 TS 项目的 `tsconfig.json` 和 `package.json`，检查是否启用 `strict`、是否存在 `"files": []` 导致 `tsc --noEmit` 空跑、以及 `build` 是否前置了类型检查。  
+   **自检**：输出一份 3 条发现项清单，并能对每一项说明不修会引发哪类线上故障。

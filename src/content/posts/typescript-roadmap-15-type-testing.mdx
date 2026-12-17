@@ -7,156 +7,268 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## 为什么类型也要测试
+## 1. 为什么「类型也是公共 API」，必须像逻辑一样写测试
 
-单元测试验证"运行时行为"，但下面这些**只有类型系统知道**：
+**结论**：对于组件库、工具包和内部共享 SDK，**类型破坏（Type-level Breaking Change）比运行时破坏更常见**——单元测试全绿，发了个 `1.2.1` 补丁版，结果所有下游业务仓库执行 `tsc --noEmit` 集体红灯。
 
-- 传入错误参数会不会报错？
-- 返回值是否精确到字面量？
-- 泛型推断是否符合预期？
-- 这次改动是否**破坏了调用方**？
-
-如果这些没测，你的库可能"运行时没问题，但升级后所有用户编译失败"——这是最伤信誉的一类事故。
+运行时单元测试完全测不到下面四类回归：
+1. **反向契约**：传入非法参数时，编译器到底报不报错？（一旦泛型不小心退化成 `any`，错误传参不再报错，单测完全无感）；
+2. **精确度退化**：返回值本来精确推断成 `'ok' | 'fail'`，某次重构悄悄拓宽成了 `string`；
+3. **跨模块格式失效**：源码里测试全绿，发到 npm 后 CJS 用户用 `require()` 引入时提示找不到 `.d.cts` 或出现「Masquerading as CJS」错误；
+4. **公有签名破坏**：把某可选字段改成了必填，或把返回类型放宽引入了 `undefined`。
 
 ---
 
-## `expect-type`：轻量、够用
+## 2. 两套主流类型测试工具：`Vitest + expectTypeOf` vs `tsd`
 
-```bash
-pnpm add -D expect-type vitest
-```
+| 维度 | `vitest typecheck` + `expectTypeOf` | `tsd` |
+| --- | --- | --- |
+| 工作原理 | 复用 Vitest 测试文件（`*.test-d.ts`），底层调用 `tsc --noEmit` 校验 | 独立编译 `test-d/*.test-d.ts`，直接对着 **`package.json` 的发布入口**检查 |
+| 正向断言 | `expectTypeOf(x).toEqualTypeOf<T>()`（区分 `any`/`unknown`/`readonly`） | `expectType<T>(x)` / `expectAssignable<T>(x)` |
+| 反向断言 | `// @ts-expect-error` | `expectError(fn(badArg))` |
+| 最佳适用场景 | 业务应用工具层、已用 Vitest 的内部包 | 对外发布的 npm 公共库（连 `exports.types` 一起验） |
 
 ```ts
-import { expectTypeOf } from 'expect-type';
-import { describe, it } from 'vitest';
-import { createStore } from '../src';
+// Vitest 类型测试文件：src/store.test-d.ts（运行：vitest typecheck）
+import { describe, expectTypeOf, it } from 'vitest';
+import { createStore } from './store';
 
-describe('createStore 的类型', () => {
-  it('能推断出 state 的类型', () => {
-    const store = createStore({ count: 0, name: 'a' });
+describe('createStore type contract', () => {
+  it('infers exact state and partial updater', () => {
+    const store = createStore({ count: 0, label: 'init' });
 
-    expectTypeOf(store.getState).returns.toEqualTypeOf<{ count: number; name: string }>();
-    expectTypeOf(store.setState).parameter(0).toEqualTypeOf<Partial<{ count: number; name: string }>>();
+    expectTypeOf(store.getState()).toEqualTypeOf<{ count: number; label: string }>();
+    expectTypeOf(store.setState).parameter(0).toEqualTypeOf<Partial<{ count: number; label: string }>>();
   });
 
-  it('拒绝非法字段', () => {
+  it('rejects unknown fields at compile time', () => {
     const store = createStore({ count: 0 });
-    // @ts-expect-error 不存在的字段必须报错
-    store.setState({ nope: 1 });
+    // @ts-expect-error 未知字段必须在编译期被拦截
+    store.setState({ typo: 1 });
   });
 });
 ```
 
-两个关键点：
-
-1. **`expectTypeOf` 是编译期断言**，类型不符时 `tsc` 会报错——所以它必须跑在 `typecheck` 步骤里；
-2. **`@ts-expect-error` 是反向测试**：如果这段代码**没有**报错，TS 反而会提示"多余的错误抑制"，测试就红了。这是"确保该报错的地方真的报错"的唯一手段。
+**关键机制**：`expectTypeOf(...).toEqualTypeOf<T>()` 在运行时几乎是个空壳，**真正执行断言的是 TypeScript 编译器**！如果你只跑 `vitest run` 而没有在 CI 跑 `vitest typecheck`（或 `tsc --noEmit`），写了一百行类型测试也不会生效！
 
 ---
 
-## `tsd`：库作者的标准工具
+## 3. 发布双格式包（ESM + CJS）的类型配置红线
 
-```bash
-pnpm add -D tsd
-```
+**结论**：现代 npm 包最常踩的坑，是给 `import` 和 `require` **共用同一份 `.d.ts` 文件**！当 `package.json` 写了 `"type": "module"` 时，TypeScript `NodeNext` 会认为 `.d.ts` 描述的是 ESM 模块；于是 CJS 消费者在 `moduleResolution: "NodeNext"` 下 `require()` 你的包时，会被判定为 **Masquerading as ESM（伪装模块格式错误）**！
 
-```ts
-// test-d/index.test-d.ts
-import { expectType, expectError } from 'tsd';
-import { parse } from '../';
-
-expectType<{ id: string }>(parse('{"id":"1"}'));
-expectError(parse(123));                 // 传 number 必须报错
-```
+**正确做法（每一条条件分支各自配独立的 `types`，且 `types` 必须放在该分支的第一位）**：
 
 ```json
-{ "scripts": { "test:types": "tsd" } }
-```
-
-`tsd` 会**独立编译**你的 `test-d/` 目录（用发布后的 `types` 入口），所以它验证的是"用户真实拿到的那份类型"，而不是源码。这一点比 `expectTypeOf` 更接近真实场景。
-
----
-
-## 发布类型：三件套
-
-```jsonc
-// package.json
 {
+  "name": "@scope/my-sdk",
+  "version": "1.0.0",
+  "type": "module",
+  "sideEffects": false,
+  "files": ["dist"],
   "main": "./dist/index.cjs",
-  "module": "./dist/index.mjs",
-  "types": "./dist/index.d.ts",
+  "types": "./dist/index.d.cts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.mjs",
-      "require": "./dist/index.cjs"
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     },
     "./package.json": "./package.json"
-  },
-  "files": ["dist"],
-  "sideEffects": false
+  }
 }
 ```
 
-三条硬要求：
+三条必须记住的硬规矩：
+1. **`types` 永远放在对象最前面**：TS 按条件对象键顺序匹配，如果把 `"default"` 或 `"import"` 写在 `"types"` 前面，TS 会直接命中 JS 文件而忽略类型！
+2. **ESM 配 `.d.mts`，CJS 配 `.d.cts`**（tsup / unbuild / rslib 均原生支持一键生成双份声明）；
+3. **`files` 白名单只放 `["dist"]`**：绝不把 `src/*.ts` 一起打进 npm 包，否则下游会同时解析到源码和产物导致类型分裂。
 
-1. **`exports.types` 必须排在 `import`/`require` 之前**（顺序有意义，TS 靠它解析类型）；
-2. **`files` 只带 `dist`**，别把 `src` 里的 `.ts` 也发上去（会引发重复类型）；
-3. **`types` 文件要真的存在**：`tsc --declaration` 或打包器插件产出，不能手写。
+---
 
-验证方式（发布前必做）：
+## 4. 发布前必跑的三道自动化检验命令
+
+在真正 `npm publish` 之前，把下面三条命令写进 `prepublishOnly` 或发版 CI，90% 的打包事故在发布前 10 秒就会被当场拦截：
 
 ```bash
-npm pack --dry-run          # 看包里到底有什么
-npx @arethetypeswrong/cli --pack .   # 检查 exports/types 是否配对（attw）
+# 1. 检查实际打包进 tarball 的文件清单（确认没有 src/、.env、.tsbuildinfo、test/）
+npm pack --dry-run
+
+# 2. 用 attw（Are The Types Wrong）在 node10 / node16(CJS) / node16(ESM) / bundler 四种解析模式下全量仿真！
+npx @arethetypeswrong/cli --pack .
+
+# 3. 用 publint 检查 package.json 字段规范、缺失文件、导出顺序与格式匹配
+npx publint
 ```
 
-`attw` 会直接告诉你："CJS 用户拿到的类型是错的""ESM 解析到 .d.cts 失败"——这类问题**只有打包后才会暴露**。
-
 ---
 
-## 破坏性变更怎么提前发现
+## 5. 如何提前拦截「类型破坏性变更」与 Semver 定级
 
-| 手段 | 能发现 | 成本 |
+| 变更行为 | 是否属于破坏性变更（Major） | 原因（联系第 10 篇变型规则） |
 | --- | --- | --- |
-| `tsd` / `expectTypeOf` | 显式测试过的类型约定 | 低 |
-| 对下游做集成测试（真实项目引用本地包） | 真实使用方式被破坏 | 中 |
-| API 快照（`api-extractor`） | 导出签名变化（含 `.api.md` diff） | 中 |
-| Semver 检查（`changesets` + 人工评审） | 版本级别是否合理 | 低 |
+| 函数参数类型**收窄**（`string \| number` → `string`） | ✅ **Major** | 原本合法传 `number` 的调用方立刻编译失败 |
+| 函数参数类型**放宽**（`string` → `string \| number`） | ❌ Minor | 原调用方全部继续合法 |
+| 函数返回类型**放宽**（`User` → `User \| null`） | ✅ **Major** | 原调用方未判空直接读属性全部编译失败 |
+| 函数返回类型**收窄**（`User \| null` → `User`） | ❌ Minor | 返回值协变，原调用方依然安全 |
+| 必填输入配置项新增字段 | ✅ **Major** | 原调用方少传字段立刻报错 |
+| 可选输入配置项新增字段 | ❌ Minor | 向后兼容 |
 
-最小可行组合：**类型测试 + `attw` + changesets 的版本评审**。三者加起来不到一小时配置，能挡掉 90% 的"发了个补丁版结果全员编译失败"。
+搭配 **`@microsoft/api-extractor`** 生成提交进仓库的 `etc/pkg.api.md` 签名快照，每次 PR 只要公共导出类型有一丝变化，Git Diff 就会清清楚楚展示在 Reviewer 眼前，结合 `changesets` 即可精准判定发 patch、minor 还是 major。
 
 ---
 
-## 常见坑
+## 6. 完整可运行 Demo：`demo-15-type-testing.ts`
+
+保存为 `demo-15-type-testing.ts`，同时执行严格类型检查与 Node 原生运行。这份脚本演示了：① 零依赖编译期正向类型测试（`Equal<A, B>`）与反向 `@ts-expect-error` 测试；② 一个可复用的 `package.json` `exports` 发布规范自检器（检查 `types` 排序、`files` 泄露与双格式声明后缀配对）。
+
+```ts
+// demo-15-type-testing.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-15-type-testing.ts
+// 直接运行（Node 22.6+/24）：node demo-15-type-testing.ts
+import assert from 'node:assert/strict';
+
+// 1. 零依赖精确类型断言框架（比 extends 严格：可区分 any / readonly / 可选字段）
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+function expectType<T>(_val: T): void {}
+function assertType<T extends true>(): T {
+  return true as T;
+}
+
+// 待测试的库函数：强类型微型 Store
+interface Store<S extends Record<string, unknown>> {
+  getState(): Readonly<S>;
+  setState(patch: Partial<S>): void;
+}
+function createStore<S extends Record<string, unknown>>(initial: S): Store<S> {
+  let state: S = { ...initial };
+  return {
+    getState: () => ({ ...state }),
+    setState(patch) {
+      state = { ...state, ...patch };
+    },
+  };
+}
+
+// 2. 正向 + 反向类型测试（在 tsc --noEmit 下执行）
+const store = createStore({ count: 0, theme: 'light' as 'light' | 'dark' });
+const snap = store.getState();
+expectType<Readonly<{ count: number; theme: 'light' | 'dark' }>>(snap);
+assertType<Equal<typeof snap, Readonly<{ count: number; theme: 'light' | 'dark' }>>>();
+
+store.setState({ count: 1 });
+// @ts-expect-error 反向测试：传入不存在的字段必须在编译期报错
+store.setState({ unknownField: true });
+// @ts-expect-error 反向测试：theme 只能是 'light' | 'dark'，传 'blue' 必须报错
+store.setState({ theme: 'blue' });
+
+// 3. 发布前 package.json exports.types 规范自检器
+interface ExportConditionMap {
+  readonly [condition: string]: string | ExportConditionMap;
+}
+interface PackageManifest {
+  readonly name: string;
+  readonly files?: readonly string[];
+  readonly exports?: Record<string, ExportConditionMap>;
+}
+
+function lintPackageTypes(pkg: PackageManifest): string[] {
+  const issues: string[] = [];
+  if (!pkg.files || !pkg.files.includes('dist')) {
+    issues.push('files 白名单应显式包含 dist，避免误发 src 源码');
+  }
+  if (pkg.files?.includes('src')) {
+    issues.push('files 不应包含 src，防止源码与 dist 声明冲突');
+  }
+  for (const [subpath, cond] of Object.entries(pkg.exports ?? {})) {
+    for (const [format, target] of Object.entries(cond)) {
+      if (typeof target === 'object' && target !== null) {
+        const keys = Object.keys(target);
+        if (!keys.includes('types')) {
+          issues.push(`exports["${subpath}"].${format} 缺少 types 字段`);
+        } else if (keys[0] !== 'types') {
+          issues.push(`exports["${subpath}"].${format} 中 types 必须排在第一位，当前首位是 ${keys[0]}`);
+        }
+        const typesPath = target['types'];
+        if (format === 'import' && typeof typesPath === 'string' && typesPath.endsWith('.d.cts')) {
+          issues.push(`import 分支不应指向 CJS 声明 ${typesPath}`);
+        }
+        if (format === 'require' && typeof typesPath === 'string' && typesPath.endsWith('.d.mts')) {
+          issues.push(`require 分支不应指向 ESM 声明 ${typesPath}`);
+        }
+      }
+    }
+  }
+  return issues;
+}
+
+// 验证自检器能抓出典型错误并放行规范配置
+const badManifest: PackageManifest = {
+  name: 'bad-pkg',
+  files: ['src', 'dist'],
+  exports: {
+    '.': {
+      import: { default: './dist/index.mjs', types: './dist/index.d.mts' }, // types 顺序错了
+      require: { types: './dist/index.d.mts', default: './dist/index.cjs' }, // require 错指了 .d.mts
+    },
+  },
+};
+const badIssues = lintPackageTypes(badManifest);
+assert.equal(badIssues.length, 3);
+
+const goodManifest: PackageManifest = {
+  name: 'good-pkg',
+  files: ['dist'],
+  exports: {
+    '.': {
+      import: { types: './dist/index.d.mts', default: './dist/index.mjs' },
+      require: { types: './dist/index.d.cts', default: './dist/index.cjs' },
+    },
+  },
+};
+assert.deepEqual(lintPackageTypes(goodManifest), []);
+
+assert.equal(store.getState().count, 1);
+console.log('✅ demo-15-type-testing 正反向类型测试 + 发包规范自检全部通过');
+```
+
+---
+
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 用户装了包但没有类型提示 | 没写 `types` / `exports.types` | 补齐，并用 `attw` 验证 |
-| ESM 用户报"找不到模块的类型" | `exports` 里没配 `types` | 每个入口都配 `types` |
-| 类型测试全绿但用户报错 | 测试跑的是源码，不是发布产物 | 用 `tsd`（跑发布入口） |
-| `@ts-expect-error` 测试失效 | 该报错的地方其实没报错 | 这正是它要抓的问题（会红） |
-| 包体积翻倍 | `files` 没限制，把 src 与 sourcemap 都发了 | 限制 `files`，map 单独上传 |
-| 升级后下游全红 | 类型收紧了但发的是 patch | 用 changesets 判定为 major |
+| 写了 `expectTypeOf` 断言，跑 `vitest` 居然全绿哪怕类型写错了 | `vitest run` 只跑运行时，未触发类型检查器 | CI 必须运行 `vitest typecheck` 或把测试文件纳入 `tsc --noEmit` |
+| CJS 用户安装 `"type": "module"` 的双格式包报 Masquerading as ESM | `import` 和 `require` 共用了同一份 `.d.ts` | 分别生成并配置 `.d.mts`（import）与 `.d.cts`（require） |
+| 配了 `exports` 后下游报找不到模块类型 | `"types"` 写在了 `"default"`/`"import"` 之后 | 在每个子路径和条件对象内把 `"types"` 放到第一行 |
+| 类型测试通过，发包后用户却报错 | 测试导入的是 `../src`，没测构建后的 `dist/*.d.ts` | 用 `tsd` 或 `attw --pack .` 对着真实打包产物测试 |
+| 升级补丁版把返回值 `T` 改成了 `T \| undefined`，下游全红 | 返回值放宽是破坏性变更，却错发了 patch | 按变型规则判定 Semver（参数收窄/返回放宽均属 Major），配 `api-extractor` 快照 |
+| npm 包里混进了 `src/` 导致下游 IDE 跳转报错 | `package.json` 没配 `files: ["dist"]` | 限制 `files` 白名单并在发包前跑 `npm pack --dry-run` |
 
 ---
 
-## 验收清单
+## 8. 验收清单
 
-- [ ] 库里有类型测试（`tsd` 或 `expectTypeOf`），且跑在 CI
-- [ ] 至少有一处 `@ts-expect-error` 反向测试（确保该报错时真的报错）
-- [ ] `exports.types` 在每个入口都配了，顺序在 `import` 前
-- [ ] `npm pack --dry-run` 里只有 `dist`（+ package.json/README）
-- [ ] 用 `attw` 检查过打包结果
-- [ ] 类型层面的破坏性变更走 major 版本
+- [ ] 公共库或核心模块已配置类型测试（`vitest typecheck` / `tsd` / `Equal<A, B>`）并接入 CI
+- [ ] 类型测试中同时包含正向精确断言和 `@ts-expect-error` 反向非法输入断言
+- [ ] `package.json` 的 `exports` 中每个条件分支都把 `"types"` 排在首位，双格式包分别配 `.d.mts` 与 `.d.cts`
+- [ ] 发布前常规执行 `npm pack --dry-run`、`npx @arethetypeswrong/cli --pack .` 和 `npx publint`
+- [ ] 清楚哪些类型修改属于破坏性变更（Major）与非破坏性变更（Minor）
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-15-type-testing.ts`
 
 ---
 
-## 练习
+## 9. 练习
 
-1. **写一个会失败的类型测试**：用 `expectTypeOf` 断言一个错误类型，确认 `tsc` 报错（而不是运行时）。  
-   *自检*：能说明"类型测试的失败信号来自编译器，不是断言库"。
-2. **跑一次 `attw`**：给自己的包跑 `npx @arethetypeswrong/cli --pack .`，看懂输出里的 `FalseCJS` / `NoTypes` 标记。  
-   *自检*：能指出至少一个入口的类型解析问题并修掉。
-3. **做一次反向测试**：把某个参数类型从 `string` 放宽为 `string | number`，确认原有的 `@ts-expect-error` 变成"多余的错误抑制"并让 CI 变红。  
-   *自检*：能说明这为什么等价于"类型层面的回归测试"。
+1. **体验反向类型测试拦截退化**：把 `demo-15-type-testing.ts` 里 `setState(patch: Partial<S>)` 故意改成 `setState(patch: Record<string, unknown>)`，再跑 `tsc --noEmit --strict`。  
+   **自检**：原本合法的两条 `// @ts-expect-error` 立刻报 `TS2578` 红灯，证明反向测试能第一时间抓出类型放宽退化。
+2. **模拟发布并运行 `attw` / `publint`**：找一个自己的工具包目录运行 `npm pack --dry-run` 和 `npx @arethetypeswrong/cli --pack .`。  
+   **自检**：能看懂 `attw` 输出表中 `node10` / `node16 (from CJS)` / `node16 (from ESM)` / `bundler` 四列含义，全部绿灯。
+3. **写一张 Semver 类型变更判断表**：判断以下 4 个改动分别是 Major 还是 Minor：① 函数新增一个可选参数；② 函数新增一个必填参数；③ 接口回调属性的参数从 `Event` 收窄为 `MouseEvent`；④ 返回对象新增一个必填字段。  
+   **自检**：答案依次为 Minor、Major、Minor（回调参数逆变，双层逆变等于协变！回调入参传更具体的 `MouseEvent` 给调用方是更强的保证）、Minor（对象返回值协变，多返回字段兼容旧消费方）。

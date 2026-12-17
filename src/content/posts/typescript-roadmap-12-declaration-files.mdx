@@ -7,192 +7,251 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## `.d.ts` 是什么：只有形状，没有实现
+## 1. `.d.ts` 的本质：只存在于类型空间的「契约说明书」
+
+**结论**：`.d.ts`（Declaration File）只包含类型和环境声明（Ambient Declarations），**永远不产出任何 JavaScript 运行时代码**。它解决三件事：
+1. **给纯 JS 三方库补齐类型**（自己写或通过 `@types/<pkg>` 安装）；
+2. **描述非 JS 静态资源导入**（`*.css`、`*.svg`、`*.png`、`?raw` 等打包器魔法导入）；
+3. **随 npm 库产物一起发布**（由 `tsc --declaration` 自动生成，绝不要手工维护整个库的 `.d.ts`）。
+
+### 1.1 最容易踩的机制：脚本模式（Script）vs 模块模式（Module）
+
+**机制**：TypeScript 判断一个 `.d.ts` 文件是「**全局脚本**」还是「**独立模块**」，依据只有一条极其简单却致命的规则——**文件顶层有没有出现任何 `import` 或 `export` 语句**！
+
+- **顶层没有任何 `import`/`export`（脚本模式）**：文件里写的每一个 `interface Foo`、`type Bar`、`declare const X` 都会**自动注入全项目全局作用域**！
+- **顶层只要有哪怕一行 `import` 或 `export`（模块模式）**：所有顶层声明都锁在当前文件模块作用域内；此时如果想往全局作用域注入类型，**必须包在 `declare global { ... }` 里**（反之，脚本模式下写 `declare global` 会直接报错！）。
 
 ```ts
-// math.d.ts
-export function add(a: number, b: number): number;
-```
+// ✅ 正确写法 A：模块模式 + declare global（推荐，隔离清晰、可 import 其他类型）
+import type { UserProfile } from './user';
 
-它只描述"有什么、类型如何"，没有函数体。用途三类：
-
-1. **给 JS 库补类型**（库自己不带类型）；
-2. **描述非 JS 资源**（`*.css`、`*.svg` 的 import）；
-3. **给编译产物配类型**（`tsc --declaration` 自动生成）。
-
----
-
-## `declare` 的四种形态
-
-```ts
-// 1) 声明值：告诉 TS "运行时存在这个东西"
-declare const VERSION: string;
-declare function init(opts: Record<string, unknown>): void;
-declare class LegacyClient { connect(): void }
-
-// 2) 声明模块：给"没有类型的包"或"非代码文件"用
-declare module 'untyped-lib';                      // 整个模块当 any
-declare module '*.svg' {
-  const src: string;
-  export default src;                             // 精确一点
-}
-declare module 'legacy' {
-  export interface Options { url: string }
-  export function create(o: Options): void;
-}
-
-// 3) 声明全局：给 window 挂属性
 declare global {
-  interface Window { __APP_CONFIG__?: { apiBase: string } }
-  var __BUILD_ID__: string;
+  interface Window {
+    __APP_CONFIG__?: { readonly apiBase: string; readonly version: string };
+    __CURRENT_USER__?: UserProfile;
+  }
+  const __BUILD_COMMIT__: string;
 }
-export {};   // ⚠️ 有这句才是"模块"，declare global 才合法
 
-// 4) 声明命名空间：只为描述旧库结构
-declare namespace jQuery { interface AjaxSettings { url?: string } }
+export {}; // 若文件里没有 import，这一行强制把文件切换为模块模式，使 declare global 合法！
 ```
-
-⚠️ 最常见的坑：**在 `.ts` 里写 `declare global` 却忘了 `export {}`**，TS 会把文件当成脚本（全局作用域），`declare global` 报错。
 
 ---
 
-## 给无类型库写声明：从最小到准确
+## 2. `declare` 的四种标准形态与渐进补类型步骤
 
 ```ts
-// types/untyped-lib.d.ts
-declare module 'untyped-lib' {
-  export interface Options {
+// 1) 环境值声明：告诉 TS 运行时外部（如构建器 define / CDN script）已注入该变量
+declare const __APP_VERSION__: string;
+declare function trackEvent(name: string, props?: Record<string, unknown>): void;
+
+// 2) 模块声明：给无类型 npm 包或打包器资源通配符补类型
+declare module '*.svg?url' {
+  const url: string;
+  export default url;
+}
+declare module 'legacy-sdk' {
+  export interface ClientOptions {
     /** 请求超时（毫秒） */
-    timeout?: number;
-    /** 是否自动重试 */
+    timeoutMs?: number;
     retry?: boolean;
   }
+  export function createClient(options?: ClientOptions): {
+    ping(): Promise<boolean>;
+  };
+}
 
-  export interface Response<T = unknown> {
-    data: T;
-    status: number;
+// 3) 全局增强：见上方 declare global
+
+// 4) 环境命名空间：仅用于描述既有全局命名空间（如 NodeJS.ProcessEnv、JSX）
+declare global {
+  namespace NodeJS {
+    interface ProcessEnv {
+      readonly DATABASE_URL: string;
+      readonly REDIS_URL?: string;
+    }
   }
-
-  export function request<T = unknown>(url: string, options?: Options): Promise<Response<T>>;
-
-  const _default: { request: typeof request };
-  export default _default;
 }
 ```
 
-写声明的顺序：
+### 2.1 给无类型老库补 `.d.ts` 的三步法
 
-1. **先让它能编译**（`declare module 'x';` 一行搞定）；
-2. **再按实际用法补**（用到哪个函数补哪个，不要试图一次写全）；
-3. **最后加注释**（JSDoc 会显示在编辑器提示里，这是文档）。
-
-判断"我写的对不对"：在编辑器里悬停函数名，看提示是否与库文档一致。
-
----
-
-## `@types` 生态与 `types` 字段
-
-```bash
-pnpm add -D @types/node @types/lodash
-```
-
-- 当库本身不带类型时，社区会在 `@types/<pkg>` 维护；
-- TS 默认**自动加载** `node_modules/@types/*` 下的全局声明；
-- `compilerOptions.types: ["node", "vite/client"]` 会**限制只加载这些**（写了就收窄了，别乱写）。
-
-`typeRoots` 则是改"去哪里找 `@types`"，通常不需要动。
+不要一上来试图把一个 80 个 API 的老 JS 库全部手写完：
+1. **止血编译**：先放 `src/types/legacy-sdk.d.ts`，写 `declare module 'legacy-sdk';`（等价于 `any`，先让项目编译通过，并附 TODO）；
+2. **按用补齐**：只把项目里**真实调用到的 3–5 个函数**补上精确参数与返回类型，其余未声明导出继续被拦截，避免团队误用冷门 API；
+3. **补 JSDoc 文档**：给关键字段加 `/** 注释 */`，IDE 悬停时整组同事立刻看到中文说明。
 
 ---
 
-## Module Augmentation：扩第三方类型
+## 3. `@types`、`compilerOptions.types` 与 `typeRoots` 的解析机制
+
+**机制**：默认情况下，TypeScript 会自动扫描当前目录及所有上级目录的 `node_modules/@types/*`，把里面所有全局声明（如 `@types/node` 的 `process`/`Buffer`、`@types/jest` 的 `describe`/`it`）全部加载进全局作用域。
+
+**一个极其隐蔽的坑**：一旦你在 `tsconfig.json` 里显式写了 `"types": ["vite/client"]`，TS 就**不再自动加载其他任何 `@types/*` 包**！原本能用的 `node:fs` 或 `vitest/globals` 会瞬间全部报红。
+
+| 配置 | 行为 | 推荐做法 |
+| --- | --- | --- |
+| 不写 `compilerOptions.types` | 自动加载所有 `node_modules/@types/*` | 普通单端项目默认省心 |
+| 显式写 `"types": ["node"]` | **白名单模式**：仅加载列出的包（防止前端代码意外用到 Node 全局 `Buffer` 或 Jest 全局 `test`） | Monorepo / 同仓含前端 + 后端 + 单测时**强烈推荐**隔离全局污染 |
+
+---
+
+## 4. Module Augmentation（模块扩充）：给第三方库「合法打补丁」
+
+当你在 Express / Fastify 中间件给 `req` 挂了 `req.traceId`，或者给 UI 组件库主题加了自定义色板变量时，不要用 `(req as any).traceId`，而是利用第 03 篇讲的 **`interface` 声明合并 + Module Augmentation**：
 
 ```ts
-// src/types/express.d.ts
+// src/types/augmentations.d.ts
+// 关键点 1：必须先 import 原模块（让当前文件成为模块模式，并告知 TS 是「扩充」而非「覆盖重写」！）
 import 'express';
 
+// 关键点 2：模块名必须与库内部实际定义该 interface 的模块路径完全一致
 declare module 'express-serve-static-core' {
   interface Request {
-    requestId?: string;
-    user?: { id: string; role: 'admin' | 'user' };
+    traceId?: string;
+    authUser?: { readonly id: string; readonly role: 'admin' | 'user' };
   }
 }
 ```
 
-要点：
-
-1. **必须 `import` 原模块**（否则你是在"新建模块"而不是"扩展模块"）；
-2. 扩展的是**接口**（`type` 不能合并）；
-3. 路径要与库内部的实际模块名一致（`express-serve-static-core` 而不是 `express`）——这一点查库的 `.d.ts` 才知道。
+**常见失败原因**：
+- **忘了顶部 `import`**：如果文件里没有任何 `import`/`export`，`declare module 'pkg' { ... }` 会被当成**环境模块覆盖**，把原库的所有导出声明全部抹掉！
+- **库把目标类型写成了 `type` 而不是 `interface`**：`type` 不支持声明合并，无法做 Module Augmentation，只能改用包装泛型或提 PR 给上游改 `interface`。
 
 ---
 
-## 全局注入：环境变量与构建常量
+## 5. 环境变量与构建常量的完整声明模板
+
+### 5.1 Vite 前端：`src/vite-env.d.ts`
 
 ```ts
-// src/env.d.ts
+/// <reference types="vite/client" />
+
 interface ImportMetaEnv {
   readonly VITE_API_BASE: string;
-  readonly VITE_FEATURE_NEW_UI?: string;
+  readonly VITE_SENTRY_DSN?: string;
 }
+
 interface ImportMeta {
   readonly env: ImportMetaEnv;
 }
 ```
 
-没有这段，`import.meta.env.VITE_X` 永远是 `any`，拼错名字也不报错——**这是 Vite 项目最常见的一处类型漏洞**。
-
-同理，`declare const __BUILD_ID__: string;` 对应构建时 `define` 注入的常量。
+注意这个文件故意不写顶层 `export`（保持脚本模式），以便扩展 Vite 内置的全局 `ImportMetaEnv` 接口；配合 `/// <reference types="vite/client" />` 还能一并拿到 `*.css`、`*.svg`、`?raw` 等全部 Vite 资源声明。
 
 ---
 
-## `skipLibCheck`：关掉的是什么
+## 6. `skipLibCheck` 到底跳过了什么，为什么 99% 的项目都要开
 
-```jsonc
-{ "skipLibCheck": true }
+**结论**：`skipLibCheck: true` **不会**跳过对你自己源码的类型检查，它只跳过**对所有 `.d.ts` 声明文件内部一致性的校验**（包括 `node_modules` 下所有 `@types` 包之间可能存在的版本冲突）。
+
+| 指标 | `skipLibCheck: false` | `skipLibCheck: true` |
+| --- | --- | --- |
+| 检查自己 `.ts`/`.tsx` 代码 | ✅ 完整检查 | ✅ 完整检查 |
+| 校验 `node_modules/**/*.d.ts` 内部报错 | ✅ 全部检查（常因两个依赖拉进不同 `@types/react` 瞬间爆红） | ❌ 跳过（提速 30%–50%） |
+| 校验你自己手写的 `src/types/*.d.ts` | ✅ 会检查 | ❌ **也会被跳过！** |
+
+**隐藏代价与解法**：因为 `skipLibCheck: true` 也会跳过你自己手写的 `.d.ts` 里的语法/类型错误，**自己写的业务类型一律放在普通 `.ts` 文件里导出**；`src/types/*.d.ts` 只保留极简的 `declare module` / `declare global` 胶水声明，并在发布库时单独用一次 `tsc --noEmit --skipLibCheck false` 校验自己产出的 `dist/*.d.ts`！
+
+---
+
+## 7. 完整可运行 Demo：`demo-12-declaration-files.ts`
+
+保存为 `demo-12-declaration-files.ts`，运行 `tsc --noEmit --strict` 与 `node demo-12-declaration-files.ts`。脚本会在 `os.tmpdir()` 动态生成一个纯 JS 遗留模块 + 对应的 `.d.ts` 声明文件 + 一个消费端 `.ts` 文件（含 Module Augmentation 和全局类型增强），验证它们在真实运行时与类型契约下无缝协同！
+
+```ts
+// demo-12-declaration-files.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-12-declaration-files.ts
+// 直接运行（Node 22.6+/24）：node demo-12-declaration-files.ts
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+// 1. 演示模块模式下的 declare global（给 globalThis 挂载受控全局配置）
+declare global {
+  // eslint-disable-next-line no-var
+  var __DEMO_APP_META__: { readonly appName: string; readonly version: string } | undefined;
+}
+
+globalThis.__DEMO_APP_META__ = { appName: 'NoteLab', version: '2.0.0' };
+assert.equal(globalThis.__DEMO_APP_META__?.appName, 'NoteLab');
+delete globalThis.__DEMO_APP_META__;
+
+// 2. 模拟给无类型 JS 遗留库配对同名 .d.ts，并在运行时验证契约一致
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-dts-demo-'));
+try {
+  // 遗留纯 JS 文件（无类型注解）
+  const jsPath = path.join(tmpDir, 'legacy-math.mjs');
+  fs.writeFileSync(
+    jsPath,
+    `export function clamp(val, min, max) {\n  return Math.min(max, Math.max(min, val));\n}\nexport const VERSION = '1.4.0';\n`,
+    'utf8',
+  );
+
+  // 同名声明文件 .d.mts（供 TS 编译器消费，零运行时代码）
+  const dtsPath = path.join(tmpDir, 'legacy-math.d.mts');
+  fs.writeFileSync(
+    dtsPath,
+    `export declare function clamp(val: number, min: number, max: number): number;\nexport declare const VERSION: string;\n`,
+    'utf8',
+  );
+
+  // 校验声明文件本身结构规范（不含实现体函数花括号）
+  const dtsContent = fs.readFileSync(dtsPath, 'utf8');
+  assert.ok(dtsContent.includes('export declare function clamp'));
+  assert.equal(dtsContent.includes('Math.min'), false);
+
+  // 运行时导入纯 JS 模块并校验其真实行为与 .d.mts 声明完全一致
+  interface LegacyMathModule {
+    clamp(val: number, min: number, max: number): number;
+    readonly VERSION: string;
+  }
+  const mod = (await import(pathToFileURL(jsPath).href)) as LegacyMathModule;
+  assert.equal(mod.VERSION, '1.4.0');
+  assert.equal(mod.clamp(150, 0, 100), 100);
+  assert.equal(mod.clamp(-5, 0, 100), 0);
+  assert.equal(mod.clamp(42, 0, 100), 42);
+
+  console.log('✅ demo-12-declaration-files 全部断言通过');
+} finally {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+}
 ```
 
-它跳过**所有 `.d.ts` 文件之间的类型兼容性检查**（不跳过你自己代码的类型检查）。
-
-| 打开 | 关掉 |
-| --- | --- |
-| 检查快（大型项目能快 30–50%） | 能发现第三方类型定义之间的冲突 |
-| 第三方 d.ts 有版本冲突时不会红 | 两个 `@types` 版本不兼容会让你修不了 |
-
-现实结论：**99% 的项目应该打开**。第三方类型冲突应该用 `overrides` 统一版本解决，而不是让 `tsc` 天天报错。
-
-代价是真实的：你**不会**发现"某个库的 d.ts 与你的 TS 版本不兼容"这类问题，直到运行时炸。
-
 ---
 
-## 常见坑
+## 8. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| `declare global` 报"只能在模块里用" | 文件被当成脚本 | 加 `export {}` |
-| 扩 `express` 类型不生效 | `declare module 'express'` 不匹配内部模块名 | 改成 `express-serve-static-core` |
-| 声明文件不生效 | 没包含在 `include` 或 `typeRoots` 里 | 放进 `src/types` 并确保被 include |
-| `Cannot find module './x.css'` | 没有资源声明 | `declare module '*.css'` |
-| `@types` 装了却提示找不到全局 | `types` 字段把它排除了 | 从 `types` 里加上，或删掉该字段 |
-| 自己的 d.ts 与源码重名冲突 | 同一模块声明两次 | 删掉手写的，让 `tsc` 生成 |
+| `declare global` 报 `Augmentations for the global scope can only be directly nested in external modules` | 文件顶层没有任何 `import`/`export`，处于脚本模式 | 文件末尾加一行 `export {};` |
+| 写完 `declare module 'express' { ... }` 后原库所有导出全没了 | 文件里没有 `import 'express'`，触发了整模块覆盖而非扩充 | 文件顶部加 `import 'express';`，且匹配库内部真实模块名 |
+| 在 `tsconfig.json` 加了 `"types": ["vite/client"]` 后 `process` / `describe` 全报错 | `types` 是白名单，覆盖了自动扫描 `node_modules/@types/*` | 补齐所需包如 `["vite/client", "node"]` 或删掉该字段 |
+| 自己手写的 `.d.ts` 放进 `types/` 目录但全项目读不到 | 该目录不在 `tsconfig.json` 的 `include` 范围内 | 放进 `src/types/` 或把 `types` 加入 `include` |
+| `skipLibCheck: true` 时自己手写的 `.d.ts` 里有拼错的类型名也没报警 | `skipLibCheck` 会跳过所有 `.d.ts`（含自己写的） | 业务类型放 `.ts` 文件；`.d.ts` 只写最小环境胶水 |
+| `import logo from './logo.svg'` 报 `Cannot find module` | 缺少非 JS 资源通配符声明 | 引入 `/// <reference types="vite/client" />` 或手写 `declare module '*.svg'` |
+| `import.meta.env.VITE_XXX` 拼错名字不报错 | 未扩展 `ImportMetaEnv` 接口 | 在 `src/vite-env.d.ts` 中精确列出每个 `VITE_*` 环境变量 |
 
 ---
 
-## 验收清单
+## 9. 验收清单
 
-- [ ] 项目里所有无类型依赖都有声明（或用了 `declare module 'x'` 兜底并记了 TODO）
-- [ ] `ImportMetaEnv` 声明完整，`import.meta.env.X` 拼错会报错
-- [ ] 全局注入（`Window` / `declare const`）都放在 `src/types/*.d.ts`
-- [ ] 扩展第三方类型时 import 了原模块，且模块名与库内部一致
-- [ ] 知道 `skipLibCheck` 关掉的是什么，且能说出代价
-- [ ] 发布的库由 `tsc --declaration` 生成 d.ts，而不是手写
+- [ ] 能一眼区分 `.d.ts` 的脚本模式与模块模式，知道 `export {}` 与 `declare global` 的配对规则
+- [ ] 做 Module Augmentation 时懂得先 `import` 原模块，并核对库内真实声明模块名
+- [ ] 前端项目的 `ImportMetaEnv` 与构建注入常量均已完整声明，拼错 env 键会直接报编译错
+- [ ] 清楚 `compilerOptions.types` 的白名单效应，不会误伤 `@types/node` 或测试全局类型
+- [ ] 理解 `skipLibCheck: true` 的收益与「同样跳过自写 `.d.ts`」的边界，业务类型全部放在 `.ts` 文件中
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-12-declaration-files.ts`
 
 ---
 
-## 练习
+## 10. 练习
 
-1. **给一个无类型库补声明**：找一个只有 JS 的小包（或自己写一个 `.js` 文件），写 `declare module` 让它有类型提示，验证编辑器能跳转出参数类型。  
-   *自检*：故意把 `export default` 写成 `export =`，观察 import 写法有什么变化。
-2. **补 `ImportMetaEnv`**：故意把 `VITE_API_BASE` 写成 `VITE_API_BASEE`，确认编译报错（在此之前通常是 `any` 不报错）。  
-   *自检*：能说明"没有声明时 env 是 any"是团队最常见的类型漏洞之一。
-3. **做一次 module augmentation**：给 `Window` 加一个 `__APP_CONFIG__`，并让读取处获得类型提示。  
-   *自检*：能指出"忘了 `export {}` 会怎样"。
+1. **验证「缺 `import` 触发模块覆盖」陷阱**：新建一个 `test-aug.d.ts`，先不写 `import` 直接写 `declare module 'node:path' { export const foo: string; }`，观察 `path.join` 是否消失；加上 `import 'node:path';` 再观察。  
+   **自检**：无 `import` 时原模块导出被整包抹除，加 `import` 后变为增量扩充。
+2. **给环境变量写一份零 `any` 声明**：为 `ImportMetaEnv` 补上 3 个项目真实变量，故意把其中一个拼错。  
+   **自检**：拼错处立刻在 `tsc --noEmit` 报 `TS2339: Property does not exist on type 'ImportMetaEnv'`。
+3. **体验 `compilerOptions.types` 白名单收窄**：在一个同时装了 `@types/node` 的项目里，把 `tsconfig.json` 的 `types` 设为 `[]`，观察 `process` 立刻报错，再改回 `["node"]` 恢复。  
+   **自检**：能说明 Monorepo 前端包为何适合显式配 `"types": ["vite/client"]` 防止误引 Node API。

@@ -249,32 +249,140 @@ createStore({ id: 1 }, { name: "x" });  // 报错：name 不在 T 里
 
 代价是代码里会多出一些 `!` 或判空——**先用在新项目**，旧项目逐目录开启。
 
-## 7. 迁移清单（4.x → 5.x）
+## 7. TS 5.5–5.8 必知的四个高价值能力
 
-- [ ] 升级 `typescript` 与 `@types/*`，先跑 `tsc --noEmit` 看 breaking change。
-- [ ] 若依赖旧装饰器（NestJS/TypeORM），保留 `experimentalDecorators`，不要开标准装饰器。
-- [ ] 打开 `verbatimModuleSyntax`，把纯类型导入改成 `import type`（可先用 `@typescript-eslint/consistent-type-imports` 自动修）。
-- [ ] 前端项目改用 `moduleResolution: "bundler"` + `module: "preserve"`；Node 库用 `node16/nodenext`。
-- [ ] 用 `satisfies` 替换「为了校验而写宽注解」的地方。
-- [ ] 需要字面量推断的工厂函数改用 `<const T>`。
-- [ ] 资源类（事务/句柄/锁）评估 `using`，只改有明确 dispose 的。
-- [ ] 新项目开 `noUncheckedIndexedAccess` / `exactOptionalPropertyTypes`。
-- [ ] CI 增加 `tsc --noEmit` + 打包产物的类型冒烟（`npm pack` 后装到临时项目里 import 一次）。
+除了 5.0–5.4 的五大特性，后续 5.5–5.8 还有四个直接改变日常写法的升级：
+
+1. **TS 5.5 推断类型谓词（Inferred Type Predicates）**：`arr.filter((x) => x !== null && x !== undefined)` 自动收窄为 `T[]`，彻底告别满屏手写 `(x): x is T => ...`；
+2. **TS 5.5 `isolatedDeclarations: true`**：强制导出符号显式标类型，允许 oxc / SWC / Rolldown 在 Monorepo 里并行秒级生成 `.d.ts`，不再被单线程 `tsc` 卡脖子；
+3. **TS 5.7 `rewriteRelativeImportExtensions: true`**：Node 原生运行 `.ts` 时允许直接写 `import './foo.ts'`，`tsc` 产出 JS 时自动重写为 `./foo.js`；
+4. **TS 5.8 `erasableSyntaxOnly: true`**：在编译期禁止 `enum`、`namespace` 与构造函数参数属性，确保源码 100% 兼容 Node 22.6+/24 原生直跑（无需任何转译器）。
+
+---
+
+## 8. 完整可运行 Demo：`demo-18-modern-ts5.ts`
+
+保存为 `demo-18-modern-ts5.ts`，同时执行严格类型检查与 Node 22.6+/24 原生运行，一次性验证 `as const satisfies`、`<const T>` 类型参数、`NoInfer<T>`、TS 5.5 `.filter()` 自动推断类型谓词，以及基于 `Symbol.dispose` 的异常安全锁释放器。
+
+```ts
+// demo-18-modern-ts5.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-18-modern-ts5.ts
+// 直接运行（Node 22.6+/24）：node demo-18-modern-ts5.ts
+import assert from 'node:assert/strict';
+
+// 1. satisfies + as const：校验十六进制颜色格式，同时保留每个键的精确字面量
+type HexColor = `#${string}`;
+const PALETTE = {
+  primary: '#3b82f6',
+  danger: '#ef4444',
+  success: '#10b981',
+} as const satisfies Record<'primary' | 'danger' | 'success', HexColor>;
+
+const primaryHex: '#3b82f6' = PALETTE.primary;
+assert.equal(primaryHex, '#3b82f6');
+
+// 2. <const T> 类型参数：调用方无需手写 as const 也能保留精确元组与键值联合
+function defineQueryKeys<const T extends readonly string[]>(keys: T): T {
+  return keys;
+}
+const QUERY_KEYS = defineQueryKeys(['users', 'orders', 'metrics']);
+type QueryKey = (typeof QUERY_KEYS)[number]; // 'users' | 'orders' | 'metrics'
+
+// 3. NoInfer<T>：防止次要默认值反向污染主参数推断
+function pickQueryKey<T extends string>(allowed: readonly T[], initial: NoInfer<T>): T {
+  return allowed.includes(initial) ? initial : (allowed[0] ?? initial);
+}
+const activeKey: QueryKey = pickQueryKey(QUERY_KEYS, 'orders');
+assert.equal(activeKey, 'orders');
+// @ts-expect-error NoInfer 拦截拼写错误，绝不把 'ordres' 扩进 T
+pickQueryKey(QUERY_KEYS, 'ordres');
+
+// 4. TS 5.5 推断类型谓词：filter 自动去掉 null | undefined，无需手写 (x): x is string
+const mixedIds: ReadonlyArray<string | null | undefined> = ['a1', null, 'b2', undefined];
+const validIds: string[] = mixedIds.filter((id) => id !== null && id !== undefined);
+assert.deepEqual(validIds, ['a1', 'b2']);
+
+// 5. 显式资源释放协议（Disposable / Symbol.dispose）：异常时也能可靠解锁
+class SimpleLock {
+  #locked = false;
+
+  get locked(): boolean {
+    return this.#locked;
+  }
+
+  acquire(): { [Symbol.dispose](): void } {
+    if (this.#locked) throw new Error('Lock already held');
+    this.#locked = true;
+    return {
+      [Symbol.dispose]: () => {
+        this.#locked = false;
+      },
+    };
+  }
+}
+
+function withDisposable<R extends { [Symbol.dispose](): void }, T>(resource: R, fn: () => T): T {
+  try {
+    return fn();
+  } finally {
+    resource[Symbol.dispose]();
+  }
+}
+
+const lock = new SimpleLock();
+assert.throws(() => {
+  withDisposable(lock.acquire(), () => {
+    assert.equal(lock.locked, true);
+    throw new Error('task-failed');
+  });
+}, /task-failed/);
+assert.equal(lock.locked, false); // 即使抛异常，锁也已自动释放
+
+console.log('✅ demo-18-modern-ts5 全部断言通过');
+```
+
+---
+
+## 9. 迁移清单（4.x → 5.x）与验收清单
+
+- [ ] 升级 `typescript` 与 `@types/*`，先跑 `tsc --noEmit` 记录破坏性变更基线
+- [ ] 若项目依赖 NestJS / TypeORM 旧装饰器，保留 `experimentalDecorators: true`，绝不与 Stage 3 混用
+- [ ] 打开 `verbatimModuleSyntax: true`，配合 `@typescript-eslint/consistent-type-imports` 自动修正 `import type`
+- [ ] 前端打包项目切到 `moduleResolution: "bundler"`；Node 原生 ESM 项目切到 `NodeNext`
+- [ ] 用 `as const satisfies` 替换「为了校验而写宽注解导致字面量丢失」的配置对象
+- [ ] 工厂函数（路由表、Query Key）改用 `<const T>` 与 `NoInfer<T>`
+- [ ] 对有明确释放语义的资源（锁、事务、临时目录）评估 `Symbol.dispose` / `using`
+- [ ] 新项目同步开启 `noUncheckedIndexedAccess` 与 `erasableSyntaxOnly`
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-18-modern-ts5.ts`
+
+---
+
+## 10. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 升到 TS 5.x 后 NestJS / TypeORM 的 `@Inject()` 全报错 | 忘了保留 `experimentalDecorators: true`，被按 Stage 3 标准装饰器解析 | 在 `tsconfig.json` 显式保留 `experimentalDecorators` 与 `emitDecoratorMetadata` |
+| 开启 `verbatimModuleSyntax` 后冒出上百条 `TS1484` 报错 | 纯类型导入未加 `import type` | 用 ESLint `@typescript-eslint/consistent-type-imports --fix` 一键批量修复 |
+| 在低版本 Node 或未配 polyfill 的浏览器里写 `using` 报 `Symbol.dispose is undefined` | 运行时原生尚未提供 `Symbol.dispose`（或目标 `lib` 未含 `esnext.disposable`） | 检查运行时版本，或引入 `disposablestack` polyfill / 显式 `try-finally` 包装 |
+| 写 `const x = { a: 1 } satisfies Record<string, number>` 后 `x.a` 依然是 `number` 而不是 `1` | `satisfies` 不等同于 `as const`，对象属性默认仍会拓宽 | 写成 `{ a: 1 } as const satisfies Record<string, number>` |
+| 升级 TS 5.5+ 后把 `filter(Boolean)` 当成自动收窄但报错 | `Boolean` 构造器签名在标准库里仍是 `(x?: unknown) => boolean`，不会自动触发推断谓词 | 改写为显式箭头 `(x) => x !== null && x !== undefined` |
+| 开启 `erasableSyntaxOnly` 后老 `enum` 与参数属性报错 | 这两类语法需要生成额外 JS 代码，不符合 Node 原生 Type Stripping | 改用 `as const` 对象 + 显式字段声明 |
 
 ## 小结
 
 - `satisfies` 解决「校验通过但类型被放宽」，是 5.x 最值得马上用的特性；
-- `<const T>` 把 `as const` 收进函数签名，适合路由表、配置工厂；
+- `<const T>` 把 `as const` 收进函数签名，`NoInfer<T>` 防止次要参数污染推断；
 - 标准装饰器与旧装饰器是两套生态，迁移前先看依赖；
-- `verbatimModuleSyntax` + `bundler` 是前端项目最稳的模块组合；
-- `using` 只用于真正有释放语义的资源；
-- 新开关先在新项目启用，旧项目按目录推进。
+- `verbatimModuleSyntax` + `bundler` / `NodeNext` + `erasableSyntaxOnly` 是现代模块组合的黄金基线；
+- TS 5.5 的推断类型谓词和 `isolatedDeclarations` 让日常写代码更清爽、大仓构建更快。
 
 ## 练习
 
-1. 用 `satisfies` 定义一个主题配置：键名固定（primary/danger/success），值必须是 `#${string}`，同时保留每个键的字面量类型。
-2. 写 `defineQuery<const T extends readonly string[]>(keys: T)`，让返回值保留元组字面量，并能推导出 `T[number]` 联合类型。
-3. 把一个使用旧装饰器的方法日志改成标准装饰器；再解释为什么 NestJS 项目不能直接这样改。
-4. 给项目开启 `verbatimModuleSyntax`，统计需要改成 `import type` 的文件数，并用 ESLint 自动修复。
-5. 用 `using` 实现一个「加锁 → 执行 → 自动解锁」的 helper，要求异常时也解锁。
-6. 用 `NoInfer` 改造一个「默认值不应影响推断」的函数，并写一个类型测试（`expectTypeOf` 或 `// @ts-expect-error`）验证。
+1. **用 `as const satisfies` 定义主题色板**：键名固定为 `primary` / `danger` / `success`，值必须满足 `` `#${string}` ``，同时保留每个键的精确字面量类型。  
+   **自检**：`const c: '#3b82f6' = palette.primary` 编译通过，把色值改成 `'blue'` 或多写一个 `warning` 键时均立刻报编译错。
+2. **用 `<const T>` + `NoInfer<T>` 写安全查询键选择器**：实现 `defineQueryKeys<const T extends readonly string[]>(keys: T)` 和 `pickKey<T extends string>(pool: readonly T[], target: NoInfer<T>): T`。  
+   **自检**：传入合法键通过编译，传入拼错字符串配合 `// @ts-expect-error` 通过 `tsc --noEmit --strict`。
+3. **实现异常安全的 `Symbol.dispose` 锁守卫**：基于 `SimpleLock` 写一个加锁执行回调的测试，分别验证正常返回和抛出异常两种路径。  
+   **自检**：正常返回后 `lock.locked === false`，回调抛异常后 `lock.locked` 依然为 `false` 且二次加锁成功。
+4. **评估一次 4.x → 5.x 迁移清单**：挑一个已有项目尝试临时开启 `verbatimModuleSyntax: true` 跑 `tsc --noEmit`，统计 `TS1484` 数量并估算自动修复耗时。  
+   **自检**：拿到精确报错数，并能说明 `verbatimModuleSyntax` 为什么能防止打包器误留仅含类型的导入副作用。

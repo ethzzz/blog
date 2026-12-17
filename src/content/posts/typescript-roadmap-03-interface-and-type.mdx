@@ -7,162 +7,298 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## 别背表格，理解"能不能被重新打开"
+## 1. 别死背表格：先理解「能不能被重新打开」
 
-`interface` 和 `type` 在 90% 的场景下可以互换。真正决定选择的只有一件事：**这个类型定义能不能被别处"再打开"一次**。
+**结论**：描述普通对象结构时，`interface` 和 `type` 在 90% 的场景下体验几乎一样；真正决定取舍的底层机制只有一条——**`interface` 是开放的（支持声明合并 Declaration Merging），`type` 是封闭的（同名直接报重复定义）**。
+
+**机制**：TypeScript 编译器把同一个作用域下的所有同名 `interface` 合并成一个最终接口（字段取并集，同名同类型字段允许重复，同名但类型冲突直接报错）。这个设计原本是为了描述浏览器 DOM（例如多个 `.d.ts` 共同拼出 `Window`）和第三方库插件扩展；但在业务代码里，如果两个模块无意中在全局声明了同名 `interface Config`，字段会静默合并，导致极其隐蔽的报错。
 
 ```ts
-// interface：同名声明会合并（declaration merging）
-interface User { id: string }
-interface User { name: string }
-// 结果：User 有两个字段，而且没有任何报错
+// interface：同名声明自动合并（在 module augmentation 扩充三方库类型时是刚需）
+interface PluginContext {
+  readonly appId: string;
+}
+interface PluginContext {
+  readonly locale: string;
+}
+const ctx: PluginContext = { appId: 'notelab', locale: 'zh-CN' };
 
-// type：同名声明直接冲突
-type User = { id: string };
-type User = { name: string };   // ❌ Duplicate identifier
+// type：封闭不可重新打开，同名立刻报错，杜绝静默污染
+type StrictConfig = { retries: number };
+// type StrictConfig = { timeout: number }; // ❌ TS2300: Duplicate identifier 'StrictConfig'
 ```
 
-**这个差异既是特性也是地雷**：
-
-- 特性：给第三方库的类型"打补丁"（`declare module` 里扩字段）、在全局注入（`Window` 加属性）。
-- 地雷：两个模块不小心都定义了 `interface Config`，字段会**静默合并**成一个谁都不认识的类型，报错位置离现场很远。
-
 ---
 
-## 差异对照
+## 2. `interface` vs `type` 深层机制对照
 
-| 维度 | `interface` | `type` |
-| --- | --- | --- |
-| 声明合并 | ✅ | ❌ |
-| 扩展方式 | `extends A, B` | 交叉 `A & B` |
-| 能表达联合 | ❌ | ✅ `A \| B` |
-| 能表达元组/字面量/条件类型 | ❌ | ✅ |
-| 能表达映射类型 | ❌ | ✅ |
-| 报错可读性 | 略好（名字保留在报错里） | 复杂交叉类型会展开成一大坨 |
-| 性能 | 略好（TS 内部对接口有缓存） | 复杂组合时可能变慢 |
+除了「声明合并」，还有三处真正影响日常写代码和编译性能的细节差异：
 
-**实践建议**（团队统一比"正确答案"重要）：
+| 维度 | `interface` | `type` | 工程影响 |
+| --- | --- | --- | --- |
+| 声明合并 | ✅ 支持 | ❌ 禁止 | 插件扩展/全局增强必须用 `interface` |
+| 表达联合 / 元组 / 映射 / 条件类型 | ❌ 无法表达 | ✅ 完整支持 | 判别联合与类型体操只能用 `type` |
+| 扩展与冲突处理 | `extends A, B`：**同名属性类型不兼容时在定义处立刻报错** | `A & B`：**同名互斥属性静默交叉成 `never`**，直到实例化才爆雷 | 对象继承优先 `interface extends` 更早暴露冲突 |
+| 隐式索引签名（Implicit Index Signature） | ❌ **不自动满足 `Record<string, unknown>`**（因为可能被别处合并新增字段） | ✅ **满足 `Record<string, unknown>`**（形状已封闭） | 传给 `Record<string, unknown>` 参数时 `interface` 常莫名报 TS2345！ |
+| 编译器缓存与报错可读性 | 扁平缓存，报错保留接口名 | 深层复杂交叉会展开成大段匿名结构 | 大型项目的核心领域对象用 `interface` 更快更易读 |
 
-- **对象形状**：用 `interface`，尤其对外导出的公共类型（可扩展、报错好看）；
-- **联合、映射、条件、工具类型**：只能 `type`；
-- **一个文件里别混着用两种风格描述同一层概念**，否则 review 时谁也说不清。
-
----
-
-## 可选、只读、索引签名
+看一看第 4 行那个极易让人抓狂的真实报错——为什么同样的字段，写成 `type` 能传进 `Record<string, unknown>`，写成 `interface` 却报错：
 
 ```ts
-interface Task {
-  readonly id: string;        // 创建后不可改（编译期保证）
+function logRecord(data: Record<string, unknown>) {
+  return Object.keys(data).length;
+}
+
+type UserType = { id: string; name: string };
+interface UserInterface {
+  id: string;
+  name: string;
+}
+
+const u1: UserType = { id: '1', name: 'Ada' };
+const u2: UserInterface = { id: '2', name: 'Bob' };
+
+logRecord(u1); // ✅ type 是封闭的，TS 确认所有属性都满足 unknown
+// logRecord(u2); // ❌ TS2345：Index signature for type 'string' is missing in type 'UserInterface'
+// 因为 interface 随时可能被声明合并加上不兼容字段，TS 拒绝给它赋予隐式索引签名！
+```
+
+**团队统一约定建议**：
+- **对外导出的公共对象模型、组件 Props、插件扩展点**：用 `interface`；
+- **联合类型、元组、映射类型、工具类型、需要传给 `Record<string, unknown>` 的纯数据载荷**：用 `type`。
+
+---
+
+## 3. 可选属性、`exactOptionalPropertyTypes`、只读与索引签名
+
+### 3.1 `prop?: T` 与 `exactOptionalPropertyTypes`
+
+默认情况下，`{ title?: string }` 等价于 `{ title?: string | undefined }`——也就是说，调用方既可以不传 `title`，也可以显式传 `{ title: undefined }`。但在 `Object.keys(obj)`、PATCH 局部更新接口或 `{ ...defaults, ...patch }` 合并配置时，**「没传这个键」和「传了 `{ title: undefined }` 把默认值覆盖成 `undefined`」完全是两回事！**
+
+```ts
+interface UpdatePayload {
+  title?: string;
+}
+
+const defaults = { title: 'Untitled', draft: true };
+// ⚠️ 隐患：如果 patch = { title: undefined }，展开后会把 defaults.title 冲掉变成 undefined！
+const patch: UpdatePayload = { title: undefined };
+const merged = { ...defaults, ...patch }; // { title: undefined, draft: true }
+
+// 开启 tsconfig 的 exactOptionalPropertyTypes: true 后：
+// { title: undefined } 将直接报错，只允许省略键；若真允许传 undefined 必须显式写 title?: string | undefined
+```
+
+### 3.2 `readonly` 的浅层本质与索引签名陷阱
+
+- `readonly tags: string[]` 只锁住了 `obj.tags` 这个引用不能被重新赋值，依然可以调用 `obj.tags.push('x')`；要锁住数组内容必须写 `readonly tags: readonly string[]`。
+- 索引签名 `[key: string]: number`（或 `Record<string, number>`）的三个关键边界：
+  1. **键不存在时默认说谎**：未开 `noUncheckedIndexedAccess` 时 `dict['notExist']` 类型竟然是 `number`，上线必炸；
+  2. **所有显式具名属性都必须是索引签名值类型的子集**：如果在 `[k: string]: number` 的接口里加 `name: string` 会立刻报错（此时索引签名值类型必须拓宽为 `number | string`，或者把固定元数据与动态字典拆成两层：`{ name: string; metrics: Record<string, number> }`）；
+  3. **动态键字典优先选 `Map<string, V>`**：`Map.get(k)` 原生返回 `V | undefined`，且没有 `Object.prototype` 原型键碰撞风险。
+
+---
+
+## 4. `{}`、`object`、`Object`、`Record<string, never>`、`Record<string, unknown>` 全区分
+
+这五个看起来很像「对象」的类型，是 TS 面试和日常排错的高频重灾区：
+
+| 类型 | 实际允许的值集合 | 能传入 `'abc'` 或 `123` 吗 | 能传入 `{ a: 1 }` 吗 | 正确语义与用途 |
+| --- | --- | --- | --- | --- |
+| **`{}`** | 除 `null` 与 `undefined` 之外的**一切非空值** | ✅ 能（因为原始值可装箱） | ✅ 能 | 几乎**不要**拿它表示空对象；只用于泛型约束 `T extends {}` 表示非空 |
+| **`Object`** | 同 `{}`（大写的内置包装接口） | ✅ 能 | ✅ 能 | **禁止使用** |
+| **`object`** | 所有非原始类型（普通对象、数组、函数、Date、Map） | ❌ 报错 | ✅ 能 | 表达「非原始类型」，例如 `WeakMap<object, Meta>`、`Object.keys` |
+| **`Record<string, unknown>`** | 任意字符串键的纯键值对象（不含原始值） | ❌ 报错 | ✅ 能 | 描述 JSON 对象 / 动态字典（注意 `interface` 需转或用 `object`） |
+| **`Record<string, never>`** | 不能拥有任何非 `never` 属性的**真正空对象** | ❌ 报错 | ❌ 报错（只接受 `{}`） | 明确表示「此对象不允许传任何字段」 |
+
+```ts
+function acceptNonNullish(v: {}) {
+  return String(v);
+}
+acceptNonNullish('hello'); // ✅ 合法！{} 不是空对象！
+acceptNonNullish(123);     // ✅ 合法！
+// acceptNonNullish(null); // ❌ 报错
+
+function acceptOnlyEmpty(v: Record<string, never>) {
+  return Object.keys(v).length;
+}
+acceptOnlyEmpty({});       // ✅ 合法
+// acceptOnlyEmpty({ a: 1 }); // ❌ 报错：number 不能赋给 never
+```
+
+---
+
+## 5. 交叉类型（`&`）的静默 `never` 陷阱与 `interface extends` 对比
+
+**结论**：交叉类型 `A & B` 在集合论上表示「同时满足 `A` 和 `B` 约束的**交集**」（注意：对象属性变多了，但满足条件的值集合反而变**窄**了！）。一旦 `A` 和 `B` 包含同名但类型互斥的属性，交集就是空集 `never`。
+
+```ts
+type WithNumericId = { id: number; name: string };
+type WithStringId = { id: string; email: string };
+
+// ❌ type 交叉：定义处完全不报错，但 id 悄悄变成了 number & string => never！
+type BrokenMerge = WithNumericId & WithStringId;
+// const x: BrokenMerge = { id: ???, name: 'a', email: 'b' }; // 永远构造不出来！
+
+// ✅ interface extends：定义处立刻报错 TS2430，提前 10 步拦截设计冲突！
+interface BaseEntity {
+  id: number;
+  name: string;
+}
+// interface ConflictEntity extends BaseEntity {
+//   id: string; // ❌ 定义处直接红线报警！
+// }
+
+// ✅ 正确改写已有字段类型：先用 Omit 剔除冲突键，再交叉新定义
+type FixedMerge = Omit<WithNumericId, 'id'> & WithStringId;
+const validUser: FixedMerge = { id: 'u_1', name: 'Ada', email: 'ada@example.com' };
+```
+
+---
+
+## 6. 为什么新代码彻底告别 `namespace`
+
+`namespace` 是 ES 模块普及之前的历史产物（早期叫「内部模块」）：
+1. 它会编译产出嵌套 IIFE 运行时对象，破坏 Tree-shaking；
+2. 不兼容 `erasableSyntaxOnly` 与 Node 原生 Type Stripping；
+3. 现代工程每个文件本来就是一个独立的 ESM 模块，需要分组导出直接写 `export * as Utils from './utils.js'` 即可。
+
+`namespace` 唯一合法的现代保留区，是在 `.d.ts` 环境声明文件里描述已有全局结构（如 `declare global { namespace NodeJS { interface ProcessEnv { ... } } }`，见 12 篇）。
+
+---
+
+## 7. 完整可运行 Demo：`demo-03-interface-type.ts`
+
+保存为 `demo-03-interface-type.ts`，同时执行严格类型检查与 Node 原生运行，验证声明合并、`Omit + &` 安全覆写字段、`Map` 诚实字典对比索引签名、`readonly` 深层只读，以及 `{}` / `object` / `Record<string, never>` 的精确边界。
+
+```ts
+// demo-03-interface-type.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-03-interface-type.ts
+// 直接运行（Node 22.6+/24）：node demo-03-interface-type.ts
+import assert from 'node:assert/strict';
+
+// 1. interface 声明合并
+interface RequestMeta {
+  readonly requestId: string;
+}
+interface RequestMeta {
+  readonly tenantId: string;
+}
+const meta: RequestMeta = { requestId: 'req-1', tenantId: 't-42' };
+
+// 2. Omit + 交叉安全覆写字段，避免同名互斥字段产生 never
+interface RawRecord {
+  id: number;
   title: string;
-  done?: boolean;             // 可选：类型是 boolean | undefined
-  tags: readonly string[];    // 只读数组，避免被 push 污染
+  tags: readonly string[];
 }
-```
+type SerializedRecord = Omit<RawRecord, 'id'> & { id: string };
 
-⚠️ `readonly` 是**浅层**的：`readonly tags: string[]` 只能阻止重新赋值 `task.tags = []`，仍能 `task.tags.push('x')`。要深层只读得用 `readonly string[]` 或 `Readonly<T>` 逐层套。
-
-### 索引签名：方便的代价
-
-```ts
-interface Dict { [key: string]: number }
-
-const d: Dict = { a: 1 };
-d.b = 2;         // ✅ 任何 key 都合法
-d['不存在的键'];  // 类型是 number —— 但运行时是 undefined ⚠️
-```
-
-这就是索引签名最大的问题：**类型说谎**。开 `noUncheckedIndexedAccess` 后它会变成 `number | undefined`（务必开）。
-
-更好的替代：
-
-```ts
-// 1) 键已知 → 用映射类型，键受约束
-type PageMeta = Record<'home' | 'about' | 'post', { title: string }>;
-
-// 2) 键未知但要安全 → 用 Map（取值自带 undefined）
-const cache = new Map<string, number>();
-
-// 3) 从常量推导键 → as const satisfies
-const ROUTES = { home: '/', post: '/p' } as const;
-type RouteKey = keyof typeof ROUTES;
-```
-
-### `{}`、`object`、`Record<string, never>` 的区别
-
-| 写法 | 含义 | 常见误用 |
-| --- | --- | --- |
-| `{}` | **任何非 null/undefined 的值**（包括 `'abc'`、`123`） | 想表达"空对象"却写它 |
-| `object` | 任何非原始类型 | 不能索引取值 |
-| `Record<string, never>` | 真正的"空对象" | 过于严格，很少需要 |
-| `Record<string, unknown>` | 任意键值 | 取值要判空 |
-
-`{}` 的语义最反直觉：它**不表示"没有属性"**，而是"任何有值的类型"。要表达空对象，用 `Record<string, never>`。
-
----
-
-## 交叉类型：注意"不可能的交叉"
-
-```ts
-type A = { kind: 'a'; a: number };
-type B = { kind: 'b'; b: string };
-type AB = A & B;      // kind 同时是 'a' 和 'b' → 实际是 never
-```
-
-`A & B` 不会报错，但它是一个**永远无法构造**的类型。这类"不可能类型"往往在深层才暴露，症状是"某个变量类型是 `never`，赋值怎么都不对"。
-
-判断技巧：交叉里有**同名字段且类型互斥**时，结果就是 `never`。遇到时先检查是不是该用联合（`A | B`）而不是交叉。
-
----
-
-## namespace：新代码别用
-
-```ts
-// ❌ 老写法：编译后生成真实对象，不能 tree-shake，还和 ESM 打架
-namespace Utils {
-  export function foo() {}
+function serializeRecord(rec: RawRecord): SerializedRecord {
+  return {
+    id: String(rec.id),
+    title: rec.title,
+    tags: [...rec.tags],
+  };
 }
+
+// 3. 安全局部合并：过滤 undefined，避免 patch 里的 undefined 冲掉默认配置
+interface ServerOptions {
+  host: string;
+  port: number;
+  tls: boolean;
+}
+function mergeOptions(base: ServerOptions, patch: Partial<ServerOptions>): ServerOptions {
+  return {
+    host: patch.host ?? base.host,
+    port: patch.port ?? base.port,
+    tls: patch.tls ?? base.tls,
+  };
+}
+
+// 4. 用 Map 替代不诚实的索引签名，结合 noUncheckedIndexedAccess 验证
+function createMetricsStore() {
+  const store = new Map<string, number>();
+  return {
+    inc(metric: string, delta = 1): number {
+      const next = (store.get(metric) ?? 0) + delta;
+      store.set(metric, next);
+      return next;
+    },
+    get(metric: string): number {
+      return store.get(metric) ?? 0;
+    },
+  };
+}
+
+// 5. 空对象约束 Record<string, never> 与非原始类型 object 区分
+function requireEmptyPayload(payload: Record<string, never>): number {
+  return Object.keys(payload).length;
+}
+function attachTag(target: object, map: WeakMap<object, string>, tag: string): void {
+  map.set(target, tag);
+}
+
+// 执行断言
+assert.equal(meta.requestId, 'req-1');
+assert.equal(meta.tenantId, 't-42');
+
+const serialized = serializeRecord({ id: 7, title: 'TS', tags: ['core'] });
+assert.deepEqual(serialized, { id: '7', title: 'TS', tags: ['core'] });
+
+const merged = mergeOptions(
+  { host: '127.0.0.1', port: 3000, tls: false },
+  { port: undefined, tls: true },
+);
+assert.deepEqual(merged, { host: '127.0.0.1', port: 3000, tls: true });
+
+const metrics = createMetricsStore();
+assert.equal(metrics.get('missing'), 0);
+assert.equal(metrics.inc('requests'), 1);
+assert.equal(metrics.inc('requests', 4), 5);
+
+assert.equal(requireEmptyPayload({}), 0);
+const wm = new WeakMap<object, string>();
+attachTag(serialized, wm, 'v1');
+assert.equal(wm.get(serialized), 'v1');
+
+console.log('✅ demo-03-interface-type 全部断言通过');
 ```
-
-三个理由：
-
-1. **它会产生运行时对象**，与"类型在编译期消失"的直觉冲突；
-2. **与 ESM 混用会冲突**（同一个名字既是命名空间又是模块导出，容易 `Cannot redeclare`）；
-3. **现代替代方案更简单**：一个文件就是一个模块，要分组就用目录。
-
-`namespace` 唯一还有价值的场景：**全局 `.d.ts` 里给旧库补类型**（`declare global { namespace JSX {...} }`）——那是"描述已有结构"，不是"组织自己的代码"。
 
 ---
 
-## 常见坑
+## 8. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 两个文件定义了同名 interface，字段莫名多出来 | 声明合并 | 改用 `type`，或给 interface 加前缀 |
-| `Record<string, T>` 取不存在的键不报错 | 索引签名 + 未开 `noUncheckedIndexedAccess` | 开严格索引检查；或用 `Map` |
-| `{}` 类型接受字符串/数字 | `{}` 语义是"非空值" | 用 `Record<string, never>` 或具体字段 |
-| `A & B` 之后类型变 `never` | 同名字段互斥 | 检查是否该用 `\|` |
-| `readonly arr: string[]` 仍能被 push | readonly 是浅层 | 用 `readonly string[]` |
-| `Cannot redeclare block-scoped variable` | namespace 与模块同名 | 删掉 namespace，改文件模块 |
+| `interface` 传给 `Record<string, unknown>` 报 `Index signature is missing` | `interface` 可被声明合并，TS 拒绝赋予隐式索引签名 | 改用 `type` 定义该纯数据对象，或函数入参改用泛型 `T extends object` |
+| 同名 `interface` 在不知情下多出一堆字段 | 触发了同作用域声明合并 | 业务类型改用 `type`，或给不同领域接口加清晰前缀 |
+| `A & B` 赋值时提示 `Type 'string' is not assignable to type 'never'` | `A` 和 `B` 有同名但互斥的字段，交叉变成了 `never` | 用 `Omit<A, '冲突键'> & B` 显式覆写，或检查是否该用联合 `A \| B` |
+| `x: {}` 竟然允许调用方传入数字 `123` 和字符串 `'abc'` | `{}` 表示任意非 `null`/`undefined` 值，不是空对象 | 空对象写 `Record<string, never>`，任意对象写 `object` 或 `Record<string, unknown>` |
+| `{ ...defaults, ...patch }` 把默认值覆盖成了 `undefined` | `patch` 里显式传入了 `{ key: undefined }` | 合并时按字段用 `??`，或开启 `exactOptionalPropertyTypes: true` |
+| `readonly list: string[]` 依然被 `.push()` 篡改了 | `readonly` 只锁定属性引用，不递归锁定数组内容 | 写成 `readonly list: readonly string[]` |
+| `Record<string, User>` 取不存在的键没报警、上线空指针 | 索引签名默认假设所有键都有值 | 开启 `noUncheckedIndexedAccess: true`，动态字典优先用 `Map` |
+| 在业务里写了 `namespace` 导致 Node 直跑或 Tree-shaking 失败 | `namespace` 生成非标准运行时 IIFE | 删除 `namespace`，改用普通 ESM 文件与 `export * as X` |
 
 ---
 
-## 验收清单
+## 9. 验收清单
 
-- [ ] 团队有明确约定：什么情况用 `interface`、什么情况用 `type`
-- [ ] 没有"同名 interface 意外合并"的地方（`grep` 一下重名）
-- [ ] 索引签名的类型不是"说谎的"（开了 `noUncheckedIndexedAccess`，或改用 `Map`）
-- [ ] 没有 `namespace`（除了 `.d.ts` 里补全局类型）
-- [ ] 能说清 `{}`、`object`、`Record<string, never>` 三者的区别
-- [ ] 交叉类型里没有互斥同名字段（不产生 `never` 类型）
+- [ ] 能用「开放（声明合并）vs 封闭」解释 `interface` 与 `type` 的核心分歧，以及 `interface` 缺少隐式索引签名的原因
+- [ ] 能准确区分 `{}`、`object`、`Record<string, unknown>`、`Record<string, never>` 四种类型允许的值集合
+- [ ] 知道 `A & B` 遇到同名互斥字段会产生静默 `never`，熟练使用 `Omit<A, K> & B` 安全覆写
+- [ ] 理解 `readonly` 的浅层特性，知道对象展开合并 `Partial<T>` 时 `undefined` 的覆盖风险
+- [ ] 动态键字典优先使用 `Map<K, V>` 或开启 `noUncheckedIndexedAccess`
+- [ ] 业务源码中不再使用 `namespace`
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-03-interface-type.ts`
 
 ---
 
-## 练习
+## 10. 练习
 
-1. **制造一次声明合并**：在两个文件里各写一个 `interface Config { ... }`，在第三个文件里导入使用，观察类型变成"两者的并集"且无报错。  
-   *自检*：能说出"为什么这种 bug 在 CI 里查不出来"（它不报错，只是类型变宽）。
-2. **修一个说谎的索引签名**：把 `Record<string, Task>` 改成 `Map<string, Task>`，对比取值时的类型提示与判空要求。  
-   *自检*：能说明 `Map.get` 返回 `T | undefined` 是"诚实的类型"。
-3. **验证 `{}` 的语义**：写 `function f(x: {}) {}`，分别传 `'abc'`、`123`、`null`，看哪些能过。  
-   *自检*：能解释"`{}` 只是排除了 null/undefined"。
+1. **亲手复现 `interface` 缺少隐式索引签名**：定义同字段的 `interface A { x: number }` 与 `type B = { x: number }`，分别传给 `function inspect(o: Record<string, unknown>) {}`。  
+   **自检**：`B` 编译通过、`A` 报 `TS2345`，并能解释为什么「因为 `interface` 可被再次打开合并」是这个报错的根源。
+2. **用 `Omit` 修复一个交叉 `never` 冲突**：构造 `type ApiUser = { id: number; name: string }` 和 `type FormUser = ApiUser & { id: string }`，观察赋值报错，再用 `Omit` 修复。  
+   **自检**：悬停查看 `FormUser['id']` 修复前是 `never`，修复后是 `string`。
+3. **验证五种「对象类型」边界**：写 5 个函数分别接收 `{}`、`object`、`Record<string, unknown>`、`Record<string, never>`、`unknown`，用 `123`、`{}`、`{ a: 1 }`、`null` 四个值逐一测试。  
+   **自检**：能正确画出 5×4 合法性矩阵，不把 `{}` 当成空对象。

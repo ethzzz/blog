@@ -7,194 +7,339 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## 泛型的本质：把"类型之间的关系"表达出来
+## 1. 泛型的本质：把「类型之间的关联」保留下来
 
-不用泛型时，你只能二选一：
+**结论**：泛型（Generics）不是「让函数能收任意类型」（那是 `unknown` 干的事），而是**在输入类型与输出类型、或多个参数类型之间建立一条编译期方程**，确保调用点的具体类型不会在穿过函数后丢失。
 
-```ts
-function firstAny(arr: any[]): any {}        // 关系丢了：进去是 string，出来是 any
-function firstStr(arr: string[]): string {}  // 关系保住了，但只能处理 string
-```
-
-泛型是把这层关系**参数化**：
+**机制（金科玉律：类型参数至少出现两次）**：如果一个泛型参数 `<T>` 在整个函数签名里只出现了一次（既没连到返回值，也没连到第二个参数），它根本没有建立任何关系，本质上等价于无意义的装饰：
 
 ```ts
-function first<T>(arr: T[]): T {             // 进来 T，出去还是 T
-  return arr[0];
+// ❌ 假泛型：T 只出现一次，没连接任何东西，纯属噪音
+function logBad<T>(value: T): void {
+  console.log(value);
 }
-const a = first([1, 2]);      // number
-const b = first(['x']);       // string
-```
 
-关键认知：**泛型的价值不是"通用"，而是"关系不丢"**。如果一个类型参数在签名里只出现一次，它就没在表达关系，等于 `any`。
-
-```ts
-// ❌ T 只出现一次：没有任何约束作用，调用方随便传
-function log<T>(value: T): void { console.log(value); }
-
-// ✅ 正确写法：不需要泛型
-function log(value: unknown): void { console.log(value); }
-```
-
-这条判断标准能干掉一半"为了显得高级"的泛型。
-
----
-
-## 基本形态
-
-```ts
-// 函数
-function identity<T>(x: T): T { return x; }
-
-// 接口
-interface Box<T> { value: T }
-
-// 类型别名
-type Pair<A, B> = { first: A; second: B };
-
-// 类
-class Stack<T> {
-  private items: T[] = [];
-  push(item: T) { this.items.push(item); }
-  pop(): T | undefined { return this.items.pop(); }
+// ✅ 不需要泛型，直接用 unknown
+function logGood(value: unknown): void {
+  console.log(value);
 }
-```
 
-在 React / Vue 里也随处可见：
+// ✅ 真泛型 1：输入与输出关联（进来什么元素，出来什么元素）
+function first<T>(list: readonly T[]): T | undefined {
+  return list[0];
+}
 
-```ts
-const [state, setState] = useState<User | null>(null);   // 显式指定
-const ref = useRef<HTMLDivElement>(null);                // 元素类型约束
+// ✅ 真泛型 2：两个参数之间关联（key 必须是 obj 真实存在的键，返回值自动对应字段类型）
+function getProp<T extends object, K extends keyof T>(obj: T, key: K): T[K] {
+  return obj[key];
+}
 ```
 
 ---
 
-## 约束 `extends`：把"能做什么"写进类型
+## 2. 泛型的四种基本载体与约束 `extends`
 
-不约束的泛型什么都不能干：
+泛型可以挂在**函数、接口、类型别名、类**四个位置：
 
 ```ts
-function longest<T>(a: T, b: T): T {
-  return a.length >= b.length ? a : b;   // ❌ T 上没有 length
+// 1) 接口与类型别名
+interface Box<T> {
+  readonly value: T;
+}
+type Result<T, E = Error> =
+  | { readonly ok: true; readonly data: T }
+  | { readonly ok: false; readonly error: E };
+
+// 2) 泛型类（配合类型参数默认值，避免无参实例化退化成 unknown）
+class RingBuffer<T = unknown> {
+  readonly #items: T[] = [];
+  readonly #capacity: number;
+
+  constructor(capacity: number) {
+    this.#capacity = capacity;
+  }
+
+  push(item: T): void {
+    if (this.#items.length >= this.#capacity) {
+      this.#items.shift();
+    }
+    this.#items.push(item);
+  }
+
+  toArray(): readonly T[] {
+    return [...this.#items];
+  }
 }
 ```
 
-加约束：
+### 2.1 `extends` 约束的真实语义：集合子集，不是类继承
+
+**机制**：不加约束的 `T` 在函数体内部和 `unknown` 一样，不能读任何属性。写 `T extends Constraint` 是在声明「**`T` 必须至少满足 `Constraint` 的形状**」，从而在函数体内部合法访问那些属性，同时返回值依然保留调用方传入的**完整具体类型**（而不会截断成 `Constraint`）！
 
 ```ts
-function longest<T extends { length: number }>(a: T, b: T): T {
-  return a.length >= b.length ? a : b;   // ✅
+// 对比：不用泛型直接标 { length: number } 会丢失原类型
+function longerBad(a: { length: number }, b: { length: number }): { length: number } {
+  return a.length >= b.length ? a : b;
 }
-longest('abc', 'de');        // string
-longest([1, 2], [3]);        // number[]
-longest(1, 2);               // ❌ number 没有 length
+// longerBad('hello', 'hi').toUpperCase(); // ❌ 报错！只剩 { length: number } 了
+
+// ✅ 用泛型约束：既能在内部读 .length，又能把 'string' 完整还给调用方
+function longer<T extends { length: number }>(a: T, b: T): T {
+  return a.length >= b.length ? a : b;
+}
+const winner = longer('hello', 'hi'); // 类型精确是 string（可调用 .toUpperCase()）
 ```
 
-`extends` 在泛型里是**可赋值给**的意思，不是继承。常用形态：
-
-| 约束 | 含义 | 场景 |
+| 常见约束写法 | 表达的含义 | 典型用途 |
 | --- | --- | --- |
-| `T extends object` | 非原始类型 | 只接受对象 |
-| `T extends string` | 字符串（含字面量） | 模板字面量类型 |
-| `K extends keyof T` | T 的键 | `get(obj, key)` |
-| `T extends (...args: any) => any` | 是函数 | 提取返回值 |
-| `T extends unknown[]` | 是数组 | 处理列表 |
+| `T extends object` | 任意非原始类型 | 限制字典、WeakMap、对象合并工具 |
+| `K extends keyof T` | `T` 的合法属性键集合 | `get(obj, k)`、`pick(obj, keys)`、`emit(ev, payload)` |
+| `T extends readonly unknown[]` | 任意数组或元组（含 `as const` 只读数组） | 避免用 `unknown[]` 误拒 `readonly` 数组 |
+| `T extends PropertyKey` | `string \| number \| symbol` | 对象键、索引表泛型 |
+| `T extends (...args: never[]) => unknown` | 任意函数签名 | 提取参数/返回值的工具函数 |
 
 ---
 
-## 默认值：给"最常用"的类型参数一个兜底
+## 3. 类型推断时机、`<const T>` 与 `NoInfer<T>`
+
+**结论**：90% 的泛型函数调用不需要手动写 `<...>`，TS 会根据**实参位置**自动推断。真正容易踩坑的是三个进阶推断边界：
+
+### 3.1 推断只从实参来，不从「返回值用法」反向猜
 
 ```ts
-type ApiResponse<T = unknown, E = Error> =
-  | { ok: true; data: T }
-  | { ok: false; error: E };
+// ❌ 经典坑：函数没有把 T 放在参数位置，只放在返回值位置——本质上是伪装成泛型的 as 断言！
+async function fetchUnsafe<T>(url: string): Promise<T> {
+  const res = await fetch(url);
+  return res.json() as Promise<T>; // 编译器完全无法校验服务器返回的到底是不是 T！
+}
 
-type UserResp = ApiResponse<User>;        // E 默认 Error
-type RawResp = ApiResponse;               // T = unknown, E = Error
+// ✅ 正确做法：要么把解析器/Schema 作为参数传入以驱动正向推断，要么返回 unknown
+async function fetchParsed<T>(url: string, parse: (raw: unknown) => T): Promise<T> {
+  const res = await fetch(url);
+  const raw: unknown = await res.json();
+  return parse(raw); // T 从 parse 的返回类型安全正向推导！
+}
 ```
 
-默认值让调用方只在"需要精确"时才写类型参数——**这是让 API 用起来不啰嗦的关键**。
+### 3.2 TS 5.0 `<const T>`：让函数调用方省掉手写 `as const`
 
----
-
-## 推断时机：为什么有时能省、有时必须写
+普通泛型函数接收字面量对象或数组时，TS 会先拓宽再绑定 `T`；给类型参数加上 `const` 修饰符后，编译器自动按 `as const` 语义保留每个字面量：
 
 ```ts
-first([1, 2]);                    // ✅ 从参数推断 T = number
-new Stack();                      // ❌ 推断不出 T（没参数），默认 T = unknown
-new Stack<number>();              // ✅ 显式给
+function defineRoutes<const T extends readonly { path: string; name: string }[]>(routes: T): T {
+  return routes;
+}
 
-// 泛型默认值能救这种场景
-class Stack<T = unknown> {}
+// 调用方完全不用写 as const，paths 依然保留精确元组字面量！
+const routes = defineRoutes([
+  { path: '/', name: 'home' },
+  { path: '/posts', name: 'posts' },
+]);
+type RouteName = (typeof routes)[number]['name']; // ✅ 'home' | 'posts'（不再是 string！）
 ```
 
-三条规律：
+### 3.3 TS 5.4 `NoInfer<T>`：防止次要参数「反向污染」主参数推断
 
-1. **从参数位置推断**：最可靠；
-2. **从返回值推断**：TS 不做（不做"逆向推断"），必须显式写；
-3. **推断不出来时**：落到默认值，没默认值就是 `unknown`。
+一个非常经典的泛型痛点：你写了 `selectItem<T>(items: readonly T[], defaultValue: T)`，希望 `defaultValue` 必须是 `items` 里的合法值之一。结果调用方拼错传了 `selectItem(['red', 'blue'], 'reed')`，TS 居然不报错——反而把 `T` 拓宽成了 `'red' | 'blue' | 'reed'`！
+
+```ts
+// ✅ 用 NoInfer<T> 告诉编译器：只从 items 推断 T，defaultValue 只参与校验、绝不扩大 T！
+function selectColor<T extends string>(colors: readonly T[], fallback: NoInfer<T>): T {
+  return colors[0] ?? fallback;
+}
+
+selectColor(['red', 'blue'], 'blue'); // ✅ 通过
+// selectColor(['red', 'blue'], 'reed'); // ❌ 编译期立刻抓出拼写错误！
+```
+
+### 3.4 部分类型参数推断的工程解法（柯里化两步传参）
+
+TS 目前不支持只手动传 2 个泛型参数中的第 1 个而让第 2 个自动推断（写 `fn<User>(...)` 会要求同时传齐所有无默认值的泛型参数）。标准解法是**拆成两层函数**：
+
+```ts
+// 先固定手动指定的目标类型，再让内层函数自动推断实参键集合
+function createPicker<T extends object>() {
+  return <K extends keyof T>(obj: T, keys: readonly K[]): Pick<T, K> => {
+    const out = {} as Pick<T, K>;
+    for (const k of keys) out[k] = obj[k];
+    return out;
+  };
+}
+```
 
 ---
 
-## 泛型 + 约束的实战：一个类型安全的事件总线
+## 4. 泛型 + 约束的真实工程模型：类型安全事件总线
+
+把事件名到载荷形状的映射关系写进一个 `EventMap` 类型，整个事件总线的 `on` / `once` / `emit` / `off` 就全部具备了端到端自动补全与严格校验，而且任何拼错事件名或漏传字段的行为在保存文件那一刻就会报红：
 
 ```ts
-type Events = {
-  'user:login': { userId: string };
+class TypedEventBus<EventMap extends Record<string, unknown>> {
+  readonly #listeners = new Map<keyof EventMap, Set<(payload: never) => void>>();
+
+  on<K extends keyof EventMap>(event: K, handler: (payload: EventMap[K]) => void): () => void {
+    let set = this.#listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.#listeners.set(event, set);
+    }
+    const stored = handler as (payload: never) => void;
+    set.add(stored);
+    return () => {
+      set.delete(stored);
+    };
+  }
+
+  emit<K extends keyof EventMap>(event: K, payload: EventMap[K]): number {
+    const set = this.#listeners.get(event);
+    if (!set) return 0;
+    for (const fn of set) {
+      (fn as (p: EventMap[K]) => void)(payload);
+    }
+    return set.size;
+  }
+}
+```
+
+---
+
+## 5. 完整可运行 Demo：`demo-06-generics-basic.ts`
+
+保存为 `demo-06-generics-basic.ts`，同时执行严格类型检查与 Node 原生运行，验证泛型约束保留原类型、`<const T>` 保留路由字面量、`NoInfer<T>` 拦截拼错默认值、`TypedEventBus` 键值联动与取消订阅，以及泛型的 `groupBy` 聚合函数。
+
+```ts
+// demo-06-generics-basic.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-06-generics-basic.ts
+// 直接运行（Node 22.6+/24）：node demo-06-generics-basic.ts
+import assert from 'node:assert/strict';
+
+// 1. 约束 extends：保留完整原类型，不截断成约束接口
+function longer<T extends { readonly length: number }>(a: T, b: T): T {
+  return a.length >= b.length ? a : b;
+}
+const longerStr: string = longer('typescript', 'ts');
+assert.equal(longerStr.toUpperCase(), 'TYPESCRIPT');
+
+// 2. TS 5.0 <const T> 与 TS 5.4 NoInfer<T>
+function defineMenu<const T extends readonly { id: string; label: string }[]>(items: T): T {
+  return items;
+}
+const menu = defineMenu([
+  { id: 'home', label: '首页' },
+  { id: 'docs', label: '文档' },
+]);
+type MenuId = (typeof menu)[number]['id']; // 'home' | 'docs'
+
+function pickWithFallback<T extends string>(pool: readonly T[], fallback: NoInfer<T>): T {
+  return pool[0] ?? fallback;
+}
+const chosen: MenuId = pickWithFallback(['home', 'docs'], 'docs');
+assert.equal(chosen, 'home');
+
+// 3. 类型安全事件总线：事件名与载荷严格联动
+type AppEvents = {
+  'auth:login': { userId: string };
   'cart:add': { sku: string; qty: number };
 };
 
-class Bus<E extends Record<string, unknown>> {
-  private handlers: { [K in keyof E]?: Array<(p: E[K]) => void> } = {};
+class TypedEventBus<E extends Record<string, unknown>> {
+  readonly #handlers = new Map<keyof E, Set<(payload: never) => void>>();
 
-  on<K extends keyof E>(event: K, handler: (payload: E[K]) => void) {
-    (this.handlers[event] ??= []).push(handler);
+  on<K extends keyof E>(event: K, handler: (payload: E[K]) => void): () => void {
+    let set = this.#handlers.get(event);
+    if (!set) {
+      set = new Set();
+      this.#handlers.set(event, set);
+    }
+    const fn = handler as (payload: never) => void;
+    set.add(fn);
+    return () => set.delete(fn);
   }
 
-  emit<K extends keyof E>(event: K, payload: E[K]) {
-    this.handlers[event]?.forEach((h) => h(payload));
+  emit<K extends keyof E>(event: K, payload: E[K]): number {
+    const set = this.#handlers.get(event);
+    if (!set) return 0;
+    for (const fn of set) {
+      (fn as (p: E[K]) => void)(payload);
+    }
+    return set.size;
   }
 }
 
-const bus = new Bus<Events>();
-bus.emit('cart:add', { sku: 'a', qty: 1 });   // ✅
-bus.emit('cart:add', { sku: 'a' });           // ❌ 少 qty
-bus.emit('nope', {});                         // ❌ 事件名不存在
-```
+const bus = new TypedEventBus<AppEvents>();
+const received: string[] = [];
+const off = bus.on('cart:add', ({ sku, qty }) => {
+  received.push(`${sku}x${qty}`);
+});
+assert.equal(bus.emit('cart:add', { sku: 'BOOK-1', qty: 2 }), 1);
+off();
+assert.equal(bus.emit('cart:add', { sku: 'BOOK-2', qty: 1 }), 0);
+assert.deepEqual(received, ['BOOK-1x2']);
 
-这段代码把"事件名 → 载荷形状"的关系完整编码进类型，**新增事件只改 `Events` 一处**。
+// 4. 泛型集合工具 groupBy：用键值函数保留元素与分组键类型
+function groupBy<T, K extends PropertyKey>(
+  items: readonly T[],
+  keyOf: (item: T) => K,
+): Map<K, T[]> {
+  const result = new Map<K, T[]>();
+  for (const item of items) {
+    const key = keyOf(item);
+    const bucket = result.get(key);
+    if (bucket) {
+      bucket.push(item);
+    } else {
+      result.set(key, [item]);
+    }
+  }
+  return result;
+}
+
+const grouped = groupBy(
+  [
+    { name: 'a', team: 'fe' as const },
+    { name: 'b', team: 'be' as const },
+    { name: 'c', team: 'fe' as const },
+  ],
+  (item) => item.team,
+);
+assert.equal(grouped.get('fe')?.length, 2);
+assert.equal(grouped.get('be')?.length, 1);
+
+console.log('✅ demo-06-generics-basic 全部断言通过');
+```
 
 ---
 
-## 常见坑
+## 6. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 泛型参数推不出来，全变 `unknown` | 没有从参数位置提供信息 | 显式写 `<T>`，或加默认值 |
-| `T` 上访问属性报"不存在" | 没加约束 | `T extends { id: string }` |
-| 泛型函数里 `return null` 报错 | 返回类型被推断成 `T`，不接受 null | 返回类型写 `T \| null` |
-| 一个函数 4 个泛型参数 | 想一次解决所有问题 | 拆函数，或用 `satisfies` 约束字面量 |
-| 泛型类实例化后类型全 `any` | 用了 `new Stack<any>()` | 去掉 `any`，让推断或默认值生效 |
-| 约束写成 `T extends string[]` 却传了元组 | 元组不能赋值给可变数组 | 用 `readonly string[]` 或 `unknown[]` |
+| 写了个 `function print<T>(x: T): void` 却被 Review 打回 | 泛型参数只出现一次，没建立任何输入输出关系 | 删掉 `<T>`，直接用 `unknown` 或具体类型 |
+| 传 `as const` 数组给 `fn<T extends string[]>(arr: T)` 报错 | 只读数组不能赋给可变数组约束 | 约束一律写成 `T extends readonly string[]` |
+| 泛型函数 `pick(pool, wrongDefault)` 没报错反而拓宽了 `T` | 两个参数共同参与推断导致 `T` 扩成联合 | 对辅助校验参数包上 `NoInfer<T>`（TS 5.4+） |
+| 泛型函数内部 `return { id: '1' }` 报不能赋给 `T` | 即使 `T extends { id: string }`，调用方可能传了带更多必填字段的子类型 | 不要在泛型函数里凭空伪造 `T`，应返回具体类型或由调用方传工厂函数 |
+| `new Cache()` 推断出 `Cache<unknown>` 后什么都存不对 | 无参构造函数没有可供推断的实参 | 显式 `new Cache<User>()`，或给泛型加合理默认值 |
+| `fetchJson<User>(url)` 编译绿灯、线上字段全是 `undefined` | 仅返回值带 `<T>` 本质上是隐蔽 `as T` 断言，无任何校验 | 传入解析函数/Zod Schema 驱动正向推导（见 11 篇） |
+| 给对象字面量数组调泛型函数丢了字面量类型 | 普通泛型参数会先对实参做类型拓宽 | 给泛型参数加 `const` 修饰符 `<const T>`（TS 5.0+） |
 
 ---
 
-## 验收清单
+## 7. 验收清单
 
-- [ ] 项目里的泛型参数**至少出现两次**（否则删掉换具体类型）
-- [ ] 有约束的泛型（`extends`）而不是"裸 T + `as any` 访问属性"
-- [ ] 公共 API 的类型参数有合理默认值（调用方不必每次都写）
-- [ ] 能说清"为什么返回值位置不能反向推断类型参数"
-- [ ] 能读懂 `useState<T>` / `useRef<T>` / `Promise<T>` 的签名结构
-- [ ] 至少写过一处"事件名 → 载荷"这类键值联动类型
+- [ ] 审查自己的泛型签名：每个类型参数至少出现两次，消灭无意义的「假泛型」
+- [ ] 数组/元组约束统一使用 `readonly T[]` / `readonly unknown[]`，兼容 `as const` 数据
+- [ ] 能正确使用 `<const T>` 保留字面量推断、用 `NoInfer<T>` 防止次要参数污染主推断
+- [ ] 知道为什么「只在返回值出现的 `<T>`」等价于危险的 `as T` 断言
+- [ ] 能写出 `TypedEventBus<EventMap>` 这类键值联动泛型组件
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-06-generics-basic.ts`
 
 ---
 
-## 练习
+## 8. 练习
 
-1. **删掉一个无用的泛型**：找一个 `function f<T>(x: T): T` 式的"假泛型"，改成具体类型或 `unknown`，确认调用方代码没变。  
-   *自检*：能说明"泛型只在表达关系时才有价值"。
-2. **给泛型加约束**：把 `function pluck<T>(obj: T, key: string)` 改成 `K extends keyof T` 的版本，让返回值类型精确。  
-   *自检*：调用 `pluck(user, 'name')` 返回 `string`，`pluck(user, 'nope')` 编译报错。
-3. **补默认值**：给一个需要 2 个类型参数的接口加默认值，让 80% 的调用只写 1 个。  
-   *自检*：能说明默认值降低了 API 的"仪式感成本"。
+1. **用 `NoInfer<T>` 修一次静默拼写漏洞**：先写 `function createState<T extends string>(valid: readonly T[], initial: T)`，传 `createState(['open', 'closed'], 'opne')` 确认 TS 竟然没报错；再给 `initial` 加上 `NoInfer<T>` 复测。  
+   **自检**：加 `NoInfer<T>` 后 `'opne'` 必须立刻报 `TS2345`，而 `'open'` 编译通过。
+2. **给 `TypedEventBus` 补上 `once` 方法**：要求 `once(event, handler)` 与 `on` 保持完全相同的键值类型安全，且触发一次后自动卸载。  
+   **自检**：连续 `emit` 两次同一事件，回调执行计数严格等于 `1`。
+3. **实现类型安全的 `pluck(items, key)`**：接收 `items: readonly T[]` 与 `key: K`（`K extends keyof T`），返回 `T[K][]`。  
+   **自检**：`pluck([{ id: 1, name: 'a' }], 'id')` 精确推断为 `number[]`，传 `'notExist'` 报编译错。

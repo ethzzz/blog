@@ -7,187 +7,333 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## 一条主线：类型越窄越好，但只能在"确定"时收窄
+## 1. 一条核心主线：用集合论看懂 TypeScript 类型系统
 
-TS 新手常犯两类错：
+**结论**：把 TypeScript 里的每个「类型」都想象成一个**值的集合**，所有看似零散的规则就会瞬间贯通：
+- **越窄的类型 = 越小的集合**（`'dark'` ⊂ `string` ⊂ `string | number` ⊂ `unknown`）；
+- **赋值 `a = b` 合法 ⇔ `b` 的集合是 `a` 集合的子集**；
+- 工程习惯永远只有一句：**外部边界先接成 `unknown`（全集），经过运行时守卫校验后再收窄到精确子集，尽量不写 `as` 强行欺骗编译器**。
 
-- **太宽**：到处 `any`，等于没写类型；
-- **假装很窄**：`as User` 把 `unknown` 强行说成 `User`，编译通过、运行时炸。
-
-真正要建立的习惯是：**边界处收宽（`unknown`），确认后收窄（守卫），永不断言**。这篇讲的就是这套工具。
+```text
+                    unknown（顶类型 Top Type：包含所有可能值）
+                       │
+      ┌────────────────┼────────────────┬──────────────────┐
+   string           number           object             null / undefined
+      │                │                │
+ 'dark' | 'light'   200 | 404      { id: string }
+      │                │                │
+   'dark'             200         { id: 'u1'; role: 'admin' }
+      └────────────────┴────────────────┴──────────────────┘
+                       │
+                     never（底类型 Bottom Type：空集 ∅）
+```
 
 ---
 
-## 三个"特殊"类型的分工
+## 2. 三个特殊类型的严格分工：`any` / `unknown` / `never`
 
-| 类型 | 含义 | 用在哪 |
-| --- | --- | --- |
-| `any` | 关闭检查 | **只在迁移期临时用**，且必须有 TODO |
-| `unknown` | 未知，但**使用前必须收窄** | 所有外部输入：`JSON.parse`、`catch (e)`、`postMessage`、第三方回调 |
-| `never` | 不可能存在的值 | 穷尽检查、`throw` 函数返回值、过滤联合类型 |
+**机制**：三者在类型格（Type Lattice）里的数学地位完全不同：
+
+| 类型 | 集合论地位 | 能接收任意值吗 | 能直接当任意类型用吗 | 正确使用场景 |
+| --- | --- | --- | --- | --- |
+| **`unknown`** | **顶类型**（全集） | ✅ 是 | ❌ **必须先收窄** | 一切外部不可信输入：`JSON.parse`、`catch (e)`、`postMessage`、Webhook 载荷 |
+| **`never`** | **底类型**（空集） | ❌ 只能接收 `never` | ✅ 空集是任何集合的子集 | 永不返回函数（`throw` / 死循环）、`switch` 穷尽检查、条件类型里过滤成员 |
+| **`any`** | **逃生舱**（同时绕过上下检查） | ✅ 是 | ✅ 是（危险！） | 仅限 JS 渐进迁移过渡期，且须附带 Issue/TODO 限期清零 |
 
 ```ts
-// any：进来就失控
-function f1(x: any) { x.foo.bar(); }   // 编译通过，运行时可能炸
+// ❌ any 的传染性：一处 any 可以把整条调用链的类型检查全部摧毁
+function parseUnsafe(raw: string): number {
+  const data = JSON.parse(raw); // 标准库签名返回 any！
+  return data.user.profile.age.toFixed(0); // 编译全绿，实际返回 string 且可能直接崩
+}
 
-// unknown：不确认就不让用
-function f2(x: unknown) {
-  // x.foo;            // ❌ 报错
-  if (typeof x === 'object' && x !== null && 'foo' in x) {
-    // 这里 x 被收窄为 object & Record<'foo', unknown>
+// ✅ 落地立刻收进 unknown，再做显式收窄
+function readAge(raw: string): number | null {
+  const data: unknown = JSON.parse(raw);
+  if (typeof data === 'object' && data !== null && 'age' in data) {
+    const maybeAge = (data as { age: unknown }).age;
+    if (typeof maybeAge === 'number' && Number.isFinite(maybeAge)) {
+      return maybeAge;
+    }
+  }
+  return null;
+}
+```
+
+### 2.1 `never` 做穷尽检查（Exhaustiveness Check）的真实威力
+
+当你的业务状态从 3 种扩展到 4 种（例如新增 `'cancelled'`），用 `never` 写一条兜底函数，编译器会在所有漏改的 `switch` 分支上立刻报红：
+
+```ts
+type OrderStatus = 'pending' | 'paid' | 'shipped';
+
+function assertNever(value: never): never {
+  throw new Error(`Unhandled case: ${String(value)}`);
+}
+
+function getStatusLabel(status: OrderStatus): string {
+  switch (status) {
+    case 'pending':
+      return '待支付';
+    case 'paid':
+      return '已支付';
+    case 'shipped':
+      return '已发货';
+    default:
+      // 一旦 OrderStatus 新增 'cancelled'，这里立刻报 TS2345：'cancelled' 不能赋给 never
+      return assertNever(status);
   }
 }
 ```
 
-`catch` 的变量在 `strict` + `useUnknownInCatchVariables` 下就是 `unknown`——**这是好事**，因为抛出的可能是 string、可能是 Error、也可能是任意值：
+---
+
+## 3. 字面量类型、类型拓宽（Widening）与 `as const`
+
+**结论**：同样写 `'dark'`，用 `const` 声明推断出的是字面量类型 `'dark'`，用 `let` 声明或在普通对象字面量属性里写，TypeScript 会默认执行 **类型拓宽**（Type Widening）把它放宽成 `string`（因为编译器默认你可能稍后会重新赋值）。
 
 ```ts
-try { await save(); } catch (e) {
-  const msg = e instanceof Error ? e.message : String(e);   // ✅ 必须显式判断
-}
+const a = 'dark';                  // 类型：'dark'（const 原始值不拓宽）
+let b = 'dark';                    // 类型：string（let 可重新赋值，自动拓宽）
+
+const mutableCfg = {
+  mode: 'dark',                    // 类型：string（对象属性默认可变，自动拓宽！）
+  retries: 3,                      // 类型：number
+};
+
+// ✅ as const：同时完成两件事——阻止字面量拓宽 + 递归加 readonly
+const frozenCfg = {
+  mode: 'dark',
+  retries: 3,
+  endpoints: ['/api/v1', '/api/v2'],
+} as const;
+// 推断结果：
+// {
+//   readonly mode: 'dark';
+//   readonly retries: 3;
+//   readonly endpoints: readonly ['/api/v1', '/api/v2'];
+// }
 ```
+
+**常见报错现场**：把 `const req = { method: 'GET' }` 传给要求 `method: 'GET' | 'POST'` 的函数时，TS 报 `Type 'string' is not assignable to type '"GET" | "POST"'`——就是因为对象字面量属性被拓宽成了 `string`。解决办法要么写成 `method: 'GET' as const`，要么用下面要讲的 `satisfies`。
 
 ---
 
-## 字面量类型：让类型携带"值"
+## 4. `:` 注解 vs `as` 断言 vs `satisfies` 三者精确对照
+
+**结论**：这三者解决的是完全不同的问题，选错一个就会要么丢掉精确推导，要么埋下运行时崩溃炸弹：
+
+| 写法 | 是否检查右侧值符合类型 | 会不会擦掉右侧更精确的推导 | 推荐场景 |
+| --- | --- | --- | --- |
+| `const x: T = expr` | ✅ 严格检查 | ❌ **会拓宽为 `T`**（丢失字面量与具体键名） | 函数参数、返回值、可变状态变量 |
+| `const x = expr as T` | ⚠️ 只做宽松重叠检查，**跳过缺失字段校验** | ❌ 强行覆盖为 `T` | **极少使用**（仅限你比编译器更懂的 DOM/底层边界） |
+| `const x = expr satisfies T` | ✅ **严格检查** | ✅ **完整保留 `expr` 的精确类型** | 路由表、主题色板、错误码字典、配置映射 |
 
 ```ts
-type Status = 'idle' | 'loading' | 'success' | 'error';   // 不是 string，是四个具体值
-let s: Status = 'idle';
-s = 'done';      // ❌ 编译报错
-```
+type ColorValue = string | readonly [number, number, number];
 
-配合 `as const` 把"值"固定下来：
-
-```ts
-const config = { mode: 'dark', retries: 3 };
-// 推断：{ mode: string; retries: number }  ← 太宽，'dark' 丢了
-
-const config2 = { mode: 'dark', retries: 3 } as const;
-// 推断：{ readonly mode: "dark"; readonly retries: 3 }  ← 精确到字面量
-```
-
-`as const` 的两个作用：**字面量收窄** + **深度 readonly**。
-
----
-
-## `satisfies`：校验但不改变推断
-
-`as const` 的问题是它同时冻结了类型。而 `: Type` 注解的问题是**它会丢失具体推断**：
-
-```ts
-type Route = { path: string; auth: boolean };
-
-// 用注解：items 的类型被抹成 Route[]，拿不到具体 path 字面量
-const routesA: Route[] = [
-  { path: '/home', auth: false },
-  { path: '/admin', auth: true },
-];
-routesA[0].path;      // string（丢了 '/home'）
-
-// 用 satisfies：既校验结构，又保留精确推断
-const routesB = [
-  { path: '/home', auth: false },
-  { path: '/admin', auth: true },
-] satisfies Route[];
-routesB[0].path;      // "/home"（保住了）
-```
-
-判断规则：
-
-- 只要**校验**（结构对不对）→ `satisfies`
-- 要**当常量字典用**（值要参与类型推导）→ `as const satisfies X`（TS 4.9+）
-- **不要**用 `as` 做校验：`as` 是"闭嘴"，不是"检查"
-
-```ts
-// 经典用法：配置表既要约束又要保留 key
-const theme = {
+// 1) 用 : Record<string, ColorValue> 注解：丢掉了每个键到底是 string 还是元组，也丢掉了键名联合！
+const paletteAnnotated: Record<string, ColorValue> = {
   primary: '#3b82f6',
-  danger: '#ef4444',
-} as const satisfies Record<string, string>;
+  accent: [239, 68, 68],
+};
+// paletteAnnotated.primary.toUpperCase(); // ❌ 报错：ColorValue 可能是元组
 
-type ThemeKey = keyof typeof theme;   // "primary" | "danger"
+// 2) 用 satisfies：既校验所有值都合法，又记住 primary 是 string、accent 是元组、键只有 primary | accent！
+const palette = {
+  primary: '#3b82f6',
+  accent: [239, 68, 68],
+} as const satisfies Record<string, ColorValue>;
+
+const upperHex = palette.primary.toUpperCase(); // ✅ primary 精确推断为 '#3b82f6'
+const redChannel = palette.accent[0];           // ✅ accent 精确推断为 readonly [239, 68, 68]，得 239
+type PaletteKey = keyof typeof palette;         // ✅ 'primary' | 'accent'（不再是宽泛的 string）
 ```
 
 ---
 
-## 数组、元组、readonly
+## 5. 数组、具名元组、变长元组与 `readonly`
+
+**结论**：同构可变长集合用数组（`readonly T[]` 优先于 `T[]`，避免函数意外修改入参）；固定位置含义的多返回值或 React Hook 返回值一律用**具名元组（Labeled Tuple）**。
 
 ```ts
-const list: string[] = ['a'];           // 可变长同类型
-const pair: [number, string] = [1, 'a']; // 元组：定长、定位置类型
-const ro: readonly string[] = ['a'];     // 只读数组（不能 push）
-```
+// 1) readonly 数组接受普通数组（子类型兼容），但普通数组不接受 readonly 数组
+function sum(nums: readonly number[]): number {
+  return nums.reduce((acc, n) => acc + n, 0);
+}
+const mutableNums = [1, 2, 3];
+sum(mutableNums); // ✅ 传可变数组给 readonly 参数完全合法，且保证 sum 内部无法 push/sort
 
-元组真正的价值是**函数返回多值**：
+// 2) 具名判别元组：比 { ok: boolean; value?: number; error?: string } 精确得多
+type ParseResult<T> = [ok: true, value: T] | [ok: false, error: string];
 
-```ts
-function parse(input: string): [ok: true, value: number] | [ok: false, error: string] {
+function parsePositiveInt(input: string): ParseResult<number> {
   const n = Number(input);
-  return Number.isFinite(n) ? [true, n] : [false, `不是数字: ${input}`];
+  if (!Number.isInteger(n) || n <= 0) {
+    return [false, `期望正整数，收到: ${input}`];
+  }
+  return [true, n];
 }
 
-const [ok, result] = parse('12');
-if (ok) result.toFixed(2);   // result 被收窄为 number
-```
+const [ok, payload] = parsePositiveInt('42');
+if (ok) {
+  // TS 4.6+ 关联解构收窄：此时 payload 自动收窄为 number，无需判空！
+  console.log(payload.toFixed(0));
+}
 
-比 `{ ok: boolean; value?: number; error?: string }` 强得多——**后者永远需要判空两次**。
+// 3) 变长元组（Variadic Tuple）：表达「至少有首尾元素」的数组约束
+type NonEmpty<T> = readonly [T, ...T[]];
+function head<T>(list: NonEmpty<T>): T {
+  return list[0]; // 即使开了 noUncheckedIndexedAccess，list[0] 依然精确是 T 而非 T | undefined！
+}
+```
 
 ---
 
-## 为什么新代码别用 `enum`
+## 6. 为什么现代 TypeScript 工程全面弃用 `enum`
+
+**结论**：`enum` 是 TypeScript 早期（2012 年）在 ES6 尚未定型时设计的非标准扩展，如今已成为社区公认的历史包袱。新代码一律使用 **`as const` 对象 + 推导字面量联合类型**。
+
+**四个真实硬伤**：
+1. **运行时代码膨胀且难 Tree-shake**：数字 `enum` 会编译成带双向映射的 IIFE（`Status[Status["Idle"] = 0] = "Idle"`），`Object.keys(Status)` 会同时吐出 `'0'` 和 `'Idle'`，数量直接翻倍；
+2. **数字 `enum` 在历史版本和运行时边界不安全**：虽然 TS 5.0 修复了部分数字枚举赋值给任意数字的漏洞，但与字符串 `enum` 的名义类型行为割裂——同样值为 `'idle'` 的字符串字面量无法直接赋给 `enum Status { Idle = 'idle' }`，跨 JSON/API 边界极其别扭；
+3. **`const enum` 与单文件转译器水火不容**：在 `isolatedModules`（Vite / esbuild / SWC / Babel）以及 Node 原生 Type Stripping（`erasableSyntaxOnly`）下，`const enum` 直接报错或行为损坏；
+4. **完全可被原生标准语法平替**：
 
 ```ts
-enum Status { Idle, Loading }        // 运行时产物：一个双向映射对象
-const enum Fast { A }               // 编译期替换，但 isolatedModules/esbuild 不支持
+// ✅ 现代标准平替：零非标准语法、100% 兼容 Node 直跑、完美 Tree-shaking、保留命名空间提示
+export const HTTP_METHOD = {
+  GET: 'GET',
+  POST: 'POST',
+  PUT: 'PUT',
+  DELETE: 'DELETE',
+} as const;
+
+export type HttpMethod = (typeof HTTP_METHOD)[keyof typeof HTTP_METHOD];
+// 等价于：'GET' | 'POST' | 'PUT' | 'DELETE'
+
+// 既支持像 enum 一样点出来：HTTP_METHOD.POST
+// 也支持直接传合法字面量：request('POST')，跨 API JSON 零摩擦！
 ```
-
-三个问题：
-
-1. **运行时体积**：`enum` 会生成真实对象（`{0:'Idle', Idle:0}`），还不能被 tree-shake；
-2. **类型是名义的**：`Status.Idle` 不能直接和数字比较，跨文件传递容易失败；
-3. **与 `const enum` 的坑**：`isolatedModules`（esbuild/swc/Vite 必需）下不支持，编译直接报错。
-
-替代方案就是字面量联合 + `as const`：
-
-```ts
-const STATUS = { idle: 'idle', loading: 'loading' } as const;
-type Status = (typeof STATUS)[keyof typeof STATUS];   // "idle" | "loading"
-```
-
-**唯一例外**：你在写需要位运算的权限标志（`1 << 0`），那种场景确实适合常量对象 + 位运算函数，也不需要 enum。
 
 ---
 
-## 常见坑
+## 7. 完整可运行 Demo：`demo-02-basic-types.ts`
+
+保存为 `demo-02-basic-types.ts`，同时执行严格类型检查与 Node 原生运行，一次性验证 `unknown` 收窄、`never` 穷尽检查、`as const satisfies` 保留字面量精度、判别元组解构收窄、非空变长元组与 `as const` 替代 `enum`。
+
+```ts
+// demo-02-basic-types.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-02-basic-types.ts
+// 直接运行（Node 22.6+/24）：node demo-02-basic-types.ts
+import assert from 'node:assert/strict';
+
+// 1. as const 替代 enum：既有运行时常量对象，又有精确字面量联合
+const ORDER_STATUS = {
+  PENDING: 'pending',
+  PAID: 'paid',
+  SHIPPED: 'shipped',
+} as const;
+type OrderStatus = (typeof ORDER_STATUS)[keyof typeof ORDER_STATUS];
+
+function assertNever(x: never): never {
+  throw new Error(`Unexpected value: ${String(x)}`);
+}
+
+function formatStatus(status: OrderStatus): string {
+  switch (status) {
+    case ORDER_STATUS.PENDING:
+      return '待支付';
+    case ORDER_STATUS.PAID:
+      return '已支付';
+    case ORDER_STATUS.SHIPPED:
+      return '已发货';
+    default:
+      return assertNever(status);
+  }
+}
+
+// 2. as const satisfies：校验结构 + 保留每个字段的具体类型
+type ColorSpec = string | readonly [number, number, number];
+const THEME = {
+  primary: '#3b82f6',
+  dangerRgb: [239, 68, 68],
+} as const satisfies Record<string, ColorSpec>;
+
+function toCssColor(key: keyof typeof THEME): string {
+  const val = THEME[key];
+  return typeof val === 'string' ? val : `rgb(${val[0]}, ${val[1]}, ${val[2]})`;
+}
+
+// 3. 判别元组返回值 + 关联解构收窄
+type ParseResult<T> = [ok: true, value: T] | [ok: false, error: string];
+function parsePort(raw: unknown): ParseResult<number> {
+  if (typeof raw !== 'string') return [false, '输入必须是字符串'];
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    return [false, `端口超出范围: ${raw}`];
+  }
+  return [true, n];
+}
+
+// 4. 非空变长元组保证首元素无 undefined
+type NonEmpty<T> = readonly [T, ...T[]];
+function firstOf<T>(items: NonEmpty<T>): T {
+  return items[0];
+}
+
+// 运行断言
+assert.equal(formatStatus('paid'), '已支付');
+assert.equal(toCssColor('primary'), '#3b82f6');
+assert.equal(toCssColor('dangerRgb'), 'rgb(239, 68, 68)');
+
+const [ok1, port1] = parsePort('443');
+assert.equal(ok1, true);
+if (ok1) assert.equal(port1 + 1, 444);
+
+const [ok2, err2] = parsePort('99999');
+assert.equal(ok2, false);
+if (!ok2) assert.ok(err2.includes('99999'));
+
+assert.equal(firstOf(['alpha', 'beta']), 'alpha');
+
+console.log('✅ demo-02-basic-types 全部断言通过');
+```
+
+---
+
+## 8. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| `Object is possibly 'null'` 到处出现 | 没做判空 | `if (!x) return`、可选链 + 默认值；别用 `!` |
-| `as const` 后不能改属性 | 它同时加 `readonly` | 需要可变时用 `as const` 后在局部展开 `{...obj}` |
-| `satisfies` 报"类型不满足"但看不出哪 | 嵌套深 | 先抽成类型别名，让报错定位到具体字段 |
-| `JSON.parse` 返回值当对象直接用 | 返回 `any` | 立刻赋给 `unknown`，或直接过 schema（11 篇） |
-| 枚举值在接口里变成字符串 | 反向映射理解错 | 改用字面量联合 |
-| `catch (e)` 里 `e.message` 报错 | `e` 是 `unknown` | `e instanceof Error` 判断 |
+| `JSON.parse(str)` 返回值直接点属性不报错、线上崩溃 | 标准库 `JSON.parse` 签名返回 `any` | 落地立刻标成 `const raw: unknown = JSON.parse(str)` 或过 Zod（11 篇） |
+| 传 `{ method: 'GET' }` 报 `string` 不能赋给 `'GET' \| 'POST'` | 对象字面量属性默认触发类型拓宽 | 写成 `method: 'GET' as const` 或整体用 `satisfies` |
+| 用 `: Record<string, T>` 后丢失了具体 key 自动补全 | 显式类型注解擦除了右侧精确字面量类型 | 改用 `as const satisfies Record<string, T>` |
+| 用 `as User` 绕过报错，字段改名后线上静默变成 `undefined` | `as` 是关闭检查的断言，不是校验 | 删掉 `as`，改用 `unknown` + 类型守卫或 `satisfies` |
+| `Object.keys(MyNumericEnum)` 长度是枚举项的两倍 | 数字 `enum` 编译期生成了反向映射 `{0:'A', A:0}` | 弃用 `enum`，改用 `as const` 对象 + 字面量联合 |
+| `as const` 对象传给接收普通数组 `string[]` 的函数报错 | `as const` 会把数组变成 `readonly` 元组 | 接收方参数改为 `readonly string[]`，或调用方浅拷贝 `[...arr]` |
+| `catch (e)` 里直接读 `e.message` 报 `TS18046` | `strict` 下 `catch` 变量是 `unknown` | 用 `e instanceof Error ? e.message : String(e)` 收窄 |
+| 非空断言 `user!.name` 在生产抛空指针 | `!` 只在编译期静音，运行时不做任何防御 | 用 `if (!user) return` 或可选链 `user?.name ?? ''` |
 
 ---
 
-## 验收清单
+## 9. 验收清单
 
-- [ ] 项目里 `any` 的数量可统计（`grep -rn ": any"`），每一处都有理由或 TODO
-- [ ] 所有外部输入（响应、存储、URL、`postMessage`）落地时是 `unknown`，不是 `any`
-- [ ] 常量表用 `as const satisfies`，能从中推导出 key 的联合类型
-- [ ] 多返回值函数用元组，而不是三个可选字段
-- [ ] 没有 `enum` / `const enum`（或能说出唯一例外）
-- [ ] 能说清 `as`、`satisfies`、`as const` 三者的差别
+- [ ] 能用集合论解释 `unknown`（全集）、`never`（空集）与 `any`（逃生舱）的本质区别
+- [ ] 能用 `assertNever` 写出让编译器自动报警的 `switch` 穷尽检查
+- [ ] 清楚何时触发类型拓宽，并能熟练搭配 `as const` 与 `satisfies` 保留字面量精度
+- [ ] 能区分 `:`、`as`、`satisfies` 的校验力度与推断保留差异
+- [ ] 会用 `readonly T[]`、`NonEmpty<T>` 与判别元组 `[ok: true, val: T] | [ok: false, err: string]`
+- [ ] 新代码中不再使用 `enum` / `const enum`，统一用 `as const` 对象推导联合类型
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-02-basic-types.ts`
 
 ---
 
-## 练习
+## 10. 练习
 
-1. **对比推断结果**：分别写 `const a = { mode: 'dark' }`、`as const`、`: { mode: string }` 三个版本，用编辑器悬停看类型差异。  
-   *自检*：能说出 `as const` 在 `mode` 上做了什么（字面量 + readonly）。
-2. **用 `satisfies` 修一个真实问题**：给一份路由表或主题表加 `satisfies` 约束，同时保留 key 的字面量类型，用它做 `keyof typeof`。  
-   *自检*：故意删掉一个必填字段，确认报错位置精确到那一行。
-3. **替换一处 `as`**：找项目里 `as SomeType` 的用法，改成"`unknown` + 守卫/schema"，说明哪个版本能在字段改名时报警。  
-   *自检*：能指出 `as` 只在"你比编译器更懂"时成立，而那种时候通常是错的。
+1. **体验 `never` 穷尽检查的即时报警**：在 `demo-02-basic-types.ts` 的 `ORDER_STATUS` 中新增 `CANCELLED: 'cancelled'`，暂不改 `formatStatus`，运行 `tsc --noEmit --strict`。  
+   **自检**：编译器必须在 `assertNever(status)` 处报 `TS2345`，提示 `'cancelled'` 不能赋给 `never`；补齐 `case` 后报错立刻消失。
+2. **对比 `:` 注解与 `satisfies` 的精确度**：定义一个路由配置表 `ROUTES`（含 `path: string`、`auth: boolean`、`roles?: readonly string[]`），分别用 `: Record<string, Route>` 和 `as const satisfies Record<string, Route>` 声明。  
+   **自检**：后者能推导出精确的 `keyof typeof ROUTES` 键名联合，且故意拼错 `auht: true` 时在对应行立刻报错。
+3. **清零一处危险的 `as` 断言**：把 `function loadUser(json: string) { return JSON.parse(json) as { id: string; name: string }; }` 改造成返回 `ParseResult<{ id: string; name: string }>` 的运行时收窄版本。  
+   **自检**：传入 `'{"id": 123}'` 或 `'null'` 时不会返回坏对象，而是返回 `[false, 原因]`。

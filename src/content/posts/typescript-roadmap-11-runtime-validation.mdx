@@ -7,200 +7,276 @@ category: TypeScript学习路线
 draft: false
 ---
 
-## 一句话戳破幻觉
+## 1. 一句话戳破幻觉：编译期类型在运行时一个字节都不剩
+
+**结论**：TypeScript 的 `interface`、`type`、`as User` 在编译后会被**彻底擦除**。把 `await res.json()` 直接 `as User` 并不是在「校验数据」，而是在蒙住编译器的眼睛赌后端永远不会改字段名、永远不会返回 `null` 或错误体。
 
 ```ts
-interface User { id: string; name: string }
+interface User {
+  id: string;
+  name: string;
+}
 
-const data = (await res.json()) as User;   // 编译通过
-data.name.toUpperCase();                   // 运行时：Cannot read property 'toUpperCase' of undefined
+// ❌ 幻觉安全：编译器信了你的 as User，但只要后端把 name 改成了 nickname 或返回 500 JSON，
+// 崩的不是这里，而是 5 层之后的某个 React 渲染组件里：TypeError: Cannot read properties of undefined
+async function loadBad(url: string): Promise<User> {
+  const res = await fetch(url);
+  return (await res.json()) as User;
+}
 ```
 
-**类型在编译后被完全擦除**。`as User` 只是让编译器闭嘴，它没有检查任何东西。
-
-所以有一条铁律：
-
-> **凡是从"代码边界之外"进来的数据，类型都不可信，必须运行时校验。**
+**工程铁律（Parse, don't validate）**：**凡是跨越进程/网络/存储/用户输入边界进来的数据，落地第一行只能是 `unknown`，经过 Schema 解析（Parse）后同时产出「可信的运行时值」与「精确的静态类型」**。越早失败，排查成本越低。
 
 ---
 
-## 五个必须校验的边界
+## 2. 六个必须设防的不可信数据边界
 
-| 边界 | 典型代码 | 不校验的后果 |
-| --- | --- | --- |
-| **HTTP 响应** | `res.json()` | 后端改字段/返回错误体，前端在深处崩 |
-| **URL / 路由参数** | `new URL(location).searchParams` | `page=abc` 导致 NaN 查询 |
-| **本地存储** | `JSON.parse(localStorage.getItem(x))` | 旧版本数据、被用户改过 |
-| **表单输入** | `formData.get('age')` | 拿到 `string` 却当 `number` 用 |
-| **环境变量 / 构建注入** | `import.meta.env.VITE_X` | `undefined` 一路传到底层 |
-
-还有一个隐性边界：**`postMessage` / `window.name` / 第三方 SDK 回调**。
+| 边界 | 典型入口 | 不校验的真实后果 | 推荐做法 |
+| --- | --- | --- | --- |
+| **HTTP / RPC 响应** | `res.json()` | 后端改字段或灰度返回 `null`，页面在深处白屏 | 请求层统一接入 `schema.safeParse`，抛独立 `ContractError` |
+| **URL Query / 路由参数** | `searchParams.get('page')` | 用户手改 `?page=abc`，算出 `NaN` 发出畸形 SQL/API 请求 | `z.coerce.number().int().min(1).catch(1)` |
+| **本地存储** | `localStorage` / `cookie` | 老版本缓存格式残留、用户手动改坏 JSON | `safeParse` 失败时清旧缓存并安全回退默认值 |
+| **表单与上传载荷** | `FormData` / `<input>` | 所有表单值都是 `string`，直接参与数字运算变成字符串拼接 | 同一份 Schema 兼做提交校验与 `fieldErrors` 提示 |
+| **环境变量** | `process.env` / `import.meta.env` | 少配一个秘钥，服务启动成功、半夜走到该分支才炸 | 启动入口（`env.ts`）做 Fail-fast 校验，缺项立刻拒绝启动 |
+| **跨上下文消息** | `postMessage` / WebSocket / Webhook | 恶意或第三方插件发出非预期消息体 | 先判 `origin` 再用判别联合 Schema 解析消息类型 |
 
 ---
 
-## zod：schema 即类型
+## 3. Zod 落地：单一真相源（Schema 即类型）
 
-```bash
-pnpm add zod
-```
+**机制**：传统项目最容易腐烂的是「维护一份 `interface User`，再手写一份 `validateUser()`」，改了一边忘了另一边。Zod / Valibot 的核心突破是**把 Schema 当作单一真相源**，运行时校验逻辑与静态 TS 类型（`z.infer<typeof Schema>`）由同一段代码推导出来，永不漂移。
 
 ```ts
 import { z } from 'zod';
 
-const UserSchema = z.object({
-  id: z.string(),
-  name: z.string().min(1, '名字不能为空'),
-  age: z.number().int().min(0).max(150).optional(),
-  role: z.enum(['admin', 'user']),
+// 1) 在模块顶层只构造一次 Schema（绝不在请求回调里每次新建！）
+export const UserSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().trim().min(1, '姓名不能为空').max(40, '姓名最多 40 字'),
+  age: z.coerce.number().int().min(0).max(150).optional(), // coerce 兼容表单字符串 '28'
+  role: z.enum(['admin', 'editor', 'viewer']),
   tags: z.array(z.string()).default([]),
 });
 
-type User = z.infer<typeof UserSchema>;    // 类型从 schema 推导，永不漂移
+// 2) 静态类型直接反推，不再手写 interface User
+export type User = z.infer<typeof UserSchema>;
+export type UserInput = z.input<typeof UserSchema>; // 含 default/coerce 前的原始输入形态
 ```
 
-关键点：**类型是推导出来的，不是手写的**。这消灭了"接口类型和校验逻辑对不上"这个经典问题。
+### 3.1 `parse` vs `safeParse` 与独立异常分类
 
-### 两种用法：parse 与 safeParse
+- **`schema.parse(raw)`**：校验失败直接抛 `ZodError`，适合服务启动校验环境变量（Fail-fast）或脚本工具；
+- **`schema.safeParse(raw)`**：返回判别联合 `{ success: true, data }` | `{ success: false, error }`，适合 UI 表单校验（`error.flatten().fieldErrors` 直接映射到对应输入框）和 HTTP 请求封装。
 
-```ts
-// 1) 抛错式：适合"不合法就中断"的场景
-try {
-  const user = UserSchema.parse(await res.json());
-} catch (e) {
-  if (e instanceof z.ZodError) console.error(e.issues);
-}
-
-// 2) 返回结果式：适合 UI 需要展示错误的场景
-const parsed = UserSchema.safeParse(input);
-if (!parsed.success) {
-  // parsed.error.issues: [{ path: ['age'], message: '...' }]
-  const fieldErrors = parsed.error.flatten().fieldErrors;
-} else {
-  const user = parsed.data;   // ✅ 已收窄为 User
-}
-```
-
-### 在请求层统一收口
+把 **网络/HTTP 状态错误（`HttpError`）** 和 **后端响应字段违约（`ContractError`）** 分成两类错误，是线上监控价值最大的一步——报警弹出那一秒，你立刻知道该叫前端修、该找运维看网络，还是该找后端查接口变更！
 
 ```ts
-export async function request<T>(
-  url: string,
-  schema: z.ZodType<T>,
-  init?: RequestInit,
-): Promise<T> {
-  const res = await fetch(url, init);
-  if (!res.ok) throw new ApiError(res.status, await res.text());
+export class ContractError extends Error {
+  readonly url: string;
+  readonly issues: ReadonlyArray<{ path: string; message: string }>;
 
-  const json: unknown = await res.json();     // 先拿 unknown
-  const parsed = schema.safeParse(json);
-  if (!parsed.success) {
-    throw new ContractError(url, parsed.error.issues);   // 契约破裂，单独一类错误
+  constructor(url: string, issues: ReadonlyArray<{ path: string; message: string }>) {
+    super(`API contract mismatch on ${url}: ${issues.map((i) => `${i.path}: ${i.message}`).join('; ')}`);
+    this.name = 'ContractError';
+    this.url = url;
+    this.issues = issues;
   }
-  return parsed.data;
+}
+```
+
+---
+
+## 4. Valibot 与 Standard Schema v1 生态收敛
+
+| 维度 | Zod（v3 / v4） | Valibot | 选型建议 |
+| --- | --- | --- | --- |
+| 写法风格 | 链式面向对象（`z.string().min(1)`） | 模块化函数管道（`v.pipe(v.string(), v.minLength(1))`） | 链式直觉选 Zod，函数式极致瘦身选 Valibot |
+| 前端 Gzip 体积 | Zod v3 约 12–14 KB（Zod v4 mini 大幅瘦身） | 按需 Tree-shaking 约 1–3 KB | C 端首屏/嵌入式 SDK 优先 Valibot / Zod Mini |
+| 生态集成 | 极广（React Hook Form、tRPC、OpenAPI、AI SDK） | 快速增长，支持 Standard Schema | 团队通用默认选 Zod，体积红线场景选 Valibot |
+
+**Standard Schema v1（2025+ 重要标准）**：Zod、Valibot、ArkType 已经共同实现了统一的 **`StandardSchemaV1` 接口**（通过 `schema['~standard'].validate(input)` 暴露标准校验方法）。这意味着现代框架（如 TanStack Form、Hono、tRPC）和你的公共 `request(url, schema)` 封装可以只依赖 Standard Schema 协议，未来想从 Zod 换 Valibot 时业务代码零改动！
+
+---
+
+## 5. 校验性能真相与服务端契约进阶
+
+**实测参考**：对一个 1 KB、含 20 个字段的典型 JSON 对象，一次 `safeParse` 耗时仅在 **10–30 微秒**（0.01–0.03 ms）量级，对比动辄 50–300 ms 的网络 RTT 几乎可以忽略不计。真正会造成卡顿的只有三种误用：
+
+1. **在 React `render` 阶段反复校验**：校验必须发生在数据入站边界（请求层 / 存储读取层 / 表单提交层），入站后内部流转完全信任 TS 静态类型；
+2. **每次请求动态新建 `z.object(...)`**：必须提到模块顶层复用单例；
+3. **对几万条只读展示列表逐条跑复杂正则 Schema**：可只校验外层分页骨架 + 首条采样，或在 Web Worker / 后端完成全量校验。
+
+| 契约同步方案 | 适用团队形态 | 防漂移能力 |
+| --- | --- | --- |
+| 手写 Schema + CI 联调契约测试 | 独立前端 / 中小团队 | 中高（CI 真打测试环境跑 `safeParse` 立刻报警） |
+| OpenAPI 3.1 → 自动生成 Zod/TS（如 `openapi-typescript` / `orval`） | 后端规范输出 OpenAPI 文档（Spring / FastAPI / Go） | 高（后端改文档一键重新生成） |
+| tRPC / GraphQL Codegen | 同仓库全栈 TS | 最高（编译期端到端联动） |
+
+---
+
+## 6. 完整可运行 Demo：`demo-11-runtime-validation.ts`
+
+下面的零依赖脚本亲手实现了一个迷你版「Schema 即类型」运行时校验器（包含 `Infer<S>` 类型反推、`safeParse` 字段路径错误、`coerceNumber`、环境变量 Fail-fast 校验与 `ContractError` 请求收口），让你不仅会调 Zod，还彻底看懂「为什么同一份 Schema 能同时给出静态类型和运行时校验」。保存为 `demo-11-runtime-validation.ts`，执行严格检查与直接运行：
+
+```ts
+// demo-11-runtime-validation.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-11-runtime-validation.ts
+// 直接运行（Node 22.6+/24）：node demo-11-runtime-validation.ts
+import assert from 'node:assert/strict';
+
+// 1. 迷你 Schema 引擎（展示 Zod/Valibot 同款核心原理：一份定义同时产出校验与静态类型）
+interface Issue {
+  readonly path: string;
+  readonly message: string;
+}
+type SafeResult<T> =
+  | { readonly success: true; readonly data: T }
+  | { readonly success: false; readonly issues: readonly Issue[] };
+
+interface Schema<T> {
+  readonly _type?: T; // 仅用于类型推导的幽灵属性，运行时为 undefined
+  safeParse(input: unknown, path?: string): SafeResult<T>;
+}
+type Infer<S extends Schema<unknown>> = S extends Schema<infer T> ? T : never;
+
+const s = {
+  string(minLen = 0): Schema<string> {
+    return {
+      safeParse(input, path = '$') {
+        if (typeof input !== 'string') return { success: false, issues: [{ path, message: '期望 string' }] };
+        if (input.length < minLen) return { success: false, issues: [{ path, message: `长度至少 ${minLen}` }] };
+        return { success: true, data: input };
+      },
+    };
+  },
+  coerceInt(min: number, max: number): Schema<number> {
+    return {
+      safeParse(input, path = '$') {
+        const n = typeof input === 'string' && input.trim() !== '' ? Number(input) : input;
+        if (typeof n !== 'number' || !Number.isInteger(n) || n < min || n > max) {
+          return { success: false, issues: [{ path, message: `期望 ${min}..${max} 的整数` }] };
+        }
+        return { success: true, data: n };
+      },
+    };
+  },
+  literalUnion<const T extends readonly string[]>(allowed: T): Schema<T[number]> {
+    const set = new Set<string>(allowed);
+    return {
+      safeParse(input, path = '$') {
+        if (typeof input !== 'string' || !set.has(input)) {
+          return { success: false, issues: [{ path, message: `仅允许: ${allowed.join(' | ')}` }] };
+        }
+        return { success: true, data: input as T[number] };
+      },
+    };
+  },
+  object<Shape extends Record<string, Schema<unknown>>>(
+    shape: Shape,
+  ): Schema<{ [K in keyof Shape]: Infer<Shape[K]> }> {
+    return {
+      safeParse(input, path = '$') {
+        if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+          return { success: false, issues: [{ path, message: '期望对象' }] };
+        }
+        const rec = input as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
+        const issues: Issue[] = [];
+        for (const [key, fieldSchema] of Object.entries(shape)) {
+          const res = fieldSchema.safeParse(rec[key], `${path}.${key}`);
+          if (res.success) {
+            out[key] = res.data;
+          } else {
+            issues.push(...res.issues);
+          }
+        }
+        if (issues.length > 0) return { success: false, issues };
+        return { success: true, data: out as { [K in keyof Shape]: Infer<Shape[K]> } };
+      },
+    };
+  },
+};
+
+// 2. 定义边界 Schema，并直接反推静态类型（单一真相源）
+const UserSchema = s.object({
+  id: s.string(1),
+  name: s.string(2),
+  age: s.coerceInt(0, 150),
+  role: s.literalUnion(['admin', 'user']),
+});
+type User = Infer<typeof UserSchema>;
+
+// 3. 契约错误与统一边界解析器
+class ContractError extends Error {
+  readonly endpoint: string;
+  readonly issues: readonly Issue[];
+  constructor(endpoint: string, issues: readonly Issue[]) {
+    super(`Contract mismatch at ${endpoint}`);
+    this.name = 'ContractError';
+    this.endpoint = endpoint;
+    this.issues = issues;
+  }
 }
 
-// 使用：类型自动推导，且运行时真的校验过
-const page = await request('/api/tasks', z.object({
-  items: z.array(TaskSchema),
-  total: z.number(),
-  hasNext: z.boolean(),
-}));
+function parseBoundary<T>(endpoint: string, raw: unknown, schema: Schema<T>): T {
+  const res = schema.safeParse(raw);
+  if (!res.success) throw new ContractError(endpoint, res.issues);
+  return res.data;
+}
+
+// 4. 断言：正常通过（含表单字符串 age='28' 自动 coerce）+ 契约违约精准报出全部错误路径
+const validUser: User = parseBoundary('/api/user', { id: 'u1', name: 'Ada', age: '28', role: 'admin' }, UserSchema);
+assert.equal(validUser.age, 28);
+assert.equal(validUser.role, 'admin');
+
+assert.throws(
+  () => parseBoundary('/api/user', { id: '', name: 'A', age: 'abc', role: 'guest' }, UserSchema),
+  (err: unknown) => {
+    assert.ok(err instanceof ContractError);
+    assert.equal(err.issues.length, 4);
+    assert.deepEqual(
+      err.issues.map((i) => i.path),
+      ['$.id', '$.name', '$.age', '$.role'],
+    );
+    return true;
+  },
+);
+
+console.log('✅ demo-11-runtime-validation 全部断言通过');
 ```
 
-把"契约破裂"和"网络错误"分成两类异常，是这一步最大的收益——**线上报警时你能一眼分清是后端改了还是网断了**。
-
-### 表单校验：同一份 schema 复用两次
-
-```ts
-const FormSchema = z.object({
-  title: z.string().min(1, '请输入标题').max(60, '最多 60 字'),
-  due: z.coerce.date().min(new Date(), '不能早于今天'),
-});
-```
-
-- **提交时**：`safeParse` + `flatten().fieldErrors` → 字段级错误提示；
-- **类型上**：`z.infer` 直接给表单值类型，不用手写两遍。
-
-`z.coerce` 很关键：表单里 `input.value` 永远是字符串，`z.coerce.number()` 会先转再校验。
-
 ---
 
-## valibot：更小的替代
-
-```ts
-import * as v from 'valibot';
-
-const UserSchema = v.object({
-  id: v.string(),
-  name: v.pipe(v.string(), v.minLength(1)),
-});
-type User = v.InferOutput<typeof UserSchema>;
-```
-
-差别：**valibot 是函数式 + 可 tree-shake**，打包体积通常只有 zod 的 1/5–1/10（zod 约 12–14KB gzip，valibot 按需约 1–3KB）。取舍：zod 生态更全（表单库、OpenAPI 集成更好），valibot 体积敏感场景更合适。
-
----
-
-## 性能：校验会不会拖慢？
-
-实测经验（1KB 左右的对象，20 个字段）：
-
-| 操作 | 量级 |
-| --- | --- |
-| 一次 `safeParse` | 10–30 微秒 |
-| 1000 次/秒 | 约 1–3% 单核占用 |
-
-结论：**接口响应级别的校验完全不用担心**。真正要注意的是：
-
-- 不要在 `render` 里对大数据集逐项校验（列表 5000 条 × 每条校验）；
-- 大 schema 在**模块顶层**创建一次，不要每次请求都 `z.object(...)`；
-- 超大数据（几 MB JSON）先判断体积，再决定是否全量校验。
-
----
-
-## 服务端契约的进阶做法
-
-| 做法 | 适用 | 代价 |
-| --- | --- | --- |
-| 手写 schema | 接口少、变动慢 | 有漂移风险（后端改了要记得改） |
-| **OpenAPI → 类型/schema 生成** | 后端有规范契约 | 需要后端配合 |
-| 契约测试（CI 里打真实接口校验） | 前后端联调期 | 环境依赖 |
-| tRPC / GraphQL 共享类型 | 同栈全栈 | 架构绑定 |
-
-最小可行方案：**schema 放仓库里，CI 跑一次真实接口的 `safeParse`**（开发环境），契约变了立刻红。
-
----
-
-## 常见坑
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| `as User` 后字段缺失照样崩 | 类型不检查运行时 | 换成 schema 校验 |
-| 校验通过但类型对不上 | 手写 interface 与 schema 不同步 | 只用 `z.infer`，不再手写 |
-| 表单数字字段报"期望 number" | `input.value` 是字符串 | `z.coerce.number()` |
-| 错误提示拿不到字段名 | 用了 `parse` 抛错而没解析 `issues` | `safeParse` + `flatten().fieldErrors` |
-| 每次请求都新建 schema，慢 | schema 在函数内定义 | 提到模块顶层 |
-| 校验失败被当成网络错误 | 异常没分类 | 单独 `ContractError` |
-| 体积涨了 12KB | 全量引入 zod | 换 valibot，或按需拆 schema |
+| 接口加了 `as User`，后端改名后渲染深处白屏 | `as` 只在编译期生效，运行时零校验 | 边界层统一 `safeParse`，静态类型从 `z.infer` 反推 |
+| 手写 `interface User` 和 `UserSchema` 改漏一边 | 维护了两份重复定义 | 删掉手写 `interface`，一律 `type User = z.infer<typeof UserSchema>` |
+| 表单数字输入框校验总是报「期望 number」 | HTML `<input>` 与 `URLSearchParams` 永远产出字符串 | 使用 `z.coerce.number()` 并注意空字符串 `''` 会被 `Number('')` 转成 `0`（应先预处理空串） |
+| 后端违约和用户断网混在同一种异常里难以定位 | 未拆分 `ContractError` 与 `HttpError` | 单独定义 `ContractError` 并上报原始路径与 `issues` |
+| 每次调用接口函数都在函数体里重新写 `z.object(...)` | 重复创建 Schema 对象浪费内存和 CPU | 所有 Schema 全部提到模块顶层作为常量复用 |
+| 环境变量少配导致服务启动成功、线上半夜崩溃 | 未在启动入口做 Fail-fast 校验 | 启动最顶部 `EnvSchema.parse(process.env)`，缺项立即退出进程 |
+| C 端小工具包引入 Zod 导致首屏体积涨了十几 KB | 全量引入未 Tree-shake 的大库 | 换 Valibot 或 Zod v4 Mini |
 
 ---
 
-## 验收清单
+## 8. 验收清单
 
-- [ ] 五个边界（响应/URL/存储/表单/env）都有运行时校验
-- [ ] 类型来自 `z.infer`，没有"手写 interface + 手写校验"的双份维护
-- [ ] 契约失败与网络失败是两类不同的错误
-- [ ] 校验错误能映射到表单字段（`fieldErrors`）
-- [ ] 项目里搜不到 `as SomeResponseType`（或每处都有理由）
-- [ ] 能说出 zod 与 valibot 的体积差与取舍
+- [ ] 六个不可信边界（HTTP 响应 / URL 参数 / 本地存储 / 表单 / 环境变量 / `postMessage`）均落地运行时校验
+- [ ] 类型完全来自 `z.infer` / `v.InferOutput`，消灭「手写 interface + 手写校验」双份漂移
+- [ ] 请求层把 `ContractError` 与网络/HTTP 错误分开捕获和上报
+- [ ] 表单校验错误能通过 `flatten().fieldErrors` 精确映射到对应字段提示
+- [ ] 所有 Schema 都在模块顶层声明，不在热循环或 React `render` 中重复校验
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-11-runtime-validation.ts`
 
 ---
 
-## 练习
+## 9. 练习
 
-1. **让一个 `as` 变成真校验**：找项目里 `as XxxResponse`，改成 `safeParse`，然后人为让后端少返回一个字段，观察错误出现的**位置差异**（解析处 vs 渲染深处）。  
-   *自检*：能说明"越早失败越便宜"。
-2. **做一次契约测试**：把 schema 放在 `shared/` 下，写一个脚本对本地后端跑 `safeParse`，故意把字段名改错，确认能红。  
-   *自检*：能说出这一步在 CI 里的位置（联调 job，不进生产构建）。
-3. **量一次校验成本**：对 1000 条列表数据做 `safeParse`，测耗时，判断是否需要"只校验第一页"。  
-   *自检*：能给出数字并说明结论（通常不需要优化）。
+1. **给 `demo-11-runtime-validation.ts` 扩展 `optional` 与 `array` 组合子**：新增 `s.optional(inner)` 和 `s.array(itemSchema)`，让 `UserSchema` 支持可选字段 `tags?: string[]`。  
+   **自检**：传入 `{ id: 'u1', name: 'Ada', age: 20, role: 'user' }`（省略 `tags`）通过，传入 `tags: [123]` 时报错路径精确包含 `$.tags[0]`。
+2. **修复 `z.coerce.number()` 的空字符串陷阱**：写一个针对 URL Query `?page=`（空串）的解析函数，防止 `Number('') === 0` 被当成合法数字。  
+   **自检**：传入 `''` 或 `undefined` 时安全回退默认页码 `1`，传入 `'3'` 返回 `3`，传入 `'abc'` 返回校验失败。
+3. **落地启动期环境变量 Fail-fast 模块**：写一个 `parseEnv(rawEnv)` 验证 `PORT`（1–65535 整数）、`NODE_ENV`（`'development' | 'production' | 'test'`）、`API_KEY`（至少 8 字符）。  
+   **自检**：缺任意必填变量时一次打印全部缺失键名并抛出错误，而不是修一个再爆下一个。
