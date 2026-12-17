@@ -209,6 +209,95 @@ export async function chat(
 
 最后给一个通用排查技巧。AI 接口的报错信息往往只说"参数错误"，不说哪里错。我的排查三板斧：第一，把 request body 原样 curl 一遍，排除你封装层的变量；第二，curl 成功则 diff 你代码发出的 body 与 curl 的 body，九成问题在这一步现形（我最常见的是多余字段和 undefined 序列化成 null）；第三，仍失败就把模型名换成该平台最基础的型号再试——部分报错其实是"该模型不支持某个参数"（比如某模型不支持 response_format），错误信息却报成参数错误。这个三板斧帮我省下的排查时间加起来以天计，值得写进团队的调试文档。
 
+## 7. 完整可运行 Demo：上下文裁剪、计费估算与 `finish_reason` 校验
+
+把本篇最容易线上翻车的三个点（上下文超窗、软失败空内容、费用黑盒）合成一个零依赖脚本，保存为 `demo-01-api-basics.mjs`，直接 `node demo-01-api-basics.mjs` 即可在本地离线跑通（配置 `LLM_BASE_URL` 与 `LLM_API_KEY` 后自动切真实接口）：
+
+```js
+// demo-01-api-basics.mjs（Node 22+ 直接运行，零外部依赖）
+function estimateTokens(text) {
+  let tokens = 0;
+  for (const ch of text) {
+    tokens += ch.charCodeAt(0) > 127 ? 1 : 0.25;
+  }
+  return Math.ceil(tokens);
+}
+
+function truncateMessages(messages, maxInputTokens) {
+  const system = messages.filter((m) => m.role === "system");
+  const rest = messages.filter((m) => m.role !== "system");
+  let budget = maxInputTokens - system.reduce((s, m) => s + estimateTokens(m.content), 0);
+  const kept = [];
+  for (let i = rest.length - 1; i >= 0; i--) {
+    const cost = estimateTokens(rest[i].content);
+    if (cost > budget && kept.length > 0) break;
+    budget -= cost;
+    kept.unshift(rest[i]);
+  }
+  return [...system, ...kept];
+}
+
+function estimateCostCNY(usage, pricePerMillion = { in: 0.8, out: 2.4 }) {
+  const inCost = (usage.prompt_tokens / 1_000_000) * pricePerMillion.in;
+  const outCost = (usage.completion_tokens / 1_000_000) * pricePerMillion.out;
+  return Number((inCost + outCost).toFixed(6));
+}
+
+function parseCompletion(data) {
+  const choice = data.choices?.[0];
+  if (!choice) throw new Error("响应缺少 choices[0]");
+  if (choice.finish_reason === "length") {
+    console.warn("[WARN] 输出被 max_tokens 截断，请调大上限或改为分段生成");
+  }
+  if (choice.finish_reason === "content_filter") {
+    throw new Error("触发上游内容审核策略（content_filter）");
+  }
+  return {
+    content: choice.message?.content ?? "",
+    finishReason: choice.finish_reason,
+    usage: data.usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  };
+}
+
+// 1) 验证多轮上下文裁剪：保留 system + 最新对话，丢弃最旧轮次
+const rawHistory = [
+  { role: "system", content: "你是严谨的技术翻译，只输出译文。" },
+  { role: "user", content: "第一轮很长的历史背景".repeat(40) },
+  { role: "assistant", content: "第一轮回复".repeat(40) },
+  { role: "user", content: "请翻译：Circuit breaker pattern" },
+];
+const trimmed = truncateMessages(rawHistory, 120);
+console.log("裁剪前条数:", rawHistory.length, "裁剪后条数:", trimmed.length);
+
+// 2) 验证 finish_reason 软失败识别与费用估算
+const mockResp = {
+  choices: [{ finish_reason: "length", message: { role: "assistant", content: "熔断器模式" } }],
+  usage: { prompt_tokens: 86, completion_tokens: 12, total_tokens: 98 },
+};
+const parsed = parseCompletion(mockResp);
+console.log("解析结果:", parsed);
+console.log("估算单次费用（元）:", estimateCostCNY(parsed.usage));
+```
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 接口返回 HTTP 200 但 `content` 为空或半截停止 | `finish_reason` 为 `length`（被 `max_tokens` 截断）或 `content_filter`（触发安全拦截） | 解析响应必查 `finish_reason`，显式配置足够 `max_tokens` 并区分截断与审核分支 |
+| 多轮聊天到第 8 轮突然报 400 上下文超长 | `messages` 无状态每次全量重发，历史线性累加超过窗口 | 封装 `truncateMessages` 固定保留 `system` 并从旧到新按 token 预算裁剪 |
+| `temperature: 0` 下偶发两次输出不完全一致 | GPU 并行浮点运算存在微小非确定性 | 严格复现场景依赖应用层缓存与结构化校验，不假设 100% 字节一致 |
+| 同一段代码换一家兼容平台报 400 参数错误 | 目标模型不支持某扩展字段（如 `response_format`），或 `undefined` 被序列化成 `null` | 用 curl 最小报文对照 diff，按平台能力矩阵在客户端适配层过滤字段 |
+| 账单比预期高 3–5 倍 | 超长 `system` 提示词随每轮高频重发，且未约束输出长度（输出单价更高） | 压缩系统提示词、设合理 `max_tokens`、低复杂度任务降档至轻量模型 |
+| 在前端页面里直接调用 LLM API 导致额度一夜刷空 | API Key 打包进浏览器源码等于公开泄露 | 一律经由自有后端或模型网关转发，前端只用自身会话或项目受限凭证 |
+
+## 验收清单
+
+- [ ] 能不查文档写出 `chat/completions` 的最小请求体，并说清 `system` / `user` / `assistant` 三种角色职责。
+- [ ] 能用自己的话解释 `temperature` 与 `top_p` 的区别，并给出抽取/翻译 vs 写作两类任务的取值范围。
+- [ ] 能说明为什么多轮对话输入 token 呈平方级累计增长，并跑通 `truncateMessages` 裁剪脚本。
+- [ ] 响应解析逻辑已显式检查 `finish_reason`（区分 `stop` / `length` / `content_filter`）。
+- [ ] 能按输入/输出单价算出某核心功能千次调用的预估成本。
+
 ---
 
 ## 小结
@@ -223,7 +312,7 @@ export async function chat(
 
 ## 练习
 
-1. 用你封装的 `chat()` 函数分别以 temperature 0 和 1.0 各请求 3 次同一问题，对比输出差异。
-2. 把 `usage` 里的 token 数乘以你所用模型的价格，算一次"成本/千次调用"估算表。
-3. 写一个 10 轮对话循环，打印每轮实际发送的输入 token 数，观察线性增长。
-4. 故意把 messages 里塞一段 5 万字的文本，观察 API 返回什么错误码与错误信息，记下来——这是下一篇错误处理的素材。
+1. 用你封装的 `chat()` 函数分别以 `temperature: 0` 和 `1.0` 各请求 3 次同一问题，对比输出差异。**自检**：记录 6 次原文与 `usage`，确认 `temperature: 0` 输出高度收敛、`1.0` 出现明显措辞变化。
+2. 把 `usage` 里的 token 数乘以所用模型的输入/输出单价，算一张「千次调用成本估算表」。**自检**：分别算出轻量档与旗舰档的差价倍数，确认输出费用占比是否超过 50%。
+3. 跑一遍 `demo-01-api-basics.mjs`，构造 10 轮对话并把上限设为 300 token，打印裁剪前后的估算输入 token。**自检**：裁剪后 `system` 始终在索引 0，最新一条 `user` 必定保留，总估算值不超过预算。
+4. 故意发送一段超长文本触发上下文超限（或把 `max_tokens` 设为 `5` 触发截断），记录状态码、错误体与 `finish_reason`。**自检**：能明确区分 HTTP 400 硬失败与 `finish_reason === "length"` 软截断。

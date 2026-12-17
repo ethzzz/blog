@@ -257,13 +257,100 @@ const result = await chat(messages);
 
 一个配套的认知：**限流参数要按"最紧的那把 Key"配置**。Key 池里只要有权限额最低的 Key 被共享轮询，整体速率就得迁就它。这也是我建议 Key 池支持权重的根本原因——不同额度的 Key 混用，均匀轮询必然是错的。
 
-### 5.3 一个完整案例：批量摘要任务的参数实录
+## 7. 真实案例：批量摘要任务的参数实录
 
 把 5.1 和 5.2 的结论落到真实数字上。我的 300 篇文章批量摘要任务的最终参数：并发 3、令牌桶 0.8 QPS、qwen-turbo 模型、每篇 max_tokens 300、失败重排队上限 2 次、SQLite 记录逐篇状态。实测耗时约 25 分钟，消耗约 40 万 token，按当时价格不到 1 元，失败 4 篇（均为超长文）自动重跑后全部成功。
 
 这组数字想说明的是：批处理任务的工程参数没有标准答案，但**必须有意识地选择并记录**。我见过太多次"就跑一次"的批处理脚本因为没有并发限制把在线流量打挂、或没有断点记录导致第三次重跑。哪怕是最简单的 `runBatch`，加上并发上限和状态落库这两件事，它就从"一次性脚本"变成了可信赖的工具。
 
-最后给一份客户端封装的完成度自检：请求发出前（Key 从池获取、限流器排队、超时已设置）、请求中（流式与非流式分开超时、AbortSignal 可取消）、响应后（usage 落账、错误分级、退避重试带抖动）、全部失败后（降级路径执行、告警上报）。四段都有实现，这个客户端才算生产级——对照检查你的实现，缺哪段补哪段。
+## 8. 完整可运行 Demo：本地模拟 429 + Key 池冷却 + 抖动退避
+
+保存为 `demo-02-client-resilience.mjs`，执行 `node demo-02-client-resilience.mjs`。脚本自带一个本地 HTTP 模拟上游，对 `key-a` 首次返回 429，观察客户端如何自动把 `key-a` 冷却、切到 `key-b` 成功完成请求并在全故障时走降级：
+
+```js
+// demo-02-client-resilience.mjs（Node 22+ 离线可运行）
+import http from "node:http";
+
+class KeyPool {
+  constructor(keys, cooldownMs = 5000) {
+    this.items = keys.map((key) => ({ key, until: 0 }));
+    this.cursor = 0;
+    this.cooldownMs = cooldownMs;
+  }
+  acquire(now = Date.now()) {
+    for (let i = 0; i < this.items.length; i++) {
+      const idx = (this.cursor + i) % this.items.length;
+      if (this.items[idx].until <= now) {
+        this.cursor = (idx + 1) % this.items.length;
+        return this.items[idx].key;
+      }
+    }
+    throw new Error("ALL_KEYS_COOLING");
+  }
+  cool(key, now = Date.now()) {
+    const hit = this.items.find((x) => x.key === key);
+    if (hit) hit.until = now + this.cooldownMs;
+  }
+}
+
+async function callWithResilience(url, pool, maxAttempts = 3) {
+  let lastError;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const key = pool.acquire();
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (res.ok) return { key, data: await res.json() };
+    lastError = new Error(`HTTP ${res.status} (${key})`);
+    if (res.status === 429 || res.status >= 500) {
+      pool.cool(key);
+      const backoff = Math.min(2000, 150 * 2 ** attempt) + Math.random() * 80;
+      console.log(`[retry ${attempt + 1}] ${lastError.message}，等待 ${Math.round(backoff)}ms 换 Key`);
+      await new Promise((r) => setTimeout(r, backoff));
+      continue;
+    }
+    throw lastError; // 400/401/403 不重试
+  }
+  return { key: "fallback", data: { text: "【降级简版】上游暂不可用，已返回截断摘要" } };
+}
+
+// 启动本地模拟上游：key-a 返回 429，key-b 返回 200
+const server = http.createServer((req, res) => {
+  const auth = req.headers.authorization || "";
+  if (auth.includes("key-a")) {
+    res.writeHead(429, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ error: "rate_limited" }));
+  }
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ text: "请求成功（已自动切换至健康 Key）" }));
+});
+
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const { port } = server.address();
+const pool = new KeyPool(["key-a", "key-b"], 3000);
+console.log("首次调用:", await callWithResilience(`http://127.0.0.1:${port}/v1/chat`, pool));
+console.log("二次调用（key-a 冷却中，直接命中 key-b）:", await callWithResilience(`http://127.0.0.1:${port}/v1/chat`, pool));
+server.close();
+```
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 偶发 429 演变成持续几分钟的全站不可用 | 失败立即同步重试，并发请求聚成重试风暴 | 强制指数退避 + 随机抖动（jitter），并设最大重试次数上限 2–3 次 |
+| Key 欠费或无效后日志狂刷几万条错误 | 把 401/403 放进了可重试状态码列表 | 仅重试 429、5xx 与网络超时；400/401/403 立即熔断告警 |
+| 长流式回答写到第 60 秒被客户端误杀 | 对流式请求套用了固定总时长超时 | 非流式用总时长超时，流式改用「相邻 chunk 空闲超时」 |
+| 批量跑摘要任务时把线上用户聊天打慢打挂 | 离线批处理与在线交互共用同一把 Key 和无并发上限 | 批处理独立 Key/配额、令牌桶限速、并发上限控制在 2–5 |
+| 批处理跑了一半报错重启，前面 200 篇全重跑烧双份钱 | 未把单条完成状态落盘，也没有内容哈希缓存 | 每完成一条写 SQLite 状态，支持断点跳过已完成项 |
+| 进程退出前仍有悬空定时器导致脚本卡住不退出 | `AbortController` 超时后未在 `finally` 中 `clearTimeout` | 优先使用 `AbortSignal.timeout(ms)` 或在 `finally` 必清定时器 |
+
+## 验收清单
+
+- [ ] 客户端请求链具备完整四段：发前（限流 + Key 池 + 超时）→ 发中（可取消）→ 发后（错误分级 + 抖动退避）→ 兜底（业务降级）。
+- [ ] 本地跑通 `demo-02-client-resilience.mjs`，观察到 `key-a` 遇 429 后被冷却、第二次直接命中 `key-b`。
+- [ ] 确认 400 / 401 / 403 错误零重试，直接抛错或触发告警。
+- [ ] 离线批处理具备并发上限与单条进度持久化，中断重启不重跑已完成项。
 
 ---
 
@@ -278,7 +365,7 @@ const result = await chat(messages);
 
 ## 练习
 
-1. 把 `KeyPool` 和 `withRetry` 组装进你 01 篇写的 `chat()`，用两把（哪怕一把假）Key 测试轮询逻辑。
-2. 写一个脚本以 20 并发轰自己的接口，分别在"无退避"和"有退避+抖动"两种实现下统计请求时间分布，直观感受重试风暴。
-3. 给你的客户端加 `AbortController` 超时，并模拟服务端 hang 住（比如请求一个不存在的地址），验证中断路径。
-4. 为你的某个 AI 功能设计一张降级表：哪些场景、什么动作、用户看到什么。
+1. 把 `KeyPool` 和 `withRetry` 组装进你 01 篇写的 `chat()`，用一假一真两把 Key 测试轮询与冷却逻辑。**自检**：首轮遇 429/5xx 切到健康 Key 成功，冷却期内连续 5 次调用不再触碰故障 Key。
+2. 写一个脚本以 20 并发轰本地模拟 429 接口，分别在「无退避」和「指数退避 + 抖动」下打印每次重试的时间戳。**自检**：抖动版重试时间呈均匀分散分布，不再出现同一毫秒齐射。
+3. 给客户端接入 `AbortSignal.timeout(2000)`，模拟上游延迟 5 秒不响应，验证中断与降级路径。**自检**：约 2 秒准时触发 `TimeoutError` 并返回降级文本，进程正常退出无悬空定时器。
+4. 为你的核心 AI 功能写一张 4 行降级表（超时、限流、校验失败、全 Key 不可用）。**自检**：每行明确「后端动作 + 前端展示文案」，保证页面不白屏。

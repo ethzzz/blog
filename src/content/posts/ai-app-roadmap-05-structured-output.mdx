@@ -237,7 +237,7 @@ function schemaToPrompt(schema: z.ZodObject<any>): string {
 
 三个直接收益：字段描述只写一遍（`describe` 同时喂给 Prompt 和 JSON Schema 的 function calling）；加字段时 Prompt 和校验同步更新，消灭了"忘改一头"这类 bug；schema 的 diff 就是契约的 diff，code review 时一目了然。Zod 的 `zod-to-json-schema` 包可以直接把 schema 转成平台要求的 JSON Schema，function calling 的 `parameters` 也从这同一个源头生成——**一份 schema，三处消费**（Prompt 说明、校验、工具声明），这是我在结构化输出上最值得的一个架构决定。
 
-### 4.3 校验分层：哪里该严、哪里该松
+## 7. 校验分层：哪里该严、哪里该松
 
 校验不是越严越好，分层设计才是正解。我的三层策略：
 
@@ -248,6 +248,86 @@ function schemaToPrompt(schema: z.ZodObject<any>): string {
 分层的意义在于回答"校验失败到底有多严重"——入库失败是事故，展示降级是体验，日志里有失败记录反而是资产。我在不分层的时期吃过两头亏：一边是坏输出混进了库，一边是严格的校验把大量"可用但有瑕疵"的输出拦死在外，白白烧了 token。把"数据的用途"作为校验强度的依据，这个问题就消解了。
 
 收尾给一个选型速断表：后台任务、输出结构固定 → JSON mode + Zod；模型要在多个动作中选一个 → function calling；需要流式展示结构化结果 → 流式 + 增量解析或"流式展示 + 结束校验"两段式。三种方案覆盖了 95% 的场景，剩下的 5% 先想清楚是不是真的需要——结构化输出的第一原则永远是让输出简单到不需要复杂方案。
+
+## 8. 完整可运行 Demo：清洗 + 结构校验 + 带错误自修复重试
+
+保存为 `demo-05-structured-retry.mjs`，执行 `node demo-05-structured-retry.mjs`。模拟模型第 1 次返回包裹 Markdown 围栏且缺少必填字段的脏响应，观察如何自动把精确错误喂回模型并在第 2 次自修复通过：
+
+```js
+// demo-05-structured-retry.mjs（Node 22+ 离线运行）
+function cleanJsonText(raw) {
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const body = fenced ? fenced[1] : raw;
+  const start = body.indexOf("{");
+  const end = body.lastIndexOf("}");
+  if (start < 0 || end <= start) throw new Error("未找到完整 JSON 对象边界");
+  return body.slice(start, end + 1).trim();
+}
+
+function validateSummaryCard(obj) {
+  const errors = [];
+  if (typeof obj.title !== "string" || obj.title.length < 1 || obj.title.length > 20) {
+    errors.push("title 必须为 1–20 字字符串");
+  }
+  if (typeof obj.insufficient !== "boolean") {
+    errors.push("insufficient 必须为布尔值");
+  }
+  if (!Array.isArray(obj.points) || !obj.points.every((p) => typeof p === "string")) {
+    errors.push("points 必须为字符串数组");
+  } else if (!obj.insufficient && (obj.points.length === 0 || obj.points.length > 5)) {
+    errors.push("信息充足时 points 数量须为 1–5 条");
+  }
+  if (errors.length) throw new Error(errors.join("；"));
+  return obj;
+}
+
+async function robustStructuredCall(mockModel, initialMessages, maxRetries = 2) {
+  const history = [...initialMessages];
+  for (let i = 0; i <= maxRetries; i++) {
+    const raw = await mockModel(history, i);
+    try {
+      const parsed = JSON.parse(cleanJsonText(raw));
+      return { attempt: i + 1, data: validateSummaryCard(parsed) };
+    } catch (err) {
+      console.log(`[attempt ${i + 1} 校验失败]`, err.message);
+      history.push(
+        { role: "assistant", content: raw },
+        { role: "user", content: `输出未通过校验：${err.message}。请仅输出修正后的完整 JSON。` },
+      );
+    }
+  }
+  throw new Error("STRUCTURED_OUTPUT_FAILED");
+}
+
+const mockResponses = [
+  '好的，这是摘要：\n```json\n{"title":"SSE流式要点","points":[]}\n```',
+  '{"title":"SSE流式要点","points":["关闭代理缓冲","跨块解码UTF-8"],"insufficient":false}',
+];
+
+const res = await robustStructuredCall(
+  async (_history, turn) => mockResponses[turn],
+  [{ role: "user", content: "总结 SSE 关键要点" }],
+);
+console.log("自修复成功:", res);
+```
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 开了 JSON mode 依然线上报错 `undefined` | JSON mode 只保证语法合法，不保证字段名和类型符合业务要求 | JSON mode 必须配运行时 Schema 校验（如 Zod），快速失败 |
+| `JSON.parse` 频繁报 `Unexpected token` 杂语 | 未开 JSON mode 时模型外包 Markdown 围栏或前置解释话术 | 先走 `cleanJsonText` 剥围栏并截取外层 `{...}` 再解析 |
+| `JSON.parse` 报 `Unexpected end of JSON input` | 输出被 `max_tokens` 截断导致半截 JSON | 检查 `finish_reason === "length"`，压精简 Prompt 并调大 `max_tokens` |
+| Prompt 改了字段名但校验代码忘改，上线全挂 | Prompt 说明与 Schema 校验分处两处手工维护 | 以 Schema 为唯一真相源，自动生成 Prompt 字段说明与工具参数声明 |
+| 校验失败后无限重试导致单次请求烧掉十几倍 token | 重试循环未设上限或未把具体错误反馈给模型 | 最多带精确错误信息自修复 1–2 次，仍失败立刻走降级 |
+| Function calling 的 `arguments` 直接当对象读属性报错 | OpenAI 兼容协议中 `tool_call.function.arguments` 是 JSON 字符串而非对象 | 必经 `JSON.parse` + 参数 Schema 二次校验后才允许调用真实工具 |
+
+## 验收清单
+
+- [ ] 所有模型结构化输出在入库前都经过「清洗 → 解析 → Schema 校验」三步，无裸 `JSON.parse` 直入库。
+- [ ] 已跑通 `demo-05-structured-retry.mjs`，验证脏围栏输出与缺字段错误在第 2 次自修复成功。
+- [ ] 在 Schema 中显式建模了「信息不足（`insufficient`）」合法出口，而非放任空数组或「无」混入。
+- [ ] 已实现「入库严、展示松、日志全留」的三层校验策略，失败样本落盘可回溯。
 
 ---
 
@@ -262,7 +342,7 @@ function schemaToPrompt(schema: z.ZodObject<any>): string {
 
 ## 练习
 
-1. 不开 JSON mode，用 10 条输入测试纯 Prompt 生成 JSON 的失败率，把失败样本归类（围栏/杂语/转义），你就知道清洗函数该怎么写了。
-2. 给你的功能定义 Zod schema 并接入 `robustJsonCall`，故意在 schema 里加一个模型容易漏的字段，观察自修复效果。
-3. 把 05 篇的翻译功能改造成 function calling：声明 `translate` 工具，枚举目标语言，观察模型对不明确指令的行为。
-4. 统计你接入校验前后"坏输出入库"的频率变化，记录在 README 里作为回归基线。
+1. 不开 JSON mode，用 10 条输入测试纯 Prompt 生成 JSON 的失败率，把失败样本归类（围栏/杂语/转义）。**自检**：产出一份含 3 类以上失败样例的测试集，验证你的清洗函数全部通过。
+2. 给你的功能定义 Schema 并接入带错误反馈的自修复重试，故意加一个易漏约束（如长度上限）。**自检**：记录自修复前后通过率变化，确认最多重试 2 次且超限正确触发降级。
+3. 把翻译功能改造成 function calling：声明 `translate` 工具并枚举目标语言。**自检**：测试模糊输入「帮我翻一下」，确认模型未瞎填非法枚举值且 `arguments` 经校验后执行。
+4. 统计接入校验前后「坏输出入库」的频率并保留原始失败日志。**自检**：连续 50 次压测下入库坏数据为 0，且失败样本能在日志中按请求 ID 查回。

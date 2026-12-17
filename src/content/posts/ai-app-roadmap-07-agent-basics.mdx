@@ -177,7 +177,7 @@ Agent 循环里 messages 会快速膨胀（工具结果动辄上千 token）。�
 
 这三层指标的成本递增、价值也递增。如果只做一层，做结果层；有余力就加过程层——它不要人肉，却能提前发现 80% 的退化。
 
-### 2.2 工具的幂等性与重入安全
+## 7. 工具的幂等性与重入安全
 
 Agent 循环里有个隐蔽但危险的工程问题：**模型可能对同一个工具发起重复调用**（重试、误解、或单纯抽风）。如果工具不是幂等的——比如"创建卡片"调两次就生成两张重复卡片——重复调用就是真实事故。我的对策分三步：
 
@@ -186,6 +186,93 @@ Agent 循环里有个隐蔽但危险的工程问题：**模型可能对同一个
 3. **轨迹留痕**：每次工具调用记入 ledger（11 篇），重复调用在报表上一眼可见。我通过轨迹统计发现过某工具 3% 的调用是 1 秒内的完全重复，顺着查出了模型对某类输入的解析抖动。
 
 这个问题的本质和 02 篇的重试安全是同一个：**在会重复触发的系统里，副作用必须能自愈**。前端工程师对"请求可能重复发送"早有肌肉记忆（防抖、幂等键），把它带进 Agent 工具设计即可，不需要新知识。
+
+## 8. 完整可运行 Demo：带步数上限、错误回填与写操作确认门的 Agent 循环
+
+保存为 `demo-07-agent-loop.mjs`，执行 `node demo-07-agent-loop.mjs`。脚本内置确定性模拟模型，演练并行工具调用、非法参数错误回填自修复、幂等草案确认门以及超步数安全终止：
+
+```js
+// demo-07-agent-loop.mjs（Node 22+ 离线运行）
+const articles = {
+  a1: { id: "a1", title: "SSE 实践", summary: "关闭代理缓冲并处理 UTF-8 跨块解码" },
+  a2: { id: "a2", title: "RAG 分块", summary: "按语义边界切分并拼接标题前缀" },
+};
+const drafts = new Map();
+
+const tools = {
+  list_articles: async () => Object.values(articles).map(({ id, title }) => ({ id, title })),
+  get_summary: async ({ id }) => {
+    if (!articles[id]) throw new Error(`文章 ${id} 不存在，请先调用 list_articles`);
+    return articles[id];
+  },
+  propose_todo: async ({ key, title }) => {
+    // 幂等草案：不直接写正式库，等人工确认
+    if (!drafts.has(key)) drafts.set(key, { draftId: `draft_${key}`, title, status: "pending_confirm" });
+    return drafts.get(key);
+  },
+};
+
+async function runAgentLoop(mockModel, userGoal, maxTurns = 5) {
+  const messages = [{ role: "user", content: userGoal }];
+  const trace = [];
+  for (let turn = 1; turn <= maxTurns; turn++) {
+    const reply = await mockModel(messages, turn);
+    messages.push(reply);
+    if (!reply.tool_calls?.length) {
+      return { finished: true, turns: turn, answer: reply.content, trace };
+    }
+    const results = await Promise.all(
+      reply.tool_calls.map(async (call) => {
+        trace.push(`${turn}:${call.name}`);
+        const fn = tools[call.name];
+        if (!fn) return { role: "tool", tool_call_id: call.id, content: JSON.stringify({ error: `未知工具 ${call.name}` }) };
+        try {
+          const out = await fn(JSON.parse(call.arguments));
+          return { role: "tool", tool_call_id: call.id, content: JSON.stringify(out) };
+        } catch (err) {
+          return { role: "tool", tool_call_id: call.id, content: JSON.stringify({ error: err.message }) };
+        }
+      }),
+    );
+    messages.push(...results);
+  }
+  return { finished: false, turns: maxTurns, answer: "达到最大步数上限，请缩小范围或点击继续。", trace };
+}
+
+const script = [
+  { role: "assistant", content: null, tool_calls: [{ id: "c1", name: "list_articles", arguments: "{}" }] },
+  {
+    role: "assistant",
+    content: null,
+    tool_calls: [
+      { id: "c2", name: "get_summary", arguments: '{"id":"a1"}' },
+      { id: "c3", name: "get_summary", arguments: '{"id":"missing"}' },
+    ],
+  },
+  { role: "assistant", content: null, tool_calls: [{ id: "c4", name: "propose_todo", arguments: '{"key":"weekly","title":"整理 SSE 实践周报"}' }] },
+  { role: "assistant", content: "已基于《SSE 实践》拟好周报待办草案（draft_weekly），请确认后写入。" },
+];
+
+console.log(await runAgentLoop(async (_m, t) => script[t - 1], "整理近期文章并拟一条周报待办"));
+```
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 模型陷入反复调同一个查询工具的死循环 | 未设置 `maxTurns` 上限，或工具错误直接抛异常打断循环没喂回模型 | 强制 `maxTurns` 上限（如 5–8），工具报错作为结构化 `tool` 消息回填让模型换策略 |
+| 跑两轮就报 400 `tool_calls` 不匹配 | 历史消息里只推了 `tool` 结果却漏推包含 `tool_calls` 的 `assistant` 消息，或 `tool_call_id` 错位 | 严格成对追加 `assistant(tool_calls)` 与对应 `tool_call_id` 的 `tool` 响应 |
+| 几轮循环就把上下文撑爆、单次任务烧掉几块钱 | 列表/查询工具直接返回全文 JSON 而非摘要视图 | 工具返回瘦身（只回 id + 标题 + 200 字摘要），需要细节再按需调用详情工具 |
+| 模型重复触发「创建任务/发邮件」造成真实脏数据 | 写工具既没有幂等键，也没有人工确认门 | 写操作内部按业务键幂等，高风险动作只生成草案交人工确认执行 |
+| 工具越挂越多（20+ 个），模型反而频繁选错工具 | 工具描述重叠模糊、过多 schema 稀释注意力 | 单 Agent 工具控制在 5–8 个，职责正交、描述写明「何时不该调」 |
+| 本来三步固定的流程硬做成 Agent，慢了 5 倍还偶发跑偏 | 把确定性工作流过度包装成开放式循环 | 路径可预测的任务直接写代码流水线，只在分支不可预测时用 Agent |
+
+## 验收清单
+
+- [ ] 跑通 `demo-07-agent-loop.mjs`，观察并行执行、错误回填、幂等草案与正常收敛轨迹。
+- [ ] 将 `maxTurns` 改为 `2` 复测，确认达到上限时返回可理解的截断状态而不是静默报错或死循环。
+- [ ] 工具集合具备明确读写分离：读工具瘦身返回，写工具带幂等键或人工确认门。
+- [ ] 已为 Agent 任务建起结果层（固定输入断言）与过程层（轮次、token 统计）两道回归观测。
 
 ---
 
@@ -200,7 +287,7 @@ Agent 循环里有个隐蔽但危险的工程问题：**模型可能对同一个
 
 ## 练习
 
-1. 实现 `agentLoop`，注册 `search_knowledge_base` 和 `get_article` 两个工具（可以读本地文件模拟），跑通一个"查资料并汇总"的任务。
-2. 故意把 maxTurns 设为 2，观察复杂任务被截断时的行为，再设计更合理的上限策略。
-3. 把工具结果从"全文回填"改成"摘要 + 按需取用"，统计每任务的 token 消耗变化。
-4. 回顾你所有的 AI 功能，列一张"该不该用 Agent"的判定表——大概率你会发现 80% 用不上。
+1. 实现 `agentLoop`，注册 `search_knowledge_base` 和 `get_article` 两个工具，跑通一个「查资料并汇总」的任务。**自检**：打印完整 `trace`，确认最终回答引用的文章全部真实存在于工具返回中。
+2. 故意把 `maxTurns` 设为 `2` 触发截断，观察并验证前端/调用方收到的响应。**自检**：不抛未捕获异常，明确返回 `finished: false` 与已执行轨迹。
+3. 把工具结果从「全文回填」改成「摘要 + 按需取用」，记录同一任务的输入 token 对比。**自检**：总输入 token 至少下降 40%，任务完成质量不降。
+4. 梳理你现有的 5 个 AI 需求，逐项填写「路径是否可预测 / 是否需要 Agent」判定表。**自检**：至少识别出 2 个更适合确定性代码流水线而非 Agent 的场景。

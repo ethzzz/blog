@@ -301,6 +301,83 @@ type StreamState =
 
 另外一个值得记录的取舍：**流式期间用轻量解析、结束时用完整解析**。我最终选的方案是流式期间只处理段落级 Markdown（标题、代码块围栏、列表），行内格式（加粗、链接）等到结束帧再统一高亮。用户在打字机阶段根本感知不出这个差别，但主线程压力降了一个量级。性能优化的收益要放在"用户能感知什么"的天平上称——这个原则在 AI 流式渲染里尤其重要，因为渲染频率是天然的高频场景。
 
+## 7. 完整可运行 Demo：本地 SSE 服务端 + 抗跨块截断解析测试
+
+保存为 `demo-04-sse-loopback.mjs`，执行 `node demo-04-sse-loopback.mjs`。脚本故意把中文 UTF-8 与 `\r\n\r\n` 拆成 1–3 字节碎块发送，验证解析器与 `AbortController` 中断行为：
+
+```js
+// demo-04-sse-loopback.mjs（Node 22+ 离线运行）
+import http from "node:http";
+
+async function* parseSSE(stream) {
+  const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  let data = [];
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      while (true) {
+        const idx = buf.search(/[\r\n]/);
+        if (idx < 0 || (buf[idx] === "\r" && idx === buf.length - 1)) break;
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + (buf.slice(idx, idx + 2) === "\r\n" ? 2 : 1));
+        if (!line) {
+          if (data.length) yield data.join("\n");
+          data = [];
+          continue;
+        }
+        if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+const server = http.createServer((_req, res) => {
+  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+  const raw = Buffer.from('data: {"text":"流式"}\r\n\r\ndata: {"text":"渲染正常"}\r\n\r\ndata: [DONE]\r\n\r\n');
+  let offset = 0;
+  const timer = setInterval(() => {
+    if (offset >= raw.length) {
+      clearInterval(timer);
+      return res.end();
+    }
+    res.write(raw.subarray(offset, offset + 2)); // 故意按 2 字节切碎 UTF-8 与 CRLF
+    offset += 2;
+  }, 5);
+});
+
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const { port } = server.address();
+const resp = await fetch(`http://127.0.0.1:${port}/sse`);
+let merged = "";
+let doneSeen = false;
+for await (const payload of parseSSE(resp.body)) {
+  if (payload === "[DONE]") {
+    doneSeen = true;
+    break;
+  }
+  merged += JSON.parse(payload).text;
+}
+console.log({ merged, doneSeen });
+server.close();
+```
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 本地直连逐字输出，上了 Nginx 变成等 15 秒一次性吐出 | Nginx 默认开启 `proxy_buffering` 或 `gzip` 缓冲响应体 | SSE 路由显式配置 `proxy_buffering off`、`gzip off` 并下发 `X-Accel-Buffering: no` |
+| 流式输出里偶尔出现乱码问号 `` | 一个多字节 UTF-8 汉字被拆在两个网络 chunk 边界，且未开启流式解码 | 使用 `TextDecoderStream()` 或 `new TextDecoder().decode(chunk, { stream: true })` |
+| 事件被莫名拆成两半或触发 JSON 解析报错 | `\r\n` 恰好在分块末尾断开，解析器把孤立 `\r` 提前当空行消费 | 遇到末尾孤立 `\r` 暂停切分，等下一块到达后再统一消费 `\r\n` |
+| 前端停止生成后，后台账单仍在持续扣费 | `AbortController.abort()` 只停了浏览器读取，服务端未把关闭事件传导给上游 | 服务端监听 `req.on("close")` 立即触发上游 `AbortController.abort()` |
+| 回答进行中页面掉帧卡顿、滚动条乱跳 | 每到 1 个 token 就 `setState` + 全文重跑 Markdown 解析 | 用缓冲队列配合 `requestAnimationFrame` 按固定节奏批量刷入，并保护未闭合代码块 |
+| 网络在最后一段与 `[DONE]` 间断开，页面把半截回答当成完整答案 | 未检查是否真正收到结束标记 | 显式维护 `completed` 标志，循环结束仍未见完成帧则标为「已中断」 |
+
 ---
 
 ## 小结

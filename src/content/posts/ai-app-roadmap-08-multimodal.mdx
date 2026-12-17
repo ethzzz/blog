@@ -179,9 +179,78 @@ async function pollTask(taskId: string): Promise<string> {
 
 当然，端侧能力的天花板也必须诚实面对：Web Speech 的浏览器兼容性参差（Firefox/Safari 支持度差）、端侧 OCR 对复杂版面无能为力。我的策略是端侧能力做"体验层"，云端模型做"能力层"，两层各司其职，而不是互相替代。
 
-### 3.1 轮询的工程细节
+## 7. 异步轮询的工程细节
 
 轮询代码看着简单，三个细节决定它是工具还是麻烦：**轮询间隔的自适应**——固定 3 秒对 10 秒的图生成没问题，对 3 分钟的视频生成就是 60 次无谓请求，我的做法是前 30 秒每 2 秒一次，之后指数放宽到 5 秒、10 秒；**轮询也要有超时与取消**——用户关掉弹层后轮询必须停止，否则后台一堆僵尸定时器持续打接口；**状态机与 UI 解耦**——轮询器只负责抛出状态变化事件，弹层、列表页、通知都各自订阅，这样用户切走再切回时 UI 能从任务存储恢复而不是重新轮询。这三点做齐，异步任务功能才算闭环；漏掉任何一点，都会在用户量上来后以"偶发怪问题"的形式还债。
+
+## 8. 完整可运行 Demo：文件头魔数预检 + 自适应异步任务轮询器
+
+保存为 `demo-08-multimodal-guard.mjs`，执行 `node demo-08-multimodal-guard.mjs`，本地验证「拒绝伪造扩展名文件（415）」以及「可取消的自适应退避轮询」：
+
+```js
+// demo-08-multimodal-guard.mjs（Node 22+ 离线运行）
+function detectMediaType(buf, maxBytes = 2 * 1024 * 1024) {
+  if (buf.length === 0 || buf.length > maxBytes) throw new Error("413 FILE_TOO_LARGE_OR_EMPTY");
+  const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isWav = buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WAVE";
+  if (isPng) return "image/png";
+  if (isJpeg) return "image/jpeg";
+  if (isWav) return "audio/wav";
+  throw new Error("415 UNSUPPORTED_MEDIA_SIGNATURE");
+}
+
+async function pollTask(fetchStatus, { signal, maxWaitMs = 15_000 } = {}) {
+  const start = Date.now();
+  let delay = 200;
+  while (Date.now() - start < maxWaitMs) {
+    signal?.throwIfAborted();
+    const res = await fetchStatus();
+    console.log(`[poll ${Date.now() - start}ms] status=${res.status}`);
+    if (res.status === "succeeded") return res.output;
+    if (res.status === "failed") throw new Error(res.error || "TASK_FAILED");
+    await new Promise((r) => setTimeout(r, delay));
+    delay = Math.min(2000, Math.round(delay * 1.6)); // 自适应放宽间隔
+  }
+  throw new Error("POLL_TIMEOUT");
+}
+
+// 1) 验证魔数预检：真 PNG 通过，伪装成 .png 的纯文本被拦截
+const fakePng = Buffer.from("not a real png file");
+const realPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+console.log("真 PNG 识别结果:", detectMediaType(realPng));
+try {
+  detectMediaType(fakePng);
+} catch (e) {
+  console.log("伪造文件已拦截:", e.message);
+}
+
+// 2) 验证自适应轮询：前两次 running，第三次 succeeded
+let ticks = 0;
+const output = await pollTask(async () => {
+  ticks += 1;
+  return ticks < 3 ? { status: "running" } : { status: "succeeded", output: { imageUrl: "https://example.com/gen-1.webp" } };
+});
+console.log("异步任务结果:", output);
+```
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 上传一张 4MB 手机原图识图慢且单次账单飙升 | 未压缩分辨率直接转 base64 发送，图片按像素块计费且体积膨胀 33% | 端侧用 Canvas 压到长边 800–1280px 的 JPEG/WebP，并限制单次张数 |
+| 把文本文件改名成 `.png` 上传后上游报诡异 500 | 服务端只信扩展名或 `Content-Type`，未做魔数签名和大小预检 | 服务端检查文件头魔数（PNG/JPEG/WAV）与实读累计字节，违规返 415/413 |
+| Safari / iOS 录的语音发到转写接口报不支持格式 | 不同浏览器 `MediaRecorder` 默认封装差异大（webm/ogg vs mp4/wav） | 录音前用 `MediaRecorder.isTypeSupported` 探测格式，并兼容 `.wav` MIME 兜底 |
+| 用户生成图片途中刷新页面，回来又点一次扣两份钱 | `task_id` 只放组件内存，刷新后丢失任务状态 | 提交成功立即将 `task_id` 持久化到 `localStorage` 或服务端表，返回后继续轮询 |
+| 关闭生成弹窗后网络面板仍在持续刷轮询请求 | 组件卸载未中止轮询循环与定时器 | 轮询器接收 `AbortSignal`，组件卸载或关闭弹窗立即 `abort()` |
+| 多图对比时模型张冠李戴分不清哪张是哪张 | 图片数组缺少明确序号文本锚点，或单次超过 4 张图 | 在图文交替数组里显式标「第 1 张图 / 第 2 张图」，超过 4 张拆批处理 |
+
+## 验收清单
+
+- [ ] 跑通 `demo-08-multimodal-guard.mjs`，确认伪造图片被 415 拦截、自适应轮询正确收敛。
+- [ ] 图片上传前已在浏览器侧完成尺寸压缩与大小/张数限制提示。
+- [ ] 语音转写结果支持人工编辑后再决定是否发送进主对话，不强制自动发出。
+- [ ] 异步生成任务支持刷新恢复（持久化 `task_id`）与页面离开自动取消轮询。
 
 ---
 
@@ -196,7 +265,7 @@ async function pollTask(taskId: string): Promise<string> {
 
 ## 练习
 
-1. 实现 `compressImage`，对同一张 4MB 截图压缩前后分别调视觉模型，对比 token 用量和回答质量。
-2. 做一个语音便签 demo：录音 → 转写 → 显示可编辑文本。
-3. 接入一个文生图 API，实现"提交 + 轮询 + localStorage 恢复任务"完整流程。
-4. 给你产品的图片输入加张数限制与 token 消耗预估提示。
+1. 实现 `compressImage`，对同一张 4MB 截图压缩前后分别调视觉模型。**自检**：文件体积下降超过 70%，记录压缩前后输入 token 差值与识别准确度。
+2. 做一个语音便签 demo：录音 → 转写 → 显示可编辑文本再发送。**自检**：分别在麦克风拒权、静音文件、正常录音三种状态下有清晰提示且不崩溃。
+3. 接入异步生成接口（或本地模拟端点），实现「提交 + 自适应轮询 + `localStorage` 恢复任务」。**自检**：任务进行中刷新浏览器，重新加载后继续轮询同一 `task_id` 而非重复创建。
+4. 为多图输入加「最多 4 张 + 预估 token 提示 + 服务端魔数校验」。**自检**：上传第 5 张图在前端被拦，伪造扩展名文件被服务端 415 拒绝。

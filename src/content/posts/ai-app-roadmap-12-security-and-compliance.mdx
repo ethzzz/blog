@@ -144,6 +144,63 @@ git diff --staged | grep -iE "sk-[a-z0-9]{20,}|api[_-]?key.*=.*['\"]" && echo "�
 
 这三个落点里，我最想强调的是落点一。事后补的安全措施平均要花十倍的工，而且永远补不进已经跑起来的数据流——**安全问题的最优解从来不是更快的响应，而是更早的提问。**
 
+## 7. 完整可运行 Demo：出站隐私脱敏器 + 提交密钥扫描脚本
+
+保存为 `demo-12-security-guard.mjs`，执行 `node demo-12-security-guard.mjs`，一键验证出站文本里的邮箱、手机号、证件号和 Bearer 凭据被替换为占位符，同时对模拟提交 diff 执行密钥泄露拦截：
+
+```js
+// demo-12-security-guard.mjs（Node 22+ 离线运行）
+const REDACT_RULES = [
+  { name: "bearer", pattern: /Bearer\s+[A-Za-z0-9._-]{16,}/gi, mask: "Bearer [REDACTED]" },
+  { name: "api_key", pattern: /\b(?:sk|mgp|mga)-[A-Za-z0-9_-]{16,}\b/g, mask: "[REDACTED_KEY]" },
+  { name: "email", pattern: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, mask: "[EMAIL]" },
+  { name: "cn_phone", pattern: /(?<!\d)1[3-9]\d{9}(?!\d)/g, mask: "[PHONE]" },
+];
+
+function redactOutbound(text) {
+  let out = text;
+  const hitTypes = [];
+  for (const r of REDACT_RULES) {
+    if (r.pattern.test(out)) {
+      hitTypes.push(r.name);
+      out = out.replace(r.pattern, r.mask);
+    }
+  }
+  return { safeText: out, hitTypes };
+}
+
+function scanDiffForSecrets(diffText) {
+  const leakPattern = /(?:sk-[A-Za-z0-9]{20,}|BEGIN [A-Z ]*PRIVATE KEY|api[_-]?key\s*[:=]\s*["'][A-Za-z0-9_-]{16,}["'])/i;
+  return diffText
+    .split("\n")
+    .filter((line) => line.startsWith("+") && leakPattern.test(line));
+}
+
+const rawPrompt = "用户 alice@example.com（手机 13800138000）反馈接口失败，请求头带 Bearer demo_token_1234567890abcdef";
+console.log("脱敏结果:", redactOutbound(rawPrompt));
+
+const fakeDiff = '+ const apiKey = "sk-1234567890abcdefghij1234";\n+ const ok = process.env.LLM_API_KEY;';
+console.log("Diff 扫描命中行:", scanDiffForSecrets(fakeDiff));
+```
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 认为「在系统提示词里写不许越权」就能防住提示词注入 | 把安全边界寄托在概率模型听话上，未在代码层收权 | 假设模型一定会被注入：身份由服务端会话注入、工具最小权限、写操作人工确认 |
+| 只做了用户输入审核，结果模型拼出了违规输出直接展示 | 漏掉了输出侧二次审核与兜底降级 | 输入 + 输出双向把关，拦截时返回中性友好提示并留存审计记录 |
+| 把整份业务表行或完整日志原文直接拼进 Prompt 发给第三方模型 | 出站前缺少数据分级清单与正则脱敏过滤 | 按「可直发 / 需脱敏 / 不出门」分级，出站统一过 `redactOutbound` |
+| 发现密钥误提交进仓库，先花了两小时研究怎么清 git 历史 | 响应顺序反了，攻击者自动化爬虫几分钟内即可刷爆额度 | 永远「先在控制台作废 Key → 换新 Key → 再清洗历史与核账单」 |
+| 日志里为了好排查，把请求头 `Authorization` 和完整上下文原样打印 | 排障日志自身成了新的敏感数据泄露源 | 结构化日志仅记请求 ID、路径、耗时、错误码与脱敏摘要，严禁打凭据与原文 |
+| 模型输出直接塞进 `dangerouslySetInnerHTML` 或 `v-html` 导致前端 XSS | 把模型输出当成可信 HTML 渲染 | 默认走纯文本渲染（`textContent`），Markdown 渲染必经白名单消毒器（DOMPurify） |
+
+## 验收清单
+
+- [ ] 跑通 `demo-12-security-guard.mjs`，确认邮箱、手机号、Bearer 令牌与模拟密钥 diff 全部命中拦截。
+- [ ] 已为当前 AI 功能完成出站数据三级分类清单（可直发 / 需脱敏 / 不出门）。
+- [ ] 所有敏感写操作均存在服务端身份校验与人工确认门，不接受模型传入的 `userId` / `tenantId`。
+- [ ] 仓库根目录 `.gitignore` 已覆盖 `.env*`，提交前密钥扫描已接入本地 hook 或 CI。
+
 ---
 
 ## 小结
@@ -157,10 +214,10 @@ git diff --staged | grep -iE "sk-[a-z0-9]{20,}|api[_-]?key.*=.*['\"]" && echo "�
 
 ## 练习
 
-1. 对你自己的 AI 功能做一次提示词注入测试：准备 5 条攻击输入，记录哪些被"洗脑"，验证结构化校验是否兜住了后果。
-2. 接入一个审核 API（或平台内置审核），实现双向把关与友好降级。
-3. 给你的数据流写分级清单：哪些字段会发给模型平台，逐个确认级别。
-4. 审计你的 git 历史：`git log -p | grep -iE "sk-[a-z0-9]{20,}"`，有发现就按第 4 节的流程处置。
+1. 对你的 AI 功能做一次提示词注入测试：准备 5 条攻击输入（越权查数据、套取系统提示、诱导调写工具）。**自检**：记录每条是否被代码层兜住，确认 0 条产生越权副作用。
+2. 接入双向审核（或本地规则 + 模型审核），验证拦截时的响应与日志。**自检**：被拦截请求返回中性友好文案、不暴露审核规则细节，审计表有留痕。
+3. 给你的出站数据流写分级清单并接入 `redactOutbound`。**自检**：用含虚构邮箱、手机号和测试 token 的输入测试，确认发往上游的请求体 0 明文泄露。
+4. 审计你现有仓库的 git 历史（`git log -p | grep -iE "sk-[a-z0-9]{20,}"`）。**自检**：确认命中为 0；若命中按第 5 节「先作废再清历史」预案演练处置。
 
 ---
 

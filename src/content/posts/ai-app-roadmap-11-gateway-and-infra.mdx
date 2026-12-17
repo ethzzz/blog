@@ -168,7 +168,74 @@ FROM calls GROUP BY feature;
 
 **年度比价**：每年固定做一次同档模型价格对照（1.2 万 chunk 级别的项目，半小时就能做完），把 main 路由指向性价比最优者。我在最近一次比价后把主力模型从 A 平台迁到 B 平台，同质量账单降了 35%，迁移工作量是 routes.ts 三行 + 一轮回归评测。
 
-三条策略的共同前提是第 3 节的架构：**业务代码只声明模型名，平台细节全部收在网关**。没有这层抽象，比价和迁移永远是"下次一定"。
+三条策略的共同前提是第 3 节的架构：**业务代码只声明模型名，平台细节全部收在网关**。没有这层抽象，比价和迁移永远是"下次一定"。如果你想把轻量网关做到生产级（含双协议、智能调度、成本预算、配置审计与 React 19 控制台），可直接跟做完整双系列项目：[模型网关实战](/blog/model-gateway/)。
+
+## 6. 完整可运行 Demo：双上游 Fallback 路由 + 记账台账 + 三条告警检测
+
+保存为 `demo-11-gateway-ledger.mjs`，直接 `node demo-11-gateway-ledger.mjs`，模拟主上游 503 自动切换备用上游、记录每笔费用台账，并运行失败率 / 成本翻倍 / 静默流量三条告警检测：
+
+```js
+// demo-11-gateway-ledger.mjs（Node 22+ 离线运行）
+const routes = {
+  "chat-default": [
+    { provider: "primary", model: "qwen-plus", inPrice: 0.8, outPrice: 2.4, healthy: false },
+    { provider: "backup", model: "deepseek-chat", inPrice: 1.0, outPrice: 2.0, healthy: true },
+  ],
+};
+const ledger = [];
+
+async function gatewayCall(feature, alias) {
+  const targets = routes[alias];
+  let fallback = false;
+  for (let i = 0; i < targets.length; i++) {
+    const t = targets[i];
+    const t0 = Date.now();
+    if (!t.healthy) {
+      ledger.push({ feature, provider: t.provider, ok: false, cost: 0, ms: Date.now() - t0, fallback: false });
+      fallback = true;
+      continue;
+    }
+    const usage = { in: 500, out: 180 };
+    const cost = Number(((usage.in * t.inPrice + usage.out * t.outPrice) / 1_000_000).toFixed(6));
+    ledger.push({ feature, provider: t.provider, ok: true, cost, ms: Date.now() - t0, fallback });
+    return { provider: t.provider, model: t.model, fallback, cost };
+  }
+  throw new Error("ALL_UPSTREAMS_FAILED");
+}
+
+function evaluateAlerts(rows, dailyAvgCost = 0.0005) {
+  const alerts = [];
+  const total = rows.length;
+  if (total === 0) alerts.push("SILENT_TRAFFIC: 监控窗口内零调用");
+  const fails = rows.filter((r) => !r.ok).length;
+  if (total > 0 && fails / total > 0.05) alerts.push(`HIGH_FAILURE_RATE: ${((fails / total) * 100).toFixed(1)}%`);
+  const spent = rows.reduce((s, r) => s + r.cost, 0);
+  if (spent > dailyAvgCost * 3) alerts.push(`COST_SPIKE: ${spent.toFixed(6)} 超过日均 3 倍`);
+  return alerts;
+}
+
+console.log("转发结果:", await gatewayCall("translate", "chat-default"));
+console.log("台账记录:", ledger);
+console.log("告警评估:", evaluateAlerts(ledger, 0.0001));
+```
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 账单月底暴涨 4 倍却查不清哪个功能烧的钱 | 业务直接调厂商 API，没有统一记账表与 `feature` 归属字段 | 所有调用经统一网关，每条记录必记 `feature` / `provider` / `model` / `usage` / `cost` |
+| 主上游其实挂了三天，业务方直到备用也挂才发现 | 监控只看最终请求成功率（备用兜住就是 200），未记尝试级日志 | 区分「请求级计费」与「尝试级健康监控」，主上游失败必记一条尝试失败 |
+| 免费额度期算出的成本极低，上生产后账单超支 5 倍 | 用赠送额度做财务测算，忽略正式按量单价与重试计费 | 测算一律按正式标价，免费额度只用于非生产评测与实验 |
+| 告警每天响几十次，最后没人点开看，真故障被淹没 | 阈值拍脑袋且告警信息不带排查上下文 | 跑两周迭代阈值到月响 2–3 次，每条告警附功能名、指标值与最近失败记录 |
+| 「零失败率」看起来岁月静好，其实整条功能已断流两小时 | 网关前置逻辑拦截导致请求根本没到达调用层，只盯失败率发现不了 | 补充「静默流量告警」：核心功能窗口期零调用即报警 |
+| 换一家更便宜的供应商要改十几个业务仓库重新发版 | 业务代码硬编码供应商 URL、Key 和模型名 | 业务只认稳定模型别名（如 `chat-default`），路由与切换全收口在网关配置 |
+
+## 验收清单
+
+- [ ] 跑通 `demo-11-gateway-ledger.mjs`，观察主备切换、台账入库与三条告警评估输出。
+- [ ] 所有模型调用均经统一网关出口，记录 `feature` / `model` / `in_tokens` / `out_tokens` / `cost` / `status`。
+- [ ] 已备齐三条基础 SQL 报表（按功能成本、按模型分布、按功能失败率与缓存命中率）。
+- [ ] 配置至少两家兼容上游互为备份，手动令主上游失效验证自动切换且业务无感。
 
 ---
 
@@ -183,7 +250,7 @@ FROM calls GROUP BY feature;
 
 ## 练习
 
-1. 对比两家平台的同档模型价格，算一个"每万次千 token 请求"的成本对照表。
-2. 实现网关的 `ledger.record`，把 02 篇的客户端接进来，跑一天真实流量。
-3. 写三条 SQL 报表，找出你自己账单里"最贵的一个功能"，分析是否合理。
-4. 给网关加按模型名的双平台路由，手动把主平台 Key 改错，验证自动切换链路。
+1. 对比两家平台的同档模型正式标价，算出一份「每万次（1000 输入 + 500 输出）请求」成本对照表。**自检**：分别标出输入、输出与总价，找出当前性价比最优档位。
+2. 接入 `ledger.record` 跑一天真实或压测流量，执行三条核心 SQL 报表。**自检**：定位出成本最高的一个 `feature`，确认其缓存命中率与失败率。
+3. 给网关配置主备双路由，故意把主上游密钥改错验证自动切换。**自检**：客户端收到 HTTP 200 且响应头带备用切换标记，台账可见主失败与备成功轨迹。
+4. 为失败率、成本翻倍、静默流量三条规则写定时巡检脚本。**自检**：分别构造 3 种模拟数据，确认 3 条告警均能准确触发且附带上下文。

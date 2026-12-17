@@ -139,7 +139,7 @@ export const PROMPTS = {
 
 这个节奏让我的 Prompt 迭代从"凭感觉"变成了"看数据"，改动频率大概每周一次，但每一次都有据可查、可回滚。
 
-## 5. Few-shot 的顺序与位置：一个容易忽略的变量
+## 6. Few-shot 的顺序与位置：一个容易忽略的变量
 
 few-shot 还有一个几乎没人讨论但实测有影响的变量：**例子的排列顺序和位置**。模型对上下文开头和结尾的内容注意力最强（中间部分相对弱），这就是所谓的"lost in the middle"现象。由此得到两个实用推论：
 
@@ -148,6 +148,86 @@ few-shot 还有一个几乎没人讨论但实测有影响的变量：**例子的
 第二，**例子和真实输入之间要有明确的分隔信号**。我在最后一个 few-shot 例子之后加一行 user 消息"以下是待处理的实际内容"，再接真实输入。没有这个分隔时，偶尔会出现模型把真实输入当成第三个例子的续写，输出完全跑偏——这种偶发问题非常难排查，因为十次里可能只出现一次。
 
 另外补充一个反直觉的观察：**当任务已经很明确时，加例子反而可能有害**。我发现当 few-shot 例子里恰好有某种句式特征（比如例子原文都是短句），模型处理长句时会不自觉地向例子的风格靠拢，损害了对真实输入的适配。所以例子不是越多越好，我的迭代方向一直是"从 5 个例子减到 3 个，再从 3 个减到 2 个加一行分隔说明"。每加一个例子都问一遍：它教会模型的，是任务本身，还是例子的偏见？
+
+## 7. 完整可运行 Demo：版本化 Prompt 注册表与最小格式回归
+
+把「四段式模板 + 明确分隔信号 + 版本切换 + 回归校验」落到一个可直接运行的脚本 `demo-03-prompt-registry.mjs`：
+
+```js
+// demo-03-prompt-registry.mjs（Node 22+ 离线运行）
+const PROMPT_REGISTRY = {
+  "summary@v2": {
+    system: [
+      "你是技术文档摘要助手。",
+      "任务：提取 1 句标题和最多 3 条核心要点。",
+      "约束：只输出合法 JSON，包含 title、points、insufficient；若原文不足 20 字则令 insufficient=true 且 points 为空数组。",
+    ].join("\n"),
+    shots: [
+      { user: "待处理原文：\n今天开会讨论了什么？", assistant: '{"title":"信息不足","points":[],"insufficient":true}' },
+      {
+        user: "待处理原文：\nNode 24 内置类型擦除可直接运行 TS 文件，减少构建环节。",
+        assistant: '{"title":"Node 24 原生运行 TS","points":["内置类型擦除直接执行 TS","减少后端编译构建环节"],"insufficient":false}',
+      },
+    ],
+  },
+};
+
+function buildMessages(version, input) {
+  const tpl = PROMPT_REGISTRY[version];
+  if (!tpl) throw new Error(`未知 Prompt 版本: ${version}`);
+  const messages = [{ role: "system", content: tpl.system }];
+  for (const s of tpl.shots) {
+    messages.push({ role: "user", content: s.user }, { role: "assistant", content: s.assistant });
+  }
+  // 明确分隔 few-shot 与真实输入，防止续写串味
+  messages.push({ role: "user", content: `以下是待处理的实际内容，请按同样规则输出 JSON：\n${input}` });
+  return messages;
+}
+
+function validateOutput(raw, expectInsufficient) {
+  const obj = JSON.parse(raw);
+  const okShape = typeof obj.title === "string" && Array.isArray(obj.points) && typeof obj.insufficient === "boolean";
+  const okFlag = obj.insufficient === expectInsufficient;
+  const okLen = obj.insufficient ? obj.points.length === 0 : obj.points.length >= 1 && obj.points.length <= 3;
+  return okShape && okFlag && okLen;
+}
+
+const cases = [
+  { input: "测试", expectInsufficient: true, mockOutput: '{"title":"信息不足","points":[],"insufficient":true}' },
+  {
+    input: "SQLite WAL 模式允许读写并发，适合单实例轻量网关持久化。",
+    expectInsufficient: false,
+    mockOutput: '{"title":"SQLite WAL 优势","points":["支持读写并发","适合单实例轻量服务"],"insufficient":false}',
+  },
+];
+
+let passed = 0;
+for (const c of cases) {
+  const msgs = buildMessages("summary@v2", c.input);
+  const ok = validateOutput(c.mockOutput, c.expectInsufficient);
+  if (ok) passed++;
+  console.log({ messagesCount: msgs.length, ok });
+}
+console.log(`Prompt 回归通过: ${passed}/${cases.length}`);
+```
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 改了一句看似无害的提示词，线上 JSON 解析率骤降 | 未固定评测集回归，新指令诱发模型改变输出格式 | Prompt 变更强制走 PR + 固定样本回归，保留上一版 `fallback` 秒回滚 |
+| 输入空文本或乱码时模型开始胡编内容 | 提示词没给合法的「拒答 / 信息不足」出口 | 在约束和边界 few-shot 中显式建模 `insufficient: true` 出口 |
+| 模型把真实用户输入当成 few-shot 的续写继续补全 | 样例和真实输入之间缺少清晰边界分隔 | 最后一个示例后增加明确分隔提示，并用 XML 标签或代码块包裹原文 |
+| 简单翻译/抽取任务延迟翻倍、账单飙升 | 盲目加上「请一步步思考（CoT）」导致输出大量无用推理 token | 仅在多步逻辑/诊断类任务开 CoT，抽取与格式化关闭思维链 |
+| `system` 提示词越叠越长，规则前后打架 | 每次修 bug 只做加法不删旧指令，触发中间遗忘 | 每次迭代做减法审计，按四段式重组并给 `system` 设 token 预算 |
+| 在线后台随手改数据库里的 Prompt，出事故不知谁改的 | Prompt 脱离版本控制与代码评审 | 将 Prompt 作为代码常量存入仓库，按版本号管理 |
+
+## 验收清单
+
+- [ ] 提示词已按四段式（角色 / 任务 / 约束 / 示例）重组，并明确写出失败/信息不足出口。
+- [ ] few-shot 样本全部来自真实数据分布，至少含 1 条边界拒答样本，且最重要样本位于末尾。
+- [ ] Prompt 已纳入代码仓库版本化管理（含可秒切回滚的 `fallback` 版本）。
+- [ ] 已固定至少 10 条样本的离线回归脚本，任何 Prompt 改动前均能输出通过率对比。
 
 ---
 
@@ -162,7 +242,7 @@ few-shot 还有一个几乎没人讨论但实测有影响的变量：**例子的
 
 ## 练习
 
-1. 把你现在正在用的一段 Prompt 改写成四段式，逐句问自己"删掉它输出会变差吗"，砍掉一半。
-2. 为你的任务挑 3 个真实 few-shot 例子，其中 1 个必须是边界样本。
-3. 建一个 `prompts.ts` 文件集中管理你的提示词，给当前版本标 v1。
-4. 固定 10 条测试输入存成文件，作为你的第一个迷你评测集——第 10 篇会把它扩展成完整方案。
+1. 把你正在用的一段 Prompt 改写成四段式，逐句问「删掉它输出会变差吗」并压缩长度。**自检**：字数至少压缩 30%，在 10 条样本上输出质量不降。
+2. 为你的任务挑 3 个真实 few-shot 例子（含 1 个信息不足边界样本），对比「边界放中间 vs 放末尾」的效果。**自检**：所有示例输出均能直接通过 `JSON.parse` 或目标校验器。
+3. 参照 `demo-03-prompt-registry.mjs` 建一个 `prompts.ts`，支持 `current` / `fallback` 双版本。**自检**：改一个配置开关即可在 1 行内回退到上一版 Prompt。
+4. 固定 10 条输入存成 JSON 样本文件并跑一次结构回归。**自检**：能输出类似 `10/10 passed` 的量化结果，作为第 10 篇自动化评测的起点。

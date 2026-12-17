@@ -140,11 +140,100 @@ const candidates = vectorSearch(embed(query), 30, scope);
 
 元数据过滤还有一个隐藏收益：权限边界。多用户知识库场景下，chunk 必须带 owner 字段，检索时强制过滤"当前用户可见的文档"——这一条不是优化，是安全底线（12 篇的"最小权限"原则在 RAG 里的直接落点）。漏了它的后果是 A 用户的问题召回 B 用户的私有文档，模型再把内容复述出来，一次数据泄漏事故就成了。
 
-### 4.4 检索质量的最小验收流程
+## 7. 检索质量的最小验收流程
 
 重排和混合检索做完之后，怎么知道整体链路确实变好了？我用的最小验收流程：固定 20 个测试问题（10 个答案明确在文档里、5 个答案部分覆盖、5 个文档里根本没有答案），每个问题人工判定 top5 chunk 是否命中，同时记录"文档里没有答案"的问题是否被模型诚实拒绝。
 
 这个流程看起来原始，但它有一个不可替代的价值：**它同时检验检索和生成分界线的诚实度**。很多 RAG 系统的问题不是检索不准，而是检索不到时模型硬编——验收集里的 5 个"无答案"问题就是专门钓这个的。我的知识库在加"资料不足时明确说没有"约束前后，这 5 个问题的幻觉率从 5/5 降到 1/5，剩下那 1 条是模型把部分相关的内容脑补成了完整答案，属于灰色地带，靠重排相关性的阈值调整压到了可接受范围。20 个问题、半小时人工判定，换来对整条链路的量化认知，这是我做过的性价比最高的验收动作。
+
+## 8. 完整可运行 Demo：带权限过滤的重叠切块 + 词项/向量 RRF 混合检索
+
+保存为 `demo-06-rag-rrf.mjs`，直接 `node demo-06-rag-rrf.mjs` 运行，体验切块、租户权限隔离、余弦相似度与 RRF 融合排序以及证据不足拒答：
+
+```js
+// demo-06-rag-rrf.mjs（Node 22+ 零依赖运行）
+function chunkText(text, size = 40, overlap = 10) {
+  const chunks = [];
+  for (let i = 0; i < text.length; i += size - overlap) {
+    chunks.push(text.slice(i, i + size));
+    if (i + size >= text.length) break;
+  }
+  return chunks;
+}
+
+// 轻量字符 n-gram 向量（仅用于离线演示余弦相似度原理；生产请换真实 Embedding 模型）
+function toyEmbed(text, dim = 64) {
+  const vec = new Float64Array(dim);
+  for (let i = 0; i < text.length - 1; i++) {
+    const code = (text.charCodeAt(i) * 31 + text.charCodeAt(i + 1)) % dim;
+    vec[code] += 1;
+  }
+  const norm = Math.hypot(...vec) || 1;
+  return vec.map((v) => v / norm);
+}
+
+function cosine(a, b) {
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += a[i] * b[i];
+  return sum;
+}
+
+function keywordScore(query, text) {
+  const terms = query.split(/[\s，。？]+/).filter((t) => t.length >= 2);
+  return terms.reduce((s, t) => s + (text.includes(t) ? 1 : 0), 0);
+}
+
+const docs = [
+  { id: "d1", owner: "alice", title: "发布规范", text: "上线前必须先运行冒烟测试 smoke.mjs，再通知运维重载 Nginx。" },
+  { id: "d2", owner: "alice", title: "周会纪要", text: "每周三下午三点同步排期，讨论前端性能优化进度。" },
+  { id: "d3", owner: "bob", title: "薪资方案", text: "内部机密文档：严禁跨用户检索泄漏。" },
+];
+
+const index = docs.flatMap((d) =>
+  chunkText(d.text, 30, 8).map((part, idx) => ({
+    id: `${d.id}#${idx + 1}`,
+    owner: d.owner,
+    content: `[${d.title}] ${part}`,
+    vec: toyEmbed(`${d.title} ${part}`),
+  })),
+);
+
+function hybridSearch(owner, query, topK = 3) {
+  const pool = index.filter((c) => c.owner === owner); // 安全底线：先按归属过滤
+  const qVec = toyEmbed(query);
+  const byVec = [...pool].sort((a, b) => cosine(qVec, b.vec) - cosine(qVec, a.vec));
+  const byKw = [...pool].sort((a, b) => keywordScore(query, b.content) - keywordScore(query, a.content));
+  const rrf = new Map();
+  const add = (list) => list.forEach((c, rank) => rrf.set(c.id, (rrf.get(c.id) ?? 0) + 1 / (60 + rank + 1)));
+  add(byVec);
+  add(byKw);
+  return [...pool]
+    .map((c) => ({ id: c.id, content: c.content, vecScore: Number(cosine(qVec, c.vec).toFixed(3)), rrf: Number(rrf.get(c.id).toFixed(4)) }))
+    .sort((a, b) => b.rrf - a.rrf)
+    .slice(0, topK);
+}
+
+console.log("Alice 查发布流程:", hybridSearch("alice", "发布 冒烟测试 smoke.mjs"));
+console.log("Alice 查 Bob 机密:", hybridSearch("alice", "薪资方案 机密").filter((x) => x.vecScore > 0.2));
+```
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 知识库里明明有文档，模型却回答错或胡编 | 只调 Prompt 没看检索结果，实际 topK 根本没召回目标段落 | 排查永远先打印召回 topK 原文，先修检索再调生成 |
+| 搜错误码、接口名或人名等精确词召回很差 | 纯向量检索擅长语义泛化，对精确字面匹配天生偏弱 | 叠加关键词检索（BM25 / FTS5）并用 RRF 融合排序 |
+| 跨用户检索把别人的私有文档复述出来了 | 先全库查 topK 再在应用层过滤权限，或完全漏加 `owner` 过滤 | 元数据权限条件必须在检索前置过滤阶段强制生效 |
+| 更换 Embedding 模型后搜索结果全部乱套 | 不同模型的向量维度与语义空间完全不兼容 | 向量表记录 `embed_model`，换模型必须全量重算重建索引 |
+| 段落被硬切在关键句中间，主语丢了召回掉分 | 按固定字符数机械切分，未保留标题路径与重叠窗口 | 按标题/段落边界切分、留 10% 重叠，并在切块前拼上「文档标题 + 章节路径」前缀 |
+| 文档删除或更新后仍能问出旧内容 | 删文档未级联删分块，或结果缓存未绑定文档版本 | 分块外键级联删除，缓存键包含用户 ID 与文档更新版本 |
+
+## 验收清单
+
+- [ ] 跑通 `demo-06-rag-rrf.mjs`，验证 Alice 能命中「发布规范」且永远无法召回 Bob 的私有文档。
+- [ ] 已固定 20 道验收题（10 有答案 + 5 部分覆盖 + 5 库外无答案），记录 top5 召回率与拒答准确率。
+- [ ] 分块带有文档标题与章节路径元信息，并验证删除文档后旧分块被同步清除。
+- [ ] 回答输出带编号引用，后端校验所有引用编号均来自本轮真实召回集合。
 
 ---
 
@@ -160,7 +249,7 @@ const candidates = vectorSearch(embed(query), 30, scope);
 
 ## 练习
 
-1. 给你手头 10 篇文档跑一遍"入库 → 提问 → 检索"全流程，观察 top5 chunk 的相关性。
-2. 对比 chunk 300 / 500 / 1000 token 三档的检索质量，记录你的数据集上的最优值。
-3. 实现"上下文前缀"增强（2.2 节），重算向量并对比前后召回差异。
-4. 加一路 SQLite FTS5 关键词检索 + RRF 融合，用一个专有名词问题验证提升。
+1. 给手头 10 篇文档跑一遍「入库 → 提问 → 检索」全流程并打印 top5 原文。**自检**：10 道已知问题里至少 8 道答案落在 top5 内。
+2. 对比 chunk 300 / 500 / 1000 token 三档在同一组问题上的召回命中率。**自检**：记下三档命中率与平均上下文 token 数，选出最适合你数据集的档位。
+3. 为切块拼接「文档标题 + 章节路径」前缀后重算向量并复测。**自检**：记录至少 2 条原本漏召回、加前缀后进 top3 的具体问题。
+4. 接入一路关键词检索 + RRF 融合，用 3 个专有名词/错误码问题复测。**自检**：专有名词精确命中率达到 3/3 且不拖累原有语义问题。

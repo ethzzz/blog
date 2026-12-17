@@ -145,6 +145,76 @@ fs.writeFileSync("eval-report.json", JSON.stringify(failures, null, 2));
 
 我自己是从第 2 档直接开始的——因为事故（格式漂移事件）痛得早。如果重来一次，我会从第 0 档的老老实实做起：那个"存失败样本的文件夹"成本为零，却是整个体系里唯一不可事后补建的东西，因为坏例是实时发生的，错过了就没了。评测集可以随时补，**坏例的记忆无法重建**。
 
+## 7. 完整可运行 Demo：双模型翻转对比与 CI 基线门禁脚本
+
+保存为 `demo-10-eval-runner.mjs`，执行 `node demo-10-eval-runner.mjs`。脚本跑一遍固定样本，自动对比新旧版本结果、高亮「老对新错（回归）」与「老错新对（改善）」，并在低于基线通过率时以非零退出码阻断 CI：
+
+```js
+// demo-10-eval-runner.mjs（Node 22+ 离线运行）
+const evalCases = [
+  { id: "normal-1", kind: "normal", input: "发布前需要运行 smoke.mjs", mustInclude: ["smoke.mjs"], expectAbstain: false },
+  { id: "edge-1", kind: "edge", input: "今天食堂菜单是什么？", mustInclude: [], expectAbstain: true },
+  { id: "badcase-1", kind: "regression", input: "版本至少 2.10.0 且已激活", mustInclude: ["2.10.0"], expectAbstain: false },
+];
+
+function grade(c, out) {
+  if (typeof out.abstained !== "boolean" || typeof out.answer !== "string") return { ok: false, reason: "schema_invalid" };
+  if (out.abstained !== c.expectAbstain) return { ok: false, reason: `abstain_mismatch(${out.abstained})` };
+  for (const kw of c.mustInclude) {
+    if (!out.answer.includes(kw)) return { ok: false, reason: `missing_${kw}` };
+  }
+  return { ok: true, reason: "ok" };
+}
+
+const baselineOutputs = {
+  "normal-1": { answer: "请先运行 smoke.mjs 验收。", abstained: false },
+  "edge-1": { answer: "知识库缺少相关资料。", abstained: true },
+  "badcase-1": { answer: "需要 2.5.0 以上版本。", abstained: false }, // 旧版曾错把 2.10.0 判成 2.5.0
+};
+const candidateOutputs = {
+  "normal-1": { answer: "发布前执行 smoke.mjs。", abstained: false },
+  "edge-1": { answer: "今日食堂有红烧肉。", abstained: false }, // 模拟新版出现幻觉回归
+  "badcase-1": { answer: "要求最低版本 2.10.0。", abstained: false }, // 模拟新版修复了历史坏例
+};
+
+const regressions = [];
+const improvements = [];
+let passCount = 0;
+
+for (const c of evalCases) {
+  const before = grade(c, baselineOutputs[c.id]);
+  const after = grade(c, candidateOutputs[c.id]);
+  if (after.ok) passCount++;
+  if (before.ok && !after.ok) regressions.push({ id: c.id, reason: after.reason });
+  if (!before.ok && after.ok) improvements.push({ id: c.id });
+}
+
+const passRate = passCount / evalCases.length;
+console.log({ total: evalCases.length, passCount, passRate: Number(passRate.toFixed(2)), regressions, improvements });
+if (regressions.length > 0 || passRate < 0.8) {
+  console.error("门禁拦截：存在老对新错回归或通过率低于 80% 基线");
+  process.exitCode = 1;
+}
+```
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 改完 Prompt 自己试了 3 条很满意，上线却全站翻车 | 靠肉眼抽测 3 条代替固定评测集，未覆盖边界与历史坏例 | 固定至少 20–30 条四层样本集，任何 Prompt/模型改动必跑全量对照 |
+| 评测集通过率 98%，用户却抱怨经常编造答案 | 样本全是有答案的正面题，缺少「库外无答案」拒答测试题 | 评测集强制保留 20%+ 无答案与模糊输入样本，单独统计拒答准确率 |
+| 换模型评测只看总分持平就直接全量，上线爆出业务回归 | 忽略了「老对新错」和「老错新对」互相抵消的结果翻转 | 换模型必看逐条翻转清单，任何老对新错样本必须先归因再放行 |
+| 用同一个强模型当 LLM-as-judge 打分每次差 1–2 分 | 裁判提示词无锚定档位标准、temperature 过高且存在自偏好偏差 | 裁判 temperature 设 0、给 1–5 分逐档锚定例句、尽量跨厂商选裁判并人工校准 |
+| 线上修完一个坏例，两个月后改别的 Prompt 又复发 | 修完坏例只改了代码，没有把脱敏复现样本沉淀进评测集 | 建立硬闭环：每个线上坏例必须新增 1 条回归用例进评测集 |
+| 同一份评测集在生产库上跑，结果随日常数据漂移 | 评测脚本直接复用日常开发/生产数据库，召回被新文档污染 | 评测使用独立隔离库（如 `*_eval`），跑前初始化、跑后清理 |
+
+## 验收清单
+
+- [ ] 已建起四层结构评测集（常规 / 长文 / 边界拒答 / 历史坏例），并独立存库可复跑。
+- [ ] 跑通 `demo-10-eval-runner.mjs`，确认能精确标出「老对新错」回归并以非零退出码拦截门禁。
+- [ ] 已确立「同输入换模型复测」的三层坏例归因流程（Prompt / 模型 / 工程）。
+- [ ] 换模型上线遵循「双模型评测 → 翻转归因 → 10% 灰度 3 天 → 全量」流程。
+
 ---
 
 ## 小结
@@ -158,7 +228,7 @@ fs.writeFileSync("eval-report.json", JSON.stringify(failures, null, 2));
 
 ## 练习
 
-1. 为你的功能建评测集：12 常规 + 6 边界，期望全部用结构断言表达。
-2. 写评测脚本，输出通过率和失败明细 JSON，接入 pre-push hook。
-3. 构造一条 LLM-as-judge 评分 Prompt，跑 10 条样本，人工核对裁判打的分靠不靠谱。
-4. 找一个线上坏例，走完"复现 → 归因（换模型复测）→ 修复 → 进评测集"闭环。
+1. 为你的核心功能建一个 18 条评测集（12 常规 + 6 边界拒答），期望全部用结构/关键词断言表达。**自检**：每条样本包含输入、预期标志和断言字段，JSON 格式可直接被脚本读取。
+2. 改造 `demo-10-eval-runner.mjs` 接入你的接口并挂进 pre-push 或 CI。**自检**：故意破坏一条断言，脚本输出清晰失败明细且退出码为 `1`。
+3. 编写一份带 1–5 分锚定标准的 LLM-as-judge 评分 Prompt，跑 10 条样本并与你本人盲评对比。**自检**：计算人机打分差值超过 1 分的比例，高于 20% 时迭代裁判标准。
+4. 挑一个真实线上坏例，走完「复现 → 换模型归因 → 修复 → 补进评测集」闭环。**自检**：修复前评测集该条必红、修复后全绿且不引入新的翻转失败。

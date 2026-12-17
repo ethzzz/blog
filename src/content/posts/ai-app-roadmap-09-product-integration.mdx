@@ -164,9 +164,71 @@ function enabled(flag: boolean, sample: number, uid: string): boolean {
 
 两个案例共同的教训：上线后每周看一次功能级数据（调用量、命中率、反馈率），比任何"我觉得应该优化 XX"的直觉都靠谱。功能不是设计出来的，是被数据喂养出来的。
 
-### 3.1 缓存失效策略：什么时候必须清
+## 7. 缓存失效策略：什么时候必须清
 
 缓存不能只加不清。三类事件触发我的缓存失效：**prompt 版本变更**（key 里带版本号天然隔离，旧版本缓存自然过期不用主动清）；**内容更新**（文章编辑后，对应的内容哈希变了，key 自然 miss——这是内容哈希方案的隐性优点，不需要任何失效逻辑）；**批量作废**（术语表更新这类全局变更，需要按 prompt 版本号批量删除缓存行，一条 DELETE 的事）。仔细看会发现，选对了 key 的设计，"失效"这个问题几乎被架构消解了——这是我在缓存设计上最喜欢的一课：**好的 key 设计让失效策略退化为无操作**。唯一需要人工介入的场景是"改了模型但想保留旧缓存做对比"，这时按模型名过滤即可，别删，留着当评测素材。
+
+## 8. 完整可运行 Demo：带版本的内容哈希缓存 + 稳定灰度抽样 + 预算熔断
+
+保存为 `demo-09-product-guard.mjs`，执行 `node demo-09-product-guard.mjs`，一键验证内容变更/Prompt 升级自动失效缓存、同一用户灰度稳定分桶，以及超预算即时降级：
+
+```js
+// demo-09-product-guard.mjs（Node 22+ 离线运行）
+import { createHash } from "node:crypto";
+
+const cache = new Map();
+const config = { enabled: true, sampleRate: 0.3, dailyBudgetCNY: 0.02, spentCNY: 0, promptVersion: "v3", model: "qwen-plus" };
+
+function stableBucket(uid) {
+  const hex = createHash("sha256").update(uid).digest("hex").slice(0, 8);
+  return parseInt(hex, 16) / 0xffffffff;
+}
+
+function cacheKey({ promptVersion, model, content }) {
+  const hash = createHash("sha256").update(content).digest("hex").slice(0, 16);
+  return `${promptVersion}:${model}:${hash}`;
+}
+
+async function summarizeProduct({ uid, content }) {
+  if (!config.enabled || stableBucket(uid) >= config.sampleRate) {
+    return { source: "non_ai_gray", text: content.slice(0, 40) + "…" };
+  }
+  const key = cacheKey({ promptVersion: config.promptVersion, model: config.model, content });
+  if (cache.has(key)) return { source: "cache_hit", text: cache.get(key) };
+
+  if (config.spentCNY >= config.dailyBudgetCNY) {
+    return { source: "budget_fallback", text: "【简版降级】" + content.slice(0, 40) };
+  }
+  // 模拟调用模型并记账
+  config.spentCNY = Number((config.spentCNY + 0.015).toFixed(4));
+  const generated = `[${config.promptVersion}] 核心摘要：${content.slice(0, 24)}`;
+  cache.set(key, generated);
+  return { source: "model_live", text: generated };
+}
+
+const sampleUsers = ["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "u10"];
+const hitUsers = sampleUsers.filter((u) => stableBucket(u) < config.sampleRate);
+console.log("稳定命中 30% 灰度的用户:", hitUsers);
+
+const targetUid = hitUsers[0] ?? "u1";
+config.sampleRate = 1; // 演示缓存与熔断链路
+console.log("第 1 次（走模型）:", await summarizeProduct({ uid: targetUid, content: "内容哈希缓存把 Prompt 版本号编进 key，实现无痛失效。" }));
+console.log("第 2 次（命中缓存）:", await summarizeProduct({ uid: targetUid, content: "内容哈希缓存把 Prompt 版本号编进 key，实现无痛失效。" }));
+config.promptVersion = "v4"; // 升版自动 miss
+console.log("第 3 次（升版 miss，触发预算前最后一次）:", await summarizeProduct({ uid: targetUid, content: "内容哈希缓存把 Prompt 版本号编进 key，实现无痛失效。" }));
+console.log("第 4 次（新内容超预算，自动降级）:", await summarizeProduct({ uid: targetUid, content: "这是一篇全新的文章内容，用于触发日预算熔断。" }));
+```
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 升级了 Prompt，用户看到的却全是旧版错误结果 | 结果缓存 key 只按 `docId` 存，漏掉了 `promptVersion` 与 `model` | 缓存 key 必须包含 `promptVersion + model + contentHash` |
+| 灰度 10% 上线，同一用户刷新页面一会儿有 AI 一会儿没 AI | 用 `Math.random() < 0.1` 做随机抽样而非按用户哈希稳定分桶 | 用 `hash(uid) % 100` 固定分桶，保证单用户体验一致 |
+| 凌晨脚本刷爆接口，一觉醒来账单爆表 | 只做前端按钮防抖，后端没接 IP/用户限流和日预算熔断 | 服务端加每分钟限流 + 按月预算 5% 设日熔断开关，超限自动降级 |
+| 线上模型抖动需要切备用模型，却要等 15 分钟重新发版 | 模型名与功能开关硬编码在前端或源码里 | 模型路由与三级开关走配置中心/环境变量，改配置秒生效不发版 |
+| 随笔类文章摘要差评率居高不下，怎么调 Prompt 都没用 | 强行用 AI 覆盖不适合提取要点的文体边界 | 按数据反馈承认边界，对不适配类型直接走首段引用等确定性方案 |
+| 热门文章每次打开都要等 5 秒实时生成 | 未结合访问分布做「发布即预热」缓存 | 分析访问日志，新发布内容在后台队列异步预热缓存 |
 
 ---
 
@@ -181,7 +243,7 @@ function enabled(flag: boolean, sample: number, uid: string): boolean {
 
 ## 练习
 
-1. 为你的一个 AI 功能写"场景拆解卡"：输入、输出、失败路径、降级动作、成本估算。
-2. 实现内容哈希缓存（含 prompt 版本号），跑一批重复请求验证命中率。
-3. 加上日预算熔断 + 功能开关，人为把预算调到 0.001 验证熔断链路。
-4. 用按用户哈希做 20% 灰度，观察一周错误率后再放量——把这个流程走一遍，形成习惯。
+1. 为你的一个 AI 功能写「场景拆解卡」：输入、输出、失败路径、降级动作、千次成本估算。**自检**：覆盖第 5 节上线检查清单全部 15 条，无未决项。
+2. 跑通 `demo-09-product-guard.mjs` 并接入你的服务缓存层。**自检**：重复请求命中率 100%，修改 `promptVersion` 或正文任意 1 个字立即 miss。
+3. 加上日预算熔断与功能开关，人为把日预算调到 `0.001` 验证熔断链路。**自检**：达额后不再向模型发起上游 HTTP 请求，页面正常展示降级结果。
+4. 用按用户哈希实现 20% 灰度放量并连续观察 3 天错误率。**自检**：同一测试账号刷新 10 次分桶结果不变，异常时改配置 10 秒内切回 0%。
