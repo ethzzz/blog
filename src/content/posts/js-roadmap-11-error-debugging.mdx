@@ -7,200 +7,395 @@ category: JavaScript学习路线
 draft: false
 ---
 
-## 先分清三类错误
+## 1. 先分清三类错误与四道防线
 
-| 类型 | 例子 | 捕获方式 |
-| --- | --- | --- |
-| **同步错误** | `undefined.foo`、`JSON.parse('{')` | `try/catch` |
-| **异步错误** | `fetch` 失败、`setTimeout` 回调抛错 | `.catch()` / 回调内 `try` |
-| **资源错误** | `<img>` 404、`<script>` 加载失败 | `window.addEventListener('error', h, true)`（捕获阶段） |
+**结论**：前端和 Node.js 里根本不存在「一个 `try/catch` 兜全家」的方案。错误按产生机制分成三类，必须分别匹配对应捕获通道，否则就会变成线上「用户点了没反应、监控一片安静」的静默事故。
 
-第二类最容易漏：**没有 `await` 的 rejected promise 不会抛到 `try/catch`**，只会变成 `unhandledrejection`（03 篇讲过原因）。
+| 错误类型 | 典型场景 | 业务层捕获方式 | 全局兜底防线 |
+| --- | --- | --- | --- |
+| **同步异常** | `undefined.foo`、`JSON.parse('{')`、显式 `throw` | `try / catch` | `window.addEventListener('error', fn)` / `process.on('uncaughtException')` |
+| **异步异常** | `fetch` 断网、未捕获的 `Promise.reject`、定时器回调抛错 | `try { await p } catch`、`.catch()`、回调内 `try/catch` | `window.addEventListener('unhandledrejection', fn)` / `process.on('unhandledRejection')` |
+| **静态资源加载失败** | `<img>` / `<script>` / `<link>` 404 或 CDN 失败 | 元素自身 `onerror` | `window.addEventListener('error', fn, true)`（**必须开捕获阶段 `true`**） |
+
+**机制（为什么资源错误必须传第 3 参数 `true`）**：DOM 规范规定 `error` 事件在资源标签（`<img>`/`<script>`）上**不冒泡（`bubbles: false`）**，只在捕获阶段向下经过 `window` 和在目标元素自身触发。因此普通的 `window.addEventListener('error', fn)` 永远收不到图片或脚本 404，必须开启捕获阶段，再通过 `e.target instanceof HTMLElement` 把资源错误和 JS 运行时错误区分开。
 
 ```js
-// ❌ 吞掉错误
-try {
-  fetchData();           // 没有 await
-} catch (e) { /* 永远不执行 */ }
+// 浏览器端统一监控入口：区分运行时 JS 错误与静态资源 404
+function setupErrorMonitor(report) {
+  window.addEventListener(
+    'error',
+    (event) => {
+      if (event.target && event.target !== window) {
+        // 静态资源加载失败（不冒泡，只在捕获阶段抓到）
+        const el = event.target;
+        report({
+          type: 'resource',
+          tag: el.tagName,
+          url: el.src || el.href || '',
+        });
+        return;
+      }
+      report({
+        type: 'runtime',
+        message: event.message,
+        stack: event.error?.stack ?? '',
+      });
+    },
+    true, // 关键：开启捕获阶段
+  );
 
-// ✅
-try {
-  await fetchData();
-} catch (e) { /* 能抓到 */ }
+  window.addEventListener('unhandledrejection', (event) => {
+    report({
+      type: 'promise',
+      reason: event.reason instanceof Error ? event.reason.stack : String(event.reason),
+    });
+  });
+}
 ```
 
 ---
 
-## 自定义 Error：让错误可判断
+## 2. 结构化自定义错误、`Error.cause` 与 `AggregateError`
+
+**结论**：永远不要只抛一句裸字符串（`throw 'failed'` 没有调用栈！）或无区分的 `new Error('出错了')`。生产代码应该用**结构化错误子类 + `cause` 根因链**，让上游代码能靠属性做精确分支决策（重试、跳登录、提示文案），而不是拿正则去匹配 `err.message`。
 
 ```js
-class ApiError extends Error {
-  constructor(message, { code, status, cause, retryable = false } = {}) {
-    super(message, { cause });        // ES2022 支持 cause，保留原始错误
-    this.name = 'ApiError';
-    this.code = code;                 // 业务错误码
-    this.status = status;             // HTTP 状态
-    this.retryable = retryable;       // 是否可重试
+class AppError extends Error {
+  constructor(message, { code = 'UNKNOWN', status = 500, retryable = false, cause, meta } = {}) {
+    super(message, { cause });
+    this.name = new.target.name; // 子类继承时自动获得正确类名
+    this.code = code;
+    this.status = status;
+    this.retryable = retryable;
+    this.meta = meta;
+    if (Error.captureStackTrace) {
+      Error.captureStackTrace(this, new.target);
+    }
+  }
+}
+
+class HttpError extends AppError {
+  constructor(message, status, options = {}) {
+    super(message, {
+      ...options,
+      status,
+      code: options.code ?? `HTTP_${status}`,
+      // 429 限流与 5xx 网关错误默认可重试；400/401/403/404 绝不重试
+      retryable: options.retryable ?? (status === 429 || status >= 500),
+    });
   }
 }
 ```
 
-`cause` 的价值：**错误链**。
+### 2.1 用 `Error.cause` 串起完整跨层根因链
 
 ```js
-try {
-  await fetch(url);
-} catch (err) {
-  throw new ApiError('获取数据失败', { code: 'FETCH_FAILED', cause: err });
-}
-// 打印时能看到 "Caused by: TypeError: Failed to fetch"
-```
-
-没有 `cause` 就会丢掉底层原因，线上只能看到"获取数据失败"，无法判断是断网还是 DNS 问题。
-
----
-
-## 别吞错误：三种"看似处理了其实没有"
-
-```js
-// 1. 空 catch
-try { doSomething(); } catch (e) {}
-
-// 2. catch 里只 console.log（线上没人看）
-try { doSomething(); } catch (e) { console.log(e); }
-
-// 3. catch 后返回 undefined，调用方以为成功
-async function load() {
-  try { return await api.get(); } catch { return; }   // ❌ 调用方分不清"空"与"失败"
+function serializeErrorChain(err) {
+  const list = [];
+  let current = err;
+  const seen = new Set(); // 防止极端情况下 cause 循环引用导致死循环
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    list.push({
+      name: current.name ?? 'NonError',
+      message: current.message ?? String(current),
+      code: current.code,
+      status: current.status,
+    });
+    current = current.cause;
+  }
+  return list;
 }
 ```
 
-正确做法：**要么恢复（重试/降级），要么向上抛（让上层决定），要么上报（监控 + 用户提示）**。三者至少做一个。
+### 2.2 批量并发失败与 `AggregateError`
+
+ES2021 新增了原生 **`AggregateError(errors, message)`**，用来把「同时发生的多个错误」打包成一个标准错误对象（`Promise.any` 全部拒绝时抛出的就是它）。批量校验表单或并发写入多个分片时，用 `AggregateError` 能一次把所有失败原因全部交给调用方，而不是第一条出错就截断。
 
 ```js
-async function load() {
-  try {
-    return await api.get();
-  } catch (err) {
-    reportError(err);                      // 上报
-    throw new ApiError('加载失败', { cause: err });   // 向上抛
+function validateFields(payload) {
+  const errors = [];
+  if (!payload.email?.includes('@')) errors.push(new AppError('邮箱格式不正确', { code: 'INVALID_EMAIL', status: 400 }));
+  if ((payload.age ?? -1) < 0) errors.push(new AppError('年龄不能为负数', { code: 'INVALID_AGE', status: 400 }));
+  if (errors.length > 0) {
+    throw new AggregateError(errors, `发现 ${errors.length} 项校验错误`);
   }
 }
 ```
 
 ---
 
-## 业务错误 vs 程序错误：不要混
+## 3. 别吞错误：四种「看似处理了、实际埋雷」的反模式
 
-| | 业务错误（预期内） | 程序错误（bug） |
+| 反模式写法 | 隐藏危害 | 正确改法 |
 | --- | --- | --- |
-| 例子 | 余额不足、未登录、校验失败 | `undefined.foo`、类型不对 |
-| 处理 | 提示用户、走对应分支 | 上报 + 兜底 UI |
-| 是否上报 | 一般不上报（或按频率采样） | **必须上报** |
+| `try { ... } catch {}` | 彻底吞掉异常，线上出了 bug 零线索 | 至少上报监控；若确属预期忽略（如清理已删文件），写明注释并限定错误码 |
+| `catch (e) { console.log(e); }` | 线上用户的控制台没人看，且上层以为操作成功了 | 上报监控 + 要么恢复降级，要么继续 `throw` |
+| `catch { return undefined; }` | 调用方分不清「查无此数据」还是「接口 500 挂了」 | 区分返回 `Result` 对象或让异常冒泡到边界 |
+| `catch (e) { throw new Error('失败'); }` | 抹掉原始 `stack` 和 `cause`，无法定位根因 | 始终传入 `{ cause: e }` |
 
-```js
-// 业务错误：用返回值表达，不用 throw，避免和 bug 混在一起
-const r = await pay(order);
-if (!r.ok) {
-  showToast(r.reason);       // '余额不足'
-  return;
-}
-
-// 程序错误：让它抛，交给 ErrorBoundary / 全局兜底
-```
-
-把"余额不足"也用 `throw` 表达的项目，最后会变成"catch 里判断 message 字符串"——这是最难维护的写法。
+**铁律**：一个 `catch` 块里至少要做下面三件事之一——**① 真正恢复（重试 / 降级兜底值）**、**② 补充上下文并带 `cause` 重抛**、**③ 边界层消化（上报监控 + 展示明确错误态给用户）**。
 
 ---
 
-## Promise 拒绝链
+## 4. 预期内业务失败 vs 非预期程序 Bug：用 `Result` 把两者分开
+
+**结论**：余额不足、库存售罄、验证码过期属于**正常业务分支（Operational / Domain Failure）**；空指针解引用、类型错配、协议解析崩坏属于**程序 Bug（Programmer Error）**。两者混用 `throw` 会让监控告警被正常业务淹没，也会迫使调用方在 `catch` 里写脆弱的 `if (err.message.includes('余额'))`。
 
 ```js
-fetchData()
-  .then(parse)
-  .then(save)
+// ✅ 预期内业务失败：返回判别联合风格 Result，不抛异常、不刷错误监控
+function ok(data) {
+  return { ok: true, data };
+}
+function fail(code, message) {
+  return { ok: false, error: { code, message } };
+}
+
+function debitBalance(account, amount) {
+  // 程序契约违背（调用方传了非数字）：直接 throw（这是 bug，必须立刻暴露）
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+    throw new TypeError(`Invalid debit amount: ${amount}`);
+  }
+  // 业务规则拒绝（预期内场景）：返回 fail Result
+  if (account.balance < amount) {
+    return fail('INSUFFICIENT_BALANCE', '账户余额不足');
+  }
+  return ok({ remaining: account.balance - amount });
+}
+```
+
+---
+
+## 5. Promise 组合器错误处理与超时取消（`AbortSignal.timeout`）
+
+**结论**：并发请求选错 Promise 组合器，常常导致「一个非核心接口挂了拖垮整页」或者「后台泄漏大量悬空请求」。
+
+| 组合器 | 成功条件 | 失败条件 | 典型业务场景 |
+| --- | --- | --- | --- |
+| `Promise.all` | **全部**兑现 | 任意 1 个拒绝即立刻拒绝（Fail-fast） | 强依赖聚合（缺一项页面就无法渲染） |
+| `Promise.allSettled` | 永远兑现（返回状态数组） | 永不拒绝 | 仪表盘多卡片、批量导出（允许部分失败单独重试） |
+| `Promise.any` | 任意 1 个兑现 | **全部**拒绝时抛 `AggregateError` | 多镜像/多节点测速抢占 |
+| `Promise.race` | 最快落定（无论成功或失败） | 最快落定者是拒绝 | 结合超时定时器做竞态超时 |
+
+### 5.1 拒绝链的三条边界规则 + 现代超时控制
+
+1. `.then(onFulfilled, onRejected)` 的第二个参数**抓不到 `onFulfilled` 内部抛出的异常**，总是优先把 `.catch()` 放在链尾；
+2. `.finally(cb)` 不接收值也不改变链条结果——**除非 `cb` 自身抛错或返回 rejected Promise**（此时会覆盖原本的结果！）；
+3. Node 18+ 和现代浏览器原生支持 **`AbortSignal.timeout(ms)`** 与 **`AbortSignal.any([userSignal, timeoutSignal])`**，比手写 `Promise.race` 更干净，因为超时时还能真正中止底层网络请求而不是只丢弃结果。
+
+```js
+async function fetchWithRetry(task, { maxRetries = 2, baseDelayMs = 20, signal } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
+    try {
+      return await task(attempt, signal);
+    } catch (err) {
+      lastError = err;
+      // 不可重试的错误（如 400/401/403 或主动取消）立刻退出，不要白白重试
+      if (!err?.retryable || attempt === maxRetries) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, baseDelayMs * 2 ** attempt));
+    }
+  }
+  throw lastError;
+}
+```
+
+---
+
+## 6. 真正省时间的 6 个 Chrome DevTools / Node 调试利器
+
+相比满屏插 `console.log` 再删掉，下面 6 个原生调试能力能把排障耗时压缩 5 倍以上：
+
+1. **条件断点（Conditional Breakpoint）**：右键行号输入条件表达式如 `order.id === 'ORD-99' && retryCount > 1`，循环跑 1 万次也只在目标记录停下；
+2. **日志点（Logpoint）**：右键行号选择「Add logpoint」，不改源码、不暂停执行、直接按表达式输出日志，彻底告别反复改代码触发 HMR；
+3. **XHR/Fetch 断点**：Sources → XHR/fetch Breakpoints 填入 URL 片段（如 `/api/order`），接口发出瞬间停在调用栈顶，10 秒查清「这个多余请求到底是谁发的」；
+4. **DOM 变更断点**：Elements 面板右键节点 → Break on → `subtree modifications` / `attribute modifications`，专治「不知道谁偷偷改了这个元素的样式或删了子节点」；
+5. **Ignore List（旧称 Blackbox）**：把 `node_modules` 和框架 bundle 加入忽略列表，单步调试和异常暂停永远只停在你的业务代码；
+6. **Node.js 远程检查器**：`node --inspect-brk server.mjs`，在 Chrome 地址栏打开 `chrome://inspect` 即可用同一套 Chrome DevTools 调试服务端代码、抓 CPU Profile 和内存快照。
+
+```js
+// console 高阶组合：比零散 console.log 清晰得多
+function debugBatch(rows) {
+  console.groupCollapsed(`Batch(${rows.length})`);
+  console.table(rows.map(({ id, status, ms }) => ({ id, status, ms })));
+  console.groupEnd();
+}
+```
+
+---
+
+## 7. 完整可运行 Demo：`demo-11-error-debugging.mjs`
+
+保存为 `demo-11-error-debugging.mjs`，运行 `node demo-11-error-debugging.mjs`，验证结构化 `HttpError` + `cause` 序列化链、`AggregateError` 批量校验、`Result` 模式区分业务失败与程序 Bug、`.then(ok, err)` vs `.catch()` 的漏抓差异、`AbortController` 取消与区分 `retryable` 的指数退避重试。
+
+```js
+// demo-11-error-debugging.mjs
+// 运行方式：node demo-11-error-debugging.mjs
+import assert from 'node:assert/strict';
+
+// 1. 结构化错误与 cause 链序列化
+class AppError extends Error {
+  constructor(message, { code = 'UNKNOWN', status = 500, retryable = false, cause } = {}) {
+    super(message, { cause });
+    this.name = new.target.name;
+    this.code = code;
+    this.status = status;
+    this.retryable = retryable;
+  }
+}
+class HttpError extends AppError {
+  constructor(message, status, opts = {}) {
+    super(message, {
+      ...opts,
+      status,
+      code: opts.code ?? `HTTP_${status}`,
+      retryable: opts.retryable ?? (status === 429 || status >= 500),
+    });
+  }
+}
+
+function collectCauseCodes(err) {
+  const out = [];
+  let cur = err;
+  while (cur) {
+    out.push(cur.code ?? cur.name);
+    cur = cur.cause;
+  }
+  return out;
+}
+
+const rootErr = new TypeError('fetch failed: ECONNRESET');
+const httpErr = new HttpError('上游网关超时', 504, { cause: rootErr });
+const bizErr = new AppError('创建订单失败', { code: 'ORDER_CREATE_FAIL', cause: httpErr });
+assert.deepEqual(collectCauseCodes(bizErr), ['ORDER_CREATE_FAIL', 'HTTP_504', 'TypeError']);
+assert.equal(httpErr.retryable, true);
+assert.equal(new HttpError('未登录', 401).retryable, false);
+
+// 2. AggregateError 批量收集校验失败
+function validateUser(u) {
+  const errs = [];
+  if (!u.name) errs.push(new AppError('缺少姓名', { code: 'NO_NAME', status: 400 }));
+  if ((u.age ?? -1) < 18) errs.push(new AppError('未满 18 岁', { code: 'UNDER_AGE', status: 400 }));
+  if (errs.length > 0) throw new AggregateError(errs, '校验不通过');
+}
+assert.throws(
+  () => validateUser({ name: '', age: 12 }),
+  (err) => err instanceof AggregateError && err.errors.length === 2,
+);
+
+// 3. Result 模式分离预期业务失败与程序 Bug
+function debit(balance, amount) {
+  if (typeof amount !== 'number' || amount <= 0) {
+    throw new TypeError('amount must be positive number');
+  }
+  if (balance < amount) {
+    return { ok: false, error: { code: 'INSUFFICIENT_BALANCE' } };
+  }
+  return { ok: true, data: { balance: balance - amount } };
+}
+assert.deepEqual(debit(100, 150), { ok: false, error: { code: 'INSUFFICIENT_BALANCE' } });
+assert.deepEqual(debit(100, 40), { ok: true, data: { balance: 60 } });
+assert.throws(() => debit(100, -5), TypeError);
+
+// 4. .then(onOk, onErr) 抓不到 onOk 自身抛出的异常，链尾 .catch() 才能兜住
+let caughtBySecondArg = false;
+let caughtByTailCatch = false;
+await Promise.resolve('ok')
+  .then(
+    () => {
+      throw new Error('boom-in-onOk');
+    },
+    () => {
+      caughtBySecondArg = true;
+    },
+  )
   .catch((err) => {
-    // 这里能抓到上面任意一步的错误
-    if (isRetryable(err)) return retry();
-    throw err;                       // 不处理就继续抛
-  })
-  .finally(() => hideLoading());     // 无论成功失败都执行
-```
+    caughtByTailCatch = err.message === 'boom-in-onOk';
+  });
+assert.equal(caughtBySecondArg, false);
+assert.equal(caughtByTailCatch, true);
 
-三个要点：
+// 5. 智能重试（只重试 retryable 错误，400 不重试）+ AbortController 取消
+async function runWithRetry(task, { maxRetries = 2, signal } = {}) {
+  for (let i = 0; i <= maxRetries; i += 1) {
+    if (signal?.aborted) throw new AppError('已取消', { code: 'ABORTED', retryable: false });
+    try {
+      return await task(i);
+    } catch (err) {
+      if (!err?.retryable || i === maxRetries) throw err;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+}
 
-1. **`.catch` 放在链尾**能兜住前面所有步骤；
-2. **`.then(onOk, onErr)` 的第二个回调只处理该步之前**的错误，不能兜住自己内部抛的；
-3. **`.finally` 不接收参数**，也不能改变结果（除非抛错）。
+let transientCalls = 0;
+const recovered = await runWithRetry(async () => {
+  transientCalls += 1;
+  if (transientCalls < 3) throw new HttpError('暂时繁忙', 503);
+  return 'recovered';
+});
+assert.equal(recovered, 'recovered');
+assert.equal(transientCalls, 3);
 
-`Promise.allSettled` 用于"部分失败也要结果"：
+let badReqCalls = 0;
+await assert.rejects(
+  () =>
+    runWithRetry(async () => {
+      badReqCalls += 1;
+      throw new HttpError('参数错误', 400);
+    }),
+  (err) => err.status === 400,
+);
+assert.equal(badReqCalls, 1); // 400 不可重试，立刻停止
 
-```js
-const results = await Promise.allSettled(urls.map(fetchJson));
-const ok = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+const ac = new AbortController();
+ac.abort();
+await assert.rejects(() => runWithRetry(async () => 'never', { signal: ac.signal }), {
+  code: 'ABORTED',
+});
+
+console.log('✅ demo-11-error-debugging 全部 5 组断言通过');
 ```
 
 ---
 
-## 调试：几个真正省时间的手段
-
-### 1. 条件断点
-
-在 Sources 里右键行号 → Add conditional breakpoint，写 `id === 'x123'`。比"打断点 + 反复继续"快十倍。
-
-### 2. XHR/Fetch 断点
-
-Sources → XHR/fetch Breakpoints → 输入 URL 片段，请求发出时自动停在调用栈。定位"这个接口是谁调的"最有效。
-
-### 3. Blackbox（忽略库代码）
-
-Sources → 右键 `node_modules` 文件 → Blackbox script。之后单步调试不会跳进框架内部。
-
-### 4. `console` 的组合拳
-
-```js
-console.table(list.map((x) => ({ id: x.id, name: x.name })));   // 表格看列表
-console.group('loadTask');                                       // 分组
-console.time('render'); render(); console.timeEnd('render');     // 计时
-console.count('render');                                         // 数调用次数
-console.trace('who');                                            // 打印调用栈
-```
-
-### 5. 复现线上错误
-
-拿到 `release` 与 sourcemap 后，在本地用同样的数据打断点；没有 sourcemap 就只能猜。**这也是为什么生产要生成 `hidden` sourcemap 并上传**（见[工程化 14 篇](/blog/posts/engineering-roadmap-14-observability/)）。
-
----
-
-## 常见坑
+## 8. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 线上只有"加载失败"没有细节 | 重抛时丢了 cause | `new Error(msg, { cause })` |
-| 用户说"点了没反应"但没报错 | 错误被空 catch 吞了 | 去掉空 catch，至少上报 |
-| `catch` 里拿不到原始错误 | 用了 `catch (e)` 但只取 message | 保留整个 error 对象上报 |
-| 断点停不下来 | 代码被压缩/走了别的分支 | 用条件断点或 XHR 断点 |
-| 单步总跳进框架 | 没 blackbox | 把 node_modules 加入忽略 |
-| 资源 404 监控不到 | `error` 监听没开捕获 | 第三个参数传 `true` |
+| 静态资源（图片/JS）404 监控不到 | 资源 `error` 事件不冒泡，只走捕获阶段 | `window.addEventListener('error', handler, true)` 开启捕获阶段 |
+| 用户点击没反应且监控平台零报错 | 代码里存在空 `catch {}` 或只 `console.log` 吞掉了异常 | 禁止空 `catch`，每个 `catch` 必须恢复、重抛或上报 |
+| 报错日志只有「请求失败」，看不出是超时还是 500 | 包装错误时忘了传 `{ cause: err }` | 用 `new AppError('请求失败', { cause: err })` 串起错误链 |
+| `try { asyncFn(); } catch {}` 没抓到任何异常 | 忘了加 `await`，同步代码没有抛出异常 | 补上 `await`，或在调用处接 `.catch()` |
+| `.then(onOk, onErr)` 漏掉了 `onOk` 里抛出的异常 | 第二个回调只处理上游拒绝，不管同级 `onOk` | 统一把 `.catch()` 放在链尾 |
+| 400/401 参数/鉴权失败还反复重试把接口打爆 | 重试逻辑未区分 `retryable` | 只对网络抖动、429、5xx 开启指数退避重试，4xx 直接失败 |
+| 单步调试一直钻进 React / Lodash 源码出不来 | 未把 `node_modules` 加入 Ignore List | 在 DevTools Sources 面板开启 Ignore List 屏蔽三方库 |
+| 正常业务提示（如余额不足）触发告警群刷屏 | 业务失败与程序 Bug 混用 `throw` 并全部上报 | 业务失败改用 `Result` 返回值，仅程序 Bug 与基础设施异常上报 |
 
 ---
 
-## 验收清单
+## 9. 验收清单
 
-- [ ] 三类错误（同步/异步/资源）都有对应的捕获手段
-- [ ] 自定义错误带了 `code` / `status` / `cause` / `retryable`
-- [ ] 代码里没有空 `catch`，也没有"catch 只 console"的写法
-- [ ] 业务错误用返回值表达，不和程序 bug 混在一起
-- [ ] 会用条件断点、XHR 断点、blackbox
-- [ ] 生产有 sourcemap 能还原栈（定位过一次真实线上错误）
+- [ ] 能说出同步、异步、静态资源三类错误各自的业务捕获与全局兜底方案（含资源错误必须开捕获阶段）
+- [ ] 能设计带 `code`、`status`、`retryable`、`cause` 的自定义错误基类，并序列化完整 `cause` 链
+- [ ] 代码审查中能识别并清除空 `catch`、只打日志、吞错返回 `undefined` 等吞错反模式
+- [ ] 能在项目中用 `Result` 模式分离预期业务失败与非预期程序 Bug
+- [ ] 清楚 `Promise.all` / `allSettled` / `any` / `race` 的失败语义与 `.finally` 的覆盖边界
+- [ ] 熟练使用条件断点、Logpoint、XHR 断点、DOM 断点和 Ignore List 定位问题
+- [ ] 本地运行 `node demo-11-error-debugging.mjs` 全部断言通过
 
 ---
 
-## 练习
+## 10. 练习
 
-1. **造一条错误链**：底层 `fetch` 失败 → 包成 `ApiError` 带 `cause` → 上层再包一层，打印看整条链。  
-   *自检*：能说出"没有 cause 时会丢哪一层信息"。
-2. **抓一次吞错**：把某个 `try/catch` 改成空 catch，观察"点了没反应"的效果；再改成上报+重抛。  
-   *自检*：能说明"静默失败"为什么比报错更难查。
-3. **用 XHR 断点找调用方**：对一个轮询接口下断点，从调用栈找到启动轮询的组件与清理点。  
-   *自检*：能指出"没清理"会造成的泄漏位置。
+1. **改造一段吞错代码并保留 `cause` 链**：写三层调用 `fetchRaw -> parseOrder -> loadOrderView`，在底层抛出 `SyntaxError`，中间层包装为 `AppError('解析失败', { code: 'PARSE_ERR', cause })`，顶层包装后打印完整错误链数组。  
+   **自检**：序列化输出必须包含 3 层记录且最底层保留原始 `SyntaxError` 与堆栈，不能丢失任何一层。
+2. **用 `Promise.allSettled` 写一个批量请求汇总器**：并发执行 5 个任务（其中 2 个故意失败），返回 `{ succeeded, failed }` 并把所有失败收集进一个可选的 `AggregateError`。  
+   **自检**：部分任务失败时不会中断其余 3 个成功任务的收集，`succeeded.length === 3` 且 `failed.length === 2`。
+3. **用 DevTools Logpoint + XHR 断点做一次零改码排查**：找一个带网络请求的本地页面，不修改任何源码，通过 XHR 断点停在发起点，再用 Logpoint 打印请求参数与返回值。  
+   **自检**：能够准确指出发起请求的第一个业务调用栈帧，并在不刷新丢断点的情况下看到 Logpoint 输出。

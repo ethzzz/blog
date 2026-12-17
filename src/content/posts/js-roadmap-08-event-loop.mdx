@@ -7,222 +7,340 @@ category: JavaScript学习路线
 draft: false
 ---
 
-## 一张图定生死
+## 1. 一张图定生死：事件循环的一轮到底怎么转
+
+**结论**：JavaScript 本身是单线程的，但宿主（浏览器 / Node.js）是多线程的——网络、定时器、磁盘 I/O 由宿主线程在后台跑，跑完后把回调塞进对应任务队列，主线程靠 **事件循环**（Event Loop）一轮一轮取出来执行。
 
 ```text
-┌──────────────────────── 一轮事件循环 ────────────────────────┐
-│ 1. 取出一个宏任务执行（script / setTimeout / 事件回调 / I/O） │
-│ 2. 执行期间产生的微任务全部执行完（Promise.then / queueMicrotask / MutationObserver）│
-│ 3. 如果需要，执行渲染（样式 → 布局 → 绘制）                  │
-│ 4. 取下一个宏任务…                                          │
-└──────────────────────────────────────────────────────────────┘
+┌─────────────────────────── 浏览器一轮 Event Loop ───────────────────────────┐
+│ 1. 从某个宏任务队列（Task Queue）取出【1 个】宏任务执行完毕，直到调用栈清空  │
+│    （script 整体、setTimeout/setInterval、I/O、UI 点击事件、MessageChannel）│
+│ 2. 执行 Microtask Checkpoint：把微任务队列【彻底清空】（含期间新入队的微任务）│
+│    （Promise.then/catch/finally、await 续体、queueMicrotask、MutationObserver）│
+│ 3. 判断是否到达渲染时机（通常 16.6ms@60Hz / 8.3ms@120Hz）：                  │
+│    Resize -> Scroll -> requestAnimationFrame -> Style -> Layout -> Paint    │
+│ 4. 若本帧仍有剩余空闲时间，触发 requestIdleCallback                          │
+│ 5. 回到第 1 步，取下一个宏任务…                                              │
+└─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-三条关键结论，所有顺序题都由它们推出：
+**机制的三条铁律**（99% 的顺序题和线上卡顿都由它们直接推出）：
 
-1. **微任务在"当前宏任务结束后"立刻清空**，不等下一个宏任务；
-2. **微任务里再产生的微任务，仍在同一轮里执行完**（可能饿死渲染）；
-3. **渲染发生在微任务清空之后**，所以"改了状态但 DOM 还没变"是正常的。
+1. **每次只跑 1 个宏任务，但微任务必须一次清空**：一个宏任务结束后，必须把当时微任务队列（以及微任务自己继续塞进去的新微任务）全部清到零，才允许渲染或取下一个宏任务；
+2. **渲染不是每轮必做**：如果两轮宏任务间隔只有 1ms，浏览器会合并到下一次垂直同步（VSync）信号才统一执行渲染流水线；
+3. **浏览器有多个宏任务源队列**（例如用户输入事件队列优先级通常高于普通定时器队列），所以不要假设所有宏任务严格按全局单一 FIFO 排队。
 
 ---
 
-## 经典顺序题，逐行拆
+## 2. 经典顺序题与 `Promise` / `async-await` 精确拆解
+
+**结论**：`new Promise(executor)` 里的 `executor` 是**同步立即执行**的，只有 `.then`/`.catch`/`.finally` 里的回调才进微任务队列；`async` 函数体在遇到第一个 `await` 之前也是**同步执行**的，`await` 之后的代码等价于放进 `.then()` 的微任务续体。
+
+### 2.1 基础五连排
 
 ```js
-console.log('1');
+console.log('1: sync');
 
-setTimeout(() => console.log('2'), 0);
+setTimeout(() => console.log('2: macro-timer'), 0);
 
-Promise.resolve().then(() => console.log('3'));
+Promise.resolve().then(() => console.log('3: micro-promise'));
 
-queueMicrotask(() => console.log('4'));
+queueMicrotask(() => console.log('4: micro-queueMicrotask'));
 
-console.log('5');
+console.log('5: sync');
+// 输出顺序：1 -> 5 -> 3 -> 4 -> 2
 ```
 
-输出：`1 5 3 4 2`。
+### 2.2 进阶陷阱：`await` 后面跟「普通值 / 已兑现 Promise / thenable」的拍数差别
 
-拆解：
+很多人背过「`await p` 等价于 `Promise.resolve(p).then(...)`」，这里藏着一个 ES2018 规范修订后的重要细节：
 
-- 同步代码先跑完 → `1`、`5`；
-- 当前宏任务结束，清空微任务队列（按入队顺序）→ `then` 的 `3`、`queueMicrotask` 的 `4`；
-- 进入下一轮，取宏任务 → `2`。
-
----
-
-## `setTimeout(fn, 0)` 到底多久
-
-规范里 `0` 会被当作 `4ms`（嵌套超过 5 层后强制最小 4ms）。实际延迟取决于：
-
-- 当前宏任务与微任务的执行时长；
-- 浏览器是否在做渲染/垃圾回收；
-- 后台标签页会被节流（可能几十秒）。
+- 如果 `await` 后面是一个**原生 `Promise` 实例**，`Promise.resolve(p)` 直接原样返回 `p`，只需要 **1 个微任务 tick** 恢复；
+- 如果 `await` 后面是一个**自定义 thenable 对象**（`{ then(resolve) { resolve(1); } }`）或 `return Promise.resolve(x)` 在 `async` 函数里返回另一个 Promise，引擎需要额外调用一次 `then` 解包，会多消耗 **1～2 个微任务 tick**！
 
 ```js
-// 想"尽快执行但让出主线程"：用 0 可以，但别指望精确
-// 想"下一帧执行"：用 requestAnimationFrame
-// 想"空闲时执行"：用 requestIdleCallback
-```
-
-所以 `setTimeout(fn, 0)` 的真实语义是"**排到下一个宏任务**"，不是"立即"。
-
----
-
-## `async/await` 在队列里怎么排
-
-```js
-async function a() {
-  console.log('a1');
-  await null;                 // 让出一次（相当于 then 的回调）
-  console.log('a2');
+async function runner() {
+  console.log('A: async-start');
+  await Promise.resolve(); // 挂起 runner，把续体排进微任务队列
+  console.log('C: after-await');
 }
 
-console.log('s1');
-a();
-console.log('s2');
+runner();
+Promise.resolve()
+  .then(() => console.log('B: then-1'))
+  .then(() => console.log('D: then-2'));
+
+// 输出：A -> B? 不！仔细看入队顺序：
+// 1. runner() 同步打印 A，并把 after-await 排入微任务队列 [after-await]
+// 2. Promise.resolve().then(...) 把 then-1 排入微任务队列 [after-await, then-1]
+// 3. 清空微任务：先跑 after-await (C)，再跑 then-1 (B) 并把 then-2 入队，最后跑 then-2 (D)
+// 真实输出：A -> C -> B -> D
 ```
 
-输出：`s1 a1 s2 a2`。
-
-原因：`await` 之后的代码**被放进微任务队列**。`await null` 相当于 `Promise.resolve(null).then(...)`。
-
-两道易错题：
-
-```js
-// 题 1
-async function f() {
-  console.log('f1');
-  await g();        // g 是 async，返回 promise
-  console.log('f2');
-}
-async function g() { console.log('g'); }
-f();
-console.log('end');
-// 输出：f1 g end f2
-```
-
-```js
-// 题 2：微任务里产生微任务，仍在同一轮
-Promise.resolve().then(() => {
-  console.log('A');
-  Promise.resolve().then(() => console.log('B'));
-});
-setTimeout(() => console.log('C'), 0);
-// 输出：A B C  （B 在渲染前就被执行了）
-```
+**记忆技巧**：永远**按「谁先调用 `.then` / `await` 并处于已兑现状态」画微任务队列数组**，不要凭感觉猜谁快。只要把 `stack`、`microQueue`、`macroQueue` 三个数组写在草稿纸上，任何复杂嵌套都能 100% 推对。
 
 ---
 
-## "await 之后 DOM 还没更新"是怎么回事
+## 3. `setTimeout(fn, 0)` 为什么不是 0ms，以及浏览器节流
+
+**结论**：`setTimeout(fn, 0)` 的真实含义是「**至少等 0ms 后，尽快排入下一个宏任务**」，绝不代表立刻执行，也不保证准点。
+
+**机制**：
+1. **4ms 最小钳位（HTML 规范）**：当定时器嵌套层级超过 5 层（`setTimeout` 里再调 `setTimeout`）时，即使传入 `0`，浏览器也会强制钳位到至少 **4ms**，防止死循环定时器打满 CPU；
+2. **排队阻塞**：定时到期只是把回调放进宏任务队列；如果前面还有个耗时 80ms 的同步计算或一堆微任务，实际延迟就是 80ms+；
+3. **后台标签页激进节流**：Chrome 对非激活标签页会把定时器降频到 **1000ms（1 秒）甚至 1 分钟一次**。因此用 `setInterval(..., 1000)` 累加秒数做倒计时一定会越走越慢！
 
 ```js
-const [list, setList] = useState([]);
+// ❌ 错误倒计时：后台切走 30 秒再回来，倒计时还停在原地
+// let remain = 60; setInterval(() => remain--, 1000);
 
-async function load() {
-  const data = await fetchList();
-  setList(data);
-  console.log(document.querySelectorAll('.item').length);   // 旧的！
-}
-```
+// ✅ 正确倒计时：永远基于绝对截止时间戳（Date.now()）计算剩余时间
+function createAccurateCountdown(durationMs, onTick, onDone) {
+  const deadline = Date.now() + durationMs;
+  let timer = null;
 
-因为 React 的更新是异步调度（可能批量、可能并发），`setList` 之后 DOM 还没变。要拿"渲染后"的状态：
+  function step() {
+    const remaining = Math.max(0, deadline - Date.now());
+    onTick(remaining);
+    if (remaining === 0) {
+      onDone();
+      return;
+    }
+    // 对齐到下一个整秒边界，避免漂移
+    const nextDelay = remaining % 1000 || 1000;
+    timer = setTimeout(step, nextDelay);
+  }
 
-```js
-useEffect(() => {
-  console.log(document.querySelectorAll('.item').length);   // ✅ 这次渲染之后
-}, [list]);
-```
-
-纯 JS 里同理：改了样式要等下一帧才上屏，需要 `requestAnimationFrame` 之后再读。
-
----
-
-## 微任务会饿死渲染
-
-```js
-function loop() {
-  Promise.resolve().then(loop);   // ❌ 无限微任务
-}
-loop();   // 页面直接卡死，连渲染机会都没有
-```
-
-因为微任务队列不清空就不进入渲染。**长任务用宏任务切片，不要用微任务递归**：
-
-```js
-// ✅ 每轮让出一次，给渲染留机会
-function chunk(tasks, handle) {
-  let i = 0;
-  const run = () => {
-    const end = Math.min(i + 200, tasks.length);
-    for (; i < end; i++) handle(tasks[i]);
-    if (i < tasks.length) setTimeout(run, 0);   // 宏任务切片
+  step();
+  return () => {
+    if (timer) clearTimeout(timer);
   };
-  run();
 }
 ```
 
 ---
 
-## 渲染相关的三个 API
+## 4. 微任务饿死渲染与长任务切片（Time Slicing）
 
-| API | 时机 | 用途 |
-| --- | --- | --- |
-| `requestAnimationFrame` | 下一帧渲染前 | 动画、读布局前的批量读 |
-| `requestIdleCallback` | 浏览器空闲时 | 埋点上报、非关键初始化 |
-| `queueMicrotask` | 当前宏任务后立刻 | 需要在渲染前完成的收尾逻辑 |
+**结论**：如果微任务里不断递归产生新微任务，微任务队列永远清空不了，事件循环就永远走不到第 3 步渲染阶段——页面表现为**假死、点击无响应、动画停帧**。拆分长任务必须让出到**宏任务**或 **`scheduler.yield()`**。
 
 ```js
-// 典型用法：先写样式，下一帧读结果
-el.style.transform = 'translateX(100px)';
-requestAnimationFrame(() => {
-  console.log(getComputedStyle(el).transform);   // 已生效
-});
+// ❌ 危险：无限微任务递归会把页面彻底冻住（别在浏览器控制台直接跑无终止版）
+// function starve() { Promise.resolve().then(starve); }
+
+// ✅ 工程切片：按时间预算（例如每片不超过 8ms，给 16.6ms 帧留足渲染余量）分片执行
+async function runInTimeSlices(items, handleItem, budgetMs = 8) {
+  let index = 0;
+  while (index < items.length) {
+    const sliceStart = performance.now();
+    while (index < items.length && performance.now() - sliceStart < budgetMs) {
+      handleItem(items[index], index);
+      index += 1;
+    }
+    if (index < items.length) {
+      // 让出主线程：优先用浏览器新标准 scheduler.yield，否则回退到宏任务 setTimeout(0)
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }
+}
+```
+
+**提示**：在浏览器里，如果想要比 `setTimeout(..., 0)`（受 4ms 嵌套钳位影响）更快的零延迟宏任务让出，React Scheduler 内部使用的是 **`MessageChannel`**（`port2.postMessage(null)` 触发 `port1.onmessage` 宏任务，不受 4ms 钳位限制）。
+
+---
+
+## 5. 为什么「改完状态 / `await` 后读 DOM 还是旧的」与渲染三剑客
+
+**结论**：DOM 样式修改在当前宏任务里只是写入内存树，真正把像素画到屏幕（Style → Layout → Paint → Composite）要等到**微任务清空之后的渲染阶段**；而在 React/Vue 中，状态更新本身还经过了批处理调度。
+
+| API | 归属阶段 | 典型用途 | 常见误用 |
+| --- | --- | --- | --- |
+| `queueMicrotask` | 当前宏任务末尾（渲染前） | 状态变更批处理合并、Promise 语义收尾 | 用来切长任务（反而会阻塞渲染） |
+| `requestAnimationFrame` | 下一帧渲染前（与屏幕刷新率同步） | 流畅动画、批量写 DOM、双 rAF 等待上屏后操作 | 后台标签页会暂停，不能做业务倒计时 |
+| `requestIdleCallback` | 本帧渲染完成后的剩余空闲窗口 | 低优先级埋点、预热缓存、非关键计算 | 在里面改 DOM（会触发重新布局破坏空闲预算） |
+
+```js
+// 经典浏览器技巧：双 rAF 确保过渡动画的初始帧已经完成绘制
+function startCssTransition(el) {
+  el.style.opacity = '0';
+  requestAnimationFrame(() => {
+    // 第 1 次 rAF：浏览器准备渲染 opacity: 0 这一帧
+    requestAnimationFrame(() => {
+      // 第 2 次 rAF：opacity: 0 已上屏，再改到 1 就能稳定触发 CSS transition
+      el.style.opacity = '1';
+    });
+  });
+}
+```
+
+**坑与边界**：如果你在刚改完 `el.style.width = '200px'` 的同一行后面立刻读 `el.offsetWidth`，浏览器为了返回准确值被迫打断流水线执行**强制同步布局（Forced Synchronous Layout / Layout Thrashing）**。在循环里「写一次 DOM、读一次 `offsetHeight`」会把 60fps 直接打到个位数，正确做法是**先集中读完所有几何属性，再集中写所有样式**。
+
+---
+
+## 6. Node.js 事件循环差异（只记真正会踩坑的三处）
+
+**结论**：Node.js 基于 libuv，虽然从 Node 11 起已经统一为「**每个宏任务回调执行完后立刻清空微任务队列**」（和浏览器对齐），但仍有 3 个独有差异：
+
+| 维度 | 浏览器 | Node.js（libuv） |
+| --- | --- | --- |
+| 阶段划分 | 宏任务源队列 + 渲染阶段 | 6 个循环阶段：**timers → pending → idle/prepare → poll → check → close**（无渲染） |
+| `process.nextTick` | 无 | **不属于标准微任务，优先级甚至高于 `Promise.then`**（每次清微任务前先清空 `nextTick` 队列） |
+| `setImmediate` | 无 | 专属于 **check 阶段** |
+
+**三个 Node 高频考点**：
+1. 在普通宏任务回调（定时器、I/O、CJS 入口）里，回调结束时会先清空 `process.nextTick` 再清空 `Promise.then`；但**在 ESM（`.mjs`）模块顶层代码里**，模块求值本身运行在 Node 加载器的 Promise 微任务链中，因此顶层并排写的 `Promise.then` 反而可能先于 `process.nextTick` 执行！这也是为什么官方明确建议优先用标准 `queueMicrotask` 而非 `process.nextTick`；
+2. 在顶层主模块直接并排写 `setTimeout(fn1, 0)` 和 `setImmediate(fn2)`，**两者先后顺序是不确定的**（取决于启动进入 timers 阶段时 1ms 阈值是否已过）；
+3. 在 **I/O 回调（poll 阶段）内部** 同时写 `setTimeout(fn1, 0)` 和 `setImmediate(fn2)`，**一定是 `setImmediate` 先执行**（因为 poll 的下一阶段就是 check，timers 要绕一圈到下一轮才执行）。
+
+```js
+// Node.js 优先级实证：同步 -> process.nextTick -> Promise.then/queueMicrotask -> timers/check
+// 实际工程建议：优先用标准 queueMicrotask 替代 process.nextTick，避免饥饿 I/O 且保持前后端语义一致
 ```
 
 ---
 
-## Node 的差异（只记差别）
+## 7. 完整可运行 Demo：`demo-08-event-loop.mjs`
 
-| | 浏览器 | Node |
-| --- | --- | --- |
-| 宏任务队列 | 一个 | **多个阶段**（timers / poll / check / close） |
-| `process.nextTick` | 无 | 比微任务**更优先** |
-| 渲染 | 每轮可能渲染 | 无渲染 |
-| `setImmediate` | 无 | check 阶段执行 |
+保存为 `demo-08-event-loop.mjs`，运行 `node demo-08-event-loop.mjs`，精确验证同步 / `process.nextTick` / 微任务（含微任务嵌套微任务） / 宏任务执行顺序、`async/await` 队列位置、I/O 回调内 `setImmediate` 优先于 `setTimeout(0)`，以及时间片任务调度器。
 
-日常写业务代码不用记这些，但**看到 `nextTick` 与 `Promise.then` 混用**时要小心：`nextTick` 先执行。
+```js
+// demo-08-event-loop.mjs
+// 运行方式：node demo-08-event-loop.mjs
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+// 1. 完整顺序验证（放在一个标准宏任务回调内执行，避免受 ESM 顶层加载微任务链干扰）：
+//    同步 -> nextTick -> microtask(含嵌套) -> 下一轮 macrotask
+const order = [];
+await new Promise((resolve) => {
+  setTimeout(() => {
+    order.push('1-sync-start');
+
+    setTimeout(() => {
+      order.push('6-macro-timeout');
+      resolve();
+    }, 0);
+
+    Promise.resolve().then(() => {
+      order.push('4-micro-promise-1');
+      queueMicrotask(() => {
+        order.push('5-micro-nested');
+      });
+    });
+
+    process.nextTick(() => {
+      order.push('3-nextTick');
+    });
+
+    order.push('2-sync-end');
+  }, 0);
+});
+
+assert.deepEqual(order, [
+  '1-sync-start',
+  '2-sync-end',
+  '3-nextTick',
+  '4-micro-promise-1',
+  '5-micro-nested',
+  '6-macro-timeout',
+]);
+
+// 2. async / await 与 Promise.then 精确交叉排期
+const asyncOrder = [];
+async function task() {
+  asyncOrder.push('a1');
+  await Promise.resolve();
+  asyncOrder.push('a2');
+}
+task();
+const p = Promise.resolve()
+  .then(() => asyncOrder.push('p1'))
+  .then(() => asyncOrder.push('p2'));
+asyncOrder.push('sync');
+await p;
+assert.deepEqual(asyncOrder, ['a1', 'sync', 'a2', 'p1', 'p2']);
+
+// 3. Node.js poll(I/O) 阶段内：setImmediate 永远早于 setTimeout(0)
+const ioOrder = [];
+const selfPath = fileURLToPath(import.meta.url);
+await new Promise((resolve, reject) => {
+  fs.readFile(selfPath, (err) => {
+    if (err) return reject(err);
+    setTimeout(() => {
+      ioOrder.push('timeout');
+      if (ioOrder.length === 2) resolve();
+    }, 0);
+    setImmediate(() => {
+      ioOrder.push('immediate');
+      if (ioOrder.length === 2) resolve();
+    });
+  });
+});
+assert.deepEqual(ioOrder, ['immediate', 'timeout']);
+
+// 4. 宏任务时间切片器：验证能把 1000 项任务分片完成且期间允许其他宏任务穿插
+async function runSliced(items, batchSize, handle) {
+  let slices = 0;
+  for (let i = 0; i < items.length; i += batchSize) {
+    slices += 1;
+    const end = Math.min(i + batchSize, items.length);
+    for (let j = i; j < end; j += 1) handle(items[j]);
+    if (end < items.length) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+  return slices;
+}
+
+let sum = 0;
+let interleaved = false;
+setTimeout(() => {
+  interleaved = true;
+}, 0);
+const sliceCount = await runSliced(Array.from({ length: 1000 }, (_, i) => i + 1), 250, (v) => {
+  sum += v;
+});
+assert.equal(sum, 500500);
+assert.equal(sliceCount, 4);
+assert.equal(interleaved, true); // 证明切片期间主线程成功让出给了其他宏任务
+
+console.log('✅ demo-08-event-loop 全部 4 组断言通过');
+```
 
 ---
 
-## 常见坑
+## 8. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 顺序题猜错 | 把微任务当成下一轮 | 记住"当前宏任务结束立刻清空微任务" |
-| `setTimeout(0)` 很久才执行 | 前面有长任务/微任务 | 用 rAF 或切片 |
-| 页面卡死但没网络请求 | 微任务无限递归 | 改宏任务切片 |
-| `await` 之后读 DOM 是旧值 | 渲染还没发生 | 在 `useEffect`/`rAF` 里读 |
-| 后台标签页定时器不执行 | 浏览器节流 | 改用 `visibilitychange` + 补偿 |
-| Node 里顺序和浏览器不同 | `nextTick` 优先级更高 | 混用时显式改结构 |
+| 异步顺序题总猜错 | 忘了「微任务里产生的新微任务仍在同一轮清空」或误判 `await` 入队时机 | 在草稿纸显式维护 `microQueue` 和 `macroQueue` 两个数组逐行模拟 |
+| 页面无网络请求却彻底假死、按钮点不动 | 递归微任务（或递归 `process.nextTick`）把队列占满，饿死渲染与 I/O | 长任务改为宏任务切片（`setTimeout`/`MessageChannel`/`scheduler.yield`） |
+| 后台切走标签页再切回，倒计时慢了十几秒 | 浏览器对后台标签页节流定时器，累加计数产生累计误差 | 改用绝对时间戳 `deadline - Date.now()` 计算剩余时间 |
+| `setState` 或 `await` 后立刻 `querySelector` 读到旧 DOM | 框架批处理未提交且浏览器渲染发生在微任务清空之后 | 在 `useEffect` / `nextTick` / `requestAnimationFrame` 中读取新 DOM |
+| 动画改完 `opacity: 0` 紧接着改 `opacity: 1` 没有过渡效果 | 两次修改在同一帧合并了，初始状态从未上屏 | 用双 `requestAnimationFrame` 确保首帧绘制完成后再切目标值 |
+| Node 里 `setTimeout(0)` 与 `setImmediate` 顺序时灵时不灵 | 在主模块顶层调用受进程进入 timers 阶段耗时影响 | 需要稳定顺序时放到 I/O 回调内，或用显式 Promise 串联而非赌队列顺序 |
+| 循环里交替修改样式并读取 `offsetHeight` 导致严重掉帧 | 触发强制同步布局（Layout Thrashing） | 读写分离：批量读完所有布局属性后再批量写入样式 |
 
 ---
 
-## 验收清单
+## 9. 验收清单
 
-- [ ] 能画出"宏任务 → 微任务清空 → 渲染"的一轮循环
-- [ ] 能正确预测 `setTimeout` + `Promise` + `await` 混排的输出
-- [ ] 知道微任务可能饿死渲染，并用宏任务切片解决
-- [ ] 能解释"改状态后 DOM 还没更新"，并知道在哪读才是新的
-- [ ] 知道 `rAF` / `requestIdleCallback` / `queueMicrotask` 的时机差别
-- [ ] 知道 Node 的 `nextTick` 比微任务更优先
+- [ ] 能完整画出「1 个宏任务 → 清空微任务队列 → 渲染流水线（rAF/Style/Layout/Paint）→ 空闲回调」的一轮事件循环
+- [ ] 能不靠猜测，通过维护队列数组 100% 推导出混排 `setTimeout`、`Promise.then`、`queueMicrotask`、`async/await` 的输出顺序
+- [ ] 能解释 `setTimeout(0)` 的 4ms 嵌套钳位与后台标签页节流，并写出基于截止时间戳的抗漂移倒计时
+- [ ] 能说明微任务为什么会饿死渲染，并写出按时间预算切片让出主线程的工具函数
+- [ ] 能分辨 `queueMicrotask`、`requestAnimationFrame`、`requestIdleCallback` 的触发时机与禁用场景
+- [ ] 知道 Node.js 中 `process.nextTick` 高于微任务，以及 I/O 回调内 `setImmediate` 必先于 `setTimeout(0)`
+- [ ] 本地运行 `node demo-08-event-loop.mjs` 全部断言通过
 
 ---
 
-## 练习
+## 10. 练习
 
-1. **预测五连**：写一段含 `setTimeout`、`Promise.then`、`queueMicrotask`、`await` 的代码，先写答案再跑。  
-   *自检*：每个输出都能指出它来自哪个队列。
-2. **制造微任务饿死**：用 `Promise.resolve().then(loop)` 递归 1 秒后停止，观察页面是否卡住；改成 `setTimeout` 切片对比。  
-   *自检*：能说明"渲染要等微任务清空"。
-3. **验证渲染时机**：改一个元素的宽度后立刻读 `offsetWidth`（强制同步，能读到新值）与在 `rAF` 里读，比较差异。  
-   *自检*：能解释"强制同步布局"与"正常渲染"的区别。
+1. **手推 8 步混排题**：自己编一段同时包含 `new Promise` 构造器同步代码、2 层链式 `.then`、1 个 `async/await`、1 个 `queueMicrotask` 和 2 个 `setTimeout` 的代码，先手写队列演进表预测输出，再用 Node 运行验证。  
+   **自检**：首次预测与实际输出 100% 一致，且每一行都能标明归属的队列（sync / micro / macro）。
+2. **对比微任务递归与宏任务切片的主线程让出能力**：在 Node 里同时注册一个 `setTimeout(() => console.log('timer-fired'), 5)` 和一个循环 5000 次的任务，分别用 `Promise.resolve().then` 递归和 `setTimeout(..., 0)` 分批实现，观察 `timer-fired` 打印的相对位置。  
+   **自检**：微任务递归版必须在 5000 次全部跑完后才打印 `timer-fired`；宏任务切片版在任务中途就能打印 `timer-fired`。
+3. **验证 `await` 原生 Promise vs 自定义 thenable 的 tick 差异**：分别 `await Promise.resolve(1)` 与 `await { then(r) { r(1); } }`，旁边放一条 3 级链式 `Promise.resolve().then(1).then(2).then(3)`，观察两者恢复位置。  
+   **自检**：能观察到自定义 thenable 比原生 Promise 多消耗 1 个微任务 tick，并能解释是因为引擎必须调度一次 `PromiseResolveThenableJob`。

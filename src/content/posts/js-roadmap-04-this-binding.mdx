@@ -7,216 +7,444 @@ category: JavaScript学习路线
 draft: false
 ---
 
-## 一句话结论
+## 1. 一句话结论与底层机制
 
-`this` **不由函数定义决定，而由调用方式决定**（箭头函数除外）。
+**结论**：对于普通函数，`this` **不看函数写在哪，只看函数被怎么调用**；对于箭头函数，它根本**没有自己的 `this`**，而是像查找普通变量一样沿词法作用域链向外找最近的非箭头函数的 `this`。
+
+**机制**：在 01 篇我们知道词法作用域依赖静态的 `[[Environment]]`；而 `this` 是故意设计成**动态传参**的——可以把它理解为每个普通函数都隐藏了第 0 个参数。调用表达式 `obj.show(1)` 在规范里产生一个 Reference Record（包含基对象 `obj` 和属性名 `'show'`），引擎执行调用时把基对象 `obj` 填入新执行上下文的 `ThisBinding`；而一旦你把方法取出来 `const f = obj.show; f(1)`，Reference Record 里的基对象丢失，只能退回默认绑定。
 
 ```js
-function show() { console.log(this); }
+function showTag(prefix) {
+  return `${prefix}:${this?.tag ?? 'NO_THIS'}`;
+}
 
-const obj = { show };
-obj.show();      // this = obj（作为方法调用）
-const f = obj.show;
-f();             // this = undefined（严格模式）/ window（非严格）
+const box = { tag: 'BOX', showTag };
+console.log(box.showTag('method')); // 'method:BOX'（Reference 基对象是 box）
+
+const detached = box.showTag;
+console.log(detached('bare'));      // 'bare:NO_THIS'（ESM 严格模式下 this === undefined）
+
+// 逗号表达式也会丢掉 Reference 基对象！
+console.log((0, box.showTag)('comma')); // 'comma:NO_THIS'
 ```
 
-同一个函数，两种调用方式，`this` 完全不同。
+最后那行 `(0, box.showTag)()` 是 Babel / TypeScript 编译产物里非常常见的手法——故意用逗号运算符剥离 `this`，防止工具函数被误当成模块命名空间对象的方法来调用。
 
 ---
 
-## 四条规则与优先级
+## 2. 四条绑定规则与优先级
 
-### 1. 默认绑定（独立调用）
-
-```js
-function f() { console.log(this); }
-f();                    // 严格模式 undefined；非严格 window/globalThis
-```
-
-模块代码默认是严格模式，所以拿到 `undefined`——这也是"`this` 报 undefined"最常见的原因。
-
-### 2. 隐式绑定（作为对象方法调用）
-
-```js
-const user = {
-  name: 'a',
-  greet() { console.log(this.name); },
-};
-user.greet();           // 'a' —— this 是 user
-```
-
-只看**调用点左边是谁**，不看函数在哪定义。链式调用只取最后一层：
-
-```js
-const a = { b: { name: 'inner', greet() { console.log(this.name); } } };
-a.b.greet();            // 'inner'
-```
-
-### 3. 显式绑定（call / apply / bind）
-
-```js
-f.call(ctx, 1, 2);      // 立即调用，参数逐个传
-f.apply(ctx, [1, 2]);   // 立即调用，参数数组
-const g = f.bind(ctx);  // 返回新函数，永久绑定
-g();                    // this 永远是 ctx
-```
-
-`bind` 的绑定**不会被后续 `call` 覆盖**：
-
-```js
-const bound = f.bind({ a: 1 });
-bound.call({ a: 2 });   // this 仍是 { a: 1 }
-```
-
-### 4. new 绑定
-
-`new f()` 时，`this` 是一个**新创建的对象**（原型指向 `f.prototype`），优先级最高。
-
-### 优先级
+普通函数的 `this` 绑定完全由以下四条规则决定，且存在严格优先级：
 
 ```text
-new  >  bind（显式）  >  隐式（obj.fn()）  >  默认（fn()）
+new 绑定  >  显式绑定（bind / call / apply）  >  隐式绑定（obj.fn()）  >  默认绑定（fn()）
 ```
 
-⚠️ 一个例外：**箭头函数不参与这套规则**，它的 `this` 在定义时就固定了（见下）。
-
----
-
-## 箭头函数：没有自己的 this
+### 2.1 默认绑定（独立调用）
 
 ```js
-const obj = {
-  name: 'a',
-  // ❌ 箭头函数没有自己的 this，取的是外层（模块作用域）的 this
-  greet: () => console.log(this.name),   // undefined
+function checkDefault() {
+  return this;
+}
+// 严格模式（含 ESM 与 class 内部）：this === undefined
+// 非严格模式（经典浏览器脚本）：this === globalThis（浏览器里是 window）
+console.log(checkDefault()); // ESM 中为 undefined
+```
 
-  // ✅ 方法用普通函数
-  greet2() { console.log(this.name); },  // 'a'
+### 2.2 隐式绑定（作为对象方法调用）
 
-  // ✅ 回调里用箭头，继承外层的 this —— 这才是箭头函数的主场
-  greetAll() {
-    return ['x', 'y'].map(() => this.name);   // this 是 obj
+只看**离圆括号最近的那一层点号左侧的对象**，嵌套再深也只取最后一级：
+
+```js
+const outer = {
+  name: 'outer',
+  inner: {
+    name: 'inner',
+    getName() {
+      return this.name;
+    },
   },
 };
+console.log(outer.inner.getName()); // 'inner'
 ```
 
-结论：**"方法"用普通函数，"回调"用箭头函数**。反过来是最常见的错误。
+### 2.3 显式绑定（`call` / `apply` / `bind`）
+
+- `fn.call(ctx, a, b)`：立即执行，参数逐个传；
+- `fn.apply(ctx, [a, b])`：立即执行，参数放数组/类数组（现代语法用 `fn.call(ctx, ...args)` 往往更直观）；
+- `const bound = fn.bind(ctx, a)`：不立即执行，返回一个新的绑定函数，可同时预设部分参数（偏应用），且后续再对 `bound` 调 `.call` / `.apply` / `.bind` **都无法覆盖**第一次绑定的 `this`。
+
+**机制（原始值与 `null`/`undefined` 的边界）**：
+- 在**严格模式**下，`fn.call(null)` 的 `this` 就是 `null`，`fn.call(42)` 的 `this` 就是原始数字 `42`（不做装箱）；
+- 在**非严格模式**下，`null`/`undefined` 会被替换成 `globalThis`，原始值 `42` 会被自动装箱成 `new Number(42)`。
+
+```js
+function readThis() {
+  return this;
+}
+const boundA = readThis.bind({ id: 'A' });
+console.log(boundA.call({ id: 'B' })); // { id: 'A' }（显式 call 覆盖不了 bind）
+console.log(readThis.call(42));        // 42（严格模式下保持原始值）
+console.log(readThis.call(null));      // null（严格模式下保持 null）
+```
+
+### 2.4 `new` 绑定（优先级最高，甚至高于 `bind`）
+
+用 `new Ctor(args)` 调用构造函数时，引擎按 4 步执行：
+
+1. 创建一个空对象 `instance`，其内部原型 `[[Prototype]]` 指向 `Ctor.prototype`（若 `Ctor.prototype` 不是对象，则指向 `Object.prototype`）；
+2. 以 `instance` 为 `this` 执行 `Ctor(...args)`；
+3. 如果 `Ctor` 显式返回了一个**对象或函数**，则 `new` 表达式的结果就是那个返回值；
+4. 否则返回第 1 步创建的 `instance`（返回原始值如 `return 123` 会被忽略）。
+
+```js
+function Person(name) {
+  this.name = name;
+}
+const preset = { name: 'preset' };
+const BoundPerson = Person.bind(preset);
+
+// 作为普通函数调用：bind 生效，修改 preset
+BoundPerson('via-call');
+console.log(preset.name); // 'via-call'
+
+// 作为构造函数 new 调用：new 优先级高于 bind，this 指向新实例，不碰 preset！
+const p = new BoundPerson('via-new');
+console.log(p.name);      // 'via-new'
+console.log(preset.name); // 仍是 'via-call'
+```
 
 ---
 
-## 三种"this 丢了"的现场
+## 3. 箭头函数：词法 `this` 的边界与禁忌
 
-### 现场 1：方法被解构或赋值
-
-```js
-const { greet } = user;
-greet();                 // this = undefined
-
-// 修法
-const greet = user.greet.bind(user);
-```
-
-### 现场 2：作为回调传递
+**结论**：箭头函数内部没有 `ThisBinding`、没有 `arguments`、没有 `prototype`、也不能用 `new` 调用。它的 `this` 完全遵循第 01 篇的词法作用域查找规则，在定义那一刻就锁死了外层上下文的 `this`。
 
 ```js
-// ❌ setTimeout 用默认绑定调用
-setTimeout(obj.greet, 100);
+const timerService = {
+  prefix: '[Timer]',
 
-// ✅ 绑定
-setTimeout(obj.greet.bind(obj), 100);
-// ✅ 或用箭头包一层
-setTimeout(() => obj.greet(), 100);
-```
+  // ❌ 错误：对象字面量不是作用域，箭头函数捕获的是模块顶层 this（undefined）
+  badLog: () => `${this?.prefix} ping`,
 
-React 类组件时代的 `onClick={this.handleClick.bind(this)}` 就是这个问题的产物。
+  // ✅ 正确：方法本身用普通函数（简写语法）
+  format(msg) {
+    return `${this.prefix} ${msg}`;
+  },
 
-### 现场 3：事件监听器
-
-```js
-// ❌ handler 里的 this 是元素本身（不是组件实例）
-el.addEventListener('click', obj.handle);
-
-// ✅ 需要对象就用箭头/绑定
-el.addEventListener('click', () => obj.handle());
-```
-
-DOM 事件监听有个特例：**普通函数的 `this` 是绑定元素**（这是 `addEventListener` 的规定），所以 `this` 不为 undefined，但也不是你想要的对象。
-
----
-
-## call / apply / bind 手写一遍
-
-```js
-// 手写 call
-Function.prototype.myCall = function (ctx, ...args) {
-  ctx = ctx ?? globalThis;
-  const key = Symbol('fn');          // 用 Symbol 避免覆盖已有属性
-  ctx[key] = this;                   // 把自己临时挂到 ctx 上
-  const result = ctx[key](...args);  // 变成隐式绑定调用
-  delete ctx[key];
-  return result;
+  // ✅ 正确：方法内部的回调使用箭头函数，自动继承 formatAll 本次调用的 this
+  formatAll(items) {
+    return items.map((item) => `${this.prefix} ${item}`);
+  },
 };
 
-// 手写 bind（支持 new 场景要额外处理原型，这里给最小实现）
-Function.prototype.myBind = function (ctx, ...args) {
-  const fn = this;
-  return function (...rest) {
-    return fn.apply(ctx, [...args, ...rest]);
-  };
-};
+console.log(timerService.formatAll(['a', 'b'])); // ['[Timer] a', '[Timer] b']
 ```
 
-手写的意义：**验证你理解"this 是调用时决定的"**——所有技巧都是"把函数挂到目标对象上再调用"。
+**坑与边界**：以下 **4 个地方不要用箭头函数**：
+1. 对象字面量的方法；
+2. 构造函数或挂在 `Foo.prototype` 上的原型方法；
+3. 需要通过 `this` 访问当前 DOM 元素的事件监听器（现代代码更推荐直接用 `event.currentTarget`，这样就能放心用箭头函数）；
+4. Vue 2 选项式 API 的 `methods` / `computed` / 生命周期钩子（框架内部通过 `.call(vm)` 注入实例 `this`，箭头函数会直接忽略 `.call`）。
 
 ---
 
-## 类的 this
+## 4. 四种「`this` 丢了」的真实事故现场
+
+### 现场 1：方法被解构、赋值或透传
+
+```js
+const logger = {
+  tag: 'API',
+  info(msg) {
+    return `[${this.tag}] ${msg}`;
+  },
+};
+
+// ❌ 解构后独立调用，this 变成 undefined
+const { info } = logger;
+// info('started'); // TypeError: Cannot read properties of undefined (reading 'tag')
+
+// ✅ 绑定实例后再传递
+const boundInfo = logger.info.bind(logger);
+console.log(boundInfo('started')); // '[API] started'
+```
+
+### 现场 2：传给 `setTimeout` / `Promise.then` / 数组高阶方法
+
+```js
+// ❌ 数组 map 直接传方法，内部按独立函数调用
+// ['ok'].map(logger.info) -> 报错！
+
+// ✅ 用箭头包一层（或传入 thisArg / bind）
+console.log(['ok'].map((m) => logger.info(m)));       // ['[API] ok']
+console.log(['ok'].map(logger.info, logger));         // ['[API] ok']（数组方法支持第 2 参数 thisArg）
+```
+
+### 现场 3：DOM 事件监听器
+
+`el.addEventListener('click', handler)` 规定：若 `handler` 是普通函数，触发时浏览器会以**绑定事件的 DOM 元素**（即 `event.currentTarget`）作为 `this` 调用它。直接把对象方法 `el.addEventListener('click', controller.onClick)` 传进去时，`this` 变成了按钮元素而不是 `controller` 实例。统一写成 `el.addEventListener('click', (e) => controller.onClick(e))` 最不容易出错，而且需要移除监听时保留该箭头引用即可。
+
+### 现场 4：数组元素的隐式绑定反常识
+
+```js
+const arr = [
+  function () {
+    return this.length;
+  },
+];
+// arr[0]() 本质上等价于 arr['0']()，点号/方括号左侧是 arr，所以 this === arr！
+console.log(arr[0]()); // 1
+```
+
+---
+
+## 5. 完整手写 `myCall`、`myApply`、`myBind`（含 `new` 支持）
+
+**结论**：手写三兄弟的本质是两件事——用 `Symbol` 键把函数临时挂到目标对象上借用隐式绑定（`call`/`apply`），以及用闭包 + `instanceof` 区分普通调用与 `new` 调用（`bind`）。
+
+```js
+// 完整手写 call：处理 null/undefined 与原始值装箱边界
+Function.prototype.myCall = function myCall(context, ...args) {
+  if (typeof this !== 'function') {
+    throw new TypeError('myCall must be called on a function');
+  }
+  const target = context == null ? globalThis : Object(context);
+  const fnKey = Symbol('fn');
+  // 用不可枚举属性挂上去，避免被 fn 内部 Object.keys(this) 扫到
+  Object.defineProperty(target, fnKey, {
+    value: this,
+    configurable: true,
+  });
+  try {
+    return target[fnKey](...args);
+  } finally {
+    delete target[fnKey]; // 就算 fn 抛错也能清理干净，不污染原对象
+  }
+};
+
+// 完整手写 apply：校验 argsArray
+Function.prototype.myApply = function myApply(context, argsArray) {
+  if (argsArray == null) {
+    return this.myCall(context);
+  }
+  if (typeof argsArray !== 'object') {
+    throw new TypeError('CreateListFromArrayLike called on non-object');
+  }
+  return this.myCall(context, ...Array.from(argsArray));
+};
+
+// 完整手写 bind：支持偏应用参数 + 支持 new 调用时恢复新实例 this + 继承原函数原型
+Function.prototype.myBind = function myBind(context, ...presetArgs) {
+  if (typeof this !== 'function') {
+    throw new TypeError('myBind must be called on a function');
+  }
+  const originFn = this;
+  function BoundFunction(...callArgs) {
+    // 若通过 new BoundFunction(...) 调用，new.target 指向 BoundFunction，this 是新实例
+    const isNewCall = Boolean(new.target);
+    return originFn.apply(isNewCall ? this : context, [...presetArgs, ...callArgs]);
+  }
+  if (originFn.prototype) {
+    // 用 Object.create 继承原型，避免直接赋引用导致改 BoundFunction.prototype 污染原函数
+    BoundFunction.prototype = Object.create(originFn.prototype);
+  }
+  return BoundFunction;
+};
+```
+
+注意两个常被简陋手写版漏掉的细节：
+1. `myCall` 里一定要用 `try / finally { delete target[fnKey]; }`，否则函数内部抛异常时临时属性会永久残留在对象上；
+2. `myBind` 用 `new.target` 判断是否通过 `new` 调用，比老式的 `this instanceof BoundFunction` 更准确（老式写法在 `BoundFunction.call(new BoundFunction())` 时会被误判）。
+
+---
+
+## 6. `class` 中的 `this`：原型方法 vs 箭头类字段
+
+**结论**：`class` 内部默认强制严格模式。原型方法挂在 `Class.prototype` 上（所有实例共享一份内存），但作为回调传递会丢 `this`；箭头类字段（Class Field）在构造时挂到每个实例自身，天然锁死 `this`，但每个实例都会新建一个函数对象。
 
 ```js
 class Counter {
   count = 0;
 
-  // ❌ 普通方法：被解构或当回调时丢 this
-  inc() { this.count++; }
+  // 原型方法：挂在 Counter.prototype 上，10,000 个实例只占 1 份函数内存
+  incProto() {
+    this.count += 1;
+    return this.count;
+  }
 
-  // ✅ 箭头函数属性：this 在实例化时绑定，天然可传递
-  incArrow = () => { this.count++; };
+  // 箭头类字段：每个实例独享 1 份函数，解构传递绝不丢 this
+  incArrow = () => {
+    this.count += 1;
+    return this.count;
+  };
 }
+
+const c1 = new Counter();
+const c2 = new Counter();
+console.log(c1.incProto === c2.incProto); // true（共享原型）
+console.log(c1.incArrow === c2.incArrow); // false（每实例一份）
+
+const { incArrow } = c1;
+console.log(incArrow()); // 1（不会丢 this）
 ```
 
-代价：箭头函数属性**每个实例一份**（不进原型），实例多时内存更高。取舍：只给"需要当回调传出去"的方法用箭头。
+**取舍建议**：
+- 业务组件、单例 Service、Controller（实例数量少，常把事件处理器传给子组件或监听器）：放心用箭头类字段，或在 `constructor` 里显式 `bind`；
+- 高频创建的数据模型 / 粒子 / AST 节点（成千上万个实例）：一律写原型方法，需要回调时在调用处用 `() => node.update()` 包装。
 
 ---
 
-## 常见坑
+## 7. 完整可运行 Demo：`demo-04-this-binding.mjs`
+
+保存为 `demo-04-this-binding.mjs`，运行 `node demo-04-this-binding.mjs`，全面验证四条规则优先级、逗号表达式脱绑、箭头函数词法 `this`、手写 `myCall`/`myApply`/`myBind`（含 `new` 调用与异常清理），以及类方法共享 vs 实例箭头字段差异。
+
+```js
+// demo-04-this-binding.mjs
+// 运行方式：node demo-04-this-binding.mjs
+import assert from 'node:assert/strict';
+
+// 1. 四条规则与优先级：new > bind > 隐式 > 默认
+function identify(suffix = '') {
+  return `${this?.label ?? 'DEFAULT'}${suffix}`;
+}
+assert.equal(identify(), 'DEFAULT');
+
+const objA = { label: 'A', identify };
+const objB = { label: 'B' };
+assert.equal(objA.identify('!'), 'A!');
+assert.equal((0, objA.identify)('!'), 'DEFAULT!');
+
+const boundA = identify.bind(objA, '-bound');
+assert.equal(boundA.call(objB), 'A-bound'); // bind 不被 call 覆盖
+
+// new 优先级高于 bind
+function Box(value) {
+  this.value = value;
+}
+const holder = { value: 'old' };
+const BoundBox = Box.bind(holder);
+BoundBox('mutated');
+assert.equal(holder.value, 'mutated');
+const created = new BoundBox('fresh');
+assert.equal(created.value, 'fresh');
+assert.equal(holder.value, 'mutated');
+assert.equal(created instanceof Box, true);
+
+// 2. 箭头函数词法 this
+const team = {
+  name: 'Core',
+  formatMembers(names) {
+    return names.map((n) => `${this.name}:${n}`);
+  },
+};
+assert.deepEqual(team.formatMembers(['Alice', 'Bob']), ['Core:Alice', 'Core:Bob']);
+
+// 3. 完整手写 myCall / myApply / myBind（挂在局部变量上避免污染全局原型也可，这里测试原型挂载）
+Function.prototype.myCall = function myCall(ctx, ...args) {
+  const target = ctx == null ? globalThis : Object(ctx);
+  const key = Symbol('call');
+  Object.defineProperty(target, key, { value: this, configurable: true });
+  try {
+    return target[key](...args);
+  } finally {
+    delete target[key];
+  }
+};
+
+Function.prototype.myApply = function myApply(ctx, args) {
+  return args == null ? this.myCall(ctx) : this.myCall(ctx, ...Array.from(args));
+};
+
+Function.prototype.myBind = function myBind(ctx, ...preset) {
+  const fn = this;
+  function Bound(...rest) {
+    return fn.apply(new.target ? this : ctx, [...preset, ...rest]);
+  }
+  if (fn.prototype) {
+    Bound.prototype = Object.create(fn.prototype);
+  }
+  return Bound;
+};
+
+function sumWithBase(a, b) {
+  return this.base + a + b;
+}
+assert.equal(sumWithBase.myCall({ base: 10 }, 2, 3), 15);
+assert.equal(sumWithBase.myApply({ base: 10 }, [4, 5]), 19);
+
+// 异常情况下 myCall 仍能清理临时 Symbol 属性
+const cleanObj = { x: 1 };
+assert.throws(() => {
+  (function boom() {
+    throw new Error('fail');
+  }).myCall(cleanObj);
+}, /fail/);
+assert.equal(Object.getOwnPropertySymbols(cleanObj).length, 0);
+
+// myBind 普通调用 + 偏应用 + new 调用
+function Record(role, name) {
+  this.role = role;
+  this.name = name;
+}
+Record.prototype.tag = function () {
+  return `${this.role}:${this.name}`;
+};
+const AdminRecord = Record.myBind({ role: 'ignored' }, 'admin');
+const admin = new AdminRecord('Lin');
+assert.equal(admin.tag(), 'admin:Lin');
+assert.equal(admin instanceof Record, true);
+
+// 4. 类原型方法 vs 箭头类字段
+class Counter {
+  n = 0;
+  incProto() {
+    return ++this.n;
+  }
+  incArrow = () => ++this.n;
+}
+const c1 = new Counter();
+const c2 = new Counter();
+assert.equal(c1.incProto === c2.incProto, true);
+assert.equal(c1.incArrow === c2.incArrow, false);
+const { incArrow } = c1;
+assert.equal(incArrow(), 1);
+
+console.log('✅ demo-04-this-binding 全部 4 组断言通过');
+```
+
+---
+
+## 8. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| `this` 是 `undefined` | 独立调用 + 严格模式 | 用 `.bind`、箭头包装，或改成对象方法调用 |
-| 对象方法用箭头函数拿不到自身属性 | 箭头无自己的 this | 方法改普通函数 |
-| `setTimeout` 里 this 不对 | 默认绑定 | `.bind` 或箭头 |
-| 事件回调里 this 是元素 | `addEventListener` 规定 | 需要对象就用箭头 |
-| `bind` 后再 `call` 无效 | bind 优先级更高 | 这是预期行为 |
-| 类方法传给子组件就丢 this | 解构/传递 | 箭头函数属性或 bind |
+| 方法里访问 `this.xxx` 报 `Cannot read properties of undefined` | 方法被解构、赋值或作为回调传出，触发严格模式默认绑定 | 传递时用 `.bind(obj)`、箭头函数 `() => obj.fn()` 或类箭头字段 |
+| 对象方法用箭头函数读不到自身属性 | 对象字面量不是词法作用域，箭头捕获了外层 `this` | 对象方法改回普通函数简写 `fn() {}` |
+| DOM 事件回调里 `this` 是按钮元素不是控制器 | `addEventListener` 强制把普通函数回调的 `this` 设为 `currentTarget` | 用箭头包装 `() => ctrl.handle(e)`，DOM 元素从 `e.currentTarget` 取 |
+| 对 `bind` 后的函数再调用 `.call(other)` 没生效 | `bind` 内部已固化目标上下文，后续 `call` 无法覆盖 | 这是预期语义；需要动态切上下文就不要提前 `bind` |
+| `new BoundCtor()` 没有修改被 `bind` 的对象 | `new` 绑定优先级高于 `bind`，`this` 指向新创建的实例 | 理解规则优先级；手写 `bind` 时必须用 `new.target` 支持 `new` |
+| 手写 `myCall` 后对象上多了一个残留属性 | 被调函数抛异常时跳过 `delete` 语句，或属性未设为不可枚举 | 用 `Symbol` + `Object.defineProperty` + `try / finally { delete }` |
+| 上万个数据模型对象内存偏高 | 在每个类上都用箭头类字段导致每个实例复制一份函数 | 数据模型改回原型方法，仅在回调边界做绑定 |
 
 ---
 
-## 验收清单
+## 9. 验收清单
 
-- [ ] 能说出四条绑定规则与优先级顺序
-- [ ] 能解释"方法用普通函数、回调用箭头函数"的原因
-- [ ] 能手写 `call` 与 `bind` 的最小实现
-- [ ] 能列出三种"this 丢失"的现场并给出修法
-- [ ] 知道类里的箭头函数属性的代价（每实例一份）
-- [ ] 项目里没有"对象方法写成箭头函数"的错误
+- [ ] 能按优先级默写出四条 `this` 绑定规则，并能证明 `new` 优先级高于 `bind`
+- [ ] 能从 Reference Record 的角度解释为什么 `const f = obj.fn; f()` 和 `(0, obj.fn)()` 都会丢 `this`
+- [ ] 能说清「方法用普通函数、回调用箭头函数」的原因，并列出 4 个禁止用箭头函数的场景
+- [ ] 能独立手写带 `try/finally` 清理的 `myCall` 以及支持 `new` 与原型继承的 `myBind`
+- [ ] 能权衡类原型方法与箭头类字段在内存和可传递性上的取舍
+- [ ] 本地运行 `node demo-04-this-binding.mjs` 全部断言通过
 
 ---
 
-## 练习
+## 10. 练习
 
-1. **四连预测**：同一个函数分别用 `f()`、`obj.f()`、`f.call(x)`、`new f()` 调用，先猜 `this` 再验证。  
-   *自检*：能说出"new 优先级最高"的原因（它先创建对象再决定 this）。
-2. **手写 bind 并通过测试**：实现 `myBind` 后，验证"绑定后再 call 不改变 this"。  
-   *自检*：能解释为什么 `bind` 的绑定是"永久"的（返回的是包装函数，内部固定用 `apply`）。
-3. **修一次回调丢 this**：把一个类方法直接传给 `setTimeout`，观察报错；用 `bind` 与箭头两种方式修好。  
-   *自检*：能说明两种修法的差别（bind 生成新函数 vs 箭头捕获外层 this）。
+1. **五连 `this` 预测**：对同一个函数 `function f() { return this; }` 分别执行 `f()`、`obj.f()`、`f.call(1)`、`f.bind(objA).call(objB)`、`new (f.bind(objA))()`，在严格模式（ESM）下先预测再运行验证。  
+   **自检**：5 个结果依次为 `undefined`、`obj`、原始数字 `1`、`objA`、新的 `f` 实例；能说明严格模式下 `f.call(1)` 为什么不会装箱成 `Number {1}`。
+2. **手写 `myNew(Ctor, ...args)`**：不借助 `new` 关键字，按 2.4 节的四步机制实现 `myNew`，并测试构造函数返回原始值（`return 123`）和返回对象（`return { custom: true }`）两种情况。  
+   **自检**：`myNew(Person, 'Ada') instanceof Person === true`；返回原始值时忽略返回值仍返回实例，返回对象或函数时返回该对象/函数。
+3. **定位一次隐蔽的 `this` 丢失**：把一个带 `this.count++` 的类方法分别直接传给 `setTimeout`、`['a'].forEach` 和对象解构，观察三种报错或异常，再用 `bind`、`thisArg` 和箭头包装分别修复。  
+   **自检**：能说出 `forEach(fn, thisArg)` 第二参数的作用，以及箭头包装与 `bind` 在每次渲染是否创建新函数上的区别。

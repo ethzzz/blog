@@ -7,225 +7,326 @@ category: JavaScript学习路线
 draft: false
 ---
 
-## 两种模块，两种求值模型
+## 1. 两种模块系统，两种完全不同的求值模型
 
-| | CommonJS（CJS） | ES Modules（ESM） |
+**结论**：CommonJS（CJS）是**运行时动态加载 + 同步求值 + 导出值拷贝**；ES Modules（ESM）是**编译期静态建图 + 异步加载 + 只读活绑定**。理解这三组差异，95% 的「模块报错、循环依赖 undefined、Tree-shaking 失效」都能一眼看穿。
+
+| 维度 | CommonJS（CJS） | ES Modules（ESM） |
 | --- | --- | --- |
-| 语法 | `require` / `module.exports` | `import` / `export` |
-| 求值时机 | **运行时**（执行到才加载） | **静态解析**（先建图再执行） |
-| 导出 | 值的**拷贝**（快照） | **活绑定**（引用） |
-| 顶层 await | 不支持 | 支持 |
-| 循环依赖 | 拿到未完成的 `exports`（常是 `undefined`） | 可能报 TDZ 错误，也可能正常（取决于访问时机） |
-| Tree-shaking | 基本无效 | 有效（前提见下） |
+| 语法 | `require()` / `module.exports` | `import` / `export` |
+| 依赖分析时机 | **运行时**（执行到 `require` 才去读文件） | **静态解析**（代码一行未跑前先建完整个模块依赖图） |
+| 导出绑定语义 | 原始值解构是**值拷贝（快照）** | **只读活绑定（Live Binding）**，导入方直接指向导出方槽位 |
+| 严格模式 | 可选（需手写 `'use strict'`） | **默认强制严格模式** |
+| 顶层 `this` | 指向当前 `exports` 对象 | `undefined` |
+| Top-level `await` | ❌ 不支持 | ✅ 支持（会暂停依赖它的父模块求值） |
+| Tree-shaking | 基本无效（动态 `require` 难以静态证明未用） | ✅ 高效静态裁剪 |
 
-**为什么这个差别重要**：ESM 的静态特性让构建工具能在**不执行代码**的情况下分析依赖，这才是 tree-shaking 与 code splitting 的前提。
+### 1.1 ESM 加载的三阶段流水线
+
+很多人把 ESM 想象成「遇到 `import` 再跳去执行」，其实引擎严格按**三阶段**工作：
+
+1. **Construction（构建）**：从入口出发，递归解析所有 `import` 语句、定位文件并下载解析成 Module Record（**此时不执行任何业务代码**）；
+2. **Instantiation（实例化）**：在内存里为每个模块创建模块环境记录，把 `export` 槽位和 `import` 绑定指针**互相接上线**（同样未赋值，只有函数声明会被提前初始化，`let`/`const` 处于 TDZ）；
+3. **Evaluation（求值）**：按 **后序深度优先**（Post-order DFS）逐个执行模块顶层代码，往已连好的内存槽位填值。
 
 ---
 
-## 活绑定 vs 值拷贝（最容易出错的一处）
+## 2. 活绑定（Live Binding）vs 值拷贝（Snapshot）
+
+**结论**：ESM 的 `import { count }` 导入的是导出模块中 `count` 变量的**只读内存引用**——导出模块修改 `count` 后，导入方立刻看到最新值；而导入方直接写 `count = 99` 会立刻抛 `TypeError: Assignment to constant variable`。CJS 里写 `const { count } = require('./counter.cjs')` 则是普通对象解构，把当时的数字拷贝了一份，之后源模块怎么改它都不会变。
 
 ```js
-// counter.mjs（ESM）
+// ESM 导出方：counter.mjs
 export let count = 0;
-export const inc = () => { count++; };
+export function inc() {
+  count += 1;
+}
+
+// ESM 导入方：
+// import { count, inc } from './counter.mjs';
+// inc();
+// console.log(count); // 1（活绑定，实时同步！）
+// count = 10;         // ❌ TypeError: Assignment to constant variable（导入绑定只读）
 ```
 
-```js
-import { count, inc } from './counter.mjs';
-inc();
-console.log(count);      // 1 —— 活绑定，能看到变化
-```
-
-CJS 版本：
+对比 CJS：
 
 ```js
-// counter.cjs
+// CJS 导出方：counter.cjs
 let count = 0;
-module.exports = { count, inc: () => { count++; } };
+module.exports = {
+  count, // 导出时把当前值 0 复制到属性上
+  inc() {
+    count += 1;
+  },
+};
+
+// CJS 导入方：
+// const mod = require('./counter.cjs');
+// mod.inc();
+// console.log(mod.count); // 依然是 0！（除非在 exports 上定义 getter）
 ```
 
-```js
-const { count, inc } = require('./counter.cjs');
-inc();
-console.log(count);      // 0 —— 拿到的是快照
-// 只有 require('./counter.cjs').count 才能读到最新值
-```
-
-这条差异解释了大量"为什么我改了模块里的变量，外部没变"的问题。
+**坑与边界**：即使在 ESM 里，如果你写的是 **`export default count`**（导出一个表达式的值），规范会为默认导出创建一个隐藏绑定 `*default*` 并把当前值赋进去，之后导出模块再改局部变量 `count += 1`，导入方的默认导出**不会**跟着变！只有 `export let count` 或 `export default function/class` 才是真正的活绑定。
 
 ---
 
-## 循环依赖：两个模块互相 import 会发生什么
+## 3. 循环依赖：CJS 和 ESM 到底分别会发生什么
+
+**结论**：模块之间互相引用在语法上都是合法的，但**顶层求值阶段互相读取对方导出的常量几乎必然出事故**——CJS 会拿到半成品空对象或 `undefined`，ESM 则直接抛 `ReferenceError`（TDZ）。
+
+**机制（按三阶段推导）**：假设入口导入 `a.mjs`，`a.mjs` 导入 `b.mjs`，`b.mjs` 又导回 `a.mjs`：
+- 阶段 2 实例化时，`a` 和 `b` 的导出槽位都已经连好线，但 `const aVal` 处于 TDZ；
+- 阶段 3 后序 DFS 求值：`a` 依赖 `b`，所以 **`b` 先执行顶层代码**！如果 `b` 的顶层代码立刻读 `aVal`，此时 `a` 还没求值，立刻触发 TDZ 报 `ReferenceError`；
+- 但如果 `a` 导出的是 **`function getA()`**（函数声明在实例化阶段已初始化完成），或者 `b` 只在**函数体内部**（延迟到双方都求值完之后才调用）读取 `aVal`，就完全安全！
 
 ```js
-// a.js
-import { b } from './b.js';
-export const a = 'a';
-console.log('a 看到 b:', b);      // ❌ ReferenceError（TDZ）
+// ✅ 安全模式：打破循环的两种正道
+// 1. 最佳实践：把公共逻辑抽到第 3 个无依赖底层模块 common.mjs（消除环）
+// 2. 无法消环时：只通过函数声明延迟读取，绝不在顶层同步求值阶段消费对方 const/let
 
-// b.js
-import { a } from './a.js';
-export const b = 'b';
-console.log('b 看到 a:', a);      // ✅ 此时 a 还没初始化 → 但这行先执行，实际也会报 TDZ
-```
+// a.mjs
+import { fromB } from './b.mjs';
+export const tagA = 'A';
+export function fromA() {
+  return `A(${tagA})`;
+}
+export function describeBoth() {
+  return `${fromA()}+${fromB()}`;
+}
 
-ESM 的处理：**先建立模块图，再按依赖顺序执行**。谁先执行取决于入口的引用顺序。
-
-**最安全的原则**：循环依赖里只使用**函数**（调用时求值），不要使用**顶层常量**（求值时立刻读）。因为函数体执行时，对方的模块通常已经初始化完了。
-
-```js
-// ✅ 安全：延迟到调用时取值
-import { getA } from './a.js';
-export function useA() { return getA(); }
-```
-
----
-
-## 模块只执行一次（这既是特性也是坑）
-
-```js
-// config.js
-console.log('config 初始化');
-export const config = loadConfig();
-```
-
-无论被 import 多少次，`config 初始化` 只打印一次。**所以模块天然是单例**——这也是状态管理、连接池能放在模块顶层的原因。
-
-"只执行一次"带来的坑：**测试之间共享状态**。
-
-```js
-// store.js
-export const store = { count: 0 };   // 测试之间共享
-```
-
-每个测试都改它，就会互相污染。修法：导出工厂函数，测试里每次新建。
-
-```js
-export const createStore = () => ({ count: 0 });
-```
-
----
-
-## 动态 import：按需加载
-
-```js
-// 静态：打进首屏 chunk
-import { heavy } from './heavy.js';
-
-// 动态：返回 Promise，单独成 chunk
-const { heavy } = await import('./heavy.js');
-
-// 条件加载
-if (needChart) {
-  const { renderChart } = await import('./chart.js');
-  renderChart(data);
+// b.mjs
+import { fromA } from './a.mjs';
+export function fromB() {
+  return `B->${fromA()}`;
 }
 ```
 
-三个实际用途：
-
-1. **首屏瘦身**：图表、编辑器、地图这类大依赖按需加载；
-2. **多语言**：``import(`./i18n/${locale}.js`)``；
-3. **降级**：`import('modern-api').catch(() => import('polyfill'))`。
-
-⚠️ **动态 import 的路径必须能被静态分析**（`./i18n/${locale}.js` 是允许的，因为能推导出目录范围；完全拼接的字符串会导致打包器把所有文件都打进来或直接失败）。
-
 ---
 
-## tree-shaking 的运行时前提
+## 4. 模块缓存单例：既是利器，也是测试污染源
 
-```json
-// package.json（你发布的库）
-{ "sideEffects": false }
-```
+**结论**：无论是 CJS（缓存键为解析后的绝对路径，存在 `require.cache`）还是 ESM（缓存键为完整模块 URL，包含查询参数 `?v=1`），**同一个模块标识符在一个进程/页面生命周期内只会求值一次**，后续所有 `import` 都复用同一份导出实例。
 
 ```js
-// ❌ 顶层有副作用：打包器不敢删
-import './polyfill.js';
+// ❌ 测试杀手：顶层可变单例导致 Case A 的脏状态串进 Case B
+export const globalCache = new Map();
 
-// ✅ 只有被用到的导出才会保留
-export function used() {}
-export function unused() {}     // 会被删掉
+// ✅ 可测试设计：导出工厂函数 + 按需提供默认实例
+export function createCache(maxSize = 100) {
+  const map = new Map();
+  return {
+    get: (k) => map.get(k),
+    set: (k, v) => {
+      if (map.size >= maxSize) map.delete(map.keys().next().value);
+      map.set(k, v);
+    },
+    size: () => map.size,
+  };
+}
+export const defaultCache = createCache();
 ```
 
-三条前提（详见[工程化 02 篇](/blog/posts/engineering-roadmap-02-bundling-principle/)）：ESM 语法、`sideEffects` 声明正确、导入可静态分析。
+**双包危机（Dual-Package Hazard）**：在 Node.js 中，如果同一个第三方库同时提供了 CJS 和 ESM 两个独立入口，而你的项目里 A 依赖通过 `require('pkg')` 加载、B 依赖通过 `import 'pkg'` 加载，Node 会把两个文件分别缓存成**两份完全独立的模块实例**！结果就是：全局单例状态分裂成两份，甚至 `err instanceof PkgError` 返回 `false`。库作者的标准解法是让 ESM 包装层仅做一层薄封装转发核心状态（或纯 ESM 发布）。
 
 ---
 
-## 浏览器的 ESM
+## 5. 动态 `import()`、Top-level `await` 与 Tree-shaking
 
-```html
-<script type="module" src="/main.js"></script>
+### 5.1 动态 `import()`：代码分割与按需加载
+
+静态 `import` 必须写在文件顶层且路径只能是字符串字面量；动态 `import(specifier)` 是一个类似函数的表达式，返回 `Promise<ModuleNamespace>`，可以写在 `if`、事件回调或路由懒加载里。
+
+```js
+// ✅ 打包器可静态分析的前缀模板：只把 ./locales/*.mjs 打成按需 chunk
+async function loadLocale(lang) {
+  const allowed = new Set(['zh', 'en', 'ja']);
+  const safeLang = allowed.has(lang) ? lang : 'en';
+  const mod = await import(`./locales/${safeLang}.mjs`);
+  return mod.default;
+}
+
+// ❌ 完全动态的变量路径：打包器无法分析目录边界，会报错或把整个工程打进去
+// await import(userInputPath);
 ```
 
-要点：
+### 5.2 Top-level `await` 的隐藏代价
 
-- 默认延迟执行（等价 `defer`），且**只在 `http(s)` 下可用**（`file://` 会因 CORS 失败）；
-- 每个模块只会请求一次（浏览器自己维护模块图）；
-- 必须带扩展名或完整路径（浏览器不做 Node 的目录查找）；
-- 裸导入 `import x from 'lodash'` 在浏览器里**不解析**，要靠 import maps 或打包器。
+ESM 支持在模块顶层直接 `await fetchConfig()`，但它会**阻塞所有直接和间接导入该模块的父模块执行**。如果在公共基础模块里放一个慢网络 `await`，整条依赖链的首屏启动时间都会被拖住，而且更容易在循环依赖下引发死锁（Deadlock）。只建议在应用最顶层入口或 CLI 脚本里使用 Top-level `await`。
+
+### 5.3 Tree-shaking 生效的三条硬前提
+
+1. **源码与依赖必须保持 ESM 语法**（如果 Babel/TS 先把代码转成了 CJS，打包器就摇不动了）；
+2. **在 `package.json` 正确标注 `"sideEffects"`**：纯函数工具库写 `"sideEffects": false`，若包含 CSS 或 polyfill 必须列入白名单如 `["*.css", "./src/polyfill.js"]`，否则打包器会把你的样式导入一并删掉；
+3. **避免顶层立即执行的副作用语句**（如 `export const client = initClient()` 会让打包器不敢删除，必要时加 `/*#__PURE__*/` 注释或改为惰性工厂函数）。
 
 ---
 
-## Node 的模块系统
+## 6. 浏览器 ESM vs Node.js ESM 实用对照
 
-```jsonc
-// package.json —— 双格式包的写法
+| 差异点 | 浏览器 `<script type="module">` | Node.js（`.mjs` 或 `"type": "module"`） |
+| --- | --- | --- |
+| 文件扩展名 | 必须写完整路径与扩展名（`./a.js`） | 相对路径**必须带扩展名**（不支持省略 `.js` 或目录 `index.js`） |
+| 裸模块名 `import 'lodash'` | 原生不认识，必须靠打包器或 `<script type="importmap">` | 自动按 `node_modules` 与 `package.json#exports` 解析 |
+| 协议与 CORS | 必须走 `http(s)`（双击 `file://` 直接 CORS 报错） | 本地文件系统 `file://` URL |
+| 路径常量 | `import.meta.url` | `import.meta.url`（Node 20.11+ 新增 **`import.meta.dirname`** 和 **`import.meta.filename`**，替代老的 `__dirname`） |
+| JSON 导入 | Import Attributes：`import data from './a.json' with { type: 'json' }` | 同左，或用 `createRequire` / `fs.readFile` |
+
+Node 现代双入口库 `package.json` 模板（注意 `types` 必须放在每个条件分支的第一位）：
+
+```json
 {
-  "type": "module",              // .js 默认按 ESM 解释
-  "main": "./dist/index.cjs",    // 老工具兜底
+  "name": "my-toolkit",
+  "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.mjs",
-      "require": "./dist/index.cjs"
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     }
   }
 }
 ```
 
-```js
-// ESM 里没有 __dirname / require
-import { fileURLToPath } from 'node:url';
-import { dirname } from 'node:path';
-const __dirname = dirname(fileURLToPath(import.meta.url));
+---
 
-// 真需要 require：用 createRequire
+## 7. 完整可运行 Demo：`demo-10-modules.mjs`
+
+下面的零依赖脚本会在系统临时目录动态生成几组真实的 `.mjs` / `.cjs` 模块文件，实际运行并断言 **ESM 活绑定 vs CJS 值拷贝**、**ESM 导入绑定只读**、**循环依赖顶层常量 TDZ vs 函数延迟读取**、**模块缓存单例与 URL 查询串缓存隔离**，跑完自动清理临时目录。保存为 `demo-10-modules.mjs`，运行 `node demo-10-modules.mjs`。
+
+```js
+// demo-10-modules.mjs
+// 运行方式：node demo-10-modules.mjs
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'js-mod-demo-'));
 const require = createRequire(import.meta.url);
+
+try {
+  // 1. 生成 ESM 活绑定模块与 CJS 值拷贝模块
+  const esmCounterPath = path.join(tmpDir, 'counter.mjs');
+  fs.writeFileSync(
+    esmCounterPath,
+    `export let count = 0;\nexport const inc = () => { count += 1; };\nexport default count;\n`,
+  );
+
+  const cjsCounterPath = path.join(tmpDir, 'counter.cjs');
+  fs.writeFileSync(
+    cjsCounterPath,
+    `let count = 0;\nmodule.exports = { count, inc() { count += 1; }, read() { return count; } };\n`,
+  );
+
+  // 验证 ESM 具名导出是活绑定，而 export default 值表达式是快照
+  const esmMod = await import(pathToFileURL(esmCounterPath).href);
+  assert.equal(esmMod.count, 0);
+  assert.equal(esmMod.default, 0);
+  esmMod.inc();
+  assert.equal(esmMod.count, 1);   // 具名绑定实时更新
+  assert.equal(esmMod.default, 0); // default 导出的是初始值快照
+  assert.throws(() => {
+    esmMod.count = 99;             // 模块命名空间属性只读
+  }, TypeError);
+
+  // 验证 CJS 解构拿到的是快照
+  const cjsMod = require(cjsCounterPath);
+  const { count: cjsSnapshot, inc: cjsInc, read: cjsRead } = cjsMod;
+  cjsInc();
+  assert.equal(cjsSnapshot, 0);   // 解构快照未变
+  assert.equal(cjsMod.count, 0);  // 属性快照也未变
+  assert.equal(cjsRead(), 1);     // 只有闭包方法能读到最新内部变量
+
+  // 2. 验证循环依赖：顶层读对方 const 抛 ReferenceError(TDZ)，函数延迟读则安全
+  fs.writeFileSync(
+    path.join(tmpDir, 'bad-a.mjs'),
+    `import { bVal } from './bad-b.mjs';\nexport const aVal = 'A';\nexport const seen = bVal;\n`,
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, 'bad-b.mjs'),
+    `import { aVal } from './bad-a.mjs';\nexport const bVal = aVal + 'B';\n`,
+  );
+
+  await assert.rejects(
+    () => import(pathToFileURL(path.join(tmpDir, 'bad-a.mjs')).href),
+    ReferenceError,
+  );
+
+  fs.writeFileSync(
+    path.join(tmpDir, 'good-a.mjs'),
+    `import { getB } from './good-b.mjs';\nexport const aVal = 'A';\nexport function getA() { return aVal; }\nexport function both() { return getA() + '+' + getB(); }\n`,
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, 'good-b.mjs'),
+    `import { getA } from './good-a.mjs';\nexport function getB() { return 'B(' + getA() + ')'; }\n`,
+  );
+  const goodA = await import(pathToFileURL(path.join(tmpDir, 'good-a.mjs')).href);
+  assert.equal(goodA.both(), 'A+B(A)');
+
+  // 3. 验证模块单例缓存：同 URL 只求值一次，不同查询参数视为不同模块实例
+  const singlePath = path.join(tmpDir, 'singleton.mjs');
+  fs.writeFileSync(singlePath, `globalThis.__modExecCount = (globalThis.__modExecCount || 0) + 1;\nexport const id = Math.random();\n`);
+  globalThis.__modExecCount = 0;
+
+  const baseUrl = pathToFileURL(singlePath).href;
+  const s1 = await import(baseUrl);
+  const s2 = await import(baseUrl);
+  assert.equal(s1.id, s2.id);
+  assert.equal(globalThis.__modExecCount, 1);
+
+  const s3 = await import(`${baseUrl}?bust=1`);
+  assert.notEqual(s1.id, s3.id);
+  assert.equal(globalThis.__modExecCount, 2);
+
+  console.log('✅ demo-10-modules 全部 3 组断言通过');
+} finally {
+  delete globalThis.__modExecCount;
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+}
 ```
 
 ---
 
-## 常见坑
+## 8. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 改了模块里的变量外部没变 | CJS 值拷贝 | 改用函数读取，或换 ESM |
-| 循环依赖拿到 `undefined` | 模块还没执行完 | 只用函数、避免顶层常量互相引用 |
-| 测试之间状态串了 | 模块单例 | 导出工厂函数 |
-| 浏览器报裸导入失败 | 没有 import maps / 未打包 | 用打包器或 import maps |
-| `require is not defined` | ESM 环境 | `createRequire` 或改 `import` |
-| 库摇不掉 | `sideEffects` 没声明/CJS | 配 `sideEffects: false`，提供 ESM 入口 |
+| 改了导出模块里的变量，调用方读到的还是旧值 | 使用了 CJS 导出值拷贝，或 ESM 里 `export default count` 导出了值表达式 | 改用 ESM 具名导出 `export let` 或导出读取函数 `getCount()` |
+| 循环依赖报 `Cannot access 'x' before initialization` 或拿到 `undefined` | 两个模块在顶层求值阶段互相直接读取对方常量 | 优先把公共依赖抽到第 3 个底层模块；否则只通过函数延迟访问 |
+| 单元测试单独跑全过，一起跑互相失败 | 模块只执行一次，顶层可变状态成为全局单例 | 导出工厂函数 `createStore()`，每个用例独立建实例 |
+| Node ESM 报 `ERR_MODULE_NOT_FOUND` 找不到 `./utils` | Node ESM 严格要求相对导入带扩展名（`.js`/`.mjs`）且不自动找 `index.js` | 补齐显式扩展名，或在打包器/TS 中统一 `NodeNext` 规范 |
+| `ReferenceError: __dirname is not defined` / `require is not defined` | ESM 中移除了 CJS 包装参数 | Node 20.11+ 直接用 `import.meta.dirname`；需要 `require` 时用 `createRequire(import.meta.url)` |
+| 引了工具库 1 个函数却把整包打进产物 | 依赖是 CJS 格式，或 `package.json` 缺少 `sideEffects: false` | 切换支持 ESM 的版本并正确配置 `sideEffects`（样式文件须加白名单） |
+| 同一个包在项目中出现两份单例导致 `instanceof` 失效 | 双包危机（CJS 与 ESM 入口被不同依赖同时加载） | 统一依赖格式，或在双入口库中让 ESM 壳层仅代理 CJS 核心状态 |
 
 ---
 
-## 验收清单
+## 9. 验收清单
 
-- [ ] 能说清 CJS 与 ESM 在"求值时机"与"导出绑定"上的差别
-- [ ] 能解释循环依赖为什么会拿到 `undefined`，并给出安全写法
-- [ ] 知道模块只执行一次，且测试里要用工厂函数避免共享状态
-- [ ] 会用动态 `import` 做按需加载，且路径可被静态分析
-- [ ] 知道浏览器 ESM 与 Node ESM 的三处差别（扩展名、裸导入、`__dirname`）
-- [ ] 发布的库有 `exports` 双入口 + `sideEffects` 声明
+- [ ] 能讲清 ESM 三阶段（构建 → 实例化 → 求值）与 CJS 运行时同步加载的本质差异
+- [ ] 能解释 ESM 具名活绑定、`export default` 值快照、CJS 解构拷贝三者的区别
+- [ ] 能从后序 DFS 求值顺序推导出循环依赖何时报 TDZ、何时安全，并知道如何重构消环
+- [ ] 知道模块缓存单例对单元测试的影响，以及 Node 中的双包危机（Dual-Package Hazard）
+- [ ] 会写可被打包器静态分析的动态 `import()`，并清楚 `sideEffects` 对样式文件的白名单要求
+- [ ] 掌握 Node ESM 下 `import.meta.dirname`、`createRequire` 和 `package.json#exports` 双入口配置
+- [ ] 本地运行 `node demo-10-modules.mjs` 全部断言通过
 
 ---
 
-## 练习
+## 10. 练习
 
-1. **验证活绑定**：写一个 ESM 模块导出 `let count` 与自增函数，在引用方打印。再改 CJS 版本对比。  
-   *自检*：能解释两次结果不同的根本原因。
-2. **复现循环依赖**：两个模块互相 import 并在顶层使用对方常量，观察 TDZ 报错；改成函数调用后正常。  
-   *自检*：能说出"为什么函数安全"。
-3. **做一次动态加载**：把一个大依赖改成 `await import()`，用 Network 确认它变成了独立 chunk 且首屏不加载。  
-   *自检*：能指出 chunk 文件名与触发时机。
+1. **对比 `export let` 与 `export default` 的活绑定边界**：写一个模块同时 `export let n = 0` 和 `export default n`，提供 `inc()` 后在导入方分别打印两者。  
+   **自检**：调用 `inc()` 后具名导出变为 `1`，而默认导出仍为 `0`；能解释 `export default <expression>` 实际绑定的是隐式 `*default*` 变量。
+2. **排查并消除一个真实循环依赖**：建三个文件 `entry.mjs`、`order.mjs`、`user.mjs`，先制造 `order` 和 `user` 顶层互相读常量的 TDZ 报错，再把共享常量/类型抽进 `shared.mjs` 彻底消环。  
+   **自检**：重构后的依赖图成为无环 DAG，`node entry.mjs` 零报错运行。
+3. **验证动态 `import()` 的错误降级**：写一个 `loadFormatter(mode)` 函数，当目标模块不存在时通过 `.catch()` 优雅回退到内置纯文本格式化函数，不让整个流程崩溃。  
+   **自检**：传入非法 `mode` 时不抛未捕获拒绝，稳定返回降级格式化结果。

@@ -7,175 +7,429 @@ category: JavaScript学习路线
 draft: false
 ---
 
-## 执行上下文：三样东西
+## 1. 执行上下文：每次调用都在建什么
 
-每次进入一个函数（或全局/模块代码），都会创建一个**执行上下文**，里面装：
+**结论**：每当一段全局脚本、ES 模块或函数开始执行时，JS 引擎都会为它创建一个**执行上下文（Execution Context）**并压入**调用栈（Call Stack）**。执行上下文是运行态的容器，而 01 篇讲的词法环境是挂在它上面的静态作用域记录。
 
-| 内容 | 作用 |
-| --- | --- |
-| **词法环境** | `let/const` 声明的绑定（含 TDZ 状态） |
-| **变量环境** | `var` 声明与函数声明 |
-| **this 绑定** | 这次调用里 `this` 指向谁（04 篇） |
+**机制**：规范把一个函数执行上下文的核心状态分成三块：
 
-创建分两步：**先创建（提升声明、确定 this）→ 再执行（逐行跑代码）**。这两步是理解"提升"与"暂时性死区"的关键——声明在创建阶段就登记了，值在执行阶段才赋。
+| 组成部分 | 存放的内容 | 生命周期与特点 |
+| --- | --- | --- |
+| **LexicalEnvironment（词法环境）** | `let` / `const` / `class` 绑定、块级嵌套环境、指向外层的 `[[OuterEnv]]` | 遇到 `{}` 块时会临时压入子词法环境，出块即恢复；变量初始为 TDZ |
+| **VariableEnvironment（变量环境）** | `var` 与顶层函数声明 | 整个函数共享同一个，不会随 `{}` 块切换；`var` 初始为 `undefined` |
+| **ThisBinding（`this` 绑定）** | 当前这次调用决定的 `this` 值 | 每次调用按 04 篇规则动态绑定（箭头函数没有自己的 `this`，沿 `LexicalEnvironment` 找外层） |
+
+执行上下文的运转严格分成**两阶段**：
+
+1. **创建阶段（Creation Phase）**：确定 `ThisBinding`、把外层环境引用挂到 `[[OuterEnv]]`、扫描当前作用域所有声明并建槽位（函数声明连体初始化、`var` 填 `undefined`、`let`/`const` 标未初始化）。
+2. **执行阶段（Execution Phase）**：逐行求值表达式、向绑定槽位写入真实值、遇到子函数调用就暂停当前上下文、把新上下文压栈。
+
+```js
+function inspectPhases(input) {
+  // 创建阶段已完成：
+  // - input = 'ok'
+  // - helper = [Function: helper]
+  // - count = undefined
+  // - secret = <uninitialized> (TDZ)
+  const snapshotBefore = [typeof helper, count];
+
+  var count = 1;
+  let secret = input.toUpperCase();
+  function helper() {
+    return secret;
+  }
+
+  return { snapshotBefore, count, result: helper() };
+}
+
+console.log(inspectPhases('ok'));
+// { snapshotBefore: [ 'function', undefined ], count: 1, result: 'OK' }
+```
+
+**坑与边界**：执行上下文出栈后，它持有的词法环境**不一定立刻被 GC 回收**。只要内部有函数被返回或注册到回调里，该函数的 `[[Environment]]` 会继续强引用这块词法环境对象，让它留在堆上——这就是第 05 篇闭包的内存本质。
 
 ---
 
-## 调用栈：函数进出的那张表
+## 2. 调用栈：单线程同步执行的帧结构与爆栈自救
+
+**结论**：JavaScript 主线程只有**一条调用栈**（LIFO 后进先出）。同步函数调用就是压帧（Push Frame），`return` 或未捕获异常展开（Stack Unwinding）就是弹帧（Pop Frame）。
+
+**机制**：每个栈帧里不仅保存返回地址、形参和局部变量槽，还保存当前执行上下文指针。栈空间是宿主预分配的一块连续内存上限（通常几百 KB 到 1 MB 左右），因此最大递归深度**不是固定数字**——局部变量越多、帧越大，能容纳的层数就越少（V8 默认大致在 10,000～15,000 层量级）。
 
 ```js
-function a() { b(); }
-function b() { c(); }
-function c() { console.log(new Error('here').stack); }
-a();
+function measureMaxDepth(depth = 0) {
+  try {
+    return measureMaxDepth(depth + 1);
+  } catch (err) {
+    // 爆栈抛出的是 RangeError: Maximum call stack size exceeded
+    return { errorName: err.name, maxDepth: depth };
+  }
+}
+
+console.log(measureMaxDepth());
+// 在 Node 20/22 上通常约 10000~14000（具体受栈帧局部变量数量影响）
 ```
 
-栈的变化：
+### 2.1 深层树遍历防爆栈：递归改显式栈 + Trampoline
 
-```text
-a() 入栈 → b() 入栈 → c() 入栈
-打印时栈顶是 c，下面是 b、a、全局
-c 出栈 → b 出栈 → a 出栈
+线上处理深层 JSON/AST 或超长链表时，千万别赌 V8 会给你做尾调用优化（PTC/TCO）——**V8 和 SpiderMonkey 都没有开启 ES6 尾调用优化**（目前只有 Safari 的 JavaScriptCore 实现了）。防止 `RangeError` 的可靠工程方案有两种：
+
+1. **改成显式堆栈迭代**（把栈帧搬到堆上的数组，堆空间以 GB 计，不会爆调用栈）；
+2. **Trampoline（蹦床函数）**：把下一次递归包装成一个 thunk 函数返回，由外层 `while` 循环不断拆包执行，始终只占 1 个调用栈帧。
+
+```js
+// 1) 显式栈迭代：安全处理 50,000 层嵌套对象
+function sumDeepChainIterative(node) {
+  let total = 0;
+  let cursor = node;
+  while (cursor) {
+    total += cursor.value;
+    cursor = cursor.next;
+  }
+  return total;
+}
+
+// 2) Trampoline 蹦床：把尾递归改写成循环弹跳
+function trampoline(fn) {
+  return (...args) => {
+    let result = fn(...args);
+    while (typeof result === 'function') {
+      result = result();
+    }
+    return result;
+  };
+}
+
+const sumTo = trampoline(function step(n, acc = 0) {
+  if (n <= 0) return acc;
+  return () => step(n - 1, acc + n); // 返回 thunk，立刻出栈，不累积栈帧
+});
+
+console.log(sumTo(50000)); // 1250025000（绝不爆栈）
 ```
-
-打印出的 `stack` 就是这张表的快照：
-
-```text
-Error: here
-    at c (file.js:3:21)
-    at b (file.js:2:14)
-    at a (file.js:1:14)
-    at file.js:6:1
-```
-
-**读栈的顺序：从上往下 = 从内到外**（栈顶是出错处，最下面是入口）。
-
-栈是有限的：递归太深会 `RangeError: Maximum call stack size exceeded`（Chrome 大约 1 万层，取决于帧大小）。递归要有终止条件，或者改成迭代/手动栈。
 
 ---
 
-## 异步为什么会"栈断裂"
+## 3. 异步为什么会「栈断裂」，以及 `await` 做了什么
 
-```js
-function outer() {
-  setTimeout(() => {
-    throw new Error('异步错误');
-  }, 0);
-}
+**结论**：`try/catch` 只能捕获**当前同步调用栈展开过程中**抛出的异常。定时器、DOM 事件和未 `await` 的 Promise 回调是在未来的另一轮事件循环里，在一个**全新的空调用栈**上执行的，原来的 `try/catch` 栈帧早已销毁。
 
-try {
-  outer();
-} catch (e) {
-  console.log('抓不到我');     // ❌ 永远不会执行
-}
+**机制**：看下面这段代码的调用栈生命周期：
+
+```text
+Tick 1（宏任务 1）：
+  [global] -> [outer (try/catch 所在帧)] -> [setTimeout 注册回调给宿主定时器线程]
+  outer 正常返回 -> try/catch 帧出栈 -> global 出栈 -> 调用栈清空
+
+Tick 2（宏任务 2，10ms 后）：
+  宿主把回调推进宏任务队列 -> 事件循环取出执行
+  [callback] -> throw new Error('boom')
+  沿当前调用栈向上找 catch 处理器 -> 栈底为空 -> 变成未捕获全局异常！
 ```
 
-原因：`setTimeout` 只是**注册了一个回调**，`outer()` 立刻返回。等回调真正执行时，`outer` 早已出栈，`try/catch` 所在的那次执行已经结束了。
-
-**这不是 try/catch 的 bug，是执行模型的必然。** 同理：
-
 ```js
-try {
-  Promise.reject(new Error('x'));   // ❌ 抓不到
-} catch (e) {}
-```
+// ❌ 同步 try/catch 永远抓不到回调和悬空 Promise 里的异常
+function brokenCatch() {
+  try {
+    setTimeout(() => {
+      // 执行到这里时，brokenCatch 的栈帧早就销毁了
+      throw new Error('timer-boom');
+    }, 0);
+  } catch (err) {
+    console.log('永远不会进来:', err.message);
+  }
+}
 
-Promise 的拒绝走的是微任务队列（08 篇），必须用 `.catch()`：
-
-```js
 // ✅ 三种正确写法
-await fetchData().catch(handle);            // 1
-fetchData().then(ok, handle);               // 2
-try { await fetchData(); } catch (e) {}     // 3（因为 await 把错误"带回"同步流程）
+async function safeAsyncDemo() {
+  // 写法 1：在回调内部自己 try/catch
+  setTimeout(() => {
+    try {
+      throw new Error('timer-handled');
+    } catch (err) {
+      console.log('回调内已捕获:', err.message);
+    }
+  }, 0);
+
+  // 写法 2：Promise 链尾加 .catch()
+  await Promise.reject(new Error('chain-boom')).catch((err) => {
+    console.log('链式已捕获:', err.message);
+  });
+
+  // 写法 3：async/await 把异步拒绝重新接入当前函数恢复点
+  try {
+    await Promise.reject(new Error('await-boom'));
+  } catch (err) {
+    console.log('await 已捕获:', err.message);
+  }
+}
 ```
 
-`await` 能配合 `try/catch`，是因为它把异步结果**重新纳入当前函数的执行流**——这也是 `async/await` 相比 `.then` 的最大进步之一。
+### 3.1 `async/await` 如何恢复异常与异步堆栈
+
+当引擎遇到 `await promise` 时，当前 `async` 函数会被**挂起（Suspend）**：它的执行上下文从调用栈弹出，但状态对象（类似生成器状态机，记录恢复指令位置和局部变量环境）保存在堆上。等 `promise` 变成 `rejected` 状态时，引擎向微任务队列塞入恢复任务；微任务执行时把该执行上下文重新压回栈，并在 `await` 表达式处**重新抛出拒绝原因**，因此紧邻外层的 `try/catch` 才能精准接住它。
+
+更进一步，V8 从 Node 12 / Chrome 73 起引入了 **Zero-cost Async Stack Traces**：只要一整条链都用 `await` 串联（而不是手写 `.then` 断链，也不是把 `return promise` 直接透传而不 `await`），V8 能在异常发生时沿着 Promise 反应链拼出 `at async outer (...)` 帧，让你一眼看到跨异步边界的完整因果链。
+
+```js
+// 对比：直接 return promise vs return await promise
+async function badForward() {
+  // 直接 return 时，badForward 在 reject 前就已经出栈，异步栈里常常看不到 badForward 这一帧
+  return failingLeaf();
+}
+
+async function goodForward() {
+  // return await 让当前帧保留在异步反应链上，错误栈更完整（且能被本函数 try/catch 捕获）
+  return await failingLeaf();
+}
+
+async function failingLeaf() {
+  await Promise.resolve();
+  throw new Error('leaf-failed');
+}
+```
 
 ---
 
-## 错误栈怎么读
+## 4. 错误栈怎么读，以及用 `Error.cause` 保留根因
+
+**结论**：读错误栈记住三步——**先看第一行错误类型与消息、再找自上而下第一个业务代码帧、最后向下追溯调用入口**；跨层包装业务异常时，一律使用 ES2022 的 `new Error(msg, { cause: err })` 保留底层堆栈，绝不要把原错误丢掉。
 
 ```text
 TypeError: Cannot read properties of undefined (reading 'name')
-    at renderUser (UserCard.jsx:24:18)
-    at UserList (UserList.jsx:41:12)        ← 谁调用的
-    at commitRoot (react-dom.js:1:23456)    ← 框架内部，忽略
+    at renderUser (src/components/UserCard.tsx:24:18)   ← 1. 第一个业务帧：直接崩在这里
+    at UserList (src/pages/UserList.tsx:41:12)          ← 2. 业务上游：查传进来的 user 为何是 undefined
+    at renderWithHooks (node_modules/react-dom/...:123) ← 3. 框架帧：非排查框架 bug 时直接跳过
+    at async loadProfile (src/api/profile.ts:15:5)      ← 4. 异步恢复帧：由 V8 async stack trace 拼回
 ```
 
-三步：
+### 4.1 跨层包装错误保留 `cause` 链
 
-1. **第一行是错误类型与消息**（`Cannot read ... reading 'name'` 说明某个对象是 undefined）；
-2. **第一个业务帧**（跳过 `react-dom`/`node_modules`）就是出错点；
-3. 往下看是调用链，用来判断"数据是从哪传进来的"。
+很多老代码在 `catch` 里写 `throw new Error('加载用户失败')`，结果把真正的数据库超时或 HTTP 502 栈全抹掉了。现代 JS（Node 16.9+ / 所有主流浏览器）原生支持 `cause`：
 
-生产环境栈是压缩过的（`a.js:1:12345`），要靠 sourcemap 还原（见[工程化 14 篇](/blog/posts/engineering-roadmap-14-observability/)的 sourcemap 上传）。
+```js
+async function fetchOrder(id) {
+  try {
+    throw new TypeError(`socket hang up for order ${id}`);
+  } catch (err) {
+    // 既给出业务语义，又完整保留底层错误与堆栈
+    throw new Error(`订单加载失败(${id})`, { cause: err });
+  }
+}
+
+function formatErrorChain(err) {
+  const chain = [];
+  let cursor = err;
+  while (cursor) {
+    chain.push(`${cursor.name}: ${cursor.message}`);
+    cursor = cursor.cause;
+  }
+  return chain.join(' -> ');
+}
+
+fetchOrder('ORD-9').catch((err) => {
+  console.log(formatErrorChain(err));
+  // Error: 订单加载失败(ORD-9) -> TypeError: socket hang up for order ORD-9
+});
+```
+
+生产环境前端代码经过压缩混淆后，错误栈行号会变成 `app.a1b2c3.js:1:48291`，排查必须依赖构建阶段生成并上传到监控平台的 **SourceMap**（注意不要把 `.map` 暴露到公网静态目录，详见[工程化 14 篇](/blog/posts/engineering-roadmap-14-observability/)）。
 
 ---
 
-## 异步错误的三种捕获方式
+## 5. 全局异常兜底与高效调用栈调试手段
 
-| 场景 | 捕获方式 |
-| --- | --- |
-| 同步代码 | `try/catch` |
-| Promise 链 | `.catch()` 或 `try { await } catch` |
-| 未处理的拒绝 | `window.addEventListener('unhandledrejection')` |
-| 全局同步错误 | `window.addEventListener('error')` |
+**结论**：业务级异常应该在最近的边界用 `try/catch` 或 `.catch()` 消化；全局监听器只做**最后一道监控与上报兜底**，不能当作正常控制流使用。
 
-```js
-window.addEventListener('unhandledrejection', (e) => {
-  console.error('未处理的 Promise 拒绝', e.reason);
-  e.preventDefault();          // 阻止默认的控制台报错
-});
-
-window.addEventListener('error', (e) => {
-  console.error('全局错误', e.error ?? e.message);
-});
-```
-
-这两个监听是**线上监控的地基**，但它们是"最后一道网"，不能替代业务里的 `catch`。
-
----
-
-## 一个有用的调试技巧：`console.trace`
+| 运行环境 | 同步未捕获异常 | Promise 未处理拒绝 | 注意事项 |
+| --- | --- | --- | --- |
+| **浏览器** | `window.addEventListener('error', fn)` | `window.addEventListener('unhandledrejection', fn)` | 资源加载失败也会走 `error`（需在捕获阶段监听，且无 `e.error`） |
+| **Node.js** | `process.on('uncaughtException', fn)` | `process.on('unhandledRejection', fn)` | Node 15+ 未处理拒绝默认直接令进程非零退出；捕获 `uncaughtException` 后应记录日志并优雅重启，不要强行续命 |
 
 ```js
-function whoCalledMe() {
-  console.trace('谁调我');   // 直接打印当前调用栈，不用构造 Error
+// 浏览器全局上报骨架
+function installBrowserGuards(report) {
+  window.addEventListener('error', (event) => {
+    report({
+      kind: 'sync-error',
+      message: event.message,
+      stack: event.error?.stack ?? '',
+      source: `${event.filename}:${event.lineno}:${event.colno}`,
+    });
+  });
+
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason = event.reason;
+    report({
+      kind: 'unhandled-rejection',
+      message: reason instanceof Error ? reason.message : String(reason),
+      stack: reason instanceof Error ? reason.stack : '',
+    });
+  });
 }
 ```
 
-在"这个函数被谁反复调用"的问题上比断点更快。配合 Chrome 的 **Call Stack 面板**（Sources → 右侧）与 **Async 勾选**，能看到异步链（跨 `await`/`setTimeout` 的调用关系）。
+### 5.1 三个省时间的调用栈调试技巧
+
+1. **`console.trace('label')`**：当一个函数被多处复用、不知道这次是谁触发它时，插一行 `console.trace` 直接打出完整调用栈，比反复打条件断点快得多。
+2. **`Error.captureStackTrace(err, constructorOpt)`（V8 / Node 专用）**：写自定义错误类或断言库时，把构造函数本身从栈顶裁掉，让错误栈第一帧直接指向用户业务代码而不是你的工具函数内部。
+3. **Chrome DevTools Ignore List（黑盒脚本）**：在 Sources → Call Stack 面板右键 `node_modules` 或框架文件选择「Add script to ignore list」，单步调试和错误栈展示都会自动折叠无关框架帧。
+
+```js
+class ValidationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ValidationError';
+    // 裁剪掉 ValidationError 构造帧自身，让栈顶直指真正调用 new ValidationError 的业务行
+    if (Error.captureStackTrace) {
+      Error.captureStackTrace(this, ValidationError);
+    }
+  }
+}
+```
 
 ---
 
-## 常见坑
+## 6. 完整可运行 Demo：`demo-03-execution-context.mjs`
+
+保存为 `demo-03-execution-context.mjs`，运行 `node demo-03-execution-context.mjs`，验证调用栈压弹顺序、爆栈 `RangeError` 与蹦床防爆栈、同步 vs 异步 `await` 异常捕获、`return await` 异步栈保留，以及 `Error.cause` 错误链。
+
+```js
+// demo-03-execution-context.mjs
+// 运行方式：node demo-03-execution-context.mjs
+import assert from 'node:assert/strict';
+
+// 1. 验证调用栈 LIFO 顺序与错误栈自上而下（内 -> 外）结构
+const traceLog = [];
+function levelA() {
+  traceLog.push('enter-A');
+  const stack = levelB();
+  traceLog.push('exit-A');
+  return stack;
+}
+function levelB() {
+  traceLog.push('enter-B');
+  const stack = levelC();
+  traceLog.push('exit-B');
+  return stack;
+}
+function levelC() {
+  traceLog.push('enter-C');
+  const stack = new Error('probe').stack ?? '';
+  traceLog.push('exit-C');
+  return stack;
+}
+
+const capturedStack = levelA();
+assert.deepEqual(traceLog, ['enter-A', 'enter-B', 'enter-C', 'exit-C', 'exit-B', 'exit-A']);
+const posC = capturedStack.indexOf('levelC');
+const posB = capturedStack.indexOf('levelB');
+const posA = capturedStack.indexOf('levelA');
+assert.ok(posC > 0 && posC < posB && posB < posA, '栈顶必须是从内到外 levelC -> levelB -> levelA');
+
+// 2. 无限递归爆栈抛 RangeError；Trampoline 跑 50,000 层不爆栈
+function overflow(n = 0) {
+  return overflow(n + 1);
+}
+let overflowErr = '';
+try {
+  overflow();
+} catch (err) {
+  overflowErr = err.name;
+}
+assert.equal(overflowErr, 'RangeError');
+
+function trampoline(fn) {
+  return (...args) => {
+    let res = fn(...args);
+    while (typeof res === 'function') res = res();
+    return res;
+  };
+}
+const safeSum = trampoline(function step(n, acc = 0) {
+  return n <= 0 ? acc : () => step(n - 1, acc + n);
+});
+assert.equal(safeSum(50000), 1250025000);
+
+// 3. 同步 try/catch 抓不到异步回调里的异常，但 await 能抓到 Promise 拒绝
+let caughtByOuterSync = false;
+await new Promise((resolve) => {
+  try {
+    setTimeout(() => {
+      // 必须在回调内部自己 try/catch
+      try {
+        throw new Error('inside-timer');
+      } catch (err) {
+        assert.equal(err.message, 'inside-timer');
+        resolve();
+      }
+    }, 0);
+  } catch {
+    caughtByOuterSync = true;
+  }
+});
+assert.equal(caughtByOuterSync, false);
+
+// 4. return await 保留异步栈帧 + Error.cause 保留根因链
+async function dbQuery() {
+  await Promise.resolve();
+  throw new TypeError('connection reset');
+}
+async function loadOrderService() {
+  try {
+    return await dbQuery();
+  } catch (err) {
+    throw new Error('loadOrderService failed', { cause: err });
+  }
+}
+
+let serviceErr = null;
+try {
+  await loadOrderService();
+} catch (err) {
+  serviceErr = err;
+}
+assert.ok(serviceErr instanceof Error);
+assert.equal(serviceErr.message, 'loadOrderService failed');
+assert.equal(serviceErr.cause?.name, 'TypeError');
+assert.equal(serviceErr.cause?.message, 'connection reset');
+assert.ok((serviceErr.stack ?? '').includes('loadOrderService'));
+
+console.log('✅ demo-03-execution-context 全部 4 组断言通过');
+```
+
+---
+
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| `try/catch` 抓不到定时器/回调里的错 | 回调在另一个执行上下文里跑 | 在回调内部自己 try/catch |
-| 未处理拒绝导致进程退出（Node） | rejection 没有 catch | 全局兜底 + 业务 catch |
-| 递归爆栈 | 缺终止条件/深度太大 | 改迭代或尾递归改写 |
-| 栈里全是 `node_modules` | 框架内部帧 | 找第一个业务帧 |
-| 生产环境栈不可读 | 代码压缩 | 上传 sourcemap |
+| `try/catch` 抓不到 `setTimeout` 或事件回调里的报错 | 回调在后续事件循环的新栈中执行，原 `try/catch` 帧早已出栈 | 在回调体内部加 `try/catch`，或封装成 Promise 用 `await` 捕获 |
+| `try { return asyncFn(); } catch {}` 没抓到拒绝 | 没有 `await`，`try` 块同步把 Promise 返回就结束了 | 改成 `return await asyncFn()`，让拒绝在 `try` 块内重新抛出 |
+| Node 进程因未处理 Promise 拒绝直接崩溃 | Node 15+ 默认 `--unhandled-rejections=throw` | 每个异步入口都有 `.catch()`/`try-catch`，并注册 `unhandledRejection` 监控 |
+| 递归处理深层树结构报 `Maximum call stack size exceeded` | V8 未开启尾调用优化，栈帧超出调用栈上限 | 改成显式数组栈迭代，或使用 Trampoline 蹦床 |
+| 报错日志只有「操作失败」看不到底层堆栈 | `catch` 中重新 `new Error('操作失败')` 丢弃了原错误 | 用 `new Error('操作失败', { cause: err })` 保留完整根因链 |
+| 线上堆栈全是 `main.js:1:92831` 无法定位 | 产物被压缩混淆且未关联 SourceMap | CI 构建生成 hidden-source-map 并上传到错误监控平台 |
+| `uncaughtException` 捕获后继续跑业务出现状态错乱 | 同步异常已打断中间状态，内存结构可能处于半损坏状态 | `uncaughtException` 只做同步落盘/上报，随后有序关闭并交由 PM2/K8s 重启 |
 
 ---
 
-## 验收清单
+## 8. 验收清单
 
-- [ ] 能说出执行上下文里包含的三样东西
-- [ ] 能解释"创建阶段 vs 执行阶段"，并用它解释提升与 TDZ
-- [ ] 能解释为什么 `try/catch` 抓不到 `setTimeout` 里的错
-- [ ] 知道 `await` 为什么能让 `try/catch` 生效
-- [ ] 能从一段错误栈里指出"第一个业务帧"
-- [ ] 项目里注册了 `error` 与 `unhandledrejection` 全局兜底
+- [ ] 能说出执行上下文的三大组成（`LexicalEnvironment`、`VariableEnvironment`、`ThisBinding`）及「创建阶段 → 执行阶段」两步流程
+- [ ] 能解释为什么 V8 上深层递归会爆 `RangeError`，并能用显式栈或 Trampoline 改写
+- [ ] 能画出 `setTimeout` 导致「栈断裂」的两次调用栈对比图，解释 `try/catch` 为何失效
+- [ ] 能说明 `await` 挂起与恢复执行上下文的机制，以及 `return promise` 与 `return await promise` 在错误捕获和异步堆栈上的差异
+- [ ] 能在真实错误栈中快速跳过框架帧定位第一个业务帧，并规范使用 `Error.cause` 传递根因
+- [ ] 本地运行 `node demo-03-execution-context.mjs` 全部断言通过
 
 ---
 
-## 练习
+## 9. 练习
 
-1. **打印三层栈**：写 `a → b → c` 三层调用，在 `c` 里 `console.trace()`，确认输出顺序与栈一致。  
-   *自检*：能指出"栈顶是最内层"。
-2. **复现捕获失败**：用 `setTimeout(() => { throw new Error('x') })` 包在 `try/catch` 里，确认抓不到；再改成在回调内部 `try/catch`。  
-   *自检*：能说明"两次执行分属不同的执行上下文"。
-3. **爆一次栈**：写一个无终止条件的递归，记录报错信息与大致深度。  
-   *自检*：能说出错误类型是 `RangeError`，并给出改迭代的思路。
+1. **测出当前环境的最大栈深度并对比帧大小影响**：写两个无限递归函数 `f1(n)`（无局部变量）和 `f2(n)`（函数体内声明 8 个局部变量），分别捕获 `RangeError` 并打印能到达的最大深度。  
+   **自检**：两者均抛出 `RangeError`，且 `f2` 的最大深度明显小于 `f1`（证明调用栈按字节上限而非固定层数限制）。
+2. **验证 `return promise` 与 `return await promise` 的差别**：写两个 `async` 函数 `wrapDirect()` 和 `wrapAwait()`，都在 `try/catch` 内调用一个延迟 reject 的异步函数。  
+   **自检**：`wrapDirect()` 的 `catch` 块不会被触发（异常透传给调用方），而 `wrapAwait()` 能稳定进入 `catch` 块并在 `err.stack` 中保留 `wrapAwait` 帧。
+3. **把递归深拷贝改造成显式栈迭代**：构造一条深度为 20,000 层的链表对象 `{ val: i, next: ... }`，先用普通递归遍历验证爆栈，再改成 `while` 显式栈遍历求和。  
+   **自检**：递归版抛 `RangeError`，迭代版在 50ms 内返回正确总和 `199990000`。

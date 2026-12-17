@@ -7,172 +7,399 @@ category: JavaScript学习路线
 draft: false
 ---
 
-## 作用域是"写在哪"，不是"谁调用我"
+## 1. 作用域是「写在哪」，不是「谁调用我」
 
-JS 用**词法作用域**（静态作用域）：变量在哪查找，由**代码书写位置**决定，与调用者无关。
+**结论**：JavaScript 采用**词法作用域**（Lexical Scope，又称静态作用域）。一个标识符绑定到哪一层变量，在代码**解析/编译期**就按源码嵌套位置确定下来，运行时不会因为调用方换了而改变。
+
+**机制**：按 ECMAScript 规范，引擎在每个函数创建时，会给函数对象写入一个内部槽 `[[Environment]]`，指向「声明该函数时所处的词法环境（Lexical Environment）」。每个词法环境由两部分组成：
+
+1. **环境记录（Environment Record）**：存放当前作用域里声明的所有标识符及其值（或未初始化标记）。
+2. **外层引用（`[[OuterEnv]]`）**：指向包裹它的外层词法环境；全局环境的 `[[OuterEnv]]` 为 `null`。
+
+当函数真正被调用时，引擎新建一个词法环境，并把它的 `[[OuterEnv]]` 指向函数对象上预先保存的 `[[Environment]]`——而不是调用者的词法环境。标识符解析（Identifier Resolution）从当前环境记录出发，找不到就沿 `[[OuterEnv]]` 一层层向上爬，直到全局环境仍找不到时，才会抛出 `ReferenceError`（读取未声明变量）或触发隐式全局变量（仅非严格模式下直接赋值）。
 
 ```js
-const a = 'outer';
+const scopeLabel = 'module-outer';
 
-function foo() {
-  console.log(a);      // outer —— 看书写位置，不看谁调用
+function readLabel() {
+  // 创建阶段已绑定 [[Environment]] -> 模块词法环境
+  return scopeLabel;
 }
 
-function bar() {
-  const a = 'inner';
-  foo();               // 仍然是 outer
+function callFromInner() {
+  const scopeLabel = 'callFromInner-local';
+  // 尽管调用点在 callFromInner 内部，readLabel 仍只沿自己的 [[Environment]] 查找
+  return readLabel();
 }
-bar();
+
+console.log(callFromInner()); // 'module-outer'
 ```
 
-对比动态作用域的语言（bash、早期 Lisp），`foo` 会打印 `inner`。**JS 不是**——这一条决定了闭包的行为（05 篇）。
+对比动态作用域语言（例如 Bash 函数或早期 Lisp），`callFromInner()` 里调用 `readLabel()` 会拿到 `'callFromInner-local'`。JavaScript 不是动态作用域——正是 `[[Environment]]` 的静态捕获机制，让闭包（见 05 篇）成为语言的一等特性，也让工具链能在编译期做作用域分析、变量压缩和 Tree-shaking。
 
-查找路径：当前作用域 → 外层 → … → 全局。找不到就是 `ReferenceError`（不是 `undefined`）。
+**坑与边界**：唯一能破坏词法静态分析的是**直接 `eval`** 和非严格模式的 `with` 语句。一旦作用域链上出现直接 `eval`，引擎在编译期无法确定 `eval` 字符串会不会向当前环境动态插入新绑定，只能放弃基于槽位偏移的快速查表（如 V8 的 Context Slot 优化），退化为慢路径查找。ES 模块默认处于严格模式，天然禁用 `with` 且隔离 `eval` 作用域。
+
+```js
+// 严格模式（或 ESM）下，eval 拥有独立词法环境，不会泄漏到外层
+'use strict';
+function safeEvalDemo() {
+  const x = 10;
+  eval('var leaked = 99;');
+  console.log(x);               // 10
+  console.log(typeof leaked);   // 'undefined'（严格模式下 eval 的 var 不会漏到外层）
+}
+safeEvalDemo();
+```
 
 ---
 
-## var / let / const 的三层差别
+## 2. `var` / `let` / `const` 的三层差别
 
-| | `var` | `let` | `const` |
+**结论**：`var` 与 `let`/`const` 的核心差异不是「能不能改值」，而是**归属的环境记录不同、初始化时机不同、以及在全局脚本中是否挂载到全局对象**。新代码一律默认 `const`，确实需要重新绑定时改用 `let`，彻底弃用 `var`。
+
+| 维度 | `var` | `let` | `const` |
 | --- | --- | --- | --- |
-| 作用域 | **函数作用域** | 块级 | 块级 |
-| 提升 | 提升并初始化为 `undefined` | 提升但**不初始化**（TDZ） | 同 let |
-| 重复声明 | 允许 | 报错 | 报错 |
-| 是否挂到 `window` | **是**（全局 `var`） | 否 | 否 |
-| 可重新赋值 | 是 | 是 | 否（引用不可变，内容可变） |
+| 归属作用域 | **函数作用域**（或全局） | **块级作用域**（`{}`） | **块级作用域**（`{}`） |
+| 创建阶段状态 | 登记并**立刻初始化为 `undefined`** | 登记但**保持 uninitialized（TDZ）** | 同 `let` |
+| 同作用域重复声明 | 允许（静默覆盖声明，不重置已赋值） | 语法阶段直接抛 `SyntaxError` | 语法阶段直接抛 `SyntaxError` |
+| 全局脚本是否挂到 `globalThis` | **是**（且属性 `configurable: false`） | 否（进全局声明式环境记录） | 否 |
+| 是否允许重新绑定 | 是 | 是 | 否（只锁定绑定，不冻结对象内部属性） |
 
-### 暂时性死区（TDZ）
+### 2.1 暂时性死区（TDZ）的真实边界
 
-```js
-console.log(x);   // ❌ ReferenceError: Cannot access 'x' before initialization
-let x = 1;
-```
+**结论**：TDZ 是**按执行时间**生效的，而不是按源码行号静态判定的；但它的**作用域覆盖范围**从进入该块的第一条语句就开始，一直持续到声明语句求值完毕。
 
-`let/const` 的变量在**进入作用域时已存在**，但处于"未初始化"状态，访问就报错。这比 `var` 的 `undefined` 好——它能让你立刻发现"用在了声明之前"。
-
-注意 TDZ 是**按位置**生效的：
+**机制**：在进入块级作用域的创建阶段，引擎已经为所有 `let`/`const` 建立了绑定槽位，但把状态标记为 `uninitialized`。凡是在该绑定被求值初始化之前发生的读写（哪怕只是 `typeof x`），引擎查到槽位存在且未初始化，立刻抛出 `ReferenceError: Cannot access 'x' before initialization`。
 
 ```js
-let y = 1;
+// 1) 同名遮蔽：块内声明了 let y，整个块顶部都是 y 的 TDZ，不会回退去读外层 y
+let y = 'outer';
 {
-  console.log(y);   // ❌ 报错：块内声明了 let y，所以在块内 y 从块开始就处于 TDZ
-  let y = 2;
+  try {
+    console.log(y);
+  } catch (err) {
+    console.log(err.name); // 'ReferenceError'
+  }
+  let y = 'inner';
+  console.log(y);          // 'inner'
+}
+
+// 2) TDZ 是时间概念：函数体写在声明前，但在声明后调用就完全合法
+function readLater() {
+  return laterValue;
+}
+let laterValue = 42;
+console.log(readLater());  // 42
+```
+
+一个经常被忽略的边界：**`typeof` 面对未声明变量不会报错，但面对 TDZ 变量一定会抛 `ReferenceError`**。另外，默认参数也存在独立的**参数作用域**和 TDZ：
+
+```js
+// 未声明变量：typeof 返回 'undefined'
+console.log(typeof neverDeclaredAtAll); // 'undefined'
+
+// 参数默认值从左到右求值，引用右侧尚未初始化的参数会触发 TDZ
+function badDefaults(a = b, b = 1) {
+  return [a, b];
+}
+try {
+  badDefaults();
+} catch (err) {
+  console.log(err.name, err.message); // ReferenceError: Cannot access 'b' before initialization
 }
 ```
 
-### 全局 `var` 会污染 `window`
+### 2.2 全局 `var` 为什么是真实隐患
+
+**机制**：浏览器里的非模块 `<script>` 共享同一个全局环境记录（Global Environment Record），它由**对象环境记录**（底层就是 `window`/`globalThis`）和**声明式环境记录**两部分拼成。全局 `var` 和全局 `function` 写入对象环境记录，直接成为 `globalThis` 的属性；而全局 `let`/`const`/`class` 写入声明式环境记录，不会挂到 `globalThis` 上。
 
 ```js
-var a = 1;
-let b = 2;
-console.log(window.a, window.b);   // 1, undefined
+// 在浏览器非模块脚本中：
+// var name = 'app';     // 悄悄覆盖 window.name（且 window.name 会被强制转成字符串！）
+// var top = 'banner';   // window.top 是只读属性，严格/非严格下都可能行为诡异
+
+// 在 ES 模块（.mjs 或 <script type="module">）中：
+// 顶层 var / let / const 都关在模块自己的词法环境里，绝不污染 globalThis
+var moduleScopedVar = 1;
+let moduleScopedLet = 2;
+console.log('moduleScopedVar' in globalThis); // false（ESM 下）
+console.log('moduleScopedLet' in globalThis); // false
 ```
 
-在浏览器里这是真实的污染（会覆盖同名全局属性），模块作用域里不存在这个问题。**这也是"用 `let/const`"最实际的理由之一。**
+### 2.3 `const` 锁定的是绑定，不是对象内容
+
+```js
+const config = { retries: 3, headers: { 'x-env': 'prod' } };
+config.retries = 5; // ✅ 允许：修改的是堆上对象的属性，不是 config 绑定本身
+
+// 如需真正不可变，对单层用 Object.freeze，多层需递归冻结
+const frozen = Object.freeze({ retries: 3 });
+try {
+  frozen.retries = 9; // 严格模式下直接抛 TypeError
+} catch (err) {
+  console.log(err.name); // 'TypeError'
+}
+```
 
 ---
 
-## 提升：函数声明和函数表达式不一样
+## 3. 提升的底层真相：函数声明、函数表达式与同名冲突
+
+**结论**：所谓「提升（Hoisting）」并不是引擎真的把代码搬到顶部，而是**执行上下文分「创建阶段（编译绑定）」和「执行阶段（逐行赋值）」两步**的外在表现。函数声明在创建阶段就连函数体一起初始化完成；`var` 只把名字初始化为 `undefined`；`let`/`const` 只登记名字不初始化。
+
+**机制**：当同一个作用域里同时出现函数声明和 `var` 声明时，创建阶段按固定顺序登记：
+
+1. 先处理**形参**绑定；
+2. 再处理**函数声明**（同名后声明覆盖先声明，直接绑定为函数对象）；
+3. 最后处理 **`var` 声明**（如果环境中已存在同名绑定——比如刚才的函数声明或形参——`var` 声明在创建阶段**直接跳过**，不会把它抹成 `undefined`！直到执行阶段走到赋值语句 `foo = ...` 时才真正覆盖）。
 
 ```js
-foo();            // ✅ 能跑（函数声明整体提升，含函数体）
-function foo() { console.log('decl'); }
+// 1) 函数声明整体提升，调用写在声明前也能运行
+console.log(greet('ESM')); // 'hello ESM'
+function greet(name) {
+  return `hello ${name}`;
+}
 
-bar();            // ❌ TypeError: bar is not a function
-var bar = function () { console.log('expr'); };
+// 2) var 函数表达式：只提升了 var 变量名（值为 undefined）
+try {
+  runExpr();
+} catch (err) {
+  // undefined() -> TypeError，而不是 ReferenceError
+  console.log(err.name); // 'TypeError'
+}
+var runExpr = function () {
+  return 'expr';
+};
+
+// 3) 具名函数表达式（NFE）：名字只在函数内部只读可见，外部不可见
+const factorial = function fact(n) {
+  return n <= 1 ? 1 : n * fact(n - 1);
+};
+console.log(factorial(5));     // 120
+console.log(typeof fact);      // 'undefined'
 ```
 
-`var bar` 提升的是变量名（值为 `undefined`），`bar()` 等于 `undefined()`，所以是 **TypeError** 而不是 ReferenceError。错误类型能帮你定位问题性质。
+看一个面试和线上排障都很经典的同名覆盖案例——验证「创建阶段 `var` 不会覆盖函数声明，但执行阶段的赋值会」：
 
-`const fn = () => {}` 同理，而且更糟：TDZ 会直接抛 ReferenceError。
+```js
+function conflictOrder() {
+  console.log('执行赋值前:', typeof target); // 'function'
+  var target = 'string-value';
+  console.log('执行赋值后:', typeof target); // 'string'
+  function target() {
+    return 1;
+  }
+}
+conflictOrder();
+```
+
+**坑与边界**：切忌在 `if` / `else` 块里写**块级函数声明**（`if (cond) { function f() {} }`）。在严格模式和 ESM 下，块级函数声明是块级作用域的；但在非严格模式下，为了兼容老网页，Annex B 规定了一套极其复杂的「半提升」语义（外层提前留一个 `undefined`，只有执行流真正进入那个 `if` 分支时才同步到外层）。任何需要按条件定义函数的场景，都应该写 `let fn; if (cond) { fn = () => ...; }`。
 
 ---
 
-## 循环里 var 的经典陷阱
+## 4. 循环里 `var` 与 `let` 的绑定机制
+
+**结论**：`for (var i = 0; i < 3; i++)` 里异步回调全打印 `3`，是因为三轮迭代**共享同一个变量槽位**；`for (let i = 0; i < 3; i++)` 能打印 `0, 1, 2`，是因为 ECMAScript 规范为 `for (let ...)` 专门定义了 **每轮迭代环境**（Per-Iteration Environment）复制机制。
+
+**机制**：执行 `for (let i = 0; i < 3; i++)` 时，引擎实际做了三层环境管理：
+
+1. **循环头外层环境**：初始化一次 `i = 0`。
+2. **首轮迭代环境**：创建一个新的块级词法环境，把 `i` 的当前值拷贝进来供循环体和体内的闭包捕获。
+3. **每次迭代尾声（CreatePerIterationEnvironment）**：创建下一轮的全新词法环境，把上一轮结束时 `i` 的值拷过来，再在这个**新环境**里执行 `i++` 和条件判断 `i < 3`。
+
+因此，每一轮循环里创建的闭包，其 `[[Environment]]` 指向的都是那一轮独享的词法环境记录，彼此互不干扰。
 
 ```js
-// ❌ 三个回调都打印 3
+// 1) var：只有 1 个 i，循环同步跑完后 i 已经变成 3
+const varFns = [];
 for (var i = 0; i < 3; i++) {
-  setTimeout(() => console.log(i));
+  varFns.push(() => i);
 }
+console.log('var 结果:', varFns.map((fn) => fn())); // [3, 3, 3]
 
-// ✅ let 每轮新建绑定
-for (let i = 0; i < 3; i++) {
-  setTimeout(() => console.log(i));   // 0 1 2
+// 2) let：每轮独立词法环境，每个闭包各自持有当轮的 i
+const letFns = [];
+for (let j = 0; j < 3; j++) {
+  letFns.push(() => j);
 }
+console.log('let 结果:', letFns.map((fn) => fn())); // [0, 1, 2]
+
+// 3) 历史兼容写法（IIFE 造函数作用域）—— 理解即可，新代码直接用 let
+const iifeFns = [];
+for (var k = 0; k < 3; k++) {
+  ((captured) => {
+    iifeFns.push(() => captured);
+  })(k);
+}
+console.log('IIFE 结果:', iifeFns.map((fn) => fn())); // [0, 1, 2]
 ```
 
-为什么 `var` 是 3：**只有一个 `i`**（函数作用域），循环结束时它是 3，回调在之后执行，读到的自然是 3。
-
-`let` 的行为等价于：
-
-```js
-for (let i = 0; i < 3; i++) {
-  let _i = i;             // 每轮新建一个块级绑定
-  setTimeout(() => console.log(_i));
-}
-```
-
-这也是"闭包捕获的是变量而不是值"的直接体现（05 篇展开）。
+**坑与边界**：为什么 `for (const item of list)` 合法，而 `for (const i = 0; i < 3; i++)` 会报 `TypeError: Assignment to constant variable`？因为 `for...of` / `for...in` 每轮都是**重新创建绑定并初始化**（不涉及对旧绑定重新赋值），而经典三段式 `for` 循环里的 `i++` 要对绑定做重新赋值，所以 `const` 只能在 `for...of` / `for...in` 中使用。
 
 ---
 
-## 作用域的四种形态（顺便认全）
+## 5. 作用域的五种形态与 `catch` / 模块边界
+
+除了日常最常提的函数作用域与块级作用域，现代 JavaScript 实际共有五种常见作用域形态：
+
+| 作用域形态 | 创建时机 | 关键特征 |
+| --- | --- | --- |
+| **全局作用域** | 宿主启动脚本环境 | 浏览器是 `window`，Node/WebWorker 统一用 `globalThis` |
+| **模块作用域（ESM）** | 加载每个 `.mjs` / `type="module"` 文件 | 默认严格模式，顶层声明彼此隔离，通过 `export`/`import` 显式共享 |
+| **函数作用域** | 每次调用函数 | 承载 `var`、形参、`arguments`；带默认参数时会拆出独立参数作用域 |
+| **块级作用域** | 进入 `{ ... }` / `for` / `switch` | 承载 `let`、`const`、`class` 和严格模式下的块级函数 |
+| **`catch (err)` 作用域** | 进入 `catch` 块 | `err` 仅在 `catch` 块内可见；ES2019 起允许省略 `(err)` |
+
+注意一个少有人提但真实存在的细节：**`switch` 整个花括号共用一个块级作用域**！如果两个 `case` 里都声明了同名 `let`/`const` 而不加 `{}` 包裹，直接报 `SyntaxError`：
 
 ```js
-// 1) 函数作用域
-function f() { var x = 1; }
-
-// 2) 块级作用域（let/const）
-if (true) { let y = 1; }
-
-// 3) 模块作用域（每个文件一个独立作用域，顶层不是全局）
-//    —— 这是现代代码里最常用的一种，也是"不再需要 IIFE"的原因
-
-// 4) 全局作用域（浏览器里是 window，Node 里是 globalThis）
+function handleStatus(code) {
+  switch (code) {
+    case 200: {
+      const msg = 'OK';
+      return msg;
+    }
+    case 404: {
+      const msg = 'Not Found'; // 有独立 {}，不会与 case 200 冲突
+      return msg;
+    }
+    default:
+      return 'Unknown';
+  }
+}
+console.log(handleStatus(200), handleStatus(404)); // 'OK' 'Not Found'
 ```
 
-老代码里常见的 IIFE 就是"在没有模块的年代造一个作用域"：
-
-```js
-(function () {
-  var privateVar = 1;     // 外部拿不到
-})();
-```
-
-现在直接用模块就够了——**别在新代码里写 IIFE 造作用域**。
+在 ES 模块普及之前，老项目常用 IIFE（立即执行函数表达式）包住整个文件来模拟私有作用域；现代工程中每个文件本来就是一个独立的 ESM 模块作用域，**不需要再为了防污染写 IIFE**（只有极少数需要在同步上下文里立即跑一段顶层 `async` 逻辑且环境不支持 Top-level `await` 时才会用到异步 IIFE）。
 
 ---
 
-## 常见坑
+## 6. 完整可运行 Demo：`demo-01-scope-hoisting.mjs`
+
+下面是一份零依赖的完整验证脚本，直接覆盖词法作用域、TDZ 时间/位置特性、提升冲突顺序、`for (var)` vs `for (let)`、以及严格模式隐式全局拦截。复制到本地保存为 `demo-01-scope-hoisting.mjs`，运行 `node demo-01-scope-hoisting.mjs` 即可全部通过断言。
+
+```js
+// demo-01-scope-hoisting.mjs
+// 运行方式：node demo-01-scope-hoisting.mjs
+import assert from 'node:assert/strict';
+
+// 1. 词法作用域：按书写位置查找，不按调用栈查找
+const envName = 'lexical-outer';
+function readEnv() {
+  return envName;
+}
+function invokeWithShadow() {
+  const envName = 'dynamic-inner';
+  return readEnv();
+}
+assert.equal(invokeWithShadow(), 'lexical-outer');
+
+// 2. TDZ：块内遮蔽 + 时间性验证 + typeof 陷阱
+let shadowTarget = 'outer';
+let tdzErrorName = '';
+{
+  try {
+    // 块内声明了 let shadowTarget，进入块即处于 TDZ，typeof 也会报错
+    typeof shadowTarget;
+  } catch (err) {
+    tdzErrorName = err.name;
+  }
+  let shadowTarget = 'inner';
+  assert.equal(shadowTarget, 'inner');
+}
+assert.equal(tdzErrorName, 'ReferenceError');
+assert.equal(shadowTarget, 'outer');
+
+// 函数写在 let 声明之前，但在声明初始化之后调用，不触发 TDZ
+function readAfterInit() {
+  return initializedLater;
+}
+let initializedLater = 2026;
+assert.equal(readAfterInit(), 2026);
+
+// 3. 提升优先级：函数声明 > var（创建阶段），执行阶段赋值再覆盖
+function testHoistOrder() {
+  const beforeAssign = typeof item;
+  var item = 'assigned-string';
+  const afterAssign = typeof item;
+  function item() {
+    return 'fn';
+  }
+  return [beforeAssign, afterAssign];
+}
+assert.deepEqual(testHoistOrder(), ['function', 'string']);
+
+// 4. var 函数表达式调用报 TypeError，而未声明调用报 ReferenceError
+let exprErrName = '';
+try {
+  notYetAssigned();
+} catch (err) {
+  exprErrName = err.name;
+}
+var notYetAssigned = () => 'ok';
+assert.equal(exprErrName, 'TypeError');
+
+// 5. 循环绑定：var 共享同一槽位 vs let 每轮新建词法环境
+const capturedVar = [];
+for (var i = 0; i < 3; i++) {
+  capturedVar.push(() => i);
+}
+const capturedLet = [];
+for (let j = 0; j < 3; j++) {
+  capturedLet.push(() => j);
+}
+assert.deepEqual(capturedVar.map((fn) => fn()), [3, 3, 3]);
+assert.deepEqual(capturedLet.map((fn) => fn()), [0, 1, 2]);
+
+// 6. ESM 默认严格模式：顶层 var 不挂 globalThis，未声明赋值直接报错
+var topLevelModuleVar = 'isolated';
+assert.equal('topLevelModuleVar' in globalThis, false);
+let implicitGlobalErr = '';
+try {
+  // eslint-disable-next-line no-undef
+  undeclaredAssign = 123;
+} catch (err) {
+  implicitGlobalErr = err.name;
+}
+assert.equal(implicitGlobalErr, 'ReferenceError');
+
+console.log('✅ demo-01-scope-hoisting 全部 6 组断言通过');
+```
+
+---
+
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 循环里回调都拿到最后一个值 | `var` 函数作用域 | 改 `let`，或用 `forEach` 的形参 |
-| `Cannot access 'x' before initialization` | TDZ | 把声明提前；或确认是否重复声明了同名 `let` |
-| 函数调用报 `not a function` | `var` 提升为 `undefined` | 用函数声明，或把调用放到赋值之后 |
-| 全局变量互相覆盖 | `var` 挂到 `window` | 用 `let/const` 或模块 |
-| `if` 块里声明的变量外面拿不到 | `let` 块级作用域 | 把声明提到外层 |
-| for 循环里 `const` 报错 | 每次迭代要重新赋值 | 循环变量用 `let`，或改用 `for...of` |
+| 循环里的定时器/事件回调都拿到最后一个值 | `var` 是函数作用域，多轮迭代共用同一个变量槽位 | 改成 `let`，或使用 `for...of` / 数组高阶方法 |
+| `Cannot access 'x' before initialization` | 访问了处于 TDZ 的 `let`/`const`（常见于块内同名遮蔽或默认参数右引用） | 把声明提到使用点之前，或避免内层与外层同名遮蔽 |
+| `typeof x` 意外抛 `ReferenceError` | `x` 在当前块内用 `let`/`const` 声明但尚未初始化，处于 TDZ | 不要对可能处于 TDZ 的变量用 `typeof` 探活 |
+| 调用函数报 `TypeError: fn is not a function` | `var fn = () => {}` 只提升了变量名并初始化为 `undefined` | 改用函数声明，或把调用放到 `const` 赋值语句之后 |
+| 浏览器全局脚本里 `var name = 123` 变成 `'123'` | 全局 `var` 挂在 `window` 上，撞上了 `window.name` 的字符串 setter | 改用 ES 模块（`type="module"`）和 `const`/`let` |
+| `switch` 两个 `case` 里都写 `const msg` 报语法错误 | `switch` 整个主体共享同一个块级作用域 | 给每个需要声明变量的 `case` 加上 `{ ... }` |
+| `for (const i = 0; i < 3; i++)` 报 `TypeError` | `i++` 试图对 `const` 绑定重新赋值 | 计数循环用 `let`；遍历集合用 `for (const x of list)` |
+| 非严格模式脚本里拼错变量名没报错反而污染全局 | 非严格模式给未声明变量赋值会隐式挂到 `globalThis` | 始终使用 ESM 或在文件顶部开启 `'use strict'` + ESLint `no-undef` |
 
 ---
 
-## 验收清单
+## 8. 验收清单
 
-- [ ] 能解释"词法作用域"与调用者的无关性，并举一个例子
-- [ ] 能说清 `var` 与 `let` 在提升上的差别（`undefined` vs TDZ）
-- [ ] 知道全局 `var` 会挂到 `window`，并说明为什么要避免
-- [ ] 能解释循环里 `var` 的陷阱，并写出 `let` 版本
-- [ ] 遇到 `ReferenceError` 与 `TypeError` 能判断是"未声明"还是"值不对"
-- [ ] 新代码里没有 IIFE 造作用域（用模块代替）
+- [ ] 能画出 `[[Environment]]` 与 `[[OuterEnv]]` 的查找链，解释词法作用域为什么与调用者无关
+- [ ] 能完整说清 `var`/`let`/`const` 在作用域、创建阶段初始化状态（`undefined` vs TDZ）、全局对象挂载上的三层差异
+- [ ] 能解释为什么 TDZ 是「时间概念」以及为什么 `typeof` 在 TDZ 中依然会抛 `ReferenceError`
+- [ ] 看到 `ReferenceError` 与 `TypeError` 时，能立刻分辨是「未声明/TDZ」还是「已提升为 `undefined` 后被当函数调用」
+- [ ] 能说明 `for (let i = 0; ...)` 每轮新建迭代环境的机制，以及为什么 `for (const x of list)` 合法而计数 `const` 非法
+- [ ] 本地成功运行 `node demo-01-scope-hoisting.mjs` 且 6 组断言全绿
+- [ ] 当前项目代码里不再使用 `var` 或手写 IIFE 造模块作用域
 
 ---
 
-## 练习
+## 9. 练习
 
-1. **预测输出**：写一段"外层 `let a`、内层块再 `let a` 并在声明前打印"的代码，先猜再跑。  
-   *自检*：能解释 TDZ 是"进入块就开始"而不是"到声明那一行才开始"。
-2. **改造一段老代码**：把项目里一个用 `var` 的循环回调改成 `let`，再用 `var` + IIFE 复现旧行为，对比两者。  
-   *自检*：能说出 IIFE 为什么也能修好（它给每轮造了独立作用域）。
-3. **制造一次隐式全局污染**：在非严格模式下写 `x = 1`（不声明），看 `window.x` 是否存在；再加 `'use strict'` 观察报错。  
-   *自检*：能说明"模块默认是严格模式"，所以这种 bug 在模块里不会出现。
+1. **验证 TDZ 的遮蔽与时间边界**：写两段代码，第一段在外层声明 `let a = 1`，内层块在 `let a = 2` 前打印 `typeof a`；第二段先定义函数 `const getA = () => a`，再声明 `let a = 2` 后调用 `getA()`。  
+   **自检**：第一段必须抛出 `ReferenceError`（说明 TDZ 从块顶部生效且 `typeof` 不豁免），第二段必须输出 `2`（说明 TDZ 按执行时机判定）。
+2. **排查同名函数与 `var` 提升顺序**：写出包含 `var x = 1` 与 `function x() {}` 的函数，分别在赋值前、赋值后打印 `typeof x`，再把 `var x = 1` 改成无赋值的 `var x;` 对比结果。  
+   **自检**：有赋值时输出 `'function'` → `'number'`；只有 `var x;` 无赋值时两次都输出 `'function'`，并能用创建阶段登记顺序解释原因。
+3. **对比 ESM 与非严格脚本的全局行为**：分别用 `node -e "x = 1; console.log(globalThis.x)"` 和 `node --input-type=module -e "x = 1"` 运行同一句隐式赋值。  
+   **自检**：前者打印 `1`（污染了 `globalThis`），后者抛出 `ReferenceError: x is not defined`，能说明 ESM 默认开启严格模式且拥有独立模块作用域。

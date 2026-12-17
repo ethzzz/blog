@@ -7,197 +7,429 @@ category: JavaScript学习路线
 draft: false
 ---
 
-## 纯函数：同一个输入永远同一个输出，且不改外部
+## 1. 纯函数与引用透明：工程价值在于「可测、可缓存、可并行」
+
+**结论**：一个函数满足两条硬条件才是**纯函数（Pure Function）**：① 相同输入永远返回相同输出（确定性，不依赖外部可变状态、`Date.now()`、`Math.random()`）；② 不产生可观察副作用（不修改入参对象、不改全局变量、不发网络请求、不写 DOM/磁盘）。
+
+**机制（引用透明性，Referential Transparency）**：因为纯函数的返回值只由参数决定，调用表达式 `calcTax(100, 0.06)` 可以被它的计算结果 `6` 无损替换而不影响程序任何其他部分。这直接解锁三项工程能力：
+
+1. **零 Mock 单元测试**：不需要起浏览器、不需要 stub 全局状态，输入对象 → 断言返回值；
+2. **安全记忆化（Memoization）**：只要参数没变，直接返回上次缓存的结果；
+3. **无并发竞态与可重放**：React 严格模式故意在开发态把组件渲染和 reducer 执行两遍，就是为了暴露不纯函数里的隐藏副作用。
 
 ```js
-// ✅ 纯：只依赖参数，只返回结果
-const add = (a, b) => a + b;
-
-// ❌ 不纯：读了外部变量
-let base = 1;
-const addBase = (a) => a + base;
-
-// ❌ 不纯：改了参数（副作用）
-const pushItem = (arr, x) => { arr.push(x); return arr; };
-```
-
-纯函数的价值不在"优雅"，在**可测试与可推演**：不用 mock、不用担心调用顺序、可以随意缓存。
-
-实践中不必追求 100% 纯——**把副作用（请求、DOM、存储）挤到边界，核心逻辑保持纯**，这一条就能让测试成本降一个量级。
-
----
-
-## 高阶函数：接收或返回函数
-
-`map` / `filter` / `reduce` 本身就是高阶函数（接收函数）。自己写高阶函数的三个典型：
-
-```js
-// 1. once：只执行一次
-const once = (fn) => {
-  let called = false;
-  let result;
-  return (...args) => {
-    if (!called) { called = true; result = fn(...args); }
-    return result;
+// ✅ 纯函数：只依赖参数，返回全新对象，不触碰外部与入参
+function applyDiscount(cart, rate) {
+  return {
+    ...cart,
+    total: Math.round(cart.total * (1 - rate)),
   };
-};
+}
 
-// 2. memoize：缓存结果（注意：只适合纯函数）
-const memoize = (fn) => {
-  const cache = new Map();
-  return (...args) => {
-    const key = JSON.stringify(args);      // 简单场景够用；复杂参数要用自定义 key
-    if (cache.has(key)) return cache.get(key);
-    const v = fn(...args);
-    cache.set(key, v);
-    return v;
-  };
-};
+// ❌ 不纯 1：依赖隐式外部时间（今天跑通，明天单测失败）
+function isExpiredBad(expiresAt) {
+  return Date.now() > expiresAt;
+}
 
-// 3. throttle：固定频率执行
-const throttle = (fn, wait = 200) => {
-  let last = 0;
-  return (...args) => {
-    const now = Date.now();
-    if (now - last >= wait) { last = now; fn(...args); }
-  };
-};
-```
+// ✅ 改造为纯函数：把变化的世界状态（now）显式作为参数注入
+function isExpired(expiresAt, now) {
+  return now > expiresAt;
+}
 
-`memoize` 的坑：**参数是对象时 `JSON.stringify` 顺序不稳定**，且大对象开销高。生产里用"第一个参数做 key"或显式传 key 更稳。
-
----
-
-## 柯里化 vs 偏应用
-
-```js
-// 柯里化：把一个多参函数变成"一次一个参数"的链
-const curry = (fn) => {
-  const arity = fn.length;
-  return function inner(...args) {
-    return args.length >= arity ? fn(...args) : (...rest) => inner(...args, ...rest);
-  };
-};
-
-const add3 = curry((a, b, c) => a + b + c);
-add3(1)(2)(3);      // 6
-add3(1, 2)(3);      // 6
-add3(1, 2, 3);      // 6
-
-// 偏应用：先固定部分参数，得到一个新函数（不要求一次一个）
-const partial = (fn, ...preset) => (...rest) => fn(...preset, ...rest);
-const withBase = partial(fetchJson, '/api');   // 固定 base
-```
-
-实际用途主要是**配置化**：把"变化的部分"参数化，把"稳定的部分"固化。
-
-```js
-// 例：统一的请求封装
-const request = curry((base, method, path, body) => fetch(base + path, { method, body }));
-const apiRequest = request('/api');
-const get = apiRequest('GET');
-const post = apiRequest('POST');
-```
-
----
-
-## 组合：`compose` 与 `pipe`
-
-```js
-const compose = (...fns) => (x) => fns.reduceRight((v, f) => f(v), x);  // 右 → 左（数学写法）
-const pipe = (...fns) => (x) => fns.reduce((v, f) => f(v), x);          // 左 → 右（可读性好）
-
-const normalize = pipe(trim, toLowerCase, removeSpaces);
-normalize('  Hello World ');   // 'helloworld'
-```
-
-记忆：**`compose` 从右往左（f(g(x))），`pipe` 从左往右（x → f → g）**。业务里 `pipe` 更好读。
-
----
-
-## 不可变更新：三种做法
-
-```js
-// 1. 展开（浅）
-const next = { ...state, user: { ...state.user, name: 'a' } };
-
-// 2. 数组方法（不改原数组）
-const added = [...list, item];
-const removed = list.filter((x) => x.id !== id);
-const updated = list.map((x) => (x.id === id ? { ...x, done: true } : x));
-
-// 3. 深拷贝
-const clone = structuredClone(state);        // 原生，支持 Map/Set/Date
-const clone2 = JSON.parse(JSON.stringify(state));  // ❌ 丢 Date/undefined/函数，且不支持循环引用
-```
-
-`JSON.parse(JSON.stringify(x))` 的四个坑：`Date` 变字符串、`undefined`/函数被丢、`NaN`/`Infinity` 变 `null`、循环引用直接抛错。**新代码用 `structuredClone`。**
-
-`Immer` 的价值：让你"用可变写法产生不可变结果"（`produce`），代价是多一层库与 Proxy 开销。
-
----
-
-## 性能陷阱：链式调用与 reduce 展开
-
-```js
-// ❌ 遍历三次 + 三个中间数组
-const result = list
-  .filter((x) => x.active)
-  .map((x) => x.name)
-  .slice(0, 10);
-
-// ✅ 一次遍历（数据量大时差距明显）
-const result2 = [];
-for (const x of list) {
-  if (!x.active) continue;
-  result2.push(x.name);
-  if (result2.length === 10) break;
+// ❌ 不纯 2：原地修改入参数组（调用方排查数据被篡改会非常痛苦）
+function appendItemBad(list, item) {
+  list.push(item);
+  return list;
 }
 ```
 
-```js
-// ❌ O(n²)：每次展开都复制整个对象
-const acc = items.reduce((o, it) => ({ ...o, [it.id]: it }), {});
-
-// ✅ O(n)：原地写（这是新建对象，不算修改入参）
-const map = items.reduce((o, it) => { o[it.id] = it; return o; }, {});
-// 或直接用 Object.fromEntries
-const map2 = Object.fromEntries(items.map((it) => [it.id, it]));
-```
-
-判断标准：**数据量 < 1 千时随便写；上万条时链式风格要改成一次遍历。**
+**工程实践原则（Functional Core, Imperative Shell）**：真实业务不可能 100% 无副作用。正确架构是把 I/O、时钟、随机数、DOM 操作全部挤在最外层「壳（Shell）」，把价格计算、状态转移、权限判定、数据聚合等核心逻辑写成**纯函数内核（Core）**。
 
 ---
 
-## 常见坑
+## 2. 高阶函数：用函数抽象「控制流」而不是抽象「数据」
+
+**结论**：高阶函数（HOF）是指**接收函数作为参数，或返回一个新函数**的函数。它的核心价值是把重复出现的控制流模式（只执行一次、缓存、限频、重试、权限包装）抽离出来复用，让业务函数保持单一职责。
+
+```js
+// 1) once：保证昂贵初始化只执行一次，后续直接复用结果
+function once(fn) {
+  let done = false;
+  let value;
+  return function (...args) {
+    if (!done) {
+      done = true;
+      value = fn.apply(this, args);
+    }
+    return value;
+  };
+}
+
+// 2) memoize：支持自定义 keyResolver + 最大容量上限
+function memoize(fn, { keyResolver = (arg) => arg, maxSize = 200 } = {}) {
+  const cache = new Map();
+  return function (...args) {
+    const key = keyResolver(...args);
+    if (cache.has(key)) return cache.get(key);
+    const result = fn.apply(this, args);
+    if (cache.size >= maxSize) {
+      cache.delete(cache.keys().next().value);
+    }
+    cache.set(key, result);
+    return result;
+  };
+}
+
+// 3) throttle：固定窗口限频（支持可选尾调用，保证最后一次输入不丢）
+function throttle(fn, wait = 200) {
+  let lastInvoke = 0;
+  let timer = null;
+  return function (...args) {
+    const now = Date.now();
+    const remain = wait - (now - lastInvoke);
+    if (remain <= 0) {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      lastInvoke = now;
+      fn.apply(this, args);
+    } else if (!timer) {
+      timer = setTimeout(() => {
+        lastInvoke = Date.now();
+        timer = null;
+        fn.apply(this, args);
+      }, remain);
+    }
+  };
+}
+```
+
+**坑与边界**：手写 `memoize` 最大的坑是用 `JSON.stringify(args)` 当默认缓存键：
+- `{ a: 1, b: 2 }` 和 `{ b: 2, a: 1 }` 序列化出来的字符串不同，导致莫名其妙缓存未命中；
+- 函数参数含 `undefined`、循环引用或 `BigInt` 时，`JSON.stringify` 要么失真要么直接抛 `TypeError`；
+- 生产里优先让调用方传明确的 `keyResolver`，或者单对象入参时直接用 `WeakMap` 按对象引用缓存（像 `reselect` 那样）。
+
+---
+
+## 3. 柯里化（Currying）vs 偏应用（Partial Application）
+
+**结论**：两者经常被混用，其实差别非常明确——**柯里化**是把一个 `n` 元函数自动拆解成可逐个接收参数、收满 `fn.length` 个才求值的函数链；**偏应用**是一次性预先固定若干个参数，直接返回一个接收剩余参数的新函数（不要求逐个传参，也不依赖 `fn.length`）。
+
+```js
+// 柯里化：支持一次传 1 个，也支持一次传多个（实用型自动柯里化）
+function curry(fn) {
+  return function curried(...args) {
+    if (args.length >= fn.length) {
+      return fn.apply(this, args);
+    }
+    return function (...more) {
+      return curried.apply(this, [...args, ...more]);
+    };
+  };
+}
+
+const formatLog = curry((level, moduleName, message) => `[${level}][${moduleName}] ${message}`);
+const authWarn = formatLog('WARN')('Auth');
+console.log(authWarn('token expiring')); // '[WARN][Auth] token expiring'
+
+// 偏应用：不依赖 fn.length，适合带默认参数或剩余参数 (...rest) 的函数
+function partial(fn, ...preset) {
+  return function (...later) {
+    return fn.apply(this, [...preset, ...later]);
+  };
+}
+
+function buildUrl(base, path, query = '') {
+  return `${base}${path}${query ? `?${query}` : ''}`;
+}
+const apiUrl = partial(buildUrl, 'https://haolo.cloud/api');
+console.log(apiUrl('/users', 'page=1')); // 'https://haolo.cloud/api/users?page=1'
+```
+
+**坑与边界**：`curry` 依赖 `fn.length` 判断参数个数，但 JS 规范规定：**一旦函数形参出现默认值或 `...rest` 剩余参数，`fn.length` 只统计第一个默认参数之前的形参个数**！例如 `((a, b = 1, c) => {}).length` 是 `1` 而不是 `3`。遇到不定参或默认参函数，直接用 `partial` 或显式传 `arity`（如 `curry(fn, 3)`）。
+
+---
+
+## 4. 函数组合：`compose`、`pipe` 与异步管道 `pipeAsync`
+
+**结论**：把复杂的数据转换拆成若干个「单输入、单输出」的纯函数，再用 `pipe` 按从左到右的数据流向串起来，既消除临时变量噪音，又方便单独测试每个阶段。
+
+- **`compose(f, g, h)(x)`**：从右向左执行，对应数学公式 $f(g(h(x)))$；
+- **`pipe(h, g, f)(x)`**：从左向右执行，对应人眼阅读顺序与 Shell 管道 `x | h | g | f`，业务代码里**强烈优先 `pipe`**。
+
+```js
+const compose = (...fns) => (input) => fns.reduceRight((acc, fn) => fn(acc), input);
+const pipe = (...fns) => (input) => fns.reduce((acc, fn) => fn(acc), input);
+
+// 异步管道：同时兼容同步和返回 Promise 的步骤
+const pipeAsync = (...fns) => (input) =>
+  fns.reduce((chain, fn) => chain.then(fn), Promise.resolve(input));
+
+const cleanTitle = pipe(
+  (s) => s.trim(),
+  (s) => s.replace(/\s+/g, ' '),
+  (s) => s.toLowerCase(),
+);
+console.log(cleanTitle('  Hello   JS  World  ')); // 'hello js world'
+```
+
+**调试组合链的小技巧**：写一个不改变数据的透明探针函数 `tap`，插在管道任意两个步骤之间就能看中间值，无需拆散整个 `pipe`：
+
+```js
+const tap = (label) => (val) => {
+  console.log(label, val);
+  return val; // 原样透传
+};
+// pipe(parse, tap('after-parse'), filterValid, tap('after-filter'), summarize)
+```
+
+---
+
+## 5. 不可变更新：ES2023 原生非破坏方法与 `structuredClone`
+
+**结论**：不可变（Immutability）的核心收益是**可以用 O(1) 引用比较 `prev !== next` 判定数据是否变化**（React `memo` / Zustand / Redux 都依赖这一点）。现代 JS 已经补齐了原生非破坏性数组 API 和深拷贝 API，几乎不再需要手写笨重的 `slice` / `JSON.parse(JSON.stringify(...))`。
+
+### 5.1 ES2023 四个「只返回新数组、绝不改原数组」的新方法
+
+| 传统会原地修改的方法（危险） | ES2023 不可变替代（安全） | 用途 |
+| --- | --- | --- |
+| `arr.sort(cmp)` | **`arr.toSorted(cmp)`** | 排序并保留原数组 |
+| `arr.reverse()` | **`arr.toReversed()`** | 反转并保留原数组 |
+| `arr.splice(i, del, ...add)` | **`arr.toSpliced(i, del, ...add)`** | 增删切片并保留原数组 |
+| `arr[i] = val` | **`arr.with(i, val)`** | 替换指定索引元素（支持负索引 `-1`） |
+
+```js
+const scores = [30, 10, 20];
+const sorted = scores.toSorted((a, b) => a - b);
+const replaced = scores.with(-1, 99);
+
+console.log(scores);   // [30, 10, 20]（原数组纹丝不动）
+console.log(sorted);   // [10, 20, 30]
+console.log(replaced); // [30, 10, 99]
+```
+
+### 5.2 深拷贝：`structuredClone` vs `JSON.parse(JSON.stringify)` 的完整对比
+
+| 特性 | `JSON.parse(JSON.stringify(x))` | 原生 `structuredClone(x)` |
+| --- | --- | --- |
+| `Date` / `RegExp` / `Map` / `Set` | ❌ `Date` 变字符串，`Map`/`Set`/`RegExp` 变 `{}` | ✅ 完整保留类型与内容 |
+| `undefined` / `NaN` / `Infinity` | ❌ `undefined` 丢失，`NaN`/`Infinity` 变 `null` | ✅ 完整保留 |
+| 循环引用（`a.self = a`） | ❌ 直接抛 `TypeError` | ✅ 正确还原循环引用结构 |
+| `TypedArray` / `ArrayBuffer` | ❌ 损坏 | ✅ 完整拷贝（还支持 `transfer` 零拷贝转移） |
+| 函数 / Symbol / DOM 节点 / 原型链 | ❌ 丢弃或报错 | ❌ 函数、Symbol 抛 `DataCloneError`，丢弃自定义类原型 |
+
+```js
+const original = {
+  createdAt: new Date('2026-10-26T00:00:00Z'),
+  tags: new Set(['js', 'fp']),
+  score: Number.NaN,
+};
+original.self = original; // 循环引用
+
+const cloned = structuredClone(original);
+console.log(cloned !== original);              // true
+console.log(cloned.createdAt instanceof Date); // true
+console.log(cloned.tags instanceof Set);       // true
+console.log(Number.isNaN(cloned.score));       // true
+console.log(cloned.self === cloned);           // true
+```
+
+---
+
+## 6. 两个隐蔽的函数式性能陷阱：多遍中间数组与 `reduce` 展开 `O(n²)`
+
+**结论**：函数式链式写法在数据量低于 1,000 条时可读性极佳；但一旦进入**上万条数据或高频渲染热路径**，必须警惕两类数量级退化。
+
+### 陷阱 1：`filter().map().slice()` 分配多个整长中间数组
+
+对 10 万条记录连续调用 `.filter().map().slice(0, 10)`，即使你只要前 10 条，它也会完整扫描 10 万条并分配两份庞大的中间数组。改为单次 `for...of` 加提前 `break`，耗时和内存分配都直接下降几十倍：
+
+```js
+// ❌ 全量扫描 + 分配两个完整中间数组
+function topActiveSlow(users, limit = 10) {
+  return users
+    .filter((u) => u.active)
+    .map((u) => u.name)
+    .slice(0, limit);
+}
+
+// ✅ 单次扫描 + 凑满即停 + 零中间数组
+function topActiveFast(users, limit = 10) {
+  const out = [];
+  for (const u of users) {
+    if (!u.active) continue;
+    out.push(u.name);
+    if (out.length === limit) break;
+  }
+  return out;
+}
+```
+
+### 陷阱 2：`reduce` 里每次 `{ ...acc, [id]: item }` 导致 `O(n²)`
+
+```js
+// ❌ O(n²)：第 k 轮复制前面 k-1 个键，10,000 条数据要做 ~50,000,000 次属性拷贝！
+function indexBySlow(items) {
+  return items.reduce((acc, item) => ({ ...acc, [item.id]: item }), {});
+}
+
+// ✅ O(n)：acc 是本函数新创建的局部对象，原地写入不构成对外副作用！
+function indexByFast(items) {
+  const out = Object.create(null);
+  for (const item of items) {
+    out[item.id] = item;
+  }
+  return out;
+}
+```
+
+**关键观念**：函数式编程禁止的是**修改调用方传入的外部对象**，而不是禁止修改函数内部刚刚 `new` 出来的临时累积容器！在函数内部原地构造新对象并返回，对外依然是 100% 纯函数。
+
+---
+
+## 7. 完整可运行 Demo：`demo-09-functional.mjs`
+
+保存为 `demo-09-functional.mjs`，运行 `node demo-09-functional.mjs`，验证纯函数隔离、`once`/`memoize`/`curry`/`partial`/`pipe`/`pipeAsync`、ES2023 不可变数组方法、`structuredClone` 循环引用，以及单次遍历与 `O(n)` 建索引的正确性与耗时差距。
+
+```js
+// demo-09-functional.mjs
+// 运行方式：node demo-09-functional.mjs
+import assert from 'node:assert/strict';
+
+// 1. once & memoize（带自定义 keyResolver，避免对象键顺序问题）
+function once(fn) {
+  let done = false;
+  let val;
+  return (...args) => {
+    if (!done) {
+      done = true;
+      val = fn(...args);
+    }
+    return val;
+  };
+}
+
+let initRuns = 0;
+const loadOnce = once(() => ({ seq: ++initRuns }));
+assert.equal(loadOnce(), loadOnce());
+assert.equal(initRuns, 1);
+
+function memoize(fn, keyResolver) {
+  const cache = new Map();
+  let misses = 0;
+  const wrapped = (...args) => {
+    const key = keyResolver(...args);
+    if (cache.has(key)) return cache.get(key);
+    misses += 1;
+    const res = fn(...args);
+    cache.set(key, res);
+    return res;
+  };
+  wrapped.misses = () => misses;
+  return wrapped;
+}
+
+const canonicalKey = (obj) =>
+  JSON.stringify(Object.keys(obj).sort().map((k) => [k, obj[k]]));
+const calcPrice = memoize(({ qty, unit }) => qty * unit, canonicalKey);
+assert.equal(calcPrice({ qty: 3, unit: 50 }), 150);
+assert.equal(calcPrice({ unit: 50, qty: 3 }), 150); // 键顺序不同仍命中缓存
+assert.equal(calcPrice.misses(), 1);
+
+// 2. curry & partial & pipe & pipeAsync
+const curry = (fn) =>
+  function curried(...args) {
+    return args.length >= fn.length
+      ? fn(...args)
+      : (...rest) => curried(...args, ...rest);
+  };
+const add3 = curry((a, b, c) => a + b + c);
+assert.equal(add3(1)(2)(3), 6);
+assert.equal(add3(1, 2)(3), 6);
+
+const pipe = (...fns) => (x) => fns.reduce((v, f) => f(v), x);
+const pipeAsync = (...fns) => (x) => fns.reduce((p, f) => p.then(f), Promise.resolve(x));
+
+const slugify = pipe(
+  (s) => s.trim(),
+  (s) => s.toLowerCase(),
+  (s) => s.replace(/\s+/g, '-'),
+);
+assert.equal(slugify('  Hello  FP World  '), 'hello-fp-world');
+
+const asyncResult = await pipeAsync(
+  async (n) => n + 10,
+  (n) => n * 2,
+  async (n) => `val=${n}`,
+)(5);
+assert.equal(asyncResult, 'val=30');
+
+// 3. ES2023 不可变数组 API 与 structuredClone
+const raw = [3, 1, 2];
+assert.deepEqual(raw.toSorted((a, b) => a - b), [1, 2, 3]);
+assert.deepEqual(raw.with(1, 99), [3, 99, 2]);
+assert.deepEqual(raw, [3, 1, 2]); // 原数组未被修改
+
+const cyclic = { at: new Date('2026-01-01T00:00:00Z'), set: new Set([1, 2]), n: Number.NaN };
+cyclic.self = cyclic;
+const cloned = structuredClone(cyclic);
+assert.equal(cloned.at instanceof Date, true);
+assert.equal(cloned.set.has(2), true);
+assert.equal(Number.isNaN(cloned.n), true);
+assert.equal(cloned.self === cloned, true);
+
+// 4. 性能对比：O(n²) reduce 展开 vs O(n) 局部写入（2,500 条即可肉眼看出数量级差距）
+const records = Array.from({ length: 2500 }, (_, i) => ({ id: `k_${i}`, v: i }));
+const t0 = performance.now();
+const slowMap = records.reduce((acc, item) => ({ ...acc, [item.id]: item }), {});
+const slowMs = performance.now() - t0;
+
+const t1 = performance.now();
+const fastMap = Object.create(null);
+for (const item of records) fastMap[item.id] = item;
+const fastMs = performance.now() - t1;
+
+assert.equal(slowMap.k_2499.v, 2499);
+assert.equal(fastMap.k_2499.v, 2499);
+console.log(
+  `✅ demo-09-functional 全部 4 组断言通过 | 2500 条索引耗时: spread=${slowMs.toFixed(2)}ms vs direct=${fastMs.toFixed(2)}ms`,
+);
+```
+
+---
+
+## 8. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| `memoize` 结果错乱 | 参数是对象且 key 不稳定 | 自定义 key 或用第一个参数 |
-| reduce 里展开对象，几万条卡死 | 每次迭代复制整个累积对象 | 原地赋值或 `Object.fromEntries` |
-| 改数组后原数组也变了 | 用了 `sort/splice/push` | 先 `[...arr]` 或用 `toSorted`（新 API） |
-| 深拷贝丢 Date | 用了 JSON 序列化 | `structuredClone` |
-| 组合函数调试困难 | 匿名函数链 | 每步命名，或拆成变量 |
-| 纯函数里发请求 | 副作用混入 | 把副作用推到边界层 |
+| `memoize` 传相同内容的对象却反复未命中 | `JSON.stringify` 对对象键顺序敏感 | 使用规范化键函数、只按主标量字段做 key 或用 `WeakMap` |
+| `curry` 包裹带默认参数的函数提前触发执行 | `fn.length` 只统计第一个默认参数之前的形参个数 | 改用 `partial`，或显式传入目标 `arity` 参数 |
+| `reduce` 汇总几千条数据直接把页面卡死 | 每次迭代 `{ ...acc, [k]: v }` 产生 $O(n^2)$ 拷贝 | 局部新对象直接原地赋值 `acc[k] = v` 或用 `Object.fromEntries` |
+| 对 React state 数组调 `.sort()` 后页面不重渲染 | `Array.prototype.sort` 原地修改并返回同一引用 | 改用 ES2023 `arr.toSorted()` 或先 `[...arr].sort()` |
+| 深拷贝后 `Date` 变成字符串、`Map` 变成 `{}` | 使用了 `JSON.parse(JSON.stringify(...))` | 改用原生 `structuredClone`，含函数字段时手工按层拷贝 |
+| `structuredClone` 报 `DataCloneError` | 对象里混入了函数、DOM 节点或 Symbol 值 | 先把纯数据字段与行为方法拆开，只拷贝纯数据快照 |
+| 10 万条列表 `.filter().map().slice(0, 10)` 耗时飙升 | 生成两个十万级中间数组且无法提前终止 | 改成单次 `for...of` 循环 + 凑满立即 `break` |
 
 ---
 
-## 验收清单
+## 9. 验收清单
 
-- [ ] 能写出 `once` / `memoize` / `throttle` 三个高阶函数
-- [ ] 能说清柯里化与偏应用的区别，并各举一例
-- [ ] 能说清 `compose` 与 `pipe` 的方向差异
-- [ ] 不可变更新用 `structuredClone`，没有用 JSON 深拷贝
-- [ ] 知道链式调用会多次遍历，大数据量时改一次遍历
-- [ ] 项目里 reduce 没有"每次展开累积对象"的写法
+- [ ] 能用两条判据定义纯函数，并实践「核心逻辑纯函数、副作用推到边界层」
+- [ ] 能手写带 `maxSize` / `keyResolver` 的 `memoize`、带尾调用的 `throttle`，以及 `once`
+- [ ] 能讲清柯里化与偏应用的区别，并避开默认参数导致的 `fn.length` 陷阱
+- [ ] 能写出 `compose`、`pipe`、`pipeAsync` 和 `tap` 调试探针
+- [ ] 熟练使用 ES2023 非破坏数组方法（`toSorted`/`toReversed`/`toSpliced`/`with`）和 `structuredClone`
+- [ ] 能一眼识别代码中的 `reduce` 对象展开 $O(n^2)$ 陷阱并改写成 $O(n)$
+- [ ] 本地运行 `node demo-09-functional.mjs` 全部断言通过
 
 ---
 
-## 练习
+## 10. 练习
 
-1. **写 memoize 并踩坑**：先用 `JSON.stringify` 做 key，传两个属性顺序不同的对象，观察缓存未命中。  
-   *自检*：能说明"为什么对象做 key 需要规范化"。
-2. **对比遍历次数**：10 万条数据分别用 `filter+map+slice` 与单次 `for` 实现，测耗时。  
-   *自检*：能给出两个数字，并解释中间数组的分配成本。
-3. **修一个 reduce O(n²)**：把展开式 reduce 改成原地赋值，从 10 万条数据看耗时变化。  
-   *自检*：能说明"每次展开都是 O(n) 复制"。
+1. **给 `memoize` 补齐规范化 Key 与 LRU 上限**：写一个 `memoize(fn, { keyResolver, maxSize })`，验证 `{ a: 1, b: 2 }` 与 `{ b: 2, a: 1 }` 命中同一缓存，且写入第 `maxSize + 1` 条时淘汰最旧记录。  
+   **自检**：原始计算函数调用计数严格等于去重后的有效未命中次数，缓存 `size` 永不超过 `maxSize`。
+2. **用 `pipeAsync` 拼一条数据清洗管线**：串接 4 步——异步加载模拟数据 → 过滤无效项 → 按字段分组 → 计算汇总均值，中间插入 `tap` 打印每步条数。  
+   **自检**：能独立对中间任意一步写纯函数单测，且整条管线返回预期聚合对象。
+3. **量化对比 `filter+map+slice` 与单次 `for...of`**：构造 20 万条数组，取前 20 条满足条件记录，用 `performance.now()` 跑 5 次取中位数对比两种写法。  
+   **自检**：单次 `for...of` 耗时必须明显低于链式写法（通常快 10 倍以上），并能说出原因在于「零中间数组 + 早停」。

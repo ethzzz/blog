@@ -7,185 +7,448 @@ category: JavaScript学习路线
 draft: false
 ---
 
-## 定义要精确：闭包不是"函数里套函数"
+## 1. 准确定义：闭包不是「函数里套函数」
 
-闭包 = **函数 + 它被创建时所在的作用域**。任何函数只要引用了外层变量，就形成了闭包——**哪怕没有嵌套函数**。
+**结论**：闭包（Closure）= **函数对象 + 该函数在创建时捕获的词法环境引用（`[[Environment]]`）**。只要一个函数引用了外层作用域的自由变量（Free Variable），并且脱离原作用域后仍被调用，就构成了闭包——无论有没有「函数套函数」（模块顶层函数引用模块级 `let` 同样是闭包）。
+
+**机制**：按 03 篇的执行上下文模型，普通局部变量随函数出栈而释放；但当外层函数内部声明了子函数，且子函数引用了外层变量时，V8 编译器在解析阶段就会发现这些变量被跨作用域捕获，因此不会把它们只放在栈帧里，而是把它们提升到堆上的一个 **Context（上下文对象）** 中，并让子函数的 `[[Environment]]` 指针指向这块 Context。
 
 ```js
-const counter = (() => {
-  let n = 0;                       // 被闭包"记住"
-  return {
-    inc: () => ++n,
-    get: () => n,
-  };
-})();
+function createCounter(initial = 0) {
+  let count = initial; // 被内部函数引用 -> 分配到堆上的 Context 槽位
+  const step = 1;
 
-counter.inc();
-counter.inc();
-counter.get();     // 2 —— n 没被销毁
+  return {
+    inc() {
+      count += step;
+      return count;
+    },
+    reset() {
+      count = initial;
+    },
+    value() {
+      return count;
+    },
+  };
+}
+
+const c1 = createCounter(10);
+const c2 = createCounter(100);
+console.log(c1.inc(), c1.inc()); // 11 12
+console.log(c2.inc());           // 101（每次调用 createCounter 都会新建独立 Context，彼此互不干扰）
 ```
 
-`n` 在 IIFE 执行结束后本该消失，但因为返回的两个函数引用了它，**它被保留在内存里**。这就是闭包的全部魔法。
+**关键直觉**：每次调用外层工厂函数，都会生成一份**全新的词法环境实例**。因此 `c1` 和 `c2` 各自拥有独立的 `count`，而 `c1.inc`、`c1.reset`、`c1.value` 三个方法共享 `c1` 那一份 Context。
 
 ---
 
-## 三个真实用途
+## 2. 闭包的四个生产级用途
 
-### 1. 私有状态（模块模式）
+### 2.1 状态封装与微型 Store（Zustand / Redux 内核）
+
+把可变状态锁在闭包内部，只暴露受控的读写和订阅 API，外部既不能绕过校验直接改 `state`，也不会在对象上看到杂乱的内部字段。
 
 ```js
-function createStore(initial) {
-  let state = initial;              // 外部无法直接改
+function createStore(initialState) {
+  let state = initialState;
   const listeners = new Set();
 
   return {
-    get: () => state,
-    set(next) {
-      state = typeof next === 'function' ? next(state) : next;
-      listeners.forEach((l) => l(state));
+    getState: () => state,
+    setState(updater) {
+      const next = typeof updater === 'function' ? updater(state) : updater;
+      if (Object.is(next, state)) return; // 值没变不通知，避免无效重渲染
+      state = next;
+      for (const listener of listeners) {
+        listener(state);
+      }
     },
-    subscribe(l) {
-      listeners.add(l);
-      return () => listeners.delete(l);   // 返回取消订阅，防止泄漏
+    subscribe(listener) {
+      listeners.add(listener);
+      // 必须返回取消订阅函数，防止订阅者卸载后被 listeners 强引用导致泄漏
+      return () => {
+        listeners.delete(listener);
+      };
     },
   };
 }
 ```
 
-这是 Redux/Zustand 内部的基本形态：**状态藏在闭包里，只能通过方法访问**。
+### 2.2 防抖（Debounce）与节流（Throttle）
 
-### 2. 防抖 / 节流（保存计时器）
+多次高频调用之间需要记住上一次的定时器 ID 或上次触发时间戳，闭包是把这种「跨调用私有状态」绑定到单个包装函数上的最干净方式。
 
 ```js
 function debounce(fn, wait = 300) {
-  let timer = null;                  // 每次调用共享同一个 timer
-  return (...args) => {
+  let timerId = null;
+
+  function debounced(...args) {
+    if (timerId !== null) clearTimeout(timerId);
+    timerId = setTimeout(() => {
+      timerId = null;
+      fn.apply(this, args); // 透传调用点的 this 与最新参数
+    }, wait);
+  }
+
+  // 工程必备：组件卸载时主动取消尚未触发的定时器
+  debounced.cancel = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  };
+
+  return debounced;
+}
+```
+
+### 2.3 幂等初始化与带上限的记忆化缓存（Memoize）
+
+```js
+// 一次性初始化（即使并发调用也只执行一次，并把结果缓存起来）
+function once(fn) {
+  let called = false;
+  let result;
+  return function (...args) {
+    if (!called) {
+      called = true;
+      result = fn.apply(this, args);
+    }
+    return result;
+  };
+}
+
+// 带容量上限的 LRU-lite 缓存，防止无界 Map 撑爆内存
+function memoize(fn, maxSize = 200) {
+  const cache = new Map();
+  return function (key) {
+    if (cache.has(key)) {
+      const hit = cache.get(key);
+      // 刷新为最近使用
+      cache.delete(key);
+      cache.set(key, hit);
+      return hit;
+    }
+    const computed = fn(key);
+    if (cache.size >= maxSize) {
+      const oldestKey = cache.keys().next().value;
+      cache.delete(oldestKey);
+    }
+    cache.set(key, computed);
+    return computed;
+  };
+}
+```
+
+### 2.4 函数工厂与偏应用配置
+
+把公共配置（如 `baseURL`、超时时间、权限前缀）锁进外层闭包，生成专用的业务调用函数，减少调用点重复传参：
+
+```js
+function createRateLimiter(maxCalls, windowMs) {
+  const timestamps = [];
+  return function allow(now = Date.now()) {
+    // 清理滑动窗口外的旧时间戳
+    while (timestamps.length > 0 && now - timestamps[0] >= windowMs) {
+      timestamps.shift();
+    }
+    if (timestamps.length >= maxCalls) return false;
+    timestamps.push(now);
+    return true;
+  };
+}
+```
+
+---
+
+## 3. 闭包捕获的是「变量引用」，不是「创建瞬间的快照」
+
+**结论**：闭包读到的是变量在**调用那一刻**的最新值，而不是函数定义那一刻的拷贝。这个特性既解释了循环 `var` 陷阱，也解释了 React 函数组件里的「过期闭包（Stale Closure）」。
+
+### 3.1 循环经典题的两种本质等价解
+
+```js
+// ❌ 三个闭包共享同一个 var i，回调执行时 i 已自增到 3
+const broken = [];
+for (var i = 0; i < 3; i++) {
+  broken.push(() => i);
+}
+console.log(broken.map((f) => f())); // [3, 3, 3]
+
+// ✅ 解法 1：let 每轮创建新的迭代词法环境（推荐）
+const fixedLet = [];
+for (let j = 0; j < 3; j++) {
+  fixedLet.push(() => j);
+}
+console.log(fixedLet.map((f) => f())); // [0, 1, 2]
+
+// ✅ 解法 2：IIFE 显式创建每轮独立的函数作用域（形参 k 就是每轮新建的绑定）
+const fixedIife = [];
+for (var m = 0; m < 3; m++) {
+  ((k) => {
+    fixedIife.push(() => k);
+  })(m);
+}
+console.log(fixedIife.map((f) => f())); // [0, 1, 2]
+```
+
+### 3.2 React 里的过期闭包（Stale Closure）到底怎么发生的
+
+函数组件每次重新渲染，本质上就是**重新执行一遍组件函数**，生成一个全新的词法环境。如果一个 `useEffect(..., [])` 只在首次渲染注册了一个 `setInterval` 回调，这个回调的 `[[Environment]]` 就永远锁死在**第 1 次渲染**的词法环境上，里面读到的 `count` 永远是初始值 `0`：
+
+```js
+// 用纯 JS 模拟 React 两次渲染的词法环境差异
+function renderComponent(count) {
+  // 每次渲染都有一份新的局部 count
+  return () => `captured count = ${count}`;
+}
+
+const render1Handler = renderComponent(0); // 第一次渲染注册的回调
+const render2Handler = renderComponent(1); // 第二次渲染生成的新回调
+
+// 如果定时器一直挂着 render1Handler，它永远读不到 1
+console.log(render1Handler()); // 'captured count = 0'
+console.log(render2Handler()); // 'captured count = 1'
+```
+
+**解法**：要么把依赖放进 `useEffect` 依赖数组并清理旧定时器，要么用函数式更新 `setCount((prev) => prev + 1)`，要么把最新值同步到可变容器 `ref.current`（闭包捕获稳定的 `ref` 对象引用，每次从 `.current` 读最新值）。
+
+---
+
+## 4. V8 共享 Context 陷阱：你以为没引用大对象，其实被「邻居闭包」连坐了
+
+**结论**：闭包本身**不等于内存泄漏**，它只是延长了被引用变量的生命周期。真正最隐蔽的闭包内存泄漏，来自 V8 的 **Shared Function Context（共享上下文）** 优化。
+
+**机制**：在同一个外层函数里，如果定义了多个内部函数，V8 会把**所有被任意一个内部函数引用的外层变量**打包放进**同一块 Context 对象**，而不是为每个内部函数各建一份 Context。于是只要**其中一个**短小精悍的闭包存活下来，整块 Context（包括它「兄弟函数」曾经引用的几十 MB 大对象）都无法被 GC 回收！
+
+```js
+// ⚠️ 经典 V8 共享 Context 连坐陷阱
+function makeLeakyPair() {
+  const hugeBuffer = new Uint8Array(16 * 1024 * 1024); // 16 MB
+  hugeBuffer[0] = 7;
+
+  // unusedInner 虽然没被返回，但它在语法上引用了 hugeBuffer，迫使 hugeBuffer 进了共享 Context
+  function unusedInner() {
+    return hugeBuffer[0];
+  }
+  void unusedInner;
+
+  // 返回的 tinyFn 只用了一个数字，但只要它引用了同层 Context，就可能把 hugeBuffer 一并拖活
+  let hits = 0;
+  return function tinyFn() {
+    hits += 1;
+    return hits;
+  };
+}
+```
+
+### 4.1 规避闭包内存泄漏的三条硬规则
+
+1. **提取标量、尽早脱钩**：如果回调只需要大对象的 `length` 或某个 `id`，在外层先解构出标量再进闭包，别把整个大对象带入闭包作用域；
+2. **所有长期注册必须配对释放**：`addEventListener` / `setInterval` / `store.subscribe` / `ResizeObserver` 必须返回并执行 cleanup，否则事件系统 → 回调闭包 → 整个组件树/大数组全部无法回收；
+3. **长寿命缓存必设上限或用 `WeakMap`**：用对象作为缓存键时优先使用 `WeakMap`，对象销毁时缓存条目自动进入 GC，不会因为闭包持有的 `Map` 无限膨胀。
+
+```js
+// ✅ 只把需要的标量留给闭包，大对象在函数返回后立刻失去可达性
+function createSummaryReader(rawRows) {
+  const rowCount = rawRows.length;
+  const firstId = rawRows[0]?.id ?? null;
+  // 后续回调不引用 rawRows，rawRows 可立即被回收
+  return () => ({ rowCount, firstId });
+}
+
+// ✅ 对象元数据缓存用 WeakMap，避免闭包 Map 永久持有已销毁对象
+const metaCache = new WeakMap();
+function getObjectMeta(obj) {
+  if (!metaCache.has(obj)) {
+    metaCache.set(obj, { createdAt: Date.now(), keys: Object.keys(obj).length });
+  }
+  return metaCache.get(obj);
+}
+```
+
+---
+
+## 5. 如何用 DevTools Heap Snapshot 验证闭包是否泄漏
+
+判断闭包到底有没有泄漏，不要靠猜，按 4 步用 Chrome DevTools Memory 面板实测：
+
+1. 打开 **Memory → Heap snapshot**，先点一次垃圾桶图标手动触发 GC，拍下 **Snapshot 1**（基线）；
+2. 执行疑似泄漏的操作（例如打开弹窗再关闭、挂载组件再卸载）重复 5～10 次；
+3. 再手动触发一次 GC，拍下 **Snapshot 2**；
+4. 切换视图为 **Comparison（Snapshot 2 vs Snapshot 1）**，按 **Size Delta** 或 **Retained Size** 降序排序：如果 `Closure` / `Context` / 对应数组对象的 `# Delta` 随操作次数线性增长且不回落，点开下方 **Retainers（引用链）**，顺着标黄的边就能直接看到是哪条事件监听或全局数组把闭包锁死了。
+
+| 指标 | 含义 | 排查用法 |
+| --- | --- | --- |
+| **Shallow Size** | 对象自身占用的字节数 | 闭包函数对象本身通常只有几十字节，看它容易误判 |
+| **Retained Size** | 一旦该对象被回收，**连带能释放出的总字节数** | 看闭包内存泄漏的核心指标；一个 48B 的回调可能 Retained 几十 MB |
+
+---
+
+## 6. 完整可运行 Demo：`demo-05-closure.mjs`
+
+保存为 `demo-05-closure.mjs`，运行 `node demo-05-closure.mjs`，验证私有 Store 订阅与取消订阅、带 `cancel()` 的防抖、带容量上限的 LRU 记忆化缓存、滑动窗口限流器，以及循环绑定与模拟过期闭包的修复。
+
+```js
+// demo-05-closure.mjs
+// 运行方式：node demo-05-closure.mjs
+import assert from 'node:assert/strict';
+
+// 1. 私有状态 Store + 取消订阅验证
+function createStore(initial) {
+  let state = initial;
+  const listeners = new Set();
+  return {
+    get: () => state,
+    set(updater) {
+      const next = typeof updater === 'function' ? updater(state) : updater;
+      if (Object.is(next, state)) return;
+      state = next;
+      for (const fn of listeners) fn(state);
+    },
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    listenerCount: () => listeners.size,
+  };
+}
+
+const store = createStore(0);
+const history = [];
+const unsub = store.subscribe((v) => history.push(v));
+store.set(1);
+store.set(1); // 相同值不重复通知
+store.set((n) => n + 2);
+assert.deepEqual(history, [1, 3]);
+assert.equal(store.listenerCount(), 1);
+unsub();
+store.set(99);
+assert.deepEqual(history, [1, 3]); // 取消订阅后不再收到通知
+assert.equal(store.listenerCount(), 0);
+
+// 2. 带 cancel 的 debounce 验证
+function debounce(fn, wait) {
+  let timer = null;
+  function wrapped(...args) {
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
-      fn(...args);
+      fn.apply(this, args);
     }, wait);
+  }
+  wrapped.cancel = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  return wrapped;
+}
+
+const calls = [];
+const debouncedPush = debounce((val) => calls.push(val), 25);
+debouncedPush('a');
+debouncedPush('b');
+debouncedPush('c');
+await new Promise((r) => setTimeout(r, 45));
+assert.deepEqual(calls, ['c']); // 只执行最后一次
+
+debouncedPush('should-be-cancelled');
+debouncedPush.cancel();
+await new Promise((r) => setTimeout(r, 45));
+assert.deepEqual(calls, ['c']); // cancel 生效
+
+// 3. 带上限的 memoize 验证（LRU 淘汰最久未用）
+function memoize(fn, maxSize = 2) {
+  const cache = new Map();
+  let computeCount = 0;
+  const wrapped = (key) => {
+    if (cache.has(key)) {
+      const v = cache.get(key);
+      cache.delete(key);
+      cache.set(key, v);
+      return v;
+    }
+    computeCount += 1;
+    const v = fn(key);
+    if (cache.size >= maxSize) {
+      cache.delete(cache.keys().next().value);
+    }
+    cache.set(key, v);
+    return v;
+  };
+  wrapped.stats = () => ({ size: cache.size, computeCount });
+  return wrapped;
+}
+
+const square = memoize((x) => x * x, 2);
+assert.equal(square(2), 4);
+assert.equal(square(3), 9);
+assert.equal(square(2), 4); // 命中缓存且把 2 刷新为最新
+assert.equal(square(4), 16); // 淘汰最旧的 3，保留 2 和 4
+assert.equal(square(2), 4); // 2 仍在缓存中
+assert.deepEqual(square.stats(), { size: 2, computeCount: 3 });
+
+// 4. 滑动窗口限流器（确定性时钟注入，不依赖真实 sleep）
+function createRateLimiter(limit, windowMs) {
+  const hits = [];
+  return (now) => {
+    while (hits.length > 0 && now - hits[0] >= windowMs) hits.shift();
+    if (hits.length >= limit) return false;
+    hits.push(now);
+    return true;
   };
 }
-```
+const allow = createRateLimiter(2, 1000);
+assert.equal(allow(0), true);
+assert.equal(allow(200), true);
+assert.equal(allow(500), false);  // 窗口内已达 2 次
+assert.equal(allow(1000), true);  // 0ms 记录过期，重新放行
 
-没有闭包就无法在多次调用之间保留 `timer`——这是"闭包存状态"的典型。
+// 5. 过期闭包 vs ref 容器修复
+const latestRef = { current: 0 };
+const staleRead = ((captured) => () => captured)(latestRef.current);
+const freshRead = () => latestRef.current;
+latestRef.current = 42;
+assert.equal(staleRead(), 0);
+assert.equal(freshRead(), 42);
 
-### 3. 一次性初始化（缓存）
-
-```js
-const getConfig = (() => {
-  let cache;
-  return () => (cache ??= loadConfig());   // 只加载一次
-})();
-```
-
----
-
-## 闭包与内存：什么时候会泄漏
-
-关键概念是**可达性**：只要还能从根（全局、当前调用栈）访问到，就不会被回收。
-
-```js
-function attach() {
-  const hugeData = new Array(1e6).fill('x');   // 约 8MB
-  return () => {
-    return hugeData.length;      // ⚠️ 只用了 length，但整个数组被记住
-  };
-}
-const fn = attach();
-```
-
-`fn` 活着，`hugeData` 就活着。修法：**只保留需要的那部分**。
-
-```js
-function attach() {
-  const hugeData = new Array(1e6).fill('x');
-  const len = hugeData.length;    // ✅ 只闭包住长度
-  return () => len;
-}
-```
-
-（现代引擎有"变量级别"的优化，理论上可能只保留用到的变量，但**不要依赖它**——不同引擎/不同代码形态表现不一致。）
-
-另外两类常见泄漏：
-
-```js
-// 1) 未取消的订阅
-useEffect(() => {
-  store.subscribe(update);        // ❌ 没有返回取消函数
-}, []);
-
-// 2) 未清理的定时器，且回调引用了大对象
-useEffect(() => {
-  const id = setInterval(() => render(bigList), 1000);   // ❌ 没 clear
-  return () => clearInterval(id);
-}, []);
+console.log('✅ demo-05-closure 全部 5 组断言通过');
 ```
 
 ---
 
-## 循环经典题：两种解法
-
-```js
-// ❌ 都是 3
-for (var i = 0; i < 3; i++) setTimeout(() => console.log(i));
-
-// ✅ 解法 1：let 的块级绑定（推荐）
-for (let i = 0; i < 3; i++) setTimeout(() => console.log(i));
-
-// ✅ 解法 2：IIFE 造独立作用域（老代码常见）
-for (var i = 0; i < 3; i++) {
-  (function (j) {
-    setTimeout(() => console.log(j));
-  })(i);
-}
-```
-
-本质：**闭包捕获的是"变量"，不是"值"**。要拿到每轮的值，就得每轮有一个新变量。
-
----
-
-## 闭包不是"内存泄漏"，但会延长生命周期
-
-| 说法 | 准确性 |
-| --- | --- |
-| "闭包会导致内存泄漏" | ❌ 不准确。闭包只是让变量活得更久 |
-| "闭包持有大对象会导致泄漏" | ✅ 准确 |
-| "全局存了闭包返回的函数，永不释放" | ✅ 这是真泄漏 |
-
-判断方法：**Heap snapshot 里看 retained size**，找那些"本该消失却还在"的闭包作用域。
-
----
-
-## 常见坑
+## 7. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 循环回调都拿最后一个值 | 闭包捕获变量而非值 | `let` 或 IIFE |
-| 内存阶梯上升 | 订阅/定时器没清理，闭包一直持有 | 返回取消函数并调用 |
-| 组件卸载后还在更新状态 | 异步回调闭包住旧 setState | 用 `AbortController` 或标记 `mounted` |
-| 以为闭包只存在于嵌套函数 | 定义不准确 | 任何引用外层变量的函数都是闭包 |
-| 为了"省内存"到处手动置 null | 过度优化 | 保证可达性正确即可 |
+| 循环里的回调全都拿到最后一个值 | `var` 共享单一绑定，闭包捕获变量引用而非创建时的值 | 循环变量改用 `let`，或提取独立函数传参 |
+| `useEffect` 定时器里读到的 state 永远是初始值 | 首次渲染创建的闭包锁死了旧渲染的词法环境（过期闭包） | 补齐依赖并清理旧定时器，或用函数式更新 / `useRef` |
+| 页面越用内存越高，关闭弹窗后不下降 | 订阅、事件监听或 `setInterval` 未清理，闭包锁住组件与大数组 | 所有注册必须配对 cleanup（`unsubscribe` / `AbortController`） |
+| 缓存函数跑久了 OOM 崩溃 | 闭包内的 `Map` / 对象只增不减，无淘汰上限 | 加最大容量 LRU 淘汰，或对象键改用 `WeakMap` |
+| 小闭包莫名 Retained 几十 MB 内存 | 同层兄弟函数引用了大对象，触发 V8 共享 Context 连坐 | 提取标量后再进闭包，避免大对象与长寿命闭包同处一个外层函数 |
+| 防抖函数在组件卸载后仍触发回调报警告 | 闭包里的 `timer` 还没到期就被遗忘 | 给 `debounce` 挂载 `.cancel()` 并在卸载钩子里调用 |
+| 到处手动写 `a = null; b = null` 试图「避免闭包泄漏」 | 误以为闭包本身等于泄漏 | 正常控制可达性与清理订阅即可，只对明确的大 buffer 主动脱钩 |
 
 ---
 
-## 验收清单
+## 8. 验收清单
 
-- [ ] 能给出闭包的准确定义（函数 + 词法环境）
-- [ ] 能写出一个用闭包做私有状态的 store
-- [ ] 能用闭包实现 debounce，并解释"为什么必须用闭包"
-- [ ] 能解释"闭包捕获变量而不是值"，并用两种方式修循环题
-- [ ] 知道什么情况下闭包会造成泄漏，能给出修法
-- [ ] 会用 Heap snapshot 的 retained size 判断是否泄漏
+- [ ] 能用「函数对象 + `[[Environment]]` 堆上 Context」准确定义闭包，不再误以为只有嵌套函数才有闭包
+- [ ] 能独立写出带 `unsubscribe` 的微型 Store、带 `cancel()` 的 `debounce` 和带上限的 `memoize`
+- [ ] 能用「闭包捕获变量引用」统一解释 `for (var)` 陷阱和 React 过期闭包
+- [ ] 能解释 V8 共享 Context 为什么会导致「未直接引用的大对象也被连坐保活」
+- [ ] 会用 DevTools Heap Snapshot 的 Comparison 视图和 Retained Size / Retainers 定位泄漏源
+- [ ] 本地运行 `node demo-05-closure.mjs` 全部断言通过
 
 ---
 
-## 练习
+## 9. 练习
 
-1. **写一个带取消的订阅**：`subscribe` 返回 `unsubscribe`，在组件卸载时调用，用 snapshot 验证监听器数量不增长。  
-   *自检*：能说明"不返回取消函数"为什么会泄漏。
-2. **优化一个大对象闭包**：写一个闭包住 8MB 数组但只用 `length` 的函数，改成只捕获 `length`，对比内存。  
-   *自检*：能给出两个内存数字，并说明"可达性"决定回收。
-3. **循环题两解**：分别用 `let` 与 IIFE 修同一个循环，观察输出都是 0/1/2，并解释两者等价的原因。  
-   *自检*：能说出"IIFE 的形参就是那个每轮新建的变量"。
+1. **实现带 `leading` 和 `trailing` 选项的节流函数 `throttle(fn, wait)`**：用闭包维护 `lastTime` 与尾调用定时器，并附带 `cancel()` 方法。  
+   **自检**：在 100ms 内连续调用 10 次（`wait = 40`），触发次数必须严格在 2～3 次之间，且调用 `cancel()` 后不会再出现迟到的尾调用。
+2. **复现并修复一个无界缓存泄漏**：先写一个无上限 `memoize` 连续缓存 10,000 个不同 key 的大字符串，用 `process.memoryUsage().heapUsed` 记录堆占用；再改成 `maxSize = 100` 的 LRU 版本对比。  
+   **自检**：改写后缓存 `size` 稳定在 `100` 且堆增量显著低于无界版本。
+3. **写一个基于 `WeakMap` 的私有属性容器**：给 `class SecretBox` 用模块级闭包里的 `WeakMap` 存放私有数据（类似 ES2022 `#field` 的底层原理），验证外部 `Object.keys` / `Reflect.ownKeys` 均无法读取。  
+   **自检**：`Reflect.ownKeys(box)` 返回空数组 `[]`，且两个实例互不串数据。

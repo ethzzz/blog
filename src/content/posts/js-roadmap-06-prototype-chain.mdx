@@ -7,195 +7,389 @@ category: JavaScript学习路线
 draft: false
 ---
 
-## 三个名字，一图说清
+## 1. 三个名字，一张全链路图说清
 
-```js
-function Foo() {}
-const f = new Foo();
+**结论**：JavaScript 不是基于类（Class-based）复制模板，而是基于**原型委托（Prototype Delegation）**——对象自己找不到的属性，沿着内部指针 `[[Prototype]]` 委托给上游原型对象查找。
 
-f.__proto__ === Foo.prototype     // true —— 实例的"原型指针"
-Foo.prototype.constructor === Foo  // true —— 原型指回构造函数
-Object.getPrototypeOf(f) === Foo.prototype  // 同上，标准写法
-```
+**机制**：初学者最容易把 `prototype`、`__proto__`、`constructor` 混为一谈，记住它们的归属关系就彻底不会乱：
+
+- **`[[Prototype]]`（标准读写用 `Object.getPrototypeOf` / `Object.create`，历史访问器是 `__proto__`）**：**每个对象**都有，用来组成原型查找链；
+- **`prototype`**：只有**普通构造函数 / `class`**（不含箭头函数和简写对象方法）拥有，它是一个普通对象，用来作为 `new Foo()` 创建出的实例的 `[[Prototype]]`；
+- **`constructor`**：默认位于 `Foo.prototype.constructor`，指向构造函数 `Foo` 本身（它是可写属性，容易在重写原型对象时丢失）。
 
 ```text
-f ──__proto__──► Foo.prototype ──__proto__──► Object.prototype ──__proto__──► null
-                        ▲
-                        │ .prototype
-                       Foo（函数对象本身还有自己的 __proto__ → Function.prototype）
+实例 f ──[[Prototype]]──► Foo.prototype ──[[Prototype]]──► Object.prototype ──[[Prototype]]──► null
+                               ▲   │
+                    .prototype │   │ .constructor
+                               │   ▼
+                              Foo（函数也是对象）
+                               │
+                         [[Prototype]]
+                               ▼
+                       Function.prototype ──[[Prototype]]──► Object.prototype ──► null
 ```
 
-三条记忆要点：
+```js
+function Foo(name) {
+  this.name = name;
+}
+const f = new Foo('demo');
 
-1. **只有函数有 `prototype` 属性**（它是"给实例用的原型对象"）；
-2. **每个对象都有 `__proto__`**（内部 `[[Prototype]]`，标准 API 是 `Object.getPrototypeOf`）；
-3. `prototype.constructor` 默认指回函数本身（可被覆盖，不要依赖它做判断）。
+console.log(Object.getPrototypeOf(f) === Foo.prototype);                 // true
+console.log(Foo.prototype.constructor === Foo);                          // true
+console.log(Object.getPrototypeOf(Foo) === Function.prototype);          // true
+console.log(Object.getPrototypeOf(Function.prototype) === Object.prototype); // true
+console.log(Object.getPrototypeOf(Object.prototype) === null);           // true
+// 最反直觉的闭合环：Function 是自己的构造函数，Object 也是 Function 的实例
+console.log(Object.getPrototypeOf(Function) === Function.prototype);     // true
+console.log(Object.getPrototypeOf(Object) === Function.prototype);       // true
+```
+
+**坑与边界**：永远优先用 `Object.getPrototypeOf(obj)` 读原型、用 `Object.create(proto)` 建原型，**不要在热路径上调用 `Object.setPrototypeOf(obj, proto)` 或改 `obj.__proto__`**——动态修改已有对象的原型会让 V8 立即废弃该对象的隐藏类（Hidden Class / Map）和内联缓存（IC），性能直接掉一个数量级。
 
 ---
 
-## 属性查找：先自己，再原型链
+## 2. 属性读取、遮蔽（Shadowing）与写入规则
+
+**结论**：**读属性走整条原型链，写属性只落在对象自身**（除非原型链上存在同名的只读数据属性或 setter 访问器）。
+
+**机制**：执行 `obj.prop = value` 时，引擎并不仅仅是「直接往 `obj` 自身加属性」，而是先沿原型链检查 `prop` 的属性描述符：
+
+1. 如果原型链上没有 `prop`，或原型链上的 `prop` 是普通可写数据属性（`writable: true`）：直接在 `obj` 自身创建自有属性，**遮蔽**（Shadow）原型上的同名属性；
+2. 如果原型链上的 `prop` 是**只读数据属性（`writable: false`）**：赋值失败（严格模式抛 `TypeError`，非严格静默失败），无法在实例上直接遮蔽！（必须用 `Object.defineProperty` 才能强行在自身定义）；
+3. 如果原型链上的 `prop` 定义了 **setter**：直接调用原型上的 setter，而不会在 `obj` 上新建数据属性；
+4. 如果原型上的属性是一个**引用类型（如数组/对象）**，执行 `f.tags.push('x')` 属于**先读后改内部元素**，并不会触发遮蔽，而是直接改了原型上的共享数组！
 
 ```js
-function Foo() { this.a = 1; }
-Foo.prototype.b = 2;
+const proto = {
+  count: 0,
+  tags: ['shared'],
+};
+Object.defineProperty(proto, 'locked', { value: 1, writable: false });
 
-const f = new Foo();
-f.a;        // 1  —— 自有属性
-f.b;        // 2  —— 原型上的
-f.c;        // undefined —— 整条链都没有
+const a = Object.create(proto);
+const b = Object.create(proto);
+
+a.count = 10;         // ✅ 在 a 自身创建自有属性，遮蔽 proto.count
+console.log(a.count, b.count); // 10 0
+
+a.tags.push('oops');  // ⚠️ 读到原型共享数组并原地修改，污染了 b！
+console.log(b.tags);  // ['shared', 'oops']
+
+try {
+  a.locked = 2;       // ❌ 原型上 writable: false，严格模式直接报错
+} catch (err) {
+  console.log(err.name); // 'TypeError'
+}
 ```
 
-查找规则：**自身属性 → 原型 → 原型的原型 → … → null**。
+### 2.1 四种属性检测与遍历 API 的边界对比
 
-两个实际推论：
+| API | 包含自有属性 | 包含原型链继承属性 | 包含不可枚举属性 | 包含 Symbol 键 |
+| --- | --- | --- | --- | --- |
+| `Object.hasOwn(obj, k)` | ✅ | ❌ | ✅ | ✅ |
+| `k in obj` | ✅ | ✅ | ✅ | ✅ |
+| `Object.keys(obj)` / `Object.entries(obj)` | ✅ | ❌ | ❌ | ❌ |
+| `for (const k in obj)` | ✅ | ✅（仅可枚举） | ❌ | ❌ |
+| `Reflect.ownKeys(obj)` | ✅ | ❌ | ✅ | ✅ |
 
-- **原型上的方法是共享的**（所有实例指向同一个函数，省内存）；
-- **原型链越长，查找越慢**（尤其是 miss 时要把整条链走完）。深层继承会影响热路径性能。
-
-```js
-// 判断属性是"自有"还是"继承"
-Object.hasOwn(f, 'a');      // true
-Object.hasOwn(f, 'b');      // false
-```
-
-`in` 会查整条链（`'b' in f` 为 `true`），这也是 `for...in` 会遍历到继承属性的原因——**遍历对象用 `Object.keys`/`entries`，别用 `for...in`**。
+**工程建议**：判断属性是否属于对象自身，一律用 ES2022 的 **`Object.hasOwn(obj, key)`**——它比老写法 `obj.hasOwnProperty(key)` 更安全，因为 `Object.create(null)` 或被恶意覆盖了 `hasOwnProperty` 属性的对象调用后者会直接崩溃。
 
 ---
 
-## 手写 `instanceof`
+## 3. 手写 `instanceof` 与 `Symbol.hasInstance` 钩子
 
-原理：沿实例的原型链往上找，看能否命中构造函数的 `prototype`。
+**结论**：`left instanceof Right` 并不是在检查「是不是由 `Right` 构造出来的」，而是在检查 **`Right.prototype` 是否出现在 `left` 的原型链上**（除非 `Right` 自定义了 `[Symbol.hasInstance]`）。
 
 ```js
-function myInstanceof(obj, Ctor) {
-  if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) return false;
-  let proto = Object.getPrototypeOf(obj);
-  while (proto) {
-    if (proto === Ctor.prototype) return true;
+function myInstanceof(left, Right) {
+  if (typeof Right !== 'function' && (typeof Right !== 'object' || Right === null)) {
+    throw new TypeError("Right-hand side of 'instanceof' is not an object");
+  }
+  // 1) ES6 优先协议：如果右侧定义了 Symbol.hasInstance，直接委派给它
+  const customCheck = Right[Symbol.hasInstance];
+  if (typeof customCheck === 'function' && customCheck !== Function.prototype[Symbol.hasInstance]) {
+    return Boolean(customCheck.call(Right, left));
+  }
+  // 2) 原始值（包括 null）直接返回 false
+  if (left === null || (typeof left !== 'object' && typeof left !== 'function')) {
+    return false;
+  }
+  // 3) 沿 [[Prototype]] 逐层比对 Right.prototype
+  const targetProto = Right.prototype;
+  let proto = Object.getPrototypeOf(left);
+  while (proto !== null) {
+    if (proto === targetProto) return true;
     proto = Object.getPrototypeOf(proto);
   }
   return false;
 }
 ```
 
-手写一遍就明白两个坑：
+理解这个实现后，三个高频坑立刻透明：
 
-1. **`Object.create(null)` 的对象没有原型链**，`instanceof Object` 是 `false`；
-2. **跨 iframe/realm 会失效**——不同窗口的 `Array.prototype` 不是同一个对象，所以要用 `Array.isArray`（它检查内部标记，不看原型）。
+1. **原始值永远返回 `false`**：`'hi' instanceof String` 是 `false`；
+2. **`Object.create(null)` 原型链为空**：`Object.create(null) instanceof Object` 是 `false`；
+3. **跨 Realm（iframe / Node `vm.runInNewContext`）失效**：不同 Realm 各自有一套独立的 `Array`、`Object` 构造函数和原型，跨边界传来的数组 `arr instanceof Array` 为 `false`，必须用 `Array.isArray(arr)`；
+4. **`Symbol.hasInstance` 可定制语义**：你可以让任意对象支持 `val instanceof EvenNumber` 这样的自定义类型守卫。
+
+```js
+const PositiveInt = {
+  [Symbol.hasInstance](val) {
+    return Number.isInteger(val) && val > 0;
+  },
+};
+console.log(42 instanceof PositiveInt);  // true
+console.log(-1 instanceof PositiveInt);  // false
+```
 
 ---
 
-## `Object.create(null)`：干净字典
+## 4. `Object.create(null)` 干净字典与 `Map` 的取舍
+
+**结论**：拿普通 `{}` 当用户可控键名的计数表/缓存字典时，一旦用户输入 `'toString'`、`'constructor'`、`'__proto__'`，就会撞上 `Object.prototype` 继承来的属性。要么用 `Object.create(null)` 创建无原型字典，要么直接用 **`Map`**。
 
 ```js
-const dict = Object.create(null);
-dict.__proto__ = 'x';        // 只是一个普通属性，不会改原型
-Object.getPrototypeOf(dict); // null
+// ❌ 普通对象当词频统计器：遇到 'constructor' 直接拼出函数字符串！
+function brokenWordCount(words) {
+  const counts = {};
+  for (const w of words) {
+    counts[w] = (counts[w] || 0) + 1;
+  }
+  return counts;
+}
+console.log(brokenWordCount(['constructor']).constructor);
+// 'function Object() { [native code] }1' —— 直接坏掉！
+
+// ✅ 解法 1：Object.create(null)（纯字符串键，可 JSON.stringify）
+function nullProtoWordCount(words) {
+  const counts = Object.create(null);
+  for (const w of words) {
+    counts[w] = (counts[w] || 0) + 1;
+  }
+  return counts;
+}
+console.log(nullProtoWordCount(['constructor', 'toString']).constructor); // 1
+
+// ✅ 解法 2：Map（任意键类型、频繁增删性能更稳、自带 .size）
+function mapWordCount(words) {
+  const counts = new Map();
+  for (const w of words) {
+    counts.set(w, (counts.get(w) ?? 0) + 1);
+  }
+  return counts;
+}
 ```
-
-用途：**做纯字典**。避免 "键名撞上 `toString`/`constructor`" 这类问题：
-
-```js
-const bad = {};
-bad['toString'];             // 拿到函数（继承来的），不是 undefined
-const good = Object.create(null);
-good['toString'];            // undefined ✅
-```
-
-现代替代：直接用 `Map`（键可以是任意类型，还不受原型污染）。
 
 ---
 
-## 原型污染：一个真实的安全问题
+## 5. 原型污染（Prototype Pollution）：真实 CVE 攻防
+
+**结论**：只要后端或前端把**不可信的外部 JSON / QueryString** 递归合并进普通对象，且未拦截 `__proto__`、`constructor`、`prototype` 这三个危险键，攻击者就能往 `Object.prototype` 注入属性，让整进程所有普通对象凭空多出 `isAdmin: true` 或篡改模板引擎配置（历史上 Lodash `merge`/`defaultsDeep`、jQuery `extend`、Minimist 等都爆过严重 CVE）。
+
+**机制**：注意一个常让人困惑的细节——为什么手写对象字面量 `{ "__proto__": { isAdmin: true } }` 在 JS 代码里会改该对象自身原型，而 `JSON.parse('{"__proto__":{"isAdmin":true}}')` 却会生成一个**名为 `'__proto__'` 的普通自有属性**？
+因为 `JSON.parse` 内部是用 `CreateDataProperty` 定义属性，不走 setter；随后当有缺陷的递归 `merge(target, source)` 执行 `target['__proto__']` 读访问时，触发了 `Object.prototype.__proto__` 的 **getter**，拿到全局的 `Object.prototype` 本尊，再往里面写入 `isAdmin = true`，于是全局沦陷！
 
 ```js
-// 攻击者提交了这样的 JSON
-// { "__proto__": { "isAdmin": true } }
-
-function merge(target, source) {
+// ❌ 漏洞示例（仅用于演示原理，切勿直接用于业务）
+function vulnerableMerge(target, source) {
   for (const key in source) {
-    if (typeof source[key] === 'object') {
-      target[key] ??= {};
-      merge(target[key], source[key]);      // ❌ 没过滤 __proto__
+    if (source[key] && typeof source[key] === 'object') {
+      if (!target[key]) target[key] = {};
+      vulnerableMerge(target[key], source[key]);
     } else {
       target[key] = source[key];
     }
   }
+  return target;
 }
-merge({}, JSON.parse(payload));
-({}).isAdmin;   // true —— 所有对象都被"污染"了
-```
 
-防护：
+// ✅ 安全合并：黑名单拦截 + 只遍历自有属性 + 拒绝写入原型链
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-```js
-const FORBIDDEN = new Set(['__proto__', 'constructor', 'prototype']);
-function safeMerge(target, source) {
-  for (const [k, v] of Object.entries(source)) {
-    if (FORBIDDEN.has(k)) continue;
-    if (v && typeof v === 'object' && !Array.isArray(v)) {
-      target[k] = safeMerge(target[k] ?? {}, v);
+function safeDeepMerge(target, source) {
+  if (!source || typeof source !== 'object') return target;
+  for (const key of Object.keys(source)) {
+    if (DANGEROUS_KEYS.has(key)) continue;
+    const srcVal = source[key];
+    const tgtVal = Object.hasOwn(target, key) ? target[key] : undefined;
+    if (srcVal && typeof srcVal === 'object' && !Array.isArray(srcVal)) {
+      const nextBase =
+        tgtVal && typeof tgtVal === 'object' && !Array.isArray(tgtVal) ? tgtVal : {};
+      target[key] = safeDeepMerge(nextBase, srcVal);
     } else {
-      target[k] = v;
+      target[key] = srcVal;
     }
   }
   return target;
 }
 ```
 
-或者干脆用 `Object.assign`/`structuredClone`/`Map`，别自己写递归 merge。历史上 lodash 的 `merge`、jQuery 的 `extend` 都出过这类 CVE。
+**生产级纵深防御**：
+1. 递归合并/按路径写值（`setByPath(obj, 'a.b.c', val)`）必须校验每段路径都不在 `['__proto__', 'constructor', 'prototype']` 中；
+2. 入口用 Zod / Valibot 做白名单 Schema 校验，未知键一律剥离；
+3. Node 服务在极端高安全场景可启用启动参数 `--disable-proto=delete` 或冻结核心原型（需评估第三方库兼容性）。
 
 ---
 
-## `class` 与原型的关系
+## 6. `class` 与原型的等价关系与 5 条硬差别
+
+**结论**：ES6 `class` 底层仍然完全建立在原型链之上（`typeof MyClass === 'function'`，方法仍在 `MyClass.prototype` 上），但它并非「完全等价的语法糖」，而是多了 5 条规范强制约束：
+
+1. **必须用 `new` 调用**：直接写 `MyClass()` 会抛 `TypeError: Class constructor cannot be invoked without 'new'`；
+2. **类声明存在 TDZ**：不像 `function` 声明那样整体提升，在 `class` 声明前访问会抛 `ReferenceError`；
+3. **原型方法与静态方法默认不可枚举**：`Object.keys(MyClass.prototype)` 返回 `[]`（防止 `for...in` 扫出方法）；
+4. **类体内部强制严格模式**，且类方法没有 `prototype` 属性（不能被 `new instance.method()`）；
+5. **可继承内置构造器**（如 `class CustomArray extends Array`、`class HttpError extends Error`），这靠的是 ES6 `super()` 先由父类构造再接管 `this` 的机制（详见 07 篇）。
 
 ```js
-class A { m() {} }
-// 等价于
-function A() {}
-A.prototype.m = function () {};
+class User {
+  constructor(name) {
+    this.name = name;
+  }
+  greet() {
+    return `hi ${this.name}`;
+  }
+}
 
-typeof A;                    // 'function'
-Object.getPrototypeOf(A.prototype) === Object.prototype;  // true
+console.log(typeof User);                                       // 'function'
+console.log(Object.keys(User.prototype));                       // []（方法默认不可枚举）
+console.log(Object.getOwnPropertyDescriptor(User.prototype, 'greet').enumerable); // false
+console.log('prototype' in User.prototype.greet);               // false（方法不可 new）
 ```
-
-`class` 只是原型的语法糖，但有三个硬差别：
-
-1. **不能当函数调用**（`A()` 报 TypeError）；
-2. **方法不可枚举**（`Object.keys(A.prototype)` 是 `[]`）；
-3. **默认严格模式**。
 
 ---
 
-## 常见坑
+## 7. 完整可运行 Demo：`demo-06-prototype-chain.mjs`
+
+保存为 `demo-06-prototype-chain.mjs`，运行 `node demo-06-prototype-chain.mjs`，验证原型全链路闭合、属性遮蔽与只读原型属性约束、手写 `myInstanceof` 与跨 `node:vm` Realm 失效现象、无原型字典防碰撞，以及原型污染的精准拦截（且绝不污染当前进程全局原型）。
+
+```js
+// demo-06-prototype-chain.mjs
+// 运行方式：node demo-06-prototype-chain.mjs
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+
+// 1. 原型链完整结构验证
+function Animal(name) {
+  this.name = name;
+}
+Animal.prototype.speak = function () {
+  return this.name;
+};
+const cat = new Animal('Mimi');
+assert.equal(Object.getPrototypeOf(cat), Animal.prototype);
+assert.equal(Animal.prototype.constructor, Animal);
+assert.equal(Object.getPrototypeOf(Animal), Function.prototype);
+assert.equal(Object.getPrototypeOf(Object.prototype), null);
+assert.equal(Object.hasOwn(cat, 'name'), true);
+assert.equal(Object.hasOwn(cat, 'speak'), false);
+assert.equal('speak' in cat, true);
+
+// 2. 属性遮蔽 vs 原型只读属性报错
+const base = {};
+Object.defineProperty(base, 'version', { value: 1, writable: false });
+const derived = Object.create(base);
+assert.throws(() => {
+  derived.version = 2;
+}, TypeError);
+Object.defineProperty(derived, 'version', { value: 2 });
+assert.equal(derived.version, 2);
+assert.equal(base.version, 1);
+
+// 3. 手写 myInstanceof + 跨 vm Realm 失效对比 Array.isArray
+function myInstanceof(left, Right) {
+  const custom = Right[Symbol.hasInstance];
+  if (typeof custom === 'function' && custom !== Function.prototype[Symbol.hasInstance]) {
+    return Boolean(custom.call(Right, left));
+  }
+  if (left === null || (typeof left !== 'object' && typeof left !== 'function')) return false;
+  let proto = Object.getPrototypeOf(left);
+  while (proto !== null) {
+    if (proto === Right.prototype) return true;
+    proto = Object.getPrototypeOf(proto);
+  }
+  return false;
+}
+
+assert.equal(myInstanceof(cat, Animal), true);
+assert.equal(myInstanceof(cat, Object), true);
+assert.equal(myInstanceof(Object.create(null), Object), false);
+assert.equal(myInstanceof('str', String), false);
+
+const foreignArray = vm.runInNewContext('[1, 2, 3]');
+assert.equal(foreignArray instanceof Array, false); // 跨 Realm 失效
+assert.equal(Array.isArray(foreignArray), true);    // 内部标记依然可靠
+
+// 4. 无原型干净字典避免碰撞 constructor / toString
+const cleanDict = Object.create(null);
+for (const word of ['constructor', 'toString', '__proto__', 'constructor']) {
+  cleanDict[word] = (cleanDict[word] || 0) + 1;
+}
+assert.equal(cleanDict.constructor, 2);
+assert.equal(cleanDict.toString, 1);
+assert.equal(cleanDict.__proto__, 1);
+assert.equal(Object.getPrototypeOf(cleanDict), null);
+
+// 5. 安全深合并防御原型污染（在隔离校验中验证 payload 无害）
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+function safeDeepMerge(target, source) {
+  for (const key of Object.keys(source)) {
+    if (DANGEROUS_KEYS.has(key)) continue;
+    const val = source[key];
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      const cur = Object.hasOwn(target, key) && typeof target[key] === 'object' ? target[key] : {};
+      target[key] = safeDeepMerge(cur, val);
+    } else {
+      target[key] = val;
+    }
+  }
+  return target;
+}
+
+const evilPayload = JSON.parse('{"__proto__":{"isAdmin":true},"constructor":{"prototype":{"pwned":true}},"role":"user"}');
+const merged = safeDeepMerge({}, evilPayload);
+assert.equal(merged.role, 'user');
+assert.equal(({}).isAdmin, undefined);
+assert.equal(({}).pwned, undefined);
+
+console.log('✅ demo-06-prototype-chain 全部 5 组断言通过');
+```
+
+---
+
+## 8. 常见坑速查表
 
 | 现象 | 根因 | 解法 |
 | --- | --- | --- |
-| 改一个实例的属性影响了别的实例 | 属性挂在原型上（对象/数组） | 在构造函数里赋值，别放原型 |
-| `for...in` 遍历到多余属性 | 会走原型链 | 用 `Object.keys` |
-| `instanceof` 跨 iframe 失效 | 不同 realm 的构造函数不同 | 用 `Array.isArray` 等专用判断 |
-| `obj.toString` 判断出错 | 继承来的方法 | `Object.hasOwn`，或 `Object.create(null)` |
-| 合并 JSON 后全局对象多了属性 | 原型污染 | 过滤 `__proto__`/`constructor` |
-| 原型链太深导致慢 | 查找要走完整条链 | 减少继承层级，必要时扁平化 |
+| 修改某个实例的数组属性，所有其他实例跟着变 | 引用类型属性直接挂在 `Foo.prototype` 上导致共享 | 实例可变状态一律在构造函数内初始化，原型只放方法与只读常量 |
+| `for...in` 遍历出多余的原型方法或污染字段 | `for...in` 会向上扫描整条原型链的可枚举属性 | 改用 `Object.keys` / `Object.entries` |
+| `obj.hasOwnProperty('a')` 抛 `is not a function` | `obj` 是 `Object.create(null)` 或自身含同名字段 | 统一改用 `Object.hasOwn(obj, 'a')` |
+| 用普通 `{}` 做词频统计时遇到 `'constructor'` 算出乱码 | `counts['constructor']` 命中了继承来的构造函数 | 改用 `Map` 或 `Object.create(null)` |
+| 跨 iframe / `vm` 传入的数组用 `instanceof Array` 返回 `false` | 不同 Realm 的 `Array.prototype` 引用不相等 | 判数组永远用 `Array.isArray` |
+| 合并外部 JSON 后整站对象凭空多出字段 | 原型污染（未拦截 `__proto__`/`constructor`/`prototype`） | 深合并/路径赋值过滤危险键，并用 Schema 白名单校验外部输入 |
+| 给派生对象赋值报错 `Cannot assign to read only property` | 原型链上同名属性设置了 `writable: false` | 如需在自身遮蔽，用 `Object.defineProperty(obj, k, ...)` |
+| 运行时频繁调用 `Object.setPrototypeOf` 导致吞吐暴跌 | 破坏 V8 隐藏类与内联缓存（IC） | 创建时直接用 `Object.create(proto)` 确定原型，之后不再修改 |
 
 ---
 
-## 验收清单
+## 9. 验收清单
 
-- [ ] 能画出 `实例 → 构造函数.prototype → Object.prototype → null` 的关系图
-- [ ] 能说清 `prototype` 与 `__proto__` 的区别
-- [ ] 能手写 `instanceof` 并解释跨 realm 为什么会失效
-- [ ] 知道 `Object.create(null)` / `Map` 在字典场景的用途
-- [ ] 能识别并防御原型污染（至少知道要过滤哪三个键）
-- [ ] 知道 `class` 与原型的关系，以及三个硬差别
+- [ ] 能徒手画出 `实例 → 构造函数.prototype → Object.prototype → null` 与 `构造函数 → Function.prototype → Object.prototype` 的双链路图
+- [ ] 能说出 `obj.x = v` 在原型上有可写属性、只读属性、setter、共享引用四种情况下的不同行为
+- [ ] 能手写支持 `Symbol.hasInstance` 的 `myInstanceof`，并解释跨 Realm 失效的原因
+- [ ] 知道为什么不能拿普通 `{}` 当用户可控键名的字典，能用 `Object.create(null)` 或 `Map` 替代
+- [ ] 能完整讲出 `JSON.parse` + 递归 `merge` 触发原型污染的原理，并写出防御版 `safeDeepMerge`
+- [ ] 能说出 `class` 相比手写原型构造函数的 5 条硬差别
+- [ ] 本地运行 `node demo-06-prototype-chain.mjs` 全部断言通过
 
 ---
 
-## 练习
+## 10. 练习
 
-1. **手写 instanceof**：实现后测试普通对象、`Object.create(null)` 对象、跨 iframe 数组三种输入。  
-   *自检*：能解释后两种为什么结果"不符合直觉"。
-2. **复现原型污染**：用上面那个 `merge` 喂 `{"__proto__":{"isAdmin":true}}`，验证 `({}).isAdmin`。  
-   *自检*：能说出防护的两个位置（过滤键 + 用 `Object.entries` 而非 `for...in`）。
-3. **观察原型共享**：在原型上放一个数组，`new` 两个实例后 push，看另一个是否被影响。  
-   *自检*：能说明"原型上的引用类型是共享的"，以及正确写法。
+1. **验证跨 Realm 的 `instanceof` 失效**：用 Node 的 `node:vm` 模块在独立上下文里创建数组和 `Date` 对象，分别测试 `instanceof Array`、`Array.isArray` 和 `Object.prototype.toString.call`。  
+   **自检**：`instanceof Array` 必须为 `false`，而 `Array.isArray` 返回 `true`、`toString.call` 返回 `'[object Date]'`。
+2. **在隔离沙箱里复现并修复原型污染**：在 `vm.runInNewContext` 创建的独立沙箱里运行有漏洞的 `merge` 并喂入 `{"__proto__":{"polluted":1}}`，观察沙箱内 `({}).polluted === 1`，再换成过滤 `['__proto__', 'constructor', 'prototype']` 且用 `Object.keys` 的安全版验证不再被污染。  
+   **自检**：切记只在 `vm` 沙箱里复现漏洞版本，主进程 `({}).polluted` 始终为 `undefined`。
+3. **写一个 `setByPath(obj, path, value)` 工具**：支持 `setByPath(cfg, 'server.port', 8080)`，同时拒绝包含 `__proto__`、`constructor`、`prototype` 的任意路径段。  
+   **自检**：传入 `'__proto__.admin'` 或 `'constructor.prototype.admin'` 时必须抛出错误或安全跳过，且 `({}).admin === undefined`。

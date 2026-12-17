@@ -321,18 +321,147 @@ function* walk(node) {
 }
 ```
 
-## 8. 常见坑
+## 8. 完整可运行 Demo：`demo-13-metaprogramming.mjs`
 
-| 坑 | 说明 |
-| :-- | :-- |
-| Proxy 里的 `this` | getter 内部访问 `this` 时若未透传 `receiver`，拿到的是目标对象，不是代理 |
-| 私有字段报错 | `#field` 的访问需要 `this` 是原始对象；`Reflect.get(t, k, receiver)` 可能抛错，需特殊处理 |
-| 性能 | 每次属性访问都走陷阱，热路径别滥用；必要时在初始化后换回普通对象 |
-| 不变量 | 目标属性不可配置时，`ownKeys/descriptor` 必须与目标一致，否则 TypeError |
-| 代理不可撤销 | 需要可撤销时用 `Proxy.revocable()`，撤销后任何操作抛错 |
-| 生成器一次性 | 生成器对象只能迭代一次，第二次为空；要复用就每次调用生成函数 |
-| `return()` 未清理 | 自定义迭代器做资源释放时，记得实现 `return()`，`for...of` 的 `break` 才会调用 |
-| 异步生成器里的并发 | `for await` 是串行的；要并发处理需先收集再 `Promise.all`，注意内存 |
+保存为 `demo-13-metaprogramming.mjs`，运行 `node demo-13-metaprogramming.mjs`，实测 `Reflect.get(..., receiver)` 修复 getter 里的 `this`、递归缓存 `readonly` 代理、自定义迭代器在 `break` 时触发 `return()` 清理，以及异步生成器按游标惰性分页并在 `break` 后停止上游请求。
+
+```js
+// demo-13-metaprogramming.mjs
+// 运行方式：node demo-13-metaprogramming.mjs
+import assert from 'node:assert/strict';
+
+// 1. Proxy + Reflect receiver：确保 getter 里的 this 仍走代理，从而能追踪嵌套属性读取
+const readLog = [];
+const rawUser = {
+  first: 'Ada',
+  last: 'Lovelace',
+  get fullName() {
+    return `${this.first} ${this.last}`;
+  },
+};
+
+const trackedUser = new Proxy(rawUser, {
+  get(target, key, receiver) {
+    readLog.push(String(key));
+    return Reflect.get(target, key, receiver);
+  },
+});
+
+assert.equal(trackedUser.fullName, 'Ada Lovelace');
+assert.deepEqual(readLog, ['fullName', 'first', 'last']); // 如果写成 target[key]，这里只会记录 ['fullName']
+
+// 2. 递归 readonly 代理 + WeakMap 缓存（同一嵌套对象反复读取返回同一代理）
+const readonlyCache = new WeakMap();
+function readonly(obj) {
+  if (obj === null || typeof obj !== 'object') return obj;
+  if (readonlyCache.has(obj)) return readonlyCache.get(obj);
+  const proxy = new Proxy(obj, {
+    get(target, key, receiver) {
+      return readonly(Reflect.get(target, key, receiver));
+    },
+    set() {
+      throw new TypeError('Readonly object cannot be mutated');
+    },
+    deleteProperty() {
+      throw new TypeError('Readonly object cannot delete properties');
+    },
+    defineProperty() {
+      throw new TypeError('Readonly object cannot define properties');
+    },
+  });
+  readonlyCache.set(obj, proxy);
+  return proxy;
+}
+
+const ro = readonly({ nested: { port: 3000 } });
+assert.equal(ro.nested === ro.nested, true); // 缓存命中，不重复包装
+assert.throws(() => {
+  ro.nested.port = 8080;
+}, TypeError);
+
+// 3. 自定义可迭代对象 + break 时自动调用 return() 释放资源
+let cleanedUp = false;
+function createRangeResource(start, end) {
+  return {
+    [Symbol.iterator]() {
+      let cur = start;
+      return {
+        next() {
+          if (cur <= end) return { value: cur++, done: false };
+          return { value: undefined, done: true };
+        },
+        return() {
+          cleanedUp = true;
+          return { value: undefined, done: true };
+        },
+      };
+    },
+  };
+}
+
+const collected = [];
+for (const n of createRangeResource(1, 100)) {
+  collected.push(n);
+  if (n === 3) break;
+}
+assert.deepEqual(collected, [1, 2, 3]);
+assert.equal(cleanedUp, true);
+
+// 4. 异步生成器按游标分页：break 提前退出后绝不请求后续页面
+let fetchPages = 0;
+async function fetchPage(cursor) {
+  fetchPages += 1;
+  await Promise.resolve();
+  const pages = [
+    { items: ['a', 'b'], nextCursor: 1 },
+    { items: ['c', 'd'], nextCursor: 2 },
+    { items: ['e', 'f'], nextCursor: null },
+  ];
+  return pages[cursor];
+}
+
+async function* iterateAllItems() {
+  let cursor = 0;
+  while (cursor !== null) {
+    const page = await fetchPage(cursor);
+    for (const item of page.items) {
+      yield item;
+    }
+    cursor = page.nextCursor;
+  }
+}
+
+const firstThree = [];
+for await (const item of iterateAllItems()) {
+  firstThree.push(item);
+  if (firstThree.length === 3) break;
+}
+assert.deepEqual(firstThree, ['a', 'b', 'c']);
+assert.equal(fetchPages, 2); // 第 3 页从未发起请求
+
+console.log('✅ demo-13-metaprogramming 全部 4 组断言通过');
+```
+
+## 9. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| Proxy 拦截 getter 后，getter 内访问 `this.y` 没触发 `get` 陷阱 | 直接写了 `return target[key]`，未把 `receiver` 传给 getter | 一律使用 `Reflect.get(target, key, receiver)` |
+| 代理带私有字段 `#x` 或内置槽（如 `Map`/`Date`）的对象报 `TypeError` | 私有字段与内置方法要求 `this` 必须是原始 target 而非 Proxy | 在 `get` 陷阱里检测到函数时绑定原 target：`typeof val === 'function' ? val.bind(target) : val` |
+| 热路径对象上包多层 Proxy 后帧率/吞吐明显下降 | 每次属性读写都跳过 V8 内联缓存走陷阱函数 | 只在状态边界或开发期校验使用 Proxy，热计算路径先解包为普通对象 |
+| 自定义 `ownKeys` / `getOwnPropertyDescriptor` 报 `TypeError` | 违反了 Proxy 不变量（目标上不可配置属性不可隐藏或伪造） | 保持不可配置属性的真实描述符与存在性，与 `Reflect` 默认实现对齐 |
+| 生成器对象第二次 `for...of` 什么都不输出 | 生成器是一次性消耗状态机，跑完即永远 `done: true` | 把生成器写成工厂函数，或挂在对象的 `[Symbol.iterator]()` 方法上 |
+| `for...of` 中途 `break` 导致底层文件句柄/连接未关闭 | 自定义迭代器未实现 `return()` 钩子 | 实现 `return()` 清理逻辑，或在生成器内部用 `try / finally` 释放资源 |
+| `for await` 处理大批量异步任务耗时过长 | `for await` 天然串行等待上一项完成再拉下一项 | 需要并发时按固定批次（如每批 8 条）收集后再 `Promise.all` |
+
+## 10. 验收清单
+
+- [ ] 能用 `Object.defineProperty` / `getOwnPropertyDescriptor` 说清 `writable`、`enumerable`、`configurable` 与存取器描述符的互斥规则
+- [ ] 能写出自定义 `Symbol.toPrimitive`、`Symbol.toStringTag` 和 `Symbol.iterator`（含 `return()` 清理）
+- [ ] 能解释为什么 Proxy 陷阱里必须用 `Reflect.get(t, k, receiver)` 而不是 `t[k]`
+- [ ] 知道代理 `Map`/`Date`/`#private` 时报错的根因及 `.bind(target)` 修法
+- [ ] 能用 `async function*` 实现按游标惰性拉取分页，并验证 `break` 后不再请求后续页
+- [ ] 本地运行 `node demo-13-metaprogramming.mjs` 全部断言通过
 
 ## 小结
 
@@ -345,14 +474,20 @@ function* walk(node) {
 
 ## 练习
 
-1. 实现 `readonly(obj)`：任何写操作抛错，嵌套对象同样只读。提示：`set/deleteProperty/defineProperty` 三个陷阱都要拦，并缓存代理避免重复包装。
-2. 给对象实现「默认值」代理：读取 `undefined` 的属性返回 `0`，但 `in` 判断仍按真实属性返回 false。
-3. 用 `Symbol.iterator` 实现一个按层（BFS）遍历树的迭代器，要求 `break` 后不再继续。
-4. 用 `async function*` 实现「按游标分页」的拉取器，支持 `break` 后停止请求，并处理上游 429 重试一次。
-5. 写一个 `Money` 类，同时实现 `Symbol.toPrimitive` 与 `Symbol.toStringTag`，验证模板字符串、加法、`Object.prototype.toString` 三种行为。
-6. 解释为什么下面代码的 getter 里 `this` 不是代理，并修复：
+1. **实现递归 `readonly(obj)`**：任何写操作抛错，嵌套对象同样只读，且拦截 `set` / `deleteProperty` / `defineProperty` 并用 `WeakMap` 缓存代理。  
+   **自检**：`ro.nested === ro.nested` 必须为 `true`（证明未重复创建代理），且修改嵌套字段、删除字段均抛出 `TypeError`。
+2. **实现「默认值」代理**：读取值为 `undefined` 的属性返回 `0`，但 `'missing' in proxy` 仍按真实属性返回 `false`。  
+   **自检**：`proxy.missing === 0` 且 `'missing' in proxy === false`，说明只拦截了 `get` 未误改 `has`。
+3. **实现按层（BFS）遍历树的迭代器**：用 `[Symbol.iterator]` 返回迭代器并实现 `return()` 钩子，要求中途 `break` 后立刻停止遍历并标记已清理。  
+   **自检**：对 3 层 7 节点树在前 3 个节点 `break`，输出顺序严格按层序且清理钩子被调用 1 次。
+4. **实现带 429 重试的游标分页异步生成器**：用 `async function*` 拉取 3 页模拟数据，第 2 页首次返回 429 重试一次成功，消费者取满 3 条后 `break`。  
+   **自检**：总请求次数为 3（第 1 页 1 次 + 第 2 页重试 2 次），第 3 页请求次数严格为 0。
+5. **实现带内置协议的 `Money` 类**：同时实现 `[Symbol.toPrimitive]` 与 `[Symbol.toStringTag]`，验证模板字符串、加法运算和 `Object.prototype.toString.call(m)` 三种行为。  
+   **自检**：`` `${m}` `` 返回带币种字符串、`m + 10` 返回数值相加结果、`Object.prototype.toString.call(m)` 返回 `'[object Money]'`。
+6. **修复 getter 里的 `this` 失真**：分析下面代码的 getter 里 `this` 为什么不是代理并修复：
    ```js
    const p = new Proxy({ get x() { return this.y; }, y: 1 }, {
      get(t, k) { return t[k]; },
    });
    ```
+   **自检**：改成 `Reflect.get(t, k, receiver)` 后，在 `get` 陷阱里记录访问日志，读取 `p.x` 必须依次记录 `['x', 'y']`。
