@@ -1,0 +1,172 @@
+---
+import { getCollection } from "astro:content";
+import { PROJECT_GROUP } from "@constants/roadmap-modules";
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { getPostUrlBySlug, url } from "@utils/url-utils";
+
+const module = PROJECT_GROUP.modules.find(
+	(entry) => entry.url === "/model-gateway/",
+);
+const posts = (
+	await getCollection(
+		"posts",
+		({ data }) =>
+			data.category === module?.category &&
+			(!import.meta.env.PROD || !data.draft),
+	)
+).sort((a, b) => a.slug.localeCompare(b.slug));
+const title = module?.title ?? "模型网关实战";
+
+const overviewPost = posts.find((post) => post.slug.endsWith("-00-overview"));
+const backendPosts = posts.filter((post) => post.slug.includes("-be-"));
+const frontendPosts = posts.filter((post) => post.slug.includes("-fe-"));
+const iterationPosts = posts.filter((post) =>
+	post.slug.startsWith("model-gateway-iteration-"),
+);
+const totalPosts =
+	backendPosts.length +
+	frontendPosts.length +
+	iterationPosts.length +
+	(overviewPost ? 1 : 0);
+---
+
+<MainGridLayout title={title}>
+	<div class="onload-animation">
+		<header class="mb-6">
+			<a href={url("/projects/")} class="link text-sm text-[var(--primary)]">项目实践</a>
+			<h1 class="text-3xl font-bold text-90 mt-2 mb-2">{title}</h1>
+			<p class="text-75 text-lg">前后端分开双系列 + 持续迭代区 · 共 {totalPosts} 篇</p>
+			<div class="flex flex-wrap gap-4 mt-3 text-sm">
+				<a href="https://github.com/ethzzz/AI-Model-Gateway" target="_blank" rel="noopener noreferrer" class="link text-[var(--primary)]">查看开源仓库（GitHub）</a>
+			</div>
+		</header>
+
+		<div class="card-base card-shadow p-5 mb-6 bg-gradient-to-r from-[var(--btn-regular-bg)] to-transparent">
+			<div class="flex items-start gap-4">
+				<div class="flex-shrink-0 w-12 h-12 rounded-lg bg-[var(--primary)] flex items-center justify-center text-white dark:text-black/70 font-bold text-lg">
+					GW
+				</div>
+				<div class="flex-1">
+					<h2 class="text-lg font-bold text-90 mb-1">Node 24 + SQLite + React 19 · 旗舰双系列结构</h2>
+					<p class="text-75 text-sm mb-2">
+						零第三方运行时依赖打造 OpenAI + Anthropic 双协议模型网关：先对齐共享契约，再分端拆解智能路由、成本预算、配置审计、多角色控制台与批量 A/B 回归评测台。
+					</p>
+					<div class="flex flex-wrap gap-2 text-xs">
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Node.js 24 TS</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">SQLite</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">React 19</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">OpenAI / Anthropic</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">智能调度</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">A/B 回归</span>
+					</div>
+				</div>
+			</div>
+		</div>
+
+		{overviewPost && (
+			<a href={getPostUrlBySlug(overviewPost.slug)}
+			   class="block card-base card-shadow p-6 mb-6 hover:shadow-lg transition-all group">
+				<div class="flex items-start justify-between gap-4">
+					<div class="flex-1">
+						<div class="flex items-center gap-2 mb-2">
+							<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--primary)] text-white dark:text-black/70">
+								总览与共享契约
+							</span>
+						</div>
+						<h2 class="text-xl font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-2">
+							{overviewPost.data.title}
+						</h2>
+						<p class="text-75 text-sm">{overviewPost.data.description}</p>
+					</div>
+				</div>
+			</a>
+		)}
+
+		<div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+			<section aria-labelledby="mg-backend">
+				<div class="flex items-center justify-between mb-3">
+					<h2 id="mg-backend" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						后端系列（零依赖网关 / 调度 / 治理）
+					</h2>
+					<span class="text-xs text-50">{backendPosts.length} 篇</span>
+				</div>
+				<div class="space-y-3">
+					{backendPosts.map((post, index) => (
+						<a href={getPostUrlBySlug(post.slug)}
+						   class="block card-base card-shadow p-4 hover:shadow-lg transition-all group">
+							<div class="flex items-start gap-3">
+								<div class="flex-shrink-0 w-8 h-8 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-sm group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
+									{index + 1}
+								</div>
+								<div class="flex-1 min-w-0">
+									<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-1">
+										{post.data.title}
+									</h3>
+									<p class="text-75 text-sm line-clamp-2">{post.data.description}</p>
+								</div>
+							</div>
+						</a>
+					))}
+				</div>
+			</section>
+
+			<section aria-labelledby="mg-frontend">
+				<div class="flex items-center justify-between mb-3">
+					<h2 id="mg-frontend" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						前端系列（React 19 控制台 / 评测台）
+					</h2>
+					<span class="text-xs text-50">{frontendPosts.length} 篇</span>
+				</div>
+				<div class="space-y-3">
+					{frontendPosts.map((post, index) => (
+						<a href={getPostUrlBySlug(post.slug)}
+						   class="block card-base card-shadow p-4 hover:shadow-lg transition-all group">
+							<div class="flex items-start gap-3">
+								<div class="flex-shrink-0 w-8 h-8 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-sm group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
+									{index + 1}
+								</div>
+								<div class="flex-1 min-w-0">
+									<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-1">
+										{post.data.title}
+									</h3>
+									<p class="text-75 text-sm line-clamp-2">{post.data.description}</p>
+								</div>
+							</div>
+						</a>
+					))}
+				</div>
+			</section>
+		</div>
+
+		{iterationPosts.length > 0 && (
+			<section aria-labelledby="mg-iterations" class="mb-8">
+				<div class="flex items-center justify-between mb-3">
+					<h2 id="mg-iterations" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						项目迭代
+					</h2>
+					<span class="text-xs text-50">{iterationPosts.length} 篇</span>
+				</div>
+				<div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+					{iterationPosts.map((post) => (
+						<a href={getPostUrlBySlug(post.slug)} class="block card-base card-shadow p-4 hover:shadow-lg transition-all group">
+							<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-1">
+								{post.data.title}
+							</h3>
+							<p class="text-75 text-sm">{post.data.description}</p>
+						</a>
+					))}
+				</div>
+			</section>
+		)}
+
+		<div class="card-base card-shadow p-5 text-sm text-75">
+			<p class="font-bold text-90 mb-2">阅读顺序与迭代同步说明</p>
+			<p>
+				先读总览定好 <code>/v1/*</code> 双协议与 <code>server/admin-contract.ts</code> 共享契约；偏后端通读后端 01–04，偏前端通读前端 01–03。本套基线冻结 v1 完整架构，后续新里程碑将按版本增量追加至「项目迭代」区，不破坏历史链接。
+			</p>
+		</div>
+	</div>
+</MainGridLayout>

@@ -216,6 +216,16 @@ export const PROJECT_GROUP: RoadmapGroup = {
 	name: "项目实践",
 	modules: [
 		{
+			title: "模型网关实战",
+			abbr: "GW",
+			desc: "前后端双系列做企业级 AI 模型网关：后端覆盖零依赖 Node 24、双协议代理、智能调度与成本审计，前端覆盖 React 19 控制台与 A/B 回归评测台。",
+			url: "/model-gateway/",
+			category: "模型网关实战",
+			slugPrefix: "model-gateway-",
+			chips: ["Node 24", "React 19", "SQLite", "SSE"],
+			badge: "前后端双系列",
+		},
+		{
 			title: "社区全栈实战",
 			abbr: "社",
 			desc: "用 Express、NestJS 和 Next.js 做围炉社区，按共享总览 + 后端/前端双系列推进帖子、审核、搜索与迭代。",
