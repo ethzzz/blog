@@ -1,99 +1,89 @@
 ---
 title: '05 · 镜像仓库与 CI 构建'
 published: 2026-10-20T14:00:00+08:00
-description: '从镜像命名、tag 策略到私有仓库取舍、GitHub Actions 多架构构建、按 digest 部署与密钥隔离，把本地镜像变成可回滚的交付版本。'
+updated: 2026-12-18
+description: '从 OCI 镜像四段命名与 Manifest List 机制、语义化版本 + Git SHA + 不可变 Digest 交付契约、GitHub Actions Buildx 多架构与 type=gha 缓存，到 Trivy 漏洞门禁与构建密钥彻底隔离。'
 tags: [Docker, CI/CD, 镜像仓库]
 category: Docker学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 我第一次配 CI 时「成功」得很顺利：镜像推上去，服务器拉 `latest` 跑起来就是新版本。三天后要回滚，才发现 `latest` 早被覆盖，上一个版本只存在那台已经销毁的构建机上。这一篇讲怎么让每次构建都留下一个回得去的坐标，以及构建本身该长什么样。
+> 第一次配容器 CI 时，很多人觉得「流水线推一个 `:latest`，服务器拉 `:latest` 重启」简单又顺手。直到线上突发严重 Bug 需要紧急回滚，才绝望地发现 `:latest` 已经被刚才的坏版本覆盖了，上一版镜像只活在已经销毁的临时 CI Runner 里。这一篇解决的正是：**让每一次构建产出都拥有不可篡改、随时回得去的精确坐标。**
 
 ---
 
-## 1. 镜像的完整名字
+## 1. OCI 镜像四段命名与 Manifest List 机制
 
-`docker build -t my-app .` 之后直接 `docker push my-app`，撞上的是这个——不是你忘了登录，是名字被补全成了 `docker.io/library/my-app`：
+很多人构建完 `docker build -t my-app .` 直接执行 `docker push my-app`，结果被无情拒绝 `denied: requested access to the resource is denied`——不是你没登录，而是 Docker 自动把短名字补全成了官方保留命名空间 **`docker.io/library/my-app:latest`**！
+
+一个完整的镜像引用由四段（加可选内容摘要）组成：
 
 ```text
-The push refers to repository [docker.io/library/my-app]
-denied: requested access to the resource is denied
+[registry/][namespace/]repository[:tag][@sha256:digest]
 ```
 
-`library` 是 Docker 官方保留的命名空间，所以普通账号推不进去。镜像名其实是四段 `registry/namespace/repository:tag`：
+| 组成部分 | 省略时默认值 | 工程含义 |
+| --- | --- | --- |
+| **`registry`** | `docker.io` | 仓库域名（如 `ghcr.io`、阿里云 `registry.cn-hangzhou.aliyuncs.com`） |
+| **`namespace`** | `library`（官方保留） | 组织名或个人账号名，推私有仓库必写 |
+| **`repository:tag`** | tag 默认 `latest` | **Tag 是可变指针**，同一 Tag 随时可能被新推送覆盖 |
+| **`@sha256:<64位hex>`** | 无 | **Digest 是内容寻址不可变指纹**，同一 Digest 在任何时间拉出的逐字节内容 100% 恒定 |
 
-| 段 | 省略时默认 | 说明 |
-| :-- | :-- | :-- |
-| registry | `docker.io` | 仓库服务地址；GHCR 是 `ghcr.io`，ACR 是 `<名称>.azurecr.io` |
-| namespace | `library` 或账号名 | 官方镜像在 `library`，个人和组织在账号名下 |
-| repository:tag | 无默认 / `latest` | 镜像名必须写，tag 不写就等于 `latest` |
+### 多架构 Manifest List（Image Index）是如何透明分发的？
 
-## 2. tag 策略：语义化版本 + git sha
+用 `buildx` 构建 `linux/amd64,linux/arm64` 推送到仓库时，仓库里并不是只有一个镜像，而是存了一张 **Image Index（Manifest List）**：里面列出每个 CPU 架构各自对应的子 Manifest Digest。当 Apple Silicon Mac 执行 `docker pull` 时，Docker 客户端自动向仓库声明 `linux/arm64` 并只拉取 ARM 层；当 x86 云服务器执行同一条 `docker pull` 时则自动命中 `linux/amd64` 层——**一条引用，跨架构透明运行**！
 
-流水线每次必推两个 tag：语义化版本（`1.4.2`，和发布说明对得上）和 git sha 前缀（`sha-a1b2c3d`，精确定位某次提交、唯一且不会被覆盖）。`latest` 只留给「给我最新版」的演示。
+---
 
-`latest` 不能用来回滚，原因很朴素：**它是个会被覆盖的指针，不是版本**——永远指向最后一次 push 的镜像，你回滚时它已经指向新版。比 tag 更硬的是 digest：tag 是可变标记，digest 是内容哈希，同一个 digest 永远是同一份字节。
+## 2. Tag 策略与不可变 Digest：彻底告别 `:latest` 上生产
+
+每次正式发布构建建议同时产出两类 Tag（由于层按 Digest 去重，多推一个 Tag 几乎零额外流量）：
+1. **语义化版本 Tag（`1.4.2`）**：给人读，与 Git Tag、CHANGELOG、工单严格对齐；
+2. **Git SHA Tag（`sha-a1b2c3d`）**：不可覆盖的精确提交定位，每个 Commit 唯一；
+3. **生产部署锁定 `@sha256:<digest>`**：「Tag 给人看，Digest 给机器跑」，哪怕有人误覆盖了同名 Tag，生产拉取与回滚依然 100% 确定！
 
 ```bash
-# 构建完把 digest 打出来，写进发布记录
+# 登录密码走 --password-stdin，绝不写 -p "$TOKEN" 留在 ps aux 与 shell 历史！
+echo "$CR_PAT" | docker login ghcr.io -u your-name --password-stdin
+
+# 查出刚推送镜像的不可变 Digest 写入发布记录
 docker buildx imagetools inspect ghcr.io/your-name/notelab-c:1.4.2 \
   --format '{{json .Manifest}}' | jq -r '.digest'
-
-# 部署时用 digest，比 tag 更确定
-docker pull ghcr.io/your-name/notelab-c@sha256:9f2ce0d1e41
 ```
 
-## 3. login / tag / push / pull
+### 私有仓库选型与 Docker Hub 限流应对
 
-```bash
-# 密码走 stdin，不要写进命令行（会留在 shell history 和进程列表里）
-echo "$CR_PAT" | docker login ghcr.io -u your-name --password-stdin
-# 构建后给本地镜像挂上完整名字，一个镜像可以有多个 tag
-docker build -t notelab-c:local .
-docker tag notelab-c:local ghcr.io/your-name/notelab-c:1.4.2
-docker tag notelab-c:local ghcr.io/your-name/notelab-c:sha-a1b2c3d
-# 推两个 tag，层只传一次（按 digest 去重）
-docker push ghcr.io/your-name/notelab-c:1.4.2
-docker push ghcr.io/your-name/notelab-c:sha-a1b2c3d
-# 换台机器拉指定版本，而不是 latest
-docker pull ghcr.io/your-name/notelab-c:1.4.2
-docker run -d --name web -p 3010:3000 ghcr.io/your-name/notelab-c:1.4.2
-```
+- **选型**：公网 CI 交付直接用云厂商托管仓库（**GHCR / 阿里云 ACR / AWS ECR**），自带 HTTPS、细粒度 Token 与自动垃圾回收；仅纯内网隔离机房才自建 `registry:2`（且必须配定时 GC 清理旧层防磁盘写满）。
+- **躲开 Docker Hub 匿名拉取限流（`toomanyrequests`）**：① 将常用基础镜像（如 `node:22-bookworm-slim`）同步一份进自己的私有仓库，CI 彻底不连公网 Hub；② 或在 CI 中登录只读 Docker Hub Token 提升配额。
 
-GHCR 要 `write:packages` 的 Personal Access Token，ACR 用登录令牌。用账号密码既不可撤销，也不该出现在任何日志里。
+---
 
-## 4. 私有仓库：自建 registry 还是云厂商
-
-| 维度 | 自建 `registry:2` | 云厂商（ACR / GHCR / ECR） |
-| :-- | :-- | :-- |
-| 起步 | 一条 compose 起个容器 | 开个命名空间就能推 |
-| TLS 与权限 | 自己配证书，权限靠前置 nginx + basic auth | 开箱带证书，命名空间级读写与拉取令牌 |
-| 存储与成本 | 自己管磁盘，满了 push 就失败 | 按量计费，通常有免费额度，不用清旧 layer |
-
-我的取舍：**CI 在公网跑就用云厂商私有仓库，纯内网才自建**。自建最容易被低估的成本不是部署，是磁盘清理——`registry` 不会自动删旧 layer，几个月后 `/var/lib/docker` 就撑爆。
-
-## 5. Docker Hub 限流
-
-匿名拉 Docker Hub 有按 IP 的配额，CI 上偶尔会红，报错是 `toomanyrequests: You have reached your pull rate limit.`。三条应对，按推荐顺序：① 基础镜像也镜像一份进自己的仓库，CI 只认私有仓库；② CI 里先 `docker login docker.io`，认证用户配额高得多，只读 token 就够；③ 换镜像来源（`mcr.microsoft.com`、`public.ecr.aws`），它们没有这套匿名配额。注意 ② 只解决额度，不解决「你依赖的基础镜像哪天悄悄变了」——基础镜像同样要固定版本，必要时固定 digest。
-
-## 6. GitHub Actions：buildx 多架构构建
-
-开发机是 arm64、服务器是 amd64，只构建一种，另一边就是 `exec format error`。`buildx` + QEMU 一次产出两个架构，合成 manifest list，拉取时 registry 按客户端架构分发：
+## 3. GitHub Actions 生产级 Buildx 流水线（缓存 + 扫描 + SBOM）
 
 ```yaml
-name: release
-on: {push: {tags: ['v*']}}
+name: build-and-push
+on:
+  push:
+    tags: ['v*']
+
 jobs:
   image:
     runs-on: ubuntu-latest
-    permissions: {contents: read, packages: write}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # 为后续 OIDC 签名 / Provenance 授权
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
-        with: {registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}"}
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - id: meta
         uses: docker/metadata-action@v5
         with:
@@ -101,86 +91,243 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=sha,prefix=sha-,format=short
-      - uses: docker/build-push-action@v6
+
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          # mode=max 才会把多阶段构建的 builder 中间层一并写入缓存！默认 min 几乎不命中！
           cache-from: type=gha
           cache-to: type=gha,mode=max
-```
+          sbom: true
+          provenance: mode=max
 
-- `setup-qemu-action` 是 arm64 能在 x86 runner 上构建的前提，`RUN` 靠 QEMU 模拟；
-- `metadata-action` 从 git tag 推导镜像 tag：推 `v1.4.2` 自动得到 `1.4.2` 和 `sha-a1b2c3d`，不用自己拼字符串；
-- `type=gha` 把层缓存存进 Actions 缓存服务，`mode=max` 连中间层一起存——默认只存最终层，多阶段构建几乎不命中。
-
-> [!WARNING]
-> QEMU 模拟 arm64 编译要慢 3–5 倍。如果只是「arm64 也要能跑」而不是「要在 arm64 上编译」，就只在 amd64 构建，arm64 镜像只做 `COPY` 阶段的产物。
-
-## 7. 构建后：扫描与 SBOM
-
-镜像进了仓库，漏洞就跟着版本走，流水线末尾加一步比事后补救便宜：
-
-```yaml
+      # 构建后立即做 Trivy 高危漏洞门禁（ignore-unfixed 防止上游无补丁漏洞卡死发布）
       - uses: aquasecurity/trivy-action@0.28.0
         with:
-          image-ref: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+          image-ref: ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
           severity: HIGH,CRITICAL
-          ignore-unfixed: true   # 上游还没补丁的先不阻塞
+          ignore-unfixed: true
           exit-code: '1'
 ```
 
-`ignore-unfixed: true` 是踩出来的：基础镜像里一个没补丁的 libc 漏洞能让构建永久变红，最后全组都学会了点「忽略」。SBOM 与 provenance 一行就能开：在 `build-push-action` 里加 `sbom: true` 和 `provenance: true`，物料清单和构建来源（仓库、提交、runner）会作为 attestation 一起推到 registry，出事时这是唯一能回答「这镜像里到底装了什么」的东西。
+> **两大提速与排障要点**：
+> 1. **`cache-to: type=gha,mode=max`**：默认 `mode=min` 只缓存最终运行层，多阶段 Dockerfile 里的 `deps`/`builder` 阶段每次都会全量重装；必须配 `mode=max` 才能把 5 分钟构建压回 40 秒；
+> 2. **QEMU 模拟很慢**：在 x86 Runner 上用 QEMU 跑 `linux/arm64` 的 `npm run build` / `tsc` 会慢 3–5 倍；对纯 JS/静态产物，可在 `FROM --platform=$BUILDPLATFORM node:22 AS builder` 里用本机原生速度编译一次，最终 `runtime` 阶段再按目标架构各自 `COPY` 产物！
 
-## 8. 构建密钥不要进镜像
+---
 
-`ARG NPM_TOKEN` 会写进镜像历史（`docker history` 看得见），`ENV` 更直接，`docker inspect` 就读出来；`RUN rm` 只删当前层，值仍留在上一层的 layer 里。唯一安全的是 `--mount=type=secret`：
+## 4. 两类密钥的严格分流
 
-```dockerfile
-# syntax=docker/dockerfile:1
-FROM node:22-alpine AS build
-WORKDIR /app
-COPY package.json pnpm-lock.yaml ./
-RUN --mount=type=secret,id=npmrc,target=/root/.npmrc \
-    corepack enable && pnpm install --frozen-lockfile
-COPY . .
-RUN pnpm build
+- **构建期密钥**（私有 npm `.npmrc`、私有 Git SSH Key）：走 BuildKit `--mount=type=secret`，**只存在于单条 `RUN` 内存挂载中，绝不落镜像层**；
+- **运行期密钥**（数据库密码、JWT 签名密钥、支付私钥）：**构建期根本不该出现**，只在服务器运行容器时通过 `.env` 文件或编排层 Secret 注入！
+
+---
+
+## 5. 完整可运行 Demo：`demo-05-image-ref-digest-gate.ts`
+
+下面的零依赖 TypeScript 脚本手写了一套**OCI 镜像引用解析器 + 发布策略门禁 + 多架构 Manifest List 分发 + Trivy 扫描门禁模拟器**，一次性跑通 5 组生产级断言：**① 补全裸镜像名并拦截落入 `docker.io/library` 的非法推送**、**② 生产部署策略严格拒绝 `:latest` 可变标签，放行 `semver + sha` 或 `@sha256:<64hex>` 不可变 Digest**、**③ 模拟多架构 Manifest List 按宿主机架构（`linux/amd64` vs `linux/arm64`）精准解析子层 Digest，缺失架构明确报错**、**④ 模拟 Trivy 漏洞门禁（`ignore-unfixed: true` 放行尚无上游补丁的漏洞，对已有修复版本的 `CRITICAL`/`HIGH` 立刻阻断！）**！
+
+保存为 `demo-05-image-ref-digest-gate.ts`，直接运行：
+
+```ts
+// demo-05-image-ref-digest-gate.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-05-image-ref-digest-gate.ts
+// 直接运行（Node 22.18+/24）：node demo-05-image-ref-digest-gate.ts
+import assert from 'node:assert/strict';
+
+interface ParsedImageRef {
+  readonly registry: string;
+  readonly namespace: string;
+  readonly repository: string;
+  readonly tag: string | null;
+  readonly digest: string | null;
+}
+
+// 1. OCI 镜像引用标准化解析器
+function parseImageRef(raw: string): ParsedImageRef {
+  let rest = raw.trim();
+  let digest: string | null = null;
+  const atIdx = rest.indexOf('@');
+  if (atIdx >= 0) {
+    digest = rest.slice(atIdx + 1);
+    rest = rest.slice(0, atIdx);
+  }
+
+  let tag: string | null = null;
+  const lastSlash = rest.lastIndexOf('/');
+  const colonIdx = rest.indexOf(':', lastSlash + 1);
+  if (colonIdx >= 0) {
+    tag = rest.slice(colonIdx + 1);
+    rest = rest.slice(0, colonIdx);
+  } else if (!digest) {
+    tag = 'latest';
+  }
+
+  const parts = rest.split('/');
+  let registry = 'docker.io';
+  let namespace = 'library';
+  let repository = rest;
+
+  if (parts.length === 1) {
+    repository = parts[0] ?? '';
+  } else if (parts.length === 2) {
+    const first = parts[0] ?? '';
+    if (first.includes('.') || first.includes(':') || first === 'localhost') {
+      registry = first;
+      namespace = 'library';
+      repository = parts[1] ?? '';
+    } else {
+      namespace = first;
+      repository = parts[1] ?? '';
+    }
+  } else {
+    registry = parts[0] ?? 'docker.io';
+    namespace = parts.slice(1, -1).join('/');
+    repository = parts[parts.length - 1] ?? '';
+  }
+
+  return { registry, namespace, repository, tag, digest };
+}
+
+// 2. 生产部署引用门禁（严禁 :latest，要求不可变 @sha256:64hex 或推送前含非 library 命名空间）
+function validateForProductionDeploy(rawRef: string): { ok: boolean; errors: string[] } {
+  const ref = parseImageRef(rawRef);
+  const errors: string[] = [];
+  if (ref.registry === 'docker.io' && ref.namespace === 'library') {
+    errors.push('Cannot push/deploy custom app under official docker.io/library namespace');
+  }
+  if (ref.tag === 'latest' && !ref.digest) {
+    errors.push('Mutable ":latest" tag is forbidden in production; pin semver+sha or @sha256 digest');
+  }
+  if (ref.digest && !/^sha256:[0-9a-f]{64}$/.test(ref.digest)) {
+    errors.push(`Malformed digest: ${ref.digest}`);
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+// 3. 多架构 Manifest List 分发解析
+interface ManifestList {
+  readonly indexDigest: string;
+  readonly platforms: Readonly<Record<string, string>>; // platform -> child manifest digest
+}
+
+function resolvePlatformManifest(list: ManifestList, hostPlatform: string): string {
+  const child = list.platforms[hostPlatform];
+  if (!child) {
+    throw new Error(`NO_MATCHING_MANIFEST: host=${hostPlatform}, available=[${Object.keys(list.platforms).join(',')}]`);
+  }
+  return child;
+}
+
+// 4. Trivy 漏洞门禁裁判（支持 severity 过滤与 ignore-unfixed）
+interface VulnFinding {
+  readonly cve: string;
+  readonly severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+  readonly fixedVersion: string | null;
+}
+
+function evaluateTrivyGate(
+  findings: readonly VulnFinding[],
+  opts: { blockSeverities: readonly VulnFinding['severity'][]; ignoreUnfixed: boolean },
+): { pass: boolean; blockingCves: string[] } {
+  const blockSet = new Set(opts.blockSeverities);
+  const blockingCves = findings
+    .filter((f) => blockSet.has(f.severity) && (!opts.ignoreUnfixed || f.fixedVersion !== null))
+    .map((f) => f.cve);
+  return { pass: blockingCves.length === 0, blockingCves };
+}
+
+// --- 执行断言验证 ---
+// A. 裸镜像名自动补全暴露落入 docker.io/library 的真实原因
+assert.deepEqual(parseImageRef('my-app'), {
+  registry: 'docker.io',
+  namespace: 'library',
+  repository: 'my-app',
+  tag: 'latest',
+  digest: null,
+});
+
+// B. 生产部署门禁：拒绝 my-app 与 :latest，放行固定 Digest 与固定 SemVer
+assert.equal(validateForProductionDeploy('my-app').ok, false);
+assert.equal(validateForProductionDeploy('ghcr.io/ethzzz/notelab-c:latest').ok, false);
+assert.equal(validateForProductionDeploy('ghcr.io/ethzzz/notelab-c:1.4.2').ok, true);
+assert.equal(
+  validateForProductionDeploy(`ghcr.io/ethzzz/notelab-c@sha256:${'a'.repeat(64)}`).ok,
+  true,
+);
+
+// C. 多架构 Manifest List 自动按客户端平台选择子镜像
+const index: ManifestList = {
+  indexDigest: `sha256:${'0'.repeat(64)}`,
+  platforms: {
+    'linux/amd64': `sha256:${'1'.repeat(64)}`,
+    'linux/arm64': `sha256:${'2'.repeat(64)}`,
+  },
+};
+assert.equal(resolvePlatformManifest(index, 'linux/amd64'), `sha256:${'1'.repeat(64)}`);
+assert.equal(resolvePlatformManifest(index, 'linux/arm64'), `sha256:${'2'.repeat(64)}`);
+assert.throws(() => resolvePlatformManifest(index, 'linux/s390x'), /NO_MATCHING_MANIFEST/);
+
+// D. Trivy 漏洞门禁：开启 ignoreUnfixed 时，无补丁高危不卡死发布，但有补丁的 CRITICAL 立刻阻断！
+const findings: VulnFinding[] = [
+  { cve: 'CVE-2026-0001', severity: 'HIGH', fixedVersion: null }, // 上游暂无补丁
+  { cve: 'CVE-2026-0002', severity: 'MEDIUM', fixedVersion: '1.2.3' },
+];
+assert.equal(
+  evaluateTrivyGate(findings, { blockSeverities: ['HIGH', 'CRITICAL'], ignoreUnfixed: true }).pass,
+  true,
+);
+const withFixableCrit = evaluateTrivyGate(
+  [...findings, { cve: 'CVE-2026-9999', severity: 'CRITICAL', fixedVersion: '2.0.1' }],
+  { blockSeverities: ['HIGH', 'CRITICAL'], ignoreUnfixed: true },
+);
+assert.equal(withFixableCrit.pass, false);
+assert.deepEqual(withFixableCrit.blockingCves, ['CVE-2026-9999']);
+
+console.log('✅ demo-05-image-ref-digest-gate 全部 OCI引用/多架构/Trivy门禁断言通过');
 ```
 
-```bash
-docker build --secret id=npmrc,src=$HOME/.npmrc -t notelab-c:local .
-```
+---
 
-秘密在构建期以文件形式挂进来，不写入任何层，构建结束即消失。两类密钥要分清：**构建期 secret**（npm token、私有 git token）走 `--secret` 或 CI secret，只在 `RUN` 里可见；**运行期 secret**（数据库密码、签名密钥）走服务器 `.env` 或编排层 secret，绝不进镜像。把运行期密钥当 `--build-arg` 传是最常见的错误——密码既进了镜像历史，又进了 CI 日志。
+## 6. 常见坑速查表
 
-## 9. CI 里缓存层的坑
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 登录后 `docker push my-app` 依然报 `denied: requested access to the resource is denied` | 镜像名缺少 `registry/namespace/`，被默认补全为官方 `docker.io/library/my-app` | `docker tag my-app ghcr.io/<账号>/my-app:<版本>` 后再推送 |
+| 线上想回滚昨天版本，执行 `docker pull app:latest` 拉下来的还是刚才坏的新版 | `:latest` 是可变指针，每次推新都会覆盖 | 每次构建双推 `semver` + `sha-<短hash>`，生产按不可变 `@sha256:<digest>` 部署 |
+| GitHub Actions 配置了 `cache-to: type=gha`，多阶段构建依然每次重装依赖 | 漏了 `mode=max`（默认 `mode=min` 不缓存 `builder` 中间阶段） | 显式写成 `cache-to: type=gha,mode=max` |
+| CI 跑 `buildx` 双架构（amd64 + arm64）从 1 分钟暴涨到 10 分钟 | 在 x86 Runner 上通过 QEMU 仿真运行 `arm64` 下的 `npm run build` | 编译阶段加 `FROM --platform=$BUILDPLATFORM` 原生编译一次，运行阶段再按目标架构拷贝产物 |
+| CI 莫名失败报 `toomanyrequests: You have reached your pull rate limit` | CI Runner 共享出口 IP 撞上了 Docker Hub 匿名拉取限流 | 把基础镜像同步至私有仓库，或在 CI 中先登录 Docker Hub 只读 Token |
+| Trivy 扫描天天报红，但全是基础镜像里尚无上游修复的漏洞，大家开始绕过扫描 | 未启用 `ignore-unfixed: true` | 开启 `ignore-unfixed: true` 精准拦截「已有安全版本可升级」的 HIGH/CRITICAL 漏洞 |
 
-缓存能让构建从 6 分钟降到 40 秒，但缓存错位会让你发布「上一次的代码」。我遇到过的三次：① 缓存 key 没和 lock 文件绑定，依赖升级了 `install` 层还命中旧缓存；② `COPY . .` 写在 install 前面，改一行源码依赖层就全失效，顺序必须是「COPY lock → 装依赖 → 再 COPY 源码」；③ 基础镜像写 `latest`，镜像更新了 layer 缓存却认为没变。
+---
 
-```bash
-# 怀疑缓存脏了：先验证「干净构建能过」，再谈优化
-docker buildx build --no-cache --platform linux/amd64 -t notelab-c:clean .
-docker buildx prune -af
-```
+## 7. 验收清单
 
-判据很简单：**干净构建和缓存构建行为不一致时，那不是加速，是 bug。**
+- [ ] 镜像命名包含完整的 `registry/namespace/repo:tag`，登录均使用 `--password-stdin` 或 OIDC
+- [ ] 流水线每次发布自动打 `semver` + `sha-<短提交>` 双 Tag，并记录不可变 `@sha256:<digest>`
+- [ ] 多阶段 CI 缓存已启用 `type=gha,mode=max`，二次构建耗时大幅下降
+- [ ] 流水线已接入 Trivy 扫描（`severity: HIGH,CRITICAL` + `ignore-unfixed: true`）以及 `sbom: true` / `provenance`
+- [ ] 构建期密钥走 BuildKit `--mount=type=secret`，运行期密钥绝不出现在 CI 构建参数中
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-05-image-ref-digest-gate.ts`
+
+---
+
+## 8. 练习
+
+1. **推送双 Tag 并按 Digest 拉取验证**：将一个测试镜像推送至 GHCR/ACR 同时挂 `0.1.0` 与 `sha-<短sha>` 两个 Tag，用 `docker buildx imagetools inspect` 取出 Digest 后，再尝试通过 `@sha256:...` 拉取。  
+   **自检**：验证两个 Tag 指向完全相同的 Manifest Digest，且删掉本地镜像后按 Digest 能精确拉回原字节。
+2. **量化 `mode=max` 缓存提速**：在 GitHub Actions 中分别测试不带缓存与带 `cache-from: type=gha` + `cache-to: type=gha,mode=max` 连续两次构建，记录耗时。  
+   **自检**：改一行源码触发第二次构建时，依赖安装层 100% 命中缓存，总耗时下降 50% 以上。
+3. **验证 `$BUILDPLATFORM` 消除 QEMU 编译瓶颈**：对比纯 QEMU 模拟编译 `linux/arm64` 与 `FROM --platform=$BUILDPLATFORM` 交叉编译产物再拷贝的构建耗时。  
+   **自检**：确认产出 Manifest List 仍同时包含 `linux/amd64` 与 `linux/arm64`，且总构建时间大幅缩减。
 
 ---
 
 ## 小结
 
-- 镜像名是 `registry/namespace/repository:tag`，省略 namespace 会掉进 `library`，push 必被拒。
-- 每次构建推「语义化版本 + git sha」两个 tag；部署和回滚只认固定版本或 digest，`latest` 只作演示。
-- 私有仓库优先用云厂商，自建只适合内网，且要自己负责磁盘清理。
-- 多架构用 buildx + QEMU + `type=gha` 缓存，tag 交给 `metadata-action` 从 git tag 推导。
-- 构建期密钥走 `--secret`，运行期密钥走 `.env` 或编排 secret；trivy 只对「有修复版本」的漏洞设门禁。
-
----
-
-## 练习
-
-1. 给现有镜像打 `1.0.0` 和 `sha-<短 sha>` 两个 tag 推到你的私有仓库，再用 `imagetools inspect` 读出 digest。
-2. 依次推 `v0.1.0` 和 `v0.2.0`，看 CI 生成的 tag 列表，然后只用 digest 把 `v0.1.0` 的镜像拉回来。
-3. 开启 `platforms: linux/amd64,linux/arm64` 构建一次，对比有 `cache-from` 与 `--no-cache` 两次的耗时。
-4. 故意用 `ARG` 传一个假 token，`docker history` 找出它，再改成 `--mount=type=secret` 重建并确认历史里没有了。
+交付镜像的成熟标志是「**可追溯、不可变、低漏洞、零泄密**」——CI 负责把确定性的 Digest 与 SBOM 推上仓库，服务器只管拉取与运行。下一篇把这枚带 Digest 的镜像真正送上生产：Nginx 反代、HTTPS 自动续签、备份演练与自动回滚脚本。

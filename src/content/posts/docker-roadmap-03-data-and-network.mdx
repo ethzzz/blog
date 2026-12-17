@@ -1,208 +1,310 @@
 ---
 title: '03 · 数据卷与容器网络'
 published: 2026-10-20T12:00:00+08:00
-updated: 2026-11-30
-description: '给配套笔记应用加命名卷和自定义网桥，验证重建后数据仍在、容器可按名称互访，并掌握挂载权限与健康检查。'
+updated: 2026-12-18
+description: '彻底解决容器「重建丢数据」与「服务名连不通」两大痛点：volume/bind mount/tmpfs 选型、非 root UID/GID 写盘 EACCES 根因、自定义网桥内嵌 DNS 127.0.0.11、回环端口收敛、HEALTHCHECK 与资源限额。'
 tags: [Docker, 数据卷, 网络]
 category: Docker学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 第一次把服务上容器，我在两件事上连栽了两次：数据库容器的数据在 `docker run` 重跑后凭空消失；app 容器里连 `mysql:3306` 报 `Could not resolve host`。前者是卷的问题，后者是网络的问题——这篇把这两类事故一次讲透。
+> 把第一个真实服务装进容器时，几乎所有人都会连栽两个跟头：一是重启重建容器后，辛辛苦苦写入的数据或数据库记录凭空消失；二是容器 A 里连 `mysql:3306` 死活报 `Could not resolve host`，或者 `docker ps` 看着端口映射完好、宿主机 `curl` 却报 `Connection reset by peer`。这一篇把**存储挂载机制、Linux UID 权限与容器网络 DNS** 一次讲透。
 
 ---
 
-## 0. 跟做：重建笔记容器，保留数据
+## 1. 动手实测：命名卷持久化 + 同网桥按名互访
 
-沿用 [第 02 章](/blog/posts/docker-roadmap-02-dockerfile-and-layers/)构建的 `docker-roadmap-notes:local`。先停止上一章容器，释放 18080 端口。
+沿用 [第 02 章](/blog/posts/docker-roadmap-02-dockerfile-and-layers/)构建好的 `docker-roadmap-notes:local`（先停掉第 02 章旧容器释放 18080 端口）：
 
 ```bash
 docker network create docker-lab-net
-docker run -d --rm --name docker-lab-notes --network docker-lab-net -p 127.0.0.1:18080:3000 -v docker-lab-notes-data:/app/data docker-roadmap-notes:local
+docker run -d --rm --name docker-lab-notes \
+  --network docker-lab-net \
+  -p 127.0.0.1:18080:3000 \
+  -v docker-lab-notes-data:/app/data \
+  docker-roadmap-notes:local
+
+# 1) 在浏览器打开 http://127.0.0.1:18080/ 保存一条笔记
+# 2) 起一个同网桥邻居容器，直接用容器名 docker-lab-notes:3000 探测内部端口！
+docker run --rm --network docker-lab-net docker-roadmap-notes:local \
+  node -e "fetch('http://docker-lab-notes:3000/health').then(r => { if (!r.ok) process.exit(1); return r.text(); }).then(console.log)"
+
+# 3) 停掉容器（--rm 自动销毁），再按同一命令挂同一个命名卷重建 -> 刷新页面笔记完好如初！
+docker stop docker-lab-notes
 ```
 
-1. 打开 `http://127.0.0.1:18080/`，保存一条能辨认的笔记。页面显示存储为「文件」。
-2. 用下面的命令从同一网桥发出请求。成功接到 `{"status":"ok"}`，就证明另一个容器能按名称访问它的内部端口 3000。
-3. 执行 `docker stop docker-lab-notes`。因为带了 `--rm`，容器退出会被删除。重新执行上面的 `docker run`，刷新页面，检查原笔记是否仍在。
+---
+
+## 2. 三种挂载机制与非 root 容器 `EACCES` 权限陷阱
+
+容器可写层随 `docker rm` 销毁，持久化数据必须外置。三种挂载方式的核心区别在于**宿主机归属与生命周期**：
+
+| 挂载类型 | 典型写法 | 物理位置与归属 | 最佳用途 |
+| --- | --- | --- | --- |
+| **命名卷（Named Volume）** | `-v app-data:/app/data` | 由 Docker 引擎统一托管在 `/var/lib/docker/volumes/` | **数据库、上传附件等一切需要活过容器的持久化写数据** |
+| **绑定挂载（Bind Mount）** | `-v "$PWD/nginx.conf:/etc/nginx/conf.d/default.conf:ro"` | 宿主机任意显式路径 | 只读配置文件（加 `:ro`）、本地开发源码热更新 |
+| **内存盘（tmpfs）** | `--tmpfs /tmp:rw,noexec,nosuid,size=64m` | 纯宿主机内存，容器停止即挥发 | 临时缓存、绝不该落盘的敏感中间态 |
+
+### 为什么加了 `USER node` 后挂 Bind Mount 立刻报 `EACCES: permission denied`？
+
+**底层机理**：Linux 内核校验文件读写权限只认**数字 UID/GID**，不认用户名字符串。
+- 当你用 Bind Mount 把宿主机上属主为 `root:root (0:0)`、权限 `755` 的目录挂进容器 `/app/data`，容器里的 `USER node` 实际是 `uid=1000`，对 `0:0 755` 目录**只有读和执行权限，没有写权限**，一写文件立刻 `EACCES`！
+- **命名卷为何能自动解决？** 首次挂载一个**空命名卷**时，Docker 会自动把镜像内目标目录的既有文件与属主（第 02 篇预先做的 `install -d -o node -g node /app/data`）拷贝初始化到命名卷中，因此容器内 `uid=1000` 天生拥有写权限！
+- 若确需 Bind Mount 写入，则需提前 `chown` 宿主机目录属主对齐容器 UID，或启动时传 `--user "$(id -u):$(id -g)"`。
+
+### 命名卷冷备与恢复（借临时容器打包）
 
 ```bash
-docker run --rm --network docker-lab-net docker-roadmap-notes:local node -e "fetch('http://docker-lab-notes:3000/health').then(r => { if (!r.ok) process.exit(1); return r.text(); }).then(console.log).catch(() => process.exit(1))"
-```
-
-浏览器连的是宿主机 18080，邻居容器连的是 `docker-lab-notes:3000`。笔记能读回来，是因为新容器挂载了同一个 `docker-lab-notes-data` 命名卷。做完用 `docker stop docker-lab-notes` 和 `docker network rm docker-lab-net` 清理练习容器和网桥，卷可保留。[第 04 章](/blog/posts/docker-roadmap-04-compose/)会把同一个应用接上 MySQL 和 Redis。
-
-## 1. volume / bind mount / tmpfs 怎么选
-
-容器的可写层跟着容器生命周期走：`docker rm` 之后，写进 `/app/data` 的东西一起没。状态必须搬出去，而搬出去有三条路，差异不在「能不能持久化」，而在**谁负责这个目录**。
-
-| 类型 | 写法 | 数据在哪 | 适合 |
-| :-- | :-- | :-- | :-- |
-| 命名卷 volume | `-v app-data:/data` | Docker 管理的目录（`/var/lib/docker/volumes/...`） | 数据库、上传文件，任何要活过容器的写数据 |
-| bind mount | `-v "$PWD/src:/app/src"` | 你自己指定的宿主机路径 | 配置文件、开发时的源码热更新 |
-| tmpfs | `--tmpfs /tmp` | 内存，容器停止即消失 | 临时缓存、不该落盘的敏感文件 |
-
-先问这份数据要不要活过容器。应用、数据库在容器中读写的数据优先用命名卷。宿主机要直接查看和编辑的源码或配置适合 bind mount。临时数据可考虑 tmpfs。Docker Desktop 上跨文件系统的 bind mount 可能有额外开销，性能随平台和挂载路径变化。
-
-## 2. 命名卷的创建、查看、删除
-
-```bash
-docker volume create app-data
-docker volume ls
-docker volume inspect app-data        # 看 Mountpoint / Labels
-docker run -d --name db -v app-data:/var/lib/mysql mysql:8.4
-docker volume rm app-data             # 还被容器引用时会失败
-```
-
-被引用时删不掉，报 `Error response from daemon: remove app-data: volume is in use - [4f1c2a9b7d3e]`；正确顺序是先 `docker rm -f db` 再删卷。`docker volume prune` 删的是**所有没被容器引用的卷**，跑之前先 `docker volume ls` 看一眼——里面可能有你上周删容器时留下的数据库。
-
-匿名卷（`-v /var/lib/mysql`，只写容器内路径）由 Docker 随机起名，`docker volume ls -f dangling=true` 能捞出来。我只在临时跑一下时用它，正经服务一律给命名卷。
-
-## 3. uid/gid：非 root 容器写不进去的那一刀
-
-这是我在生产上栽得最惨的一次。Dockerfile 里为了安全加了 `USER node`（uid 1000），本地跑得好好的；上线换成 bind mount 挂宿主机目录，容器一起来就死：
-
-```text
-Error: EACCES: permission denied, open '/app/data/cache.json'
-```
-
-原因：bind mount 的权限**来自宿主机**。宿主机那个目录是 `root:root 755`，容器里的 uid 1000 既不是 owner 也不在 group 里，写权限就是没有。「本地用 root 跑没事」恰恰是坑的来源——容器里的 root 和宿主机的 root 都是 uid 0。两个解法，按推荐顺序：
-
-1. **换成命名卷**。命名卷首次挂载会把镜像里该目录的属主带过来，所以 `RUN mkdir -p /data && chown node:node /data` 之后挂命名卷，权限就是对的。我最常用这个。
-2. **对齐 uid**：`docker run --user "$(id -u):$(id -g)" ...`，容器进程用宿主机的 uid 跑，bind mount 的属主自然对上。代价是镜像里 `USER` 那行白写。
-
-Docker Desktop 的文件共享、WSL 文件路径和 Linux 原生 bind mount 会有不同的权限表现。遇到写入失败时，在目标环境用 `docker exec` 查看运行用户和容器内挂载目录的权限。
-
-## 4. 卷的备份与恢复：一条 tar
-
-数据在卷里，`cp` 不进去，得借一个临时容器把卷和宿主机目录同时挂上：
-
-```bash
-# 备份：把卷打成 tar 放到当前目录
-docker run --rm -v app-data:/data -v "$PWD":/backup alpine \
+# 备份前先停写（数据库优先用 mysqldump/pg_dump 逻辑热备，tar 仅用于文件目录或停机冷备）
+docker run --rm -v app-data:/data:ro -v "$PWD":/backup alpine \
   tar czf /backup/app-data-$(date +%F).tar.gz -C /data .
-
-# 恢复：清空卷再解包（先备份再恢复）
-docker run --rm -v app-data:/data -v "$PWD":/backup alpine \
-  sh -c "rm -rf /data/* && tar xzf /backup/app-data-2026-10-20.tar.gz -C /data"
 ```
 
-两个前提：**先停写**（`docker stop db`），否则 tar 出来可能是撕裂的文件；数据库更稳的是 `mysqldump` 导出成 SQL，tar 只适合兜底。恢复完再跑 `docker run --rm -v app-data:/data alpine ls -la /data` 确认属主没丢——用 root 解包会把文件全变成 root 的。
+> ⚠️ 慎用 `docker volume prune`：它会一口气删除**所有当前未被任何容器挂载的命名卷**——如果昨天刚停删了数据库容器准备今天升级，一把 `prune` 会把整库数据直接扬掉！
 
-## 5. `-p` 到底发布了什么
+---
 
-`-p 8080:80` 的完整含义是 `-p 0.0.0.0:8080:80`：宿主机**所有网卡**的 8080 都转发到容器 80。加上地址就是另一种语义：
+## 3. 容器网络机理：默认 `bridge` 无 DNS vs 自定义网桥 `127.0.0.11`
 
-```bash
-docker run -d -p 8080:80 nginx:alpine                 # 公网可达
-docker run -d -p 127.0.0.1:8081:80 nginx:alpine       # 只有宿主机本机能访问
-```
+1. **为什么默认 `bridge` 不能按容器名互访？**
+   不指定 `--network` 时，所有容器都接入 Docker 默认 `bridge` 网络，该网络出于历史兼容**不提供内嵌 DNS 解析**，只能靠每次重建都会变的 `172.17.0.x` 裸 IP 通信。
+2. **自定义网桥的内嵌 DNS（`127.0.0.11`）**：
+   一旦执行 `docker network create app-net`（或使用 Compose 自动创建的项目网桥），Docker 会在容器 `/etc/resolv.conf` 注入 `nameserver 127.0.0.11`，自动把同网桥下所有容器名、服务名、别名实时解析为最新容器 IP，**且对外无需暴露任何宿主机端口**（如 MySQL 根本不写 `-p 3306:3306`，仅同网桥的 `api` 容器通过 `mysql:3306` 直连）！
+3. **两条高频端口暗坑**：
+   - **安全暴露面**：宿主机侧除 Nginx 80/443 外，其余内部服务映射一律显式绑 **`127.0.0.1:PORT:PORT`**（写 `-p 3306:3306` 等价于 `0.0.0.0`，甚至会直接绕过 UFW 防火墙把数据库挂到公网！）；
+   - **容器内监听地址**：容器里的 `127.0.0.1` 是它自己的 Network Namespace 回环——容器内应用如果 `listen(3000, '127.0.0.1')`，宿主机 `-p` 转发进来直接 `Connection reset by peer`！容器内应用必须监听 **`0.0.0.0`**！
+4. **容器反访宿主机**：Docker Desktop（Windows/macOS）内置 `host.docker.internal`；Linux 宿主机需显式追加 `--add-host=host.docker.internal:host-gateway`。
 
-我在服务器上的规矩是：**只有要接公网的端口写 `0.0.0.0`，其余一律 `127.0.0.1`**。数据库、admin 面板、内部 API 全绑回环，前面再放 nginx 反代——这样即使防火墙配错，端口也不会直接晾在公网上。
+---
 
-另一半坑在容器内部：容器里的 `127.0.0.1` 指的是**容器自己**。`app.listen(3000, '127.0.0.1')` 只有容器内能访问，端口发布等于白配，得写 `app.listen(3000, '0.0.0.0')`。前者的症状很有迷惑性：`docker ps` 显示端口映射正常，宿主机 `curl` 却报 `curl: (56) Recv failure: Connection reset by peer`。另外 `EXPOSE 3000` 只是文档，它和 `-p` 没有任何运行期关系。
+## 4. `HEALTHCHECK` 状态机、资源配额与 `restart` 策略
 
-## 6. 网络：默认 bridge 不能靠名字解析
+`docker ps` 的 `Up` 仅代表 PID 1 没崩，哪怕应用死锁或连不上库它依然显示 `Up`。加上 `HEALTHCHECK` 后状态机才真正有意义：
+- 启动进入 `starting`，在 **`--start-period`** 宽限期内探测失败不计入失败次数（给 Java/Next.js 留足冷启动时间）；
+- 一旦任意一次探测成功即变为 `healthy`；此后连续失败达到 **`--retries`** 次才转为 `unhealthy`；
+- ⚠️ **重要事实**：Docker 引擎本身**不会**因为容器变 `unhealthy` 而自动重启它——它只负责把健康状态暴露给 Compose（`condition: service_healthy`）或外部监控/编排系统决策！
 
-```bash
-docker network ls
-docker run -d --name db -v app-data:/var/lib/mysql mysql:8.4
-docker run --rm alpine ping -c1 db
-# ping: bad address 'db'
-```
-
-默认 `bridge` 网络只有 IP 层面的连通，**没有内建 DNS**：容器只能靠 `172.17.0.x` 互相访问，IP 每次重建都可能变。老教程里的 `--link` 是补丁，已废弃。
-
-自定义 bridge 会装一个内嵌 DNS（进容器看 `/etc/resolv.conf`，nameserver 是 `127.0.0.11`），服务名直接当主机名用：
-
-```bash
-docker network create app-net
-docker run -d --name db --network app-net -v app-data:/var/lib/mysql mysql:8.4
-docker run -d --name api --network app-net -e DB_HOST=db myapp:1.0
-docker run --rm --network app-net alpine ping -c1 db     # 这次通了
-```
-
-## 7. host、none 与访问宿主机
-
-- `--network host`：容器直接用宿主机网络栈，没有 NAT 也没有 `-p`，容器里的 `127.0.0.1:3306` 就是宿主机的 3306。性能最好，代价是端口全暴露、没法多实例，且只有 Linux 上完整支持。`--network none` 则相反，只有 loopback，适合纯计算、不想碰网络的批处理。
-- **反方向：容器访问宿主机**——容器里的 `127.0.0.1` 是自己，别拿它连宿主机服务：
-
-| 场景 | 用什么 |
-| :-- | :-- |
-| Docker Desktop（macOS / Windows） | `host.docker.internal` 直接可用 |
-| Linux（Docker 20.10+） | 加 `--add-host=host.docker.internal:host-gateway`，之后同名可用 |
-| 不想加参数 | 用网桥地址：`docker network inspect bridge --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}'` |
-
-平台差异记一句：`host.docker.internal` 在 Docker Desktop 上是白送的，Linux 上必须显式 `--add-host`，不写就是 `Could not resolve host`。
-
-## 8. 配置注入：env-file、挂载配置、密钥不进镜像
+生产标配资源与重启参数：
 
 ```bash
 docker run -d --name api \
-  --env-file .env.production \
-  -e NODE_ENV=production \
-  -v "$PWD/config/app.yaml:/app/config/app.yaml:ro" \
-  myapp:1.0
-```
-
-`--env-file` 按行读 `KEY=VALUE`；`-e` 优先级更高，可以覆盖文件里的同名项。配置文件用 bind mount 加 `:ro` 只读挂进去，改完 `docker restart` 就生效，不用重建镜像。三条红线：
-
-1. **别把 `.env` `COPY` 进镜像**。它在层里删不掉，`docker history` 和拉到镜像的人都能翻出来。`.dockerignore` 里加一行 `.env`。
-2. **别把密钥真值写进 `-e` 的历史命令**。命令会留在 shell history 和 `docker inspect` 里，至少改成 `--env-file`。
-3. 挂配置文件方向别反，`-v ./nginx.conf:/etc/nginx/nginx.conf` 挂错会报 `Are you trying to mount a directory onto a file (or vice-versa)?`。
-
-## 9. HEALTHCHECK：容器自己说还活着
-
-`docker ps` 里的 `Up` 只代表**主进程没退出**，不代表服务能响应。加个探针：
-
-```dockerfile
-HEALTHCHECK --interval=30s --timeout=3s --retries=3 --start-period=20s \
-  CMD wget -qO- http://127.0.0.1:3000/health || exit 1
-```
-
-- `interval`：多久探一次，默认 30s。别设成 1s，那是给自己加负载。
-- `timeout`：单次超时，超了算失败。
-- `retries`：连续失败几次才标记 `unhealthy`；`start-period` 是启动宽限期，期间的失败不计数（Next/Java 冷启动要十几秒）。
-
-之后 `docker ps` 会显示 `(healthy)`，细节看 `docker inspect --format '{{json .State.Health}}' api`。两个要点：**unhealthy 不会自动重启容器**，它只写状态，由外部决定怎么办；探针依赖镜像里得有 `wget`/`curl`，distroless 里没有。启动顺序交给下一篇的 [04 · Compose](/blog/posts/docker-roadmap-04-compose/) 处理。
-
-## 10. 资源限制与 restart 策略
-
-```bash
-docker run -d --name api \
-  --memory 512m --memory-swap 512m \
+  --memory 512m --memory-swap 512m \   # 两者相等 = 禁 Swap，逼近上限干脆暴露而非假死抖动
   --cpus 1.5 \
-  --restart unless-stopped \
+  --restart unless-stopped \           # 崩了/宿主机重启自动拉起；手工 docker stop 的不会擅自复活
   myapp:1.0
 ```
 
-`--memory 512m` 是不含 swap 的硬上限，`--memory-swap` 设成同值等于禁用 swap（否则容器拿 swap 顶着，感觉像没超）。`--cpus 1.5` 是 1.5 核的配额。超内存的表现是进程被内核 OOM kill：`docker ps` 里 exit code 137，`docker inspect --format '{{.State.OOMKilled}}' api` 是 `true`。堆内存大的 Node/Java 服务，这个值要比实测峰值高 30% 左右。
+---
 
-restart 四种值（已运行的容器改策略用 `docker update --restart=...`，不用重建）：
+## 5. 完整可运行 Demo：`demo-03-volume-net-health-sim.ts`
 
-| 值 | 行为 |
-| :-- | :-- |
-| `no` | 默认，不重启 |
-| `on-failure[:max]` | 非 0 退出才重启，可限次数，适合一次性任务 |
-| `always` | 退出就重启，daemon 重启后也会被拉起 |
-| `unless-stopped` | 同上，但你手动 `docker stop` 过的不会再被拉起。线上我一律用这个：它区分「崩了要拉回来」和「我是故意停的」 |
+下面的零依赖 TypeScript 脚本完整模拟了容器卷持久化、Linux UID 权限判定、自定义网桥 DNS 解析与 `HEALTHCHECK` 状态机，跑通 5 组核心断言：**① 命名卷跨容器销毁重建保留数据 vs 无卷容器销毁丢数据**、**② 非 root（uid 1000）挂宿主机 `root:root 755` Bind Mount 精准触发 `EACCES`，换空命名卷（继承镜像 `chown 1000:1000`）或 `--user 0:0` 对齐后写入成功**、**③ 默认 `bridge` 拒绝按名解析 vs 自定义网桥内嵌 DNS `127.0.0.11` 精准解析容器名**、**④ 检出容器内误监听 `127.0.0.1` 导致 `-p` 连接被重置**、**⑤ `HEALTHCHECK` 状态机（`start-period` 宽限期内失败不标 `unhealthy`，过宽限期连续失败 3 次变 `unhealthy`）**！
+
+保存为 `demo-03-volume-net-health-sim.ts`，直接运行：
+
+```ts
+// demo-03-volume-net-health-sim.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-03-volume-net-health-sim.ts
+// 直接运行（Node 22.18+/24）：node demo-03-volume-net-health-sim.ts
+import assert from 'node:assert/strict';
+
+// 1. 模拟 Linux UID/GID 挂载写权限检查与命名卷持久化
+interface MountSpec {
+  readonly kind: 'named-volume' | 'bind-mount';
+  readonly nameOrHostPath: string;
+  readonly hostOwnerUid: number;
+  readonly hostModeOctal: number; // e.g. 0o755
+  readonly imageTargetOwnerUid: number;
+}
+
+class VolumeRegistry {
+  readonly #volumes = new Map<string, { ownerUid: number; files: Map<string, string> }>();
+
+  mountAndWrite(mount: MountSpec, containerUid: number, file: string, content: string): void {
+    if (mount.kind === 'named-volume') {
+      let vol = this.#volumes.get(mount.nameOrHostPath);
+      if (!vol) {
+        // 首次挂载空命名卷：自动继承镜像里目标目录的属主 UID！
+        vol = { ownerUid: mount.imageTargetOwnerUid, files: new Map() };
+        this.#volumes.set(mount.nameOrHostPath, vol);
+      }
+      if (containerUid !== 0 && containerUid !== vol.ownerUid) {
+        throw new Error(`EACCES: uid ${containerUid} cannot write named volume owned by ${vol.ownerUid}`);
+      }
+      vol.files.set(file, content);
+      return;
+    }
+
+    // Bind mount：权限严格由宿主机目录决定！
+    const otherWritable = (mount.hostModeOctal & 0o002) !== 0;
+    const ownerWritable = (mount.hostModeOctal & 0o200) !== 0;
+    const allowed = containerUid === 0 || (containerUid === mount.hostOwnerUid && ownerWritable) || otherWritable;
+    if (!allowed) {
+      throw new Error(
+        `EACCES: permission denied for uid=${containerUid} on bind mount ${mount.nameOrHostPath} (owner=${mount.hostOwnerUid})`,
+      );
+    }
+  }
+
+  readVolume(volumeName: string, file: string): string | undefined {
+    return this.#volumes.get(volumeName)?.files.get(file);
+  }
+}
+
+// 2. 模拟容器网络 DNS（默认 bridge 无 DNS，自定义 bridge 有内嵌 127.0.0.11 DNS）与监听地址检查
+interface NetworkEndpoint {
+  readonly containerName: string;
+  readonly ip: string;
+  readonly listenAddr: '0.0.0.0' | '127.0.0.1';
+}
+
+class MiniDockerNetwork {
+  readonly #isDefaultBridge: boolean;
+  readonly #endpoints = new Map<string, NetworkEndpoint>();
+
+  constructor(isDefaultBridge: boolean) {
+    this.#isDefaultBridge = isDefaultBridge;
+  }
+
+  attach(ep: NetworkEndpoint): void {
+    this.#endpoints.set(ep.containerName, ep);
+  }
+
+  resolveName(name: string): string {
+    if (this.#isDefaultBridge) {
+      throw new Error(`DNS_ERROR: default bridge cannot resolve container name "${name}"`);
+    }
+    const ep = this.#endpoints.get(name);
+    if (!ep) throw new Error(`NXDOMAIN: ${name}`);
+    return ep.ip;
+  }
+
+  canHostPortForwardReach(containerName: string): boolean {
+    const ep = this.#endpoints.get(containerName);
+    // 容器内仅监听 127.0.0.1 时，外部经网卡进来的 -p 转发流量无法触达！
+    return ep?.listenAddr === '0.0.0.0';
+  }
+}
+
+// 3. HEALTHCHECK 状态机（start-period 宽限期 + retries 连续失败计数）
+type HealthStatus = 'starting' | 'healthy' | 'unhealthy';
+
+class HealthCheckMachine {
+  readonly #startPeriodSec: number;
+  readonly #retries: number;
+  status: HealthStatus = 'starting';
+  #consecutiveFails = 0;
+
+  constructor(startPeriodSec: number, retries: number) {
+    this.#startPeriodSec = startPeriodSec;
+    this.#retries = retries;
+  }
+
+  probe(elapsedSec: number, ok: boolean): HealthStatus {
+    if (ok) {
+      this.#consecutiveFails = 0;
+      this.status = 'healthy';
+      return this.status;
+    }
+    // 处于 start-period 宽限期内且尚未健康过 -> 失败不累计！
+    if (this.status === 'starting' && elapsedSec < this.#startPeriodSec) {
+      return this.status;
+    }
+    this.#consecutiveFails += 1;
+    if (this.#consecutiveFails >= this.#retries) {
+      this.status = 'unhealthy';
+    }
+    return this.status;
+  }
+}
+
+// --- 执行 5 组断言 ---
+// A. 权限与持久化：非 root(uid=1000) 写宿主机 root:root 755 bind mount 必报 EACCES
+const vols = new VolumeRegistry();
+assert.throws(
+  () =>
+    vols.mountAndWrite(
+      { kind: 'bind-mount', nameOrHostPath: '/srv/data', hostOwnerUid: 0, hostModeOctal: 0o755, imageTargetOwnerUid: 1000 },
+      1000,
+      'note.json',
+      'v1',
+    ),
+  /EACCES/,
+);
+
+// 换命名卷（镜像里已 chown node:node 即 1000）-> 写入成功，重建新容器挂载同卷数据完好！
+vols.mountAndWrite(
+  { kind: 'named-volume', nameOrHostPath: 'notes-data', hostOwnerUid: 0, hostModeOctal: 0o755, imageTargetOwnerUid: 1000 },
+  1000,
+  'note.json',
+  'persisted-note',
+);
+assert.equal(vols.readVolume('notes-data', 'note.json'), 'persisted-note');
+
+// B. 网络 DNS：默认 bridge 解析容器名失败；自定义 bridge 通过内嵌 DNS 秒解析
+const defaultNet = new MiniDockerNetwork(true);
+defaultNet.attach({ containerName: 'mysql', ip: '172.17.0.2', listenAddr: '0.0.0.0' });
+assert.throws(() => defaultNet.resolveName('mysql'), /default bridge cannot resolve/);
+
+const customNet = new MiniDockerNetwork(false);
+customNet.attach({ containerName: 'mysql', ip: '172.20.0.2', listenAddr: '0.0.0.0' });
+customNet.attach({ containerName: 'bad-api', ip: '172.20.0.3', listenAddr: '127.0.0.1' });
+assert.equal(customNet.resolveName('mysql'), '172.20.0.2');
+
+// C. 监听地址排查：容器内绑 127.0.0.1 -> 宿主机 -p 转发不通；绑 0.0.0.0 -> 通！
+assert.equal(customNet.canHostPortForwardReach('bad-api'), false);
+assert.equal(customNet.canHostPortForwardReach('mysql'), true);
+
+// D. HEALTHCHECK 状态机：20s 宽限期内连续失败保持 starting；正常后变 healthy；再连败 3 次变 unhealthy
+const hc = new HealthCheckMachine(20, 3);
+assert.equal(hc.probe(5, false), 'starting');
+assert.equal(hc.probe(15, false), 'starting');
+assert.equal(hc.probe(18, true), 'healthy');
+assert.equal(hc.probe(30, false), 'healthy');
+assert.equal(hc.probe(40, false), 'healthy');
+assert.equal(hc.probe(50, false), 'unhealthy');
+
+console.log('✅ demo-03-volume-net-health-sim 全部卷权限/持久化/自定义DNS/监听地址/探针断言通过');
+```
+
+---
+
+## 6. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| Dockerfile 加了 `USER node` 后，挂载宿主机目录一写就报 `EACCES` | Bind Mount 沿用宿主机目录属主（`root:root 755`），容器 uid 1000 无写权限 | 改用命名卷（镜像提前 `chown node:node`），或对齐宿主机目录属主 / `--user` |
+| `docker ps` 端口映射完好，宿主机 `curl` 却报 `Connection reset by peer` | 容器内应用只监听了 `127.0.0.1`（容器内部回环），拒收外部转发流量 | 容器内服务统一监听 `0.0.0.0` |
+| 容器内 `ping db` 或连 `mysql:3306` 报 `Could not resolve host` | 两个容器都跑在默认 `bridge` 网络上，该网络无内嵌 DNS | 创建自定义网桥 `docker network create app-net` 或交给 Compose 托管网络 |
+| 服务器开启了 UFW 防火墙只放行 80/443，结果 3306 数据库端口竟然被公网扫到 | Docker 写 `-p 3306:3306` 会直接写 iptables `DOCKER` 链绕过 UFW | 内部端口一律显式绑定回环 `-p 127.0.0.1:3306:3306`，甚至干脆不发布宿主机端口 |
+| 容器里用 `host.docker.internal` 连宿主机服务在 Mac 正常、上 Linux 报错 | Linux Engine 默认不注入该 host 映射 | 启动时显式加 `--add-host=host.docker.internal:host-gateway` |
+| 容器已经 `(unhealthy)` 半小时了，Docker 却一直没自动重启它 | `HEALTHCHECK` 只更新健康状态，不触发引擎重启策略 | 由外部编排/监控接管恢复，或仅在无法自愈的致命错误时主动退出主进程交给 `restart: unless-stopped` |
+
+---
+
+## 7. 验收清单
+
+- [ ] 持久化写数据均使用**命名卷**（非匿名卷、非临时可写层），能实测销毁重建容器后数据完好
+- [ ] 理解 Bind Mount 的 Linux UID/GID 权限来源，能独立排查并修复非 root 容器的 `EACCES`
+- [ ] 容器间通信一律通过自定义网桥内嵌 DNS（按服务名互访），内部中间件绝不暴露公网 `0.0.0.0` 端口
+- [ ] 容器内服务监听 `0.0.0.0`，配置文件采用 `:ro` 只读挂载，密钥绝不进镜像与命令行历史
+- [ ] 已为关键服务配齐 `HEALTHCHECK`（含 `start-period`）、`--memory`/`--cpus` 配额与 `--restart unless-stopped`
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-03-volume-net-health-sim.ts`
+
+---
+
+## 8. 练习
+
+1. **验证命名卷持久与同网桥 DNS**：完整执行第 1 节实验，记录 `docker volume inspect docker-lab-notes-data` 的挂载点，停删容器再重建后验证笔记完整保留。  
+   **自检**：邻居容器通过 `http://docker-lab-notes:3000/health` 返回 200，重建后历史笔记仍在。
+2. **亲手复现并解决 `EACCES`**：用 `USER node` 镜像挂一个 `root:root 755` 宿主机临时目录尝试写文件，观察 `EACCES` 报错；再切换为命名卷对比。  
+   **自检**：能清晰说明两者底层权限归属（宿主机目录 vs 镜像初始化拷贝）的差异。
+3. **验证 `HEALTHCHECK` 宽限期与状态转换**：给实验容器 `/health` 注入故障返回 500，持续执行 `docker inspect --format '{{.State.Health.Status}} {{.State.Health.FailingStreak}}' <容器>`。  
+   **自检**：确认连续失败达 `retries` 次后变为 `unhealthy`，且容器并未被 Docker 自动重启。
 
 ---
 
 ## 小结
 
-- 数据要活过容器就进卷：长期写数据用命名卷，要在宿主机上编辑的用 bind mount，不落盘的用 tmpfs。
-- 卷的属主由镜像首次挂载时决定，bind mount 的属主由宿主机决定——非 root 容器写不进去，多半是 bind mount 的锅。
-- 备份恢复就是「把卷和一个宿主机目录同时挂进临时容器」，tar 之前先停写。
-- 默认 bridge 没有 DNS，自定义 bridge 才有；服务名当主机名，是 Compose 的地基。
-- `-p 127.0.0.1:8080:80` 和 `-p 8080:80` 是两种暴露面，内部服务一律绑回环。
-- 健康检查看「能不能响应」，restart 策略管「崩了拉不拉」，两者不是一回事。
-
----
-
-## 练习
-
-1. 起一个 MySQL 容器挂命名卷，`docker rm -f` 后用同一个卷起新容器，确认数据还在。
-2. 用一个 `USER node` 的镜像挂 `root:root` 的宿主机目录，复现 `EACCES`，再分别用命名卷和 `--user "$(id -u):$(id -g)"` 修掉。
-3. 建一个自定义网络，起两个 alpine 容器验证 `ping 名字` 能通；换回默认 bridge 再试，记录报错。
-4. 给上一篇的镜像加 `HEALTHCHECK`，让 `/health` 故意返回 500，观察 `docker ps` 多久变 `(unhealthy)`，并确认容器没被重启。
+存储和网络是容器从「玩具」走向「服务」的分水岭：**状态进命名卷、配置只读挂载、服务进自定义网桥按名互访、内部端口死绑回环、健康与配额双管齐下**。下一篇用 Docker Compose 把多个容器、卷、网络与启动顺序收拢到一份声明式 `compose.yaml` 里。

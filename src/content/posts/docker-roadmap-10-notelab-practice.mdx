@@ -1,107 +1,154 @@
 ---
 title: '10 · 实战：把 NoteLab 三仓装进 Compose'
 published: 2026-10-20T19:00:00+08:00
-updated: 2026-11-30
-description: '把三个业务服务和 nginx、MySQL、Redis 装进 Compose，验证容器内探活、SSE 反代、数据卷与从 pm2 并行迁移。'
+updated: 2026-12-18
+description: '真实全栈项目容器化全链路实战：把 NoteLab 后端 Spring Boot、C 端与 B 端 Next.js、Nginx、MySQL 与 Redis 装进 Compose，打通多阶段构建、健康探针、SSE 反代、basePath 对齐、权限卷与从 PM2 零停机并行迁移。'
 tags: [Docker, NoteLab, 实战, 部署]
 category: Docker学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 我的服务器上曾经是 4 个 pm2 进程加一个宿主机 nginx，MySQL 和 Redis 直接装在系统里。跑了一年没出事，直到换服务器：我花了两个晚上重装环境，还把 Node 版本装错了。这篇是把它整个装进 Compose 的过程，包括那几次让我半夜起来回滚的坑。
+> 这套站点最早跑在 4 个 PM2 进程加宿主机 Nginx、MySQL 和 Redis 上，稳稳跑了大半年——直到换新服务器那天，重装 JDK、Node、pnpm、Nginx 与 MySQL 参数花了两个整晚，还因为 Node 小版本差异踩了原生模块构建坑。这一篇把 **NoteLab 真实三仓 + 中间件**完整装进 Docker Compose，把我们踩过的 `proxy_pass` 尾斜杠、SSE 缓冲、上传目录权限与 PM2 零停机并行迁移全部摊开复盘。
 
 ---
 
-## 1. 现状：4 个 pm2 进程 + 宿主机中间件
+## 1. 现状诊断：为什么 PM2 裸跑迟早要容器化
 
-服务器上是 4 个 pm2 进程（3010 / 3020 / 8001 / 8002）+ 宿主机 nginx + 宿主机 MySQL、Redis。能跑，但**没有任何版本声明**：Node 是 20 还是 22、JDK 是 17 还是 21、MySQL 调过哪些参数，全靠 `history` 和记忆。容器化要解决的就是三件事：**环境一致**（运行时写进 Dockerfile）、**迁移**（新机器只要 Docker + `.env` + 数据卷）、**回滚**（换镜像 tag，不是重装依赖）。
+迁移前服务器上的经典架构是：宿主机运行 4 个 PM2 进程（3010 / 3020 / 8001 / 8002）+ 宿主机 Nginx + 宿主机 MySQL 8 + Redis。这套结构短期省事，但有三个致命隐债：
 
-## 2. 拆成哪些服务
+1. **运行时没有版本声明**：Node 是 20 还是 22、JDK 是 17 还是 21、MySQL 字符集与 `sql_mode` 改过什么，全部散落在宿主机历史命令里，换一台机器几乎无法 100% 复现。
+2. **依赖与文件系统耦合**：所有服务共享宿主机端口、共享全局工具链、甚至共用临时目录，升级一个应用的 Node 版本可能顺手弄坏另一个老项目。
+3. **回滚成本极高**：PM2 上线发现新代码有 Bug，回滚意味着 `git checkout` + 重新 `pnpm install` + 重新 `next build` 或 `mvn package`，窗口动辄 5 到 10 分钟；而容器化后回滚只是把不可变镜像切回上一个 Digest，10 秒完成。
 
-| 服务 | 角色 | 端口 | 依赖 | 对外 |
-| :-- | :-- | :--: | :-- | :--: |
-| nginx | 统一入口，线上可接 TLS | 80 | 全部前端 + java | ✅ |
-| java | Spring Boot fat jar | 8001 | mysql、redis | 仅内网 |
-| notelab-c | Next，无 basePath | 3010 | java | 仅内网 |
-| notelab-b | Next，basePath `/admin` | 3020 | java | 仅内网 |
-| ai-lab | FastAPI + 静态产物 | 8002 | 无 | 仅内网 |
-| mysql | MySQL 8.4 | 3306 | — | ❌ 不映射 |
-| redis | Redis 7（限流） | 6379 | — | ❌ 不映射 |
+---
 
-**只有 nginx 映射宿主机端口**，其余靠服务名互访；3306 映射出去就是挂在公网上等扫描器。ai-lab 与两个前端同构（换成 `python:3.12-slim` 而已），下面 compose 里从略。
+## 2. 拓扑设计与最小暴露面原则
 
-## 3. 两个 Dockerfile 的要点
+先画清服务边界与端口暴露面，核心红线只有一条：**只有入口 Nginx 允许映射宿主机端口，业务服务与数据库一律留在私有桥接网络内按服务名互访**。
 
-Spring Boot 的 fat jar 只需要 JRE，Maven 只出现在构建阶段：
+| 服务名 | 角色与技术栈 | 容器内端口 | 依赖服务 | 宿主机端口暴露 |
+| --- | --- | :---: | --- | :---: |
+| `nginx` | 统一七层反代入口（线上前接 TLS） | `80` | `java`、`notelab-c`、`notelab-b` | ✅ 仅绑定 `127.0.0.1:18082`（并行期）或 `80/443` |
+| `java` | Spring Boot 3 Fat JAR 后端 API | `8001` | `mysql`、`redis` | ❌ 仅内网 |
+| `notelab-c` | Next.js App Router C 端（无 `basePath`） | `3010` | `java` | ❌ 仅内网 |
+| `notelab-b` | Next.js B 端管理台（`basePath: '/admin'`） | `3020` | `java` | ❌ 仅内网 |
+| `ai-lab` | Python FastAPI + Vite 静态单进程服务 | `8002` | 无（走 SSO 鉴权） | ❌ 仅内网（同构配置，下文略写） |
+| `mysql` | MySQL 8.4 持久化关系库 | `3306` | 无 | ❌ 严禁映射公网 |
+| `redis` | Redis 7 缓存与限流 | `6379` | 无 | ❌ 严禁映射公网 |
+
+---
+
+## 3. 两个核心多阶段 Dockerfile 的关键细节
+
+### 3.1 Spring Boot 后端（Maven 构建 + JRE 21 运行）
 
 ```dockerfile
+# syntax=docker/dockerfile:1.7
 FROM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /src
+# 先只拷贝 pom.xml 拉依赖，改业务代码不重下几百 MB Maven 仓库
 COPY pom.xml .
-RUN mvn -B -q dependency:go-offline          # 依赖单独一层，改代码不重下
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn -B -q dependency:go-offline
 COPY src ./src
-RUN mvn -B -q -DskipTests package
-FROM eclipse-temurin:21-jre
-RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/* && useradd -r -U -u 10001 app
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn -B -q -DskipTests package
+
+FROM eclipse-temurin:21-jre-jammy
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl tzdata \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -r -U -u 10001 app
 WORKDIR /app
 COPY --from=build /src/target/*.jar app.jar
+# 提前把上传目录归属给非 root 应用用户（uid 10001）
 RUN install -d -o app -g app /app/uploads
 ENV TZ=Asia/Shanghai
 USER app
-ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "app.jar"]
+EXPOSE 8001
+# exec 数组形式启动，让 JVM 成为 PID 1 直接接收 docker stop 的 SIGTERM
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-XX:+ExitOnOutOfMemoryError", "-jar", "app.jar"]
 ```
 
-安装 `curl` 供容器内探活。用数组形式直接启动 JVM，使它能收到 `docker stop` 发出的信号。`/app/uploads` 预先设为应用用户可写，已有卷则需要检查它当前的权限。
+四处不能省的工程细节：
 
-Next 的关键是 `next.config.ts` 里的 `output: 'standalone'`，它把运行所需的依赖裁剪成几十 MB，产物在 `.next/standalone`：
+- **构建态与运行态彻底分离**：运行阶段只要 JRE，不含 Maven 与源码，镜像体积从 800MB+ 降到约 280MB。
+- **JVM 内存参数容器感知**：`-XX:MaxRAMPercentage=75.0` 让 JVM 根据 Cgroups 内存上限动态分配堆，而不是误读宿主机物理内存；加 `-XX:+ExitOnOutOfMemoryError` 让堆溢出时立刻非零退出，避免僵尸进程假死。
+- **固定 `uid 10001` 并预建 `/app/uploads`**：首次挂载空命名卷时，Docker 会把镜像内目录的属主与权限复制进新卷，避免运行期报 `Permission denied`。
+- **数组形式 `ENTRYPOINT`**：避免 shell 包装拦截 `SIGTERM`，保证优雅停机能归还数据库连接池。
+
+### 3.2 Next.js 双前端（`output: 'standalone'` 极简运行态）
+
+先在 `notelab-c` 和 `notelab-b` 的 `next.config.ts` 中启用 `output: 'standalone'`，Next.js 会用 `@vercel/nft` 追踪最小运行依赖并打进 `.next/standalone`。
 
 ```dockerfile
+# syntax=docker/dockerfile:1.7
 FROM node:22-alpine AS build
 WORKDIR /app
 RUN corepack enable
 COPY package.json pnpm-lock.yaml ./
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=pnpm-store,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile
 COPY . .
+# NEXT_PUBLIC_* 等构建期变量如需区分环境，应通过 ARG 在 next build 前注入
 RUN pnpm build
-FROM node:22-alpine
+
+FROM node:22-alpine AS runner
 WORKDIR /app
-ENV NODE_ENV=production TZ=Asia/Shanghai HOSTNAME=0.0.0.0 PORT=3010
-COPY --from=build /app/.next/standalone ./
-COPY --from=build /app/.next/static ./.next/static
-COPY --from=build /app/public ./public
-RUN addgroup -S app && adduser -S -G app app && chown -R app:app /app
+ENV NODE_ENV=production \
+    TZ=Asia/Shanghai \
+    HOSTNAME=0.0.0.0 \
+    PORT=3010
+RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app app
+# 只拷贝 standalone 裁剪产物 + 静态资源 + public，不带 node_modules 全量包
+COPY --from=build --chown=app:app /app/.next/standalone ./
+COPY --from=build --chown=app:app /app/.next/static ./.next/static
+COPY --from=build --chown=app:app /app/public ./public
 USER app
+EXPOSE 3010
 CMD ["node", "server.js"]
 ```
 
-三处细节：`pnpm-lock.yaml` 和 `package.json` 一起先 COPY，否则改一行业务代码就要重装依赖；`--frozen-lockfile` 保证 CI 和服务器装出同一棵树；`.dockerignore` 写 `node_modules`、`.next`、`.git`，否则本地依赖进构建上下文，构建慢十倍。
+必须配套一份干净的 `.dockerignore`（含 `node_modules`、`.next`、`.git`、`.env*`、`*.log`），否则本地上万个依赖小文件会被打包进构建上下文，单次构建光传上下文就会慢十倍。
 
-## 4. 三仓编排示例
+---
 
-将三个仓库放在 Compose 文件同级，准备第 6 节列出的环境文件和下节的 nginx 配置。验证环境默认通过宿主机回环端口 18082 访问 nginx。部署 HTTPS 可参考 [第 06 章](/blog/posts/docker-roadmap-06-production-deploy/)。
+## 4. 三仓与中间件编排清单（`compose.yaml`）
+
+将三个仓库目录放在 `compose.yaml` 同级，借助 YAML 锚点复用日志轮转与重启策略。并行验证期间，容器内 Nginx 只绑定宿主机回环地址 `127.0.0.1:18082`，完全不干扰线上正在运行的 PM2：
 
 ```yaml
 x-app: &app
   restart: unless-stopped
   networks: [notelab]
-  logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
 x-next-health: &next-health
   test:
     - CMD
     - node
     - -e
     - >-
-      fetch('http://127.0.0.1:' + process.env.PORT + process.env.HEALTH_PATH, { redirect:'manual' }).then(r => process.exit(r.status < 400 ? 0 : 1)).catch(() => process.exit(1))
+      fetch('http://127.0.0.1:' + process.env.PORT + process.env.HEALTH_PATH, { redirect: 'manual' })
+      .then((r) => process.exit(r.status < 400 ? 0 : 1))
+      .catch(() => process.exit(1))
   interval: 10s
   timeout: 3s
   start_period: 30s
+  retries: 5
+
 services:
   mysql:
     <<: *app
     image: mysql:8.4
     env_file: [./env/mysql.env]
-    volumes: ["mysql-data:/var/lib/mysql"]
+    volumes:
+      - mysql-data:/var/lib/mysql
     healthcheck:
       test:
         - CMD-SHELL
@@ -112,17 +159,27 @@ services:
       timeout: 5s
       start_period: 30s
       retries: 10
+
   redis:
     <<: *app
     image: redis:7-alpine
-    volumes: ["redis-data:/data"]
-    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 10s, timeout: 3s }
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
   java:
     <<: *app
     build: ./notelab-java
     env_file: [./env/java.env]
-    volumes: ["uploads:/app/uploads"]
-    depends_on: { mysql: { condition: service_healthy }, redis: { condition: service_healthy } }
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      mysql: { condition: service_healthy }
+      redis: { condition: service_healthy }
     healthcheck:
       test:
         - CMD-SHELL
@@ -132,116 +189,460 @@ services:
       interval: 10s
       timeout: 5s
       start_period: 60s
+      retries: 6
+
   notelab-c:
     <<: *app
     build: ./notelab-c
     env_file: [./env/web.env]
-    environment: { PORT: "3010", HEALTH_PATH: "/" }
+    environment:
+      PORT: "3010"
+      HEALTH_PATH: "/"
     healthcheck: *next-health
+
   notelab-b:
     <<: *app
     build: ./notelab-b
     env_file: [./env/web.env]
-    environment: { PORT: "3020", HEALTH_PATH: "/admin/" }
+    environment:
+      PORT: "3020"
+      HEALTH_PATH: "/admin/"
     healthcheck: *next-health
+
   nginx:
     <<: *app
     image: nginx:1.27-alpine
-    ports: ["127.0.0.1:${NOTELAB_HTTP_PORT:-18082}:80"]
-    volumes: ["./nginx/notelab.conf:/etc/nginx/conf.d/default.conf:ro", "uploads:/var/www/uploads:ro"]
+    ports:
+      - "127.0.0.1:${NOTELAB_HTTP_PORT:-18082}:80"
+    volumes:
+      - ./nginx/notelab.conf:/etc/nginx/conf.d/default.conf:ro
+      - uploads:/var/www/uploads:ro
     depends_on:
       java: { condition: service_healthy }
       notelab-c: { condition: service_healthy }
       notelab-b: { condition: service_healthy }
-volumes: { mysql-data: {}, redis-data: {}, uploads: {} }
-networks: { notelab: {} }
+
+volumes:
+  mysql-data: {}
+  redis-data: {}
+  uploads: {}
+
+networks:
+  notelab: {}
 ```
 
-`x-app` 复用日志轮转和重启策略。Java 探针中的 401 只说明 HTTP 层已经能应答，数据库、缓存和权限仍要用应用就绪接口或真实业务请求确认。Next 探针路径要选可访问或能正常重定向的页面，并和构建时的 `basePath` 对齐。
+注意两条经常被写错的细节：
 
-## 5. nginx：用服务名反代，SSE 必须关缓冲
+1. **Compose 文件中的变量转义**：在 `CMD-SHELL` 中要让容器内 Shell 读取环境变量（如 `MYSQL_PASSWORD`、`code`），必须写成 `$$` 转义，否则 Compose 解析器会在宿主机阶段就把它替换成空字符串！
+2. **Next 探针零外部依赖**：`node:22-alpine` 默认不带 `curl`，直接用内置 `node -e "fetch(...)"` 探活，既不增加镜像体积又准确验证了 Node 事件循环响应；且 `notelab-b` 必须探测带 `basePath` 的 `/admin/`。
+
+---
+
+## 5. Nginx 反代配置：两大高频生产暗坑
 
 ```nginx
 server {
     listen 80;
+    client_max_body_size 20m;
+
+    # 使用 Docker 内置 DNS（127.0.0.11）并在变量解析时动态刷新容器 IP
+    resolver 127.0.0.11 valid=10s ipv6=off;
+
+    # 1. Java API 与 SSE 流式接口
     location /api/ {
         proxy_pass http://java:8001;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Connection "";
+
+        # SSE 流式响应必须关闭缓冲并拉长读超时，否则浏览器会攒到结束才一次性吐出
         proxy_buffering off;
+        proxy_cache off;
         proxy_read_timeout 3600s;
     }
-    location /admin/ { proxy_pass http://notelab-b:3020; }
-    location /      { proxy_pass http://notelab-c:3010; }
+
+    # 2. B 端管理台（basePath: /admin）
+    # 注意：proxy_pass 末尾严禁加斜杠！
+    location /admin/ {
+        proxy_pass http://notelab-b:3020;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # 3. C 端主页与游戏中心（无 basePath）
+    location / {
+        proxy_pass http://notelab-c:3010;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
 }
 ```
 
-`proxy_buffering off` 是踩过的坑：流式响应被 nginx 攒着，前端看到的是「转半天圈，然后一次性全刷出来」。`/admin/` 的 `proxy_pass` **不能加尾斜杠**，加了之后 `/admin/login` 会被改写成 `/login` 发出去，而 Next 的 basePath 是 `/admin`，直接 404。
+这两处配置都曾导致真实线上排障：
 
-## 6. 配置、密钥与数据卷
+- **`proxy_pass` 尾斜杠重写机制**：在 Nginx 中，`location /admin/` 配 `proxy_pass http://notelab-b:3020;`（**无尾斜杠**），请求 `/admin/login` 会原封不动透传为 `/admin/login`；一旦手滑多写了一个斜杠变成 `proxy_pass http://notelab-b:3020/;`，Nginx 会把匹配的 `/admin/` 前缀剥掉，发给 Next.js 的变成 `/login`——而 `notelab-b` 的 `basePath` 是 `/admin`，结果全站 404！
+- **SSE 流式输出三件套**：`proxy_http_version 1.1` + `proxy_set_header Connection ""` + `proxy_buffering off`（外加足够长的 `proxy_read_timeout`）。缺少 `proxy_buffering off` 时，AI 对话或日志流会被 Nginx 缓冲在内存里，前端表现为「转圈 20 秒，然后一瞬间刷出整段文字」。
 
-- `env/java.env`：`MYSQL_HOST=mysql`、`MYSQL_PORT`、`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD`、`REDIS_HOST=redis`、`TZ`
-- `env/web.env`：应用运行时配置，例如 `SESSION_SECRET`。需要嵌进浏览器代码的 `NEXT_PUBLIC_*` 变量，应在 `next build` 时提供。
-- `env/mysql.env`：`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_ROOT_PASSWORD`。三个卷分别保存 MySQL、上传文件和 Redis 数据。
+---
 
-`env/` 整目录进 `.gitignore`，仓库只留 `env/*.env.example`（只写键名）。备份每天一次、7 天滚动：`docker compose exec -T mysql mysqldump ... | gzip > /srv/backup/notelab-$(date +%F).sql.gz`；**`uploads` 必须单独打包**，只备数据库的话用户上传的图会一起消失。
+## 6. 环境变量拆分、密钥边界与双轨备份
 
-## 7. 启动、验收与回滚
+把环境变量按服务最小权限拆分进 `./env/`（整目录写进 `.gitignore`，仓库只提交无真实密码的 `*.env.example`）：
 
-首次在独立环境验证时，`docker compose up --build --wait --wait-timeout 180` 会启动全部服务。对已有环境做就地更新时，先构建应用镜像，再等待容器内的探针通过。下面的流程依赖 MySQL、Redis 和 nginx 已经启动。
+- `env/mysql.env`：`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_ROOT_PASSWORD`
+- `env/java.env`：`MYSQL_HOST=mysql`（**写服务名，绝不写 `127.0.0.1`**）、`MYSQL_PORT=3306`、库名与凭据、`REDIS_HOST=redis`、`TZ=Asia/Shanghai`
+- `env/web.env`：运行期服务端配置（如 `SESSION_SECRET`、内部后端地址 `INTERNAL_API_URL=http://java:8001`）；注意浏览器端可见的 `NEXT_PUBLIC_*` 必须在 `next build` 阶段通过构建参数内联，运行期改环境变量不会改变已打包的前端 JS。
+
+备份策略必须覆盖**数据库与上传文件双轨**：
+
+```bash
+# 每日定时备份 MySQL（保留 7 天滚动）
+docker compose exec -T mysql sh -c \
+  'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u"$MYSQL_USER" --single-transaction --routines "$MYSQL_DATABASE"' \
+  | gzip > "/srv/backup/notelab-db-$(date +%F).sql.gz"
+
+# 同步备份 uploads 命名卷（只备数据库不备附件，还原后用户图片全裂）
+docker run --rm -v notelab_uploads:/src:ro -v /srv/backup:/dst alpine \
+  tar -czf "/dst/notelab-uploads-$(date +%F).tar.gz" -C /src .
+```
+
+---
+
+## 7. 从 PM2 到 Compose 的零停机并行迁移与回滚剧本
+
+切忌「先 `pm2 stop all` 再 `docker compose up`」——一旦新栈配置有误，整个站点直接失血停服。正确做法是**新旧双栈并行、回环口全链路验收、宿主机 Nginx 一行切流、保留老栈观察 24 小时**：
+
+```bash
+# 阶段 A：在独立回环端口 127.0.0.1:18082 拉起新栈，完全不动线上 PM2
+cd /srv/notelab
+docker compose up -d --build --wait --wait-timeout 180
+
+# 阶段 B：逐项穿透验收 18082（首页 / 后台 / API / SSE 流式）
+curl -fsS -o /dev/null -w "C端首页: %{http_code}\n" http://127.0.0.1:18082/
+curl -fsS -o /dev/null -w "B端后台: %{http_code}\n" http://127.0.0.1:18082/admin/
+curl -sS -o /dev/null -w "API菜单: %{http_code}\n" http://127.0.0.1:18082/api/menu
+# 验证 SSE 不被缓冲（--no-buffer 观察是否逐条到达）
+curl -N -sS --max-time 5 http://127.0.0.1:18082/api/stream-health || true
+
+# 阶段 C：宿主机 Nginx 备份后将 upstream 切向 127.0.0.1:18082
+sudo cp /etc/nginx/sites-enabled/notelab /root/backups/notelab.nginx.bak-$(date +%F)
+sudo nginx -t && sudo systemctl reload nginx
+
+# 阶段 D：对外域名复测（https://haolo.cloud），观察期间保持 PM2 在线待命
+# 若出现任何异常：立刻把宿主机 Nginx 还原并 reload，3 秒切回 PM2！
+```
+
+> [!IMPORTANT]
+> **并行期数据一致性红线**：在 Compose 新栈与 PM2 老栈并行期间，如果两套服务连着同一个数据库，**严禁在并行窗口内执行破坏性 DDL 数据库迁移**（如删列、改字段类型），等完全切流并下线老 PM2 进程后再做清理型变更。
+
+更新单个应用镜像时的就地发布命令（同样记得 reload Nginx 刷新服务名 DNS 解析，避免它继续缓存已被销毁的旧容器 IP）：
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 cd /srv/notelab
 docker compose build java notelab-c notelab-b
-docker compose up --no-deps --wait --wait-timeout 180 java notelab-c notelab-b
+docker compose up -d --no-deps --wait --wait-timeout 180 java notelab-c notelab-b
 docker compose exec -T nginx nginx -t
 docker compose exec -T nginx nginx -s reload
 entry=$(docker compose port nginx 80)
-curl -fsS -o /dev/null "http://$entry/"
+curl -fsS -o /dev/null "http://${entry}/"
 ```
-
-宿主机最后检查的是发布过的 nginx 端口。Java 的 8001 留在容器网络里，需要单独排查时用 `docker compose exec -T java curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8001/api/menu`。nginx reload 会重新解析服务名，避免继续代理到被替换的容器 IP。
-
-就地更新启动新容器时就可能停止旧容器，`--wait` 报错也可能已经产生中断。用 `docker compose ps` 和 `docker compose logs --tail 100 java notelab-c notelab-b` 查失败原因。生产中的快速回滚应事先记录三个已上线镜像的摘要，再按 [第 06 章](/blog/posts/docker-roadmap-06-production-deploy/)的方式用它们重新启动并验证 nginx 入口。需要探活通过后才让真实流量接触新实例时，使用下一节的并行切换方式。
-
-## 8. 从 pm2 平滑迁移
-
-别停 pm2 再起容器，**让两套并存**：
-
-1. 用 Compose 启动新栈，容器里的 nginx 只发布 `127.0.0.1:18082`。现有入口继续把流量送给 pm2。
-2. 通过 18082 验证首页、后台登录、API 和上传。SSE 单独用 `curl -N` 检查事件能否逐条收到。
-3. 将宿主机 nginx 的上游指向 18082，先执行 `nginx -t`，再 reload 切流。
-4. 观察期间保持 pm2 运行。如果要回滚，先切回旧上游并验证请求，稳定后再停旧进程。如果旧进程已经停掉，先启动并验证旧入口。
-
-第一次在容器里起服务时撞到的是 `Error response from daemon: Ports are not available ... bind: address already in use`——因为 pm2 还占着 3010，这正是要换端口起容器的原因。并行期两套服务连同一个 MySQL，所以别在这期间跑数据库迁移。
-
-## 9. 六个一定会踩的坑
-
-1. **容器里的 `127.0.0.1` 是容器自己**：`MYSQL_HOST=127.0.0.1` 报 `Connection refused`，要写服务名 `mysql`。
-2. **Next 的 basePath 构建期定死**：nginx 路径和 `next.config` 必须严格对齐，改一个不改另一个就是 404。
-3. **时区**：镜像默认 UTC，日志和定时任务差 8 小时。`ENV TZ` 和 compose 里的 `TZ` 两处都要。
-4. **别把宿主机 `node_modules` 挂进容器**：`- ./notelab-c:/app` 会盖掉镜像里的依赖，加匿名卷 `- /app/node_modules`。
-5. **文件权限**：容器内 uid 10001 写 bind mount 的上传目录会 `Permission denied`，用命名卷或宿主机 `chown -R 10001`。
-6. **MySQL 初始化脚本只跑一次**：`/docker-entrypoint-initdb.d` 仅在数据目录为空时执行，改 SQL 只能走迁移。
 
 ---
 
-## 小结
+## 8. 实战脚本：NoteLab 三仓拓扑体检、Nginx 路由重写校验与并行切流模拟器
 
-- 只有 nginx 映射宿主机端口，数据库和内部服务一律不映射，靠服务名互访。
-- Java 用「Maven 构建 + JRE 运行」，`exec` 启动让 SIGTERM 直达 JVM；Next 用 `standalone` 只拷三样产物。
-- `depends_on: service_healthy` 只管启动顺序，重连要应用自己兜；`logging` 轮转必须有。
-- SSE 三件套：`proxy_buffering off`、`proxy_read_timeout` 拉长、`Connection ""`。
-- 就地更新等待容器内探活后再检查 nginx 入口。迁移时保留旧实例，用独立入口验收后切流，并提前验证回切步骤。
+把本篇最容易半夜踩坑的四类真实校验，写成零依赖可运行的 TypeScript 脚本 `demo-10-notelab-compose-migration.ts`：
+
+1. **拓扑与端口暴露审计**：验证只有 `nginx` 暴露宿主机端口、`mysql/redis` 零暴露、且所有服务都没有把 `MYSQL_HOST` 误填成 `127.0.0.1`；
+2. **Nginx `proxy_pass` 尾斜杠与 Next.js `basePath` 对齐仿真器**：精确模拟 Nginx 有无尾斜杠时的路径改写，自动抓出 `/admin/login -> /login` 导致 404 的隐藏 Bug；
+3. **SSE 反代配置审计**：检查 `proxy_http_version 1.1`、`Connection ""`、`proxy_buffering off` 与超时设置；
+4. **PM2 → Compose 并行迁移状态机**：模拟 18082 验收失败拦截切流、验收通过切流、以及生产异常 3 秒回切 PM2 的完整闭环。
+
+保存为 `demo-10-notelab-compose-migration.ts`，执行 `node demo-10-notelab-compose-migration.ts` 运行：
+
+```ts
+// demo-10-notelab-compose-migration.ts
+// NoteLab 三仓 Compose 拓扑审计 + Nginx basePath/SSE 仿真 + PM2 并行切流状态机
+import { strict as assert } from 'node:assert';
+
+interface ComposeServiceSpec {
+  readonly name: string;
+  readonly role: 'edge' | 'app' | 'db' | 'cache';
+  readonly hostPorts: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+  readonly hasHealthcheck: boolean;
+  readonly hasLogRotation: boolean;
+}
+
+function auditTopology(services: readonly ComposeServiceSpec[]): readonly string[] {
+  const issues: string[] = [];
+
+  for (const svc of services) {
+    if ((svc.role === 'db' || svc.role === 'cache') && svc.hostPorts.length > 0) {
+      issues.push(`${svc.name}: 中间件严禁映射宿主机端口 (${svc.hostPorts.join(', ')})`);
+    }
+    if (svc.role === 'app' && svc.hostPorts.length > 0) {
+      issues.push(`${svc.name}: 内部应用应只经由 Nginx 反代，避免直接暴露宿主机端口`);
+    }
+    if (svc.role === 'edge') {
+      for (const port of svc.hostPorts) {
+        if (!port.startsWith('127.0.0.1:') && !port.startsWith('80:') && !port.startsWith('443:')) {
+          issues.push(`${svc.name}: 并行验收期建议绑定 127.0.0.1 回环端口，当前为 ${port}`);
+        }
+      }
+    }
+    for (const [key, val] of Object.entries(svc.env)) {
+      if ((key.endsWith('_HOST') || key === 'MYSQL_HOST' || key === 'REDIS_HOST') && (val === '127.0.0.1' || val === 'localhost')) {
+        issues.push(`${svc.name}: ${key}=${val} 在容器内指向自身，必须改为 Compose 服务名`);
+      }
+    }
+    if (!svc.hasHealthcheck && svc.role !== 'edge') {
+      issues.push(`${svc.name}: 缺少 healthcheck，无法配合 depends_on: service_healthy 或 --wait`);
+    }
+    if (!svc.hasLogRotation) {
+      issues.push(`${svc.name}: 缺少 json-file 日志轮转，长期运行会打满宿主机磁盘`);
+    }
+  }
+
+  return issues;
+}
+
+interface NginxLocationRule {
+  readonly locationPrefix: string; // e.g. '/admin/' or '/api/'
+  readonly proxyPass: string;      // e.g. 'http://notelab-b:3020' or 'http://notelab-b:3020/'
+  readonly isSseEndpoint: boolean;
+  readonly httpVersion: '1.0' | '1.1';
+  readonly connectionHeader?: string;
+  readonly proxyBuffering: boolean;
+  readonly proxyReadTimeoutSec: number;
+}
+
+/**
+ * 精确模拟 Nginx proxy_pass 的 URI 改写规则：
+ * - proxy_pass 带 URI（包括末尾单个 `/`）：用 proxy_pass 的 URI 替换 locationPrefix
+ * - proxy_pass 不带 URI（仅 scheme://host:port）：原样透传完整请求路径
+ */
+function simulateNginxUpstreamPath(rule: NginxLocationRule, incomingPath: string): string {
+  assert.ok(incomingPath.startsWith(rule.locationPrefix), `路径 ${incomingPath} 不匹配 ${rule.locationPrefix}`);
+  const parsed = new URL(rule.proxyPass);
+  const hasExplicitUri = rule.proxyPass.slice(parsed.origin.length).length > 0;
+  if (!hasExplicitUri) {
+    return incomingPath;
+  }
+  const replacementPrefix = parsed.pathname;
+  const suffix = incomingPath.slice(rule.locationPrefix.length);
+  return `${replacementPrefix}${suffix}`;
+}
+
+function auditNginxLocation(rule: NginxLocationRule, upstreamExpectedBasePath: string): readonly string[] {
+  const issues: string[] = [];
+  const sampleIncoming = `${rule.locationPrefix}login`;
+  const forwarded = simulateNginxUpstreamPath(rule, sampleIncoming);
+
+  if (upstreamExpectedBasePath && !forwarded.startsWith(upstreamExpectedBasePath)) {
+    issues.push(
+      `路由错配：请求 ${sampleIncoming} 被改写为 ${forwarded}，与上游 basePath (${upstreamExpectedBasePath}) 不一致！请检查 proxy_pass 是否多写了尾斜杠`,
+    );
+  }
+
+  if (rule.isSseEndpoint) {
+    if (rule.httpVersion !== '1.1') {
+      issues.push(`${rule.locationPrefix}: SSE 接口必须配置 proxy_http_version 1.1`);
+    }
+    if (rule.connectionHeader !== '') {
+      issues.push(`${rule.locationPrefix}: SSE 接口需设置 proxy_set_header Connection "" 以支持长连接`);
+    }
+    if (rule.proxyBuffering) {
+      issues.push(`${rule.locationPrefix}: SSE 接口必须设置 proxy_buffering off，否则流式响应会被 Nginx 攒满缓冲`);
+    }
+    if (rule.proxyReadTimeoutSec < 300) {
+      issues.push(`${rule.locationPrefix}: SSE 长连接 proxy_read_timeout 过短 (${rule.proxyReadTimeoutSec}s)`);
+    }
+  }
+
+  return issues;
+}
+
+type TrafficTarget = 'pm2-legacy' | 'compose-18082';
+
+class ParallelMigrationCoordinator {
+  private activeTarget: TrafficTarget = 'pm2-legacy';
+  private pm2Running = true;
+  private composeHealthy = false;
+  private readonly auditLog: string[] = [];
+
+  getActiveTarget(): TrafficTarget {
+    return this.activeTarget;
+  }
+
+  bringUpComposeOnLoopback(probes: { readonly cHomeOk: boolean; readonly bAdminOk: boolean; readonly apiOk: boolean; readonly sseStreamingOk: boolean }): boolean {
+    this.composeHealthy = probes.cHomeOk && probes.bAdminOk && probes.apiOk && probes.sseStreamingOk;
+    this.auditLog.push(`compose-probe:${this.composeHealthy ? 'PASS' : 'FAIL'}`);
+    return this.composeHealthy;
+  }
+
+  cutoverHostNginx(): boolean {
+    if (!this.composeHealthy) {
+      this.auditLog.push('cutover:BLOCKED(compose-unhealthy)');
+      return false;
+    }
+    this.activeTarget = 'compose-18082';
+    // 观察期间严禁立即停止 PM2！
+    this.auditLog.push('cutover:SUCCESS(pm2-kept-warm)');
+    return true;
+  }
+
+  rollbackToPm2(): void {
+    assert.equal(this.pm2Running, true, '观察期内 PM2 必须保持热备在线才能秒级回切');
+    this.activeTarget = 'pm2-legacy';
+    this.auditLog.push('rollback:SUCCESS(pm2-legacy)');
+  }
+
+  retirePm2AfterSoakWindow(): void {
+    assert.equal(this.activeTarget, 'compose-18082', '必须已切流至 Compose 后才能停用旧 PM2');
+    this.pm2Running = false;
+    this.auditLog.push('retire:pm2-stopped');
+  }
+
+  getAuditLog(): readonly string[] {
+    return this.auditLog;
+  }
+}
+
+// ---------- 1. 验证拓扑与容器内 localhost 陷阱 ----------
+const brokenStack: ComposeServiceSpec[] = [
+  { name: 'mysql', role: 'db', hostPorts: ['3306:3306'], env: {}, hasHealthcheck: false, hasLogRotation: false },
+  { name: 'java', role: 'app', hostPorts: [], env: { MYSQL_HOST: '127.0.0.1', REDIS_HOST: 'redis' }, hasHealthcheck: true, hasLogRotation: true },
+];
+const brokenIssues = auditTopology(brokenStack);
+assert.equal(brokenIssues.length, 4);
+
+const cleanNotelabStack: ComposeServiceSpec[] = [
+  { name: 'nginx', role: 'edge', hostPorts: ['127.0.0.1:18082:80'], env: {}, hasHealthcheck: true, hasLogRotation: true },
+  { name: 'java', role: 'app', hostPorts: [], env: { MYSQL_HOST: 'mysql', REDIS_HOST: 'redis' }, hasHealthcheck: true, hasLogRotation: true },
+  { name: 'notelab-c', role: 'app', hostPorts: [], env: { INTERNAL_API_URL: 'http://java:8001' }, hasHealthcheck: true, hasLogRotation: true },
+  { name: 'notelab-b', role: 'app', hostPorts: [], env: { INTERNAL_API_URL: 'http://java:8001' }, hasHealthcheck: true, hasLogRotation: true },
+  { name: 'mysql', role: 'db', hostPorts: [], env: {}, hasHealthcheck: true, hasLogRotation: true },
+  { name: 'redis', role: 'cache', hostPorts: [], env: {}, hasHealthcheck: true, hasLogRotation: true },
+];
+assert.equal(auditTopology(cleanNotelabStack).length, 0);
+
+// ---------- 2. 验证 Nginx 尾斜杠 bug 与 SSE 缓冲审计 ----------
+const buggyAdminRule: NginxLocationRule = {
+  locationPrefix: '/admin/',
+  proxyPass: 'http://notelab-b:3020/', // 致命尾斜杠！
+  isSseEndpoint: false,
+  httpVersion: '1.1',
+  proxyBuffering: true,
+  proxyReadTimeoutSec: 60,
+};
+assert.equal(simulateNginxUpstreamPath(buggyAdminRule, '/admin/login'), '/login');
+assert.equal(auditNginxLocation(buggyAdminRule, '/admin').length, 1);
+
+const correctAdminRule: NginxLocationRule = {
+  ...buggyAdminRule,
+  proxyPass: 'http://notelab-b:3020', // 去掉尾斜杠，完整透传 /admin/login
+};
+assert.equal(simulateNginxUpstreamPath(correctAdminRule, '/admin/login'), '/admin/login');
+assert.equal(auditNginxLocation(correctAdminRule, '/admin').length, 0);
+
+const buggySseRule: NginxLocationRule = {
+  locationPrefix: '/api/',
+  proxyPass: 'http://java:8001',
+  isSseEndpoint: true,
+  httpVersion: '1.0',
+  proxyBuffering: true,
+  proxyReadTimeoutSec: 60,
+};
+assert.equal(auditNginxLocation(buggySseRule, '/api').length, 4);
+
+const correctSseRule: NginxLocationRule = {
+  locationPrefix: '/api/',
+  proxyPass: 'http://java:8001',
+  isSseEndpoint: true,
+  httpVersion: '1.1',
+  connectionHeader: '',
+  proxyBuffering: false,
+  proxyReadTimeoutSec: 3600,
+};
+assert.equal(auditNginxLocation(correctSseRule, '/api').length, 0);
+
+// ---------- 3. 验证 PM2 并行迁移与零停机回滚 ----------
+const mig = new ParallelMigrationCoordinator();
+
+// 首次验收：SSE 缓冲未关，拦截切流，线上流量零受损
+assert.equal(
+  mig.bringUpComposeOnLoopback({ cHomeOk: true, bAdminOk: true, apiOk: true, sseStreamingOk: false }),
+  false,
+);
+assert.equal(mig.cutoverHostNginx(), false);
+assert.equal(mig.getActiveTarget(), 'pm2-legacy');
+
+// 修复 SSE 配置后复测通过，切换宿主机 Nginx 流量至 18082
+assert.equal(
+  mig.bringUpComposeOnLoopback({ cHomeOk: true, bAdminOk: true, apiOk: true, sseStreamingOk: true }),
+  true,
+);
+assert.equal(mig.cutoverHostNginx(), true);
+assert.equal(mig.getActiveTarget(), 'compose-18082');
+
+// 演练突发异常：3 秒回切 PM2，确认有效后再次切回新栈并退役老进程
+mig.rollbackToPm2();
+assert.equal(mig.getActiveTarget(), 'pm2-legacy');
+assert.equal(mig.cutoverHostNginx(), true);
+mig.retirePm2AfterSoakWindow();
+
+console.log('✅ demo-10 全部断言通过：');
+console.log('  错误拓扑问题数:', brokenIssues.length, '| 规范 NoteLab 拓扑问题数: 0');
+console.log('  Nginx /admin/ 尾斜杠改写演示:', simulateNginxUpstreamPath(buggyAdminRule, '/admin/login'), 'vs 正确透传:', simulateNginxUpstreamPath(correctAdminRule, '/admin/login'));
+console.log('  迁移审计轨迹:', mig.getAuditLog().join(' -> '));
+```
+
+---
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| Java 容器启动报 `Communications link failure` 连 `127.0.0.1:3306` 失败 | 容器内 `127.0.0.1` 指向容器自身网络命名空间，而非宿主机或 MySQL 容器 | `env/java.env` 中将 `MYSQL_HOST` 与 `REDIS_HOST` 改为 Compose 服务名 `mysql`、`redis` |
+| 访问 `/admin/login` 返回 Next.js 404 | `location /admin/` 里的 `proxy_pass http://notelab-b:3020/;` 多了尾斜杠，把 `/admin/` 剥掉了 | 去掉 `proxy_pass` 尾斜杠写成 `http://notelab-b:3020`，与 Next `basePath` 严格对齐 |
+| AI 聊天流式接口卡住 15 秒后一次性弹出全文 | Nginx 默认开启 `proxy_buffering on`，攒满缓冲区才吐给客户端 | `/api/` 下加 `proxy_buffering off`、`proxy_http_version 1.1`、`Connection ""` 并拉长 `proxy_read_timeout` |
+| 上传图片报 `Permission denied` | 非 root 容器进程（如 uid 10001）无权写宿主机 bind mount 或旧权限卷 | 优先使用命名卷并在 Dockerfile 里 `install -d -o 10001 -g 10001`；宿主机目录需 `chown -R 10001:10001` |
+| 日志时间与定时任务慢了 8 小时 | Alpine/Debian 基础镜像默认时区为 UTC | 镜像安装 `tzdata` 并同时设置 `ENV TZ=Asia/Shanghai` |
+| Compose 更新业务容器后 Nginx 偶发 `502` | Nginx 启动时把服务名解析成旧容器 IP 并长期缓存，容器重建后 IP 变了 | 就地更新后执行 `docker compose exec -T nginx nginx -s reload`，或配置 Docker 内置 `resolver 127.0.0.11` |
+| 开发态挂源码 `- ./notelab-c:/app` 报缺依赖 | 宿主机挂载目录把镜像里装好的 `/app/node_modules` 盖住了 | 仅开发态叠加匿名卷 `- /app/node_modules`，生产环境一律走不可变镜像不挂源码 |
+| 修改 `/docker-entrypoint-initdb.d/*.sql` 不生效 | MySQL 官方镜像仅在数据目录为空的首次初始化时执行该目录脚本 | 已初始化库改表结构必须通过 Flyway/Liquibase 或显式 SQL 迁移脚本执行 |
+
+---
+
+## 验收清单
+
+- [ ] 整套拓扑中仅 Nginx 映射宿主机端口，MySQL、Redis 与内部应用全部处于私有桥接网络
+- [ ] Spring Boot 使用 Maven 构建 + JRE 运行多阶段镜像，配置 `-XX:MaxRAMPercentage=75.0` 并以 `exec` 数组启动
+- [ ] Next.js 启用 `output: 'standalone'` 且配齐 `.dockerignore`，镜像体积控制在 200MB 以内
+- [ ] `compose.yaml` 配齐日志轮转、`healthcheck`、`depends_on: service_healthy` 与 `$$` 环境变量转义
+- [ ] 验证过 `/admin/` 无尾斜杠透传与 `/api/` SSE 逐条流式输出（`curl -N`）
+- [ ] 完成从 PM2 到 `127.0.0.1:18082` 并行验收、切流及回切演练，并确认数据库与 `uploads` 卷双轨备份可用
+- [ ] 成功在本地运行 `demo-10-notelab-compose-migration.ts` 且全部断言通过
 
 ---
 
 ## 练习
 
-1. 给自己的 Next 项目写一份 `standalone` 的 Dockerfile，`docker build` 后对比镜像体积能不能小于 200MB。
-2. 起一套 java + mysql + redis 的小 compose，故意把 `MYSQL_HOST` 写成 `127.0.0.1`，看日志里的报错，再改成服务名验证恢复。
-3. 在隔离环境把探针路径改成不存在的路径，确认 `up --wait` 会失败，并用 `docker compose ps` 观察就地更新时旧实例是否已被替换。
-4. 本地用两个端口同时起新旧版本，改一次 nginx 完成切换，再手工回滚一次，把流程压成 5 行以内的操作清单。
+1. **Next.js `standalone` 瘦身实测**：为自己的 Next.js 项目编写多阶段 `standalone` Dockerfile 并补全 `.dockerignore`，对比单阶段构建与多阶段构建的镜像体积与构建耗时。
+   **自检**：运行 `docker images` 确认最终运行态镜像体积低于 200MB，且容器内 `id` 返回非 root 用户、`curl http://127.0.0.1:3000/` 返回 `200`。
+2. **定位容器内 `127.0.0.1` 故障**：起一套最小应用 + MySQL + Redis 的 Compose，故意把 `MYSQL_HOST` 设为 `127.0.0.1` 观察日志报错，再改回服务名 `mysql` 验证恢复。
+   **自检**：能从日志里精准区分「DNS 解析失败」与「连自身回环端口 `Connection refused`」两种错误表现，改回服务名后 `docker compose ps` 全部 `healthy`。
+3. **验证 `proxy_pass` 尾斜杠与 SSE 缓冲**：在本地 Compose 的 Nginx 里分别测试 `proxy_pass http://notelab-b:3020/` 与去掉尾斜杠后的行为差异，以及开关 `proxy_buffering` 时 `curl -N` 的输出节奏。
+   **自检**：能用 `curl -i` 复现多斜杠导致的 404，并确认开启 `proxy_buffering off` 后 SSE 事件按秒级逐条打印而不是结尾一次性吐出。
+4. **演练并行切流与 3 秒回滚**：在本地同时启动两个不同端口的实例（模拟旧 PM2 与新 Compose 18082），通过修改入口 Nginx 配置完成一次切流与一次回滚，把完整步骤浓缩成一份不超过 6 条命令的应急手册。
+   **自检**：切流与回滚全程执行 `nginx -t && nginx -s reload`，过程中连续轮询请求无 `Connection refused` 中断。

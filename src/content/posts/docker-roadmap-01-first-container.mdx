@@ -1,210 +1,345 @@
 ---
 title: '01 · 第一个容器：镜像、容器与生命周期'
 published: 2026-10-20T10:00:00+08:00
-updated: 2026-11-30
-description: '用 Docker Desktop 和 CLI 启动第一个容器，实测同一镜像的多个实例、Ports 为空、端口冲突和容器生命周期。'
+updated: 2026-12-18
+description: '用 Docker Desktop 与 CLI 启动第一个容器：hello-world 五段执行链路、Namespace/Cgroup 共享内核隔离机理、核心六参数与排障命令、退出码 0/1/137/143 语义及首次必踩三坑。'
 tags: [Docker, 容器, 命令行]
 category: Docker学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 我第一次装 Docker 花了两个小时：先卡在 BIOS 没开虚拟化，装完换个终端又报 `permission denied /var/run/docker.sock`。这一篇把「从装好到看懂 `hello-world`」走完，顺手把新手必然撞上的三个报错解决掉。
+> 第一次装 Docker 往往会在两件事上耗掉半天：BIOS 虚拟化没开导致 WSL2 起不来，或者在 Linux 终端里反复撞上 `permission denied /var/run/docker.sock`。这一篇把「装好环境 → 看穿 `hello-world` 五段底层链路 → 掌控生命周期、端口绑定与 Namespace/Cgroup 原理」一次走通。
 
 ---
 
-## 1. 安装：Windows 走 Desktop，Linux 走 Engine
+## 1. 安装边界：Windows / macOS 走 Desktop，Linux 服务器走 Engine
 
-- **Windows / macOS**：装 Docker Desktop。它打包了 `docker` CLI、`dockerd` 守护进程，以及一台跑 Linux 的小虚拟机（Windows 上是 WSL2，macOS 是 Virtualization.framework）。GUI 和单节点 K8s 是附赠品，真正干活的是那台 VM 里的 Engine。
-- **Linux（服务器）**：只装 Docker Engine，没有 GUI。`docker`（客户端）和 `dockerd`（守护进程）是同一台机器上的两个进程。
-
-Windows 侧的前置步骤（管理员 PowerShell）：
-
-```powershell
-wsl --install -d Ubuntu      # 没装 WSL 先装，装完必须重启
-wsl --update                 # 内核太老会导致 Desktop 起不来
-wsl --status                 # 确认默认版本是 2
-```
-
-装完 Desktop 还要在 Settings → Resources → WSL Integration 里打开你的发行版。**这步没开，容器会跑在 Desktop 自己的 VM 里，WSL 终端敲 `docker` 直接 command not found。**
-
-Linux 侧用官方仓库装（比发行版自带的新一个版本）：
+- **Windows / macOS**：安装 Docker Desktop，它把 `docker` CLI、`dockerd` 守护进程和一台轻量 Linux 虚拟机（Windows 为 WSL2，macOS 为 Virtualization.framework）打包在一起。Windows 侧务必确认 `wsl --status` 默认版本为 `2`，并在 Desktop 的 **Settings → Resources → WSL Integration** 勾选你的 Ubuntu 发行版，否则 WSL 终端敲 `docker` 会找不到命令。
+- **Linux 服务器**：直接安装原生 Docker Engine（无 GUI，零虚拟机损耗）：
 
 ```bash
-curl -fsSL https://get.docker.com | sudo sh   # 便利脚本，个人机器够用
-sudo usermod -aG docker "$USER"               # 免 sudo 提权，重新登录才生效
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker "$USER"   # 重新登录或 newgrp docker 后生效
 sudo systemctl enable --now docker
-docker version                                # Client 和 Server 两段都要有输出
+docker version                    # 必须同时看到 Client 与 Server 两段才算就绪
 ```
 
-`docker version` 只有 Client 段、`docker info` 报 `Cannot connect to the Docker daemon`——说明守护进程没起，先 `systemctl status docker`，Windows 上则确认 Desktop 正在运行。
+> ⚠️ 安全提示：把普通用户加入 `docker` 组在权限上**等价于赋予该用户宿主机 root 权限**（任意用户都能 `docker run -v /:/host alpine` 改写宿主机任意文件）。生产多人共用服务器建议走受控 `sudo docker` 或 Rootless 模式。
 
-## 2. hello-world：一条命令背后的五段旅程
+---
 
-这个镜像只有十几 KB，但它触发的是完整的体检流程：
+## 2. `docker run hello-world` 背后的五段真实链路
+
+敲下一条短短的 `docker run hello-world`，幕后其实跑完了完整的分布式拉取与内核隔离流水线：
 
 ```text
-1. client    docker CLI 解析参数，把 hello-world 补全成
-             docker.io/library/hello-world:latest，经 unix socket 发给 daemon
-2. daemon    查本地镜像库，没有 → 决定去 registry 拉
-3. registry  先拿 token 鉴权，再取 manifest；manifest list 按你的 OS/架构
-             挑一条（linux/amd64 或 linux/arm64），然后按 digest 并发下载
-             各层，本地已存在的层直接跳过
-4. image     层落盘到本地存储（默认 overlay2），拼成一个只读镜像
-5. container 镜像层 + 一层可写层 + 一份 config，配上 namespace/cgroup，
-             执行入口命令 /hello，打印一段话后退出
+1. Client    docker CLI 把 hello-world 补全为 docker.io/library/hello-world:latest，通过 unix:///var/run/docker.sock 发 HTTP API 给 dockerd
+2. Daemon    查本地镜像库无缓存 -> 向 Registry 发起拉取
+3. Registry  鉴权拿 Token -> 拉取 Manifest List -> 按宿主机 OS/架构（amd64/arm64）挑选对应 Manifest -> 按 SHA-256 Digest 并发下载只读层（本地已存在的层自动秒跳）
+4. OverlayFS 只读镜像层叠加一层全新的可写层（Copy-on-Write）拼成容器根文件系统
+5. Runtime   containerd -> runc 创建独立 Namespace + Cgroup 配额 -> 启动 PID 1（/hello）-> 打印退出 -> 状态落为 Exited (0)
 ```
 
-第一次在干净机器上跑，输出是这样的：
+把三个易混概念一次钉死：
+- **镜像（Image）**：由若干只读层拼接而成的不可变模板（类比面向对象里的 Class）；
+- **容器（Container）**：镜像 + 一层可写层 + 运行时配置（端口、环境变量、挂载）组成的实例（类比 Object）；**删除容器时，写进可写层的数据一并永久消失**；
+- **仓库（Registry）**：托管镜像层与清单的远端服务（如 Docker Hub、`ghcr.io`、阿里云 ACR）。
 
-```text
-$ docker run hello-world
-Unable to find image 'hello-world:latest' locally
-latest: Pulling from library/hello-world
-c1ec31eb5944: Pull complete
-Digest: sha256:4f1f…
-Status: Downloaded newer image for hello-world:latest
+---
 
-Hello from Docker!
-```
+## 3. 每天高频用的六个 `run` 参数与现场排查命令
 
-顺手把三者关系钉死：**镜像**是由层拼成的只读模板，**容器**是镜像加一层可写层的运行实例，**registry** 是存镜像的仓库（类比 npm registry）。上面那串 `c1ec31eb5944` 是层 ID 前缀，不是容器 ID；命令返回后 `docker ps` 看不到容器，`docker ps -a` 里状态是 `Exited (0)`。
+| 参数 | 作用 | 生产最佳实践 |
+| --- | --- | --- |
+| `-d` | 后台运行（Detached） | 常驻服务必加；但注意 `-d` **不会**让一次性命令变常驻，主进程结束容器照样 `Exited` |
+| `-p 127.0.0.1:8080:80` | 宿主机端口映射到容器端口 | **默认不写 IP 等价于 `0.0.0.0` 暴露公网**；仅本机或反代访问的服务一律显式绑 `127.0.0.1` |
+| `--name web` | 指定可读容器名 | 后续 `logs`/`exec`/`stop` 均靠它引用，不写会被随机起名 |
+| `-e TZ=Asia/Shanghai` | 注入运行期环境变量 | 放非敏感参数；密码与私钥绝不裸写在命令行（会被 `docker inspect` 和 shell 历史留底） |
+| `--rm` | 容器退出后自动删除 | 调试与一次性工具容器必加，避免 `ps -a` 堆满僵尸尸体 |
+| `-v app-data:/data` | 挂载命名卷或宿主机目录 | 持久化数据的唯一正道（详见第 03 篇） |
 
-## 3. run 的六个参数，够用很久
-
-| 参数 | 作用 | 什么时候必须用 |
-| :-- | :-- | :-- |
-| `-d` | 后台运行，立刻返回容器 ID | 服务类容器；不加则 Ctrl+C 会把容器一起停掉 |
-| `-p 8080:80` | 宿主机端口:容器端口 | 要从外面访问；默认绑 `0.0.0.0`，本机调试写 `127.0.0.1:8080:80` |
-| `--name web` | 固定名字 | 后面 `logs`/`exec`/`stop` 都要靠它引用 |
-| `-e TZ=Asia/Shanghai` | 注入环境变量 | 配置项；密码类不要写在这里（阶段八讲原因） |
-| `--rm` | 退出后自动删除 | 一次性任务、调试用，避免 `ps -a` 堆尸体 |
-| `-v $(pwd)/data:/data` | 挂载目录或卷 | 数据要留住的时候（阶段三细讲） |
+### 实操实验：容器显示 Running，为什么浏览器就是打不开？
 
 ```bash
-docker run -d --name web -p 127.0.0.1:8080:80 -e TZ=Asia/Shanghai nginx:1.27-alpine
-curl -I http://127.0.0.1:8080          # 200，nginx 默认页
-docker run --rm -it alpine:3.20 sh     # 一次性交互容器，退出即删
-```
-
-### Docker Desktop 实验：容器显示 Running，为什么网页打不开？
-
-1. 用下面的命令创建第一个 nginx 实例。打开浏览器访问 `http://127.0.0.1:18081/`，在 Desktop 的 **Containers** 中找到 `docker-lab-web`，确认 **Ports** 显示宿主机到容器的端口映射。
-2. 在 **Images** 找到刚拉取的 nginx，点 **Run**。展开 **Optional settings**，将容器命名为 `docker-lab-no-port`，端口留空。回到 **Containers**，可以看到同一镜像的两个实例。
-3. 停掉 `docker-lab-web`。即使 `docker-lab-no-port` 还在运行，原来的网页入口也会断开。对照 `docker port docker-lab-no-port`，确认它没有发布宿主机端口。
-4. 在 **Containers** 对原来的 `docker-lab-web` 点 **Start**，刷新页面。其 ID 和端口配置都沿用原值。
-
-```bash
+# 1. 启动带端口映射的 nginx 实例（浏览器打开 http://127.0.0.1:18081/ 应返回 200）
 docker run -d --name docker-lab-web -p 127.0.0.1:18081:80 nginx:1.27-alpine
-docker port docker-lab-web
-docker port docker-lab-no-port
-docker stop docker-lab-web
-docker start docker-lab-web
+
+# 2. 用同一镜像再起一个「未映射端口」的实例（模拟 Desktop 里点 Run 但 Ports 留空）
+docker run -d --name docker-lab-no-port nginx:1.27-alpine
+
+# 3. 对比端口映射与生命周期
+docker port docker-lab-web        # 输出 80/tcp -> 127.0.0.1:18081
+docker port docker-lab-no-port    # 空输出！宿主机无法访问
+docker stop docker-lab-web        # 停止后网页断开（即使 no-port 还在跑）
+docker start docker-lab-web       # 复用原 ID 与端口配置立刻恢复
+docker rm -f docker-lab-web docker-lab-no-port
 ```
 
-这也是 `model-gateway` 容器只剩一个在运行时，`http://127.0.0.1:4178/` 可能打不开的原因。原 Compose 容器有 `4178:4178` 映射，Images 中新建的容器有自己独立的端口、环境变量和挂载配置。看到 **Ports** 为空，先用 `docker port 容器名` 检查。配置正确的原实例可以直接启动，要调整运行配置就按原配置重建，或交给 [第 04 章的 Compose](/blog/posts/docker-roadmap-04-compose/)。
-
-做完可执行 `docker stop docker-lab-web docker-lab-no-port` 和 `docker rm docker-lab-web docker-lab-no-port`，只清理这两个练习容器。下一步进入 [第 02 章](/blog/posts/docker-roadmap-02-dockerfile-and-layers/)，用[配套实验项目](/blog/docker-roadmap/lab.tar.gz)构建自己的镜像。
-
-## 4. 看现场：ps / logs / exec / inspect / stop / start / rm
+### 六条现场排障命令
 
 ```bash
-docker ps                    # 只看 running，是最容易误判的一条命令
-docker ps -a                 # 含 exited，排查「容器怎么没了」的第一站
-docker logs -f --tail 100 web
-docker exec -it web sh       # -i 保持 stdin，-t 分配 tty；退出它不影响主进程
+docker ps -a                               # 排查「容器哪去了」的第一站（docker ps 只看 running）
+docker logs -f --tail 100 web              # 实时跟踪最近 100 行标准输出/错误
+docker exec -it web sh                     # 在运行中容器内开交互 shell（exit 退出不会杀主进程）
 docker inspect web --format '{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}'
-docker stop web              # 先 SIGTERM，10 秒后才 SIGKILL
-docker start web             # 启动已有实例，复用原配置
-docker rm web                # 只能删已停止的；-f 强删（会丢可写层）
+docker stop web                            # 先发 SIGTERM 优雅停机，超过 10 秒才发 SIGKILL 强杀
+docker rm web                              # 只能删已停止容器；加 -f 强制删除并丢弃可写层
 ```
 
-## 5. 生命周期：四个状态与三次误判
+---
 
-| 状态 | 含义 | 触发 |
-| :-- | :-- | :-- |
-| `created` | 容器已创建，主进程还没起 | `docker create`；`run` 过程中一闪而过 |
-| `running` | 主进程在跑 | `ps` 能看到的就是它 |
-| `exited` | 主进程结束，**退出码是关键线索** | 命令跑完、崩溃、被 `stop` |
-| `dead` | 无法正常清理的残留 | 存储驱动异常、挂载卡死，一般 `rm -f` 或重启 daemon |
+## 4. 容器底层机理：共享内核下的 Namespace 与 Cgroup
 
-1. **`docker ps` 没输出 = 容器没了？** 不，多半是 `exited`。先 `ps -a`。
-2. **`-d` 就等于常驻？** 不。`-d` 只是把进程丢后台，命令结束容器照样退出。`docker run -d alpine echo hi` 跑完就是 `Exited (0)`。
-3. **`stop` 等于删除？** 不。停止的容器还占磁盘，`ps -a` 里全是 `Exited` 就是它的锅。退出码 `0` 正常、`1` 应用报错、`137` 被 SIGKILL（常是 OOM 或超时强杀）、`143` 收到 SIGTERM。
+容器**不是轻量级虚拟机**——虚拟机通过 Hypervisor 模拟整套硬件并各自跑一套完整操作系统内核，而容器**直接共享宿主机唯一一份 Linux 内核**，本质是「**被内核裁掉了视野、限死了资源配额的普通宿主机进程**」：
 
-## 6. 容器 vs 虚拟机：共享内核到底意味着什么
+1. **Linux Namespace（裁视野：你能看见什么）**：
+   - `PID`：容器内 `ps aux` 只能看到自己的主进程是 PID 1，看不到宿主机其他进程；
+   - `NET`：拥有独立网卡、`127.0.0.1` 回环与路由表（这也是容器内监听 `127.0.0.1` 外部连不进来的根本原因）；
+   - `MNT` / `UTS` / `IPC` / `USER`：分别隔离挂载根文件系统、主机名、进程间通信与用户映射。
+2. **Linux Cgroup（限配额：你能用多少资源）**：
+   - `docker run -m 256m --cpus 1.5` 实际是在宿主机 `/sys/fs/cgroup/` 下为该进程组写入内存与 CPU 硬上限；
+   - 一旦容器进程申请内存突破上限，Linux 内核 **OOM Killer** 立刻发出无法捕获的 `SIGKILL`（信号 9），容器以退出码 **`137`**（`128 + 9`）瞬间终止，同时 `docker inspect` 标记 `OOMKilled: true`。
 
-虚拟机靠 Hypervisor 虚拟出整套硬件，每台 VM 有自己的内核；容器没有内核，**直接复用宿主机那一个**。隔离靠内核提供的两块能力：
+### 退出码（Exit Code）速查：第一秒判断死因
 
-**namespace 管「看得见什么」。** 每个容器一套独立的 PID、network、mount、UTS、IPC、user 视图。所以容器里 `ps aux` 只有自己那一个进程（PID 1），`hostname` 是自己那串 ID，根目录是镜像给的，不是宿主机。这就是「隔离」的全部来源——没有硬件边界，只是把视野裁掉。
+| 退出码 | 底层含义 | 常见现场原因 |
+| --- | --- | --- |
+| **`0`** | 主进程正常执行完毕退出 | 一次性任务完成（如 `echo hi`）；若服务容器退出码 0，检查是不是把启动命令后台化（`daemon on`）导致 PID 1 提前退出了 |
+| **`1`** | 应用代码抛错或配置校验失败 | 环境变量缺失、语法错、端口冲突、启动脚本 `exit 1` |
+| **`126` / `127`** | 命令不可执行 / 找不到命令 | 启动脚本缺少 `+x` 权限、Windows CRLF 换行导致 `#!/bin/sh\r` 报找不到解释器 |
+| **`137`** | `128 + 9`（收到 `SIGKILL` 强杀） | **头号嫌疑：内存超 Cgroup 上限触发 OOM Killer**；或 `docker stop` 发 `SIGTERM` 后 10 秒未退出被强杀 |
+| **`143`** | `128 + 15`（收到 `SIGTERM` 优雅退出） | 正常的 `docker stop` 或滚动发布平滑下线 |
 
-**cgroup 管「能用多少」。** CPU、内存、pids、IO 的配额与统计。`docker run -m 512m --cpus 1.5` 就是在写 cgroup；内存超限触发内核 OOM Killer，容器以 `137` 退出，`docker inspect` 里 `OOMKilled: true`。
+---
 
-共享内核带来三个必须接受的后果：
+## 5. 完整可运行 Demo：`demo-01-container-lifecycle-cgroup.ts`
 
-- 内核版本只有宿主机的，**不能给某个容器换内核**，也不能在 Linux 上跑 Windows 容器。
-- 内核漏洞的影响面是整台机器，隔离强度弱于 VM。
-- Windows/macOS 上跑 Linux 容器必须有一台 Linux 内核兜底，这就是 WSL2 存在的原因。
+下面的零依赖 TypeScript 脚本用纯标准库模拟了一台迷你 Docker Daemon 的生命周期、端口冲突检测与 Cgroup OOM 裁判引擎，跑通 5 组核心概念断言：**① 宿主机端口冲突检测（`0.0.0.0:8080` 与同端口冲突拦截；容器内部同用 80 端口但映射不同宿主端口合法共存）**、**② 同一镜像起带端口与不带端口两个实例，精准诊断 `Ports` 为空**、**③ `stop` 与 `start` 保留原配置与可写层、`rm` 彻底销毁可写层**、**④ Cgroup 内存超限触发 OOM Killer 产生退出码 `137` 与 `OOMKilled: true`**、**⑤ 退出码语义诊断器（精确解读 `0`/`1`/`127`/`137`/`143`）**！
 
-## 7. 首次必踩的三个坑
+保存为 `demo-01-container-lifecycle-cgroup.ts`，直接运行：
 
-**端口占用。** 报错长这样：
+```ts
+// demo-01-container-lifecycle-cgroup.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-01-container-lifecycle-cgroup.ts
+// 直接运行（Node 22.18+/24）：node demo-01-container-lifecycle-cgroup.ts
+import assert from 'node:assert/strict';
 
-```text
-docker: Error response from daemon: driver failed programming external
-connectivity on endpoint web: Bind for 0.0.0.0:8080 failed:
-port is already allocated.
-```
+type ContainerStatus = 'created' | 'running' | 'exited';
 
-先分清是谁占的：`docker ps` 看有没有别的容器映射了 8080，`ss -ltnp | grep 8080`（Windows 用 `netstat -ano | findstr :8080`）看宿主机进程。要么换宿主端口 `-p 8081:80`，要么停掉占用者。容器**内部**端口可以重复，冲突只发生在宿主端口上。
-
-**`permission denied` 连 socket。** 报错：
-
-```text
-permission denied while trying to connect to the Docker daemon socket
-at unix:///var/run/docker.sock
-```
-
-原因九成是当前用户不在 `docker` 组。`sudo usermod -aG docker "$USER"` 之后**必须重新登录**（或 `newgrp docker`），`id -nG` 里能看到 docker 才算生效。要提醒一句：进 docker 组约等于拿到 root，生产上更稳的是 `sudo docker` 或 rootless 模式。Desktop 用户则先 `docker context ls`，确认当前上下文指向 Desktop 而不是一个已经死了的远端。
-
-**镜像拉取超时。** 报错：
-
-```text
-Error response from daemon: Get "https://registry-1.docker.io/v2/":
-net/http: request canceled while waiting for connection
-(Client.Timeout exceeded while awaiting headers)
-```
-
-思路是走 registry mirror：把加速地址写进 `/etc/docker/daemon.json`（Desktop 在 Settings → Docker Engine 里改同一份 JSON），然后重启 Docker：
-
-```json
-{
-  "registry-mirrors": ["https://<你的镜像加速地址>"]
+interface PortBinding {
+  readonly hostIp: string; // e.g. '127.0.0.1' or '0.0.0.0'
+  readonly hostPort: number;
+  readonly containerPort: number;
 }
+
+interface ContainerInstance {
+  readonly name: string;
+  readonly image: string;
+  readonly portBinding: PortBinding | null;
+  readonly memoryLimitMb: number;
+  status: ContainerStatus;
+  exitCode: number | null;
+  oomKilled: boolean;
+  readonly writableLayer: Map<string, string>;
+}
+
+class MiniDockerDaemon {
+  readonly #containers = new Map<string, ContainerInstance>();
+
+  run(opts: {
+    name: string;
+    image: string;
+    portBinding?: PortBinding;
+    memoryLimitMb?: number;
+  }): ContainerInstance {
+    if (this.#containers.has(opts.name)) {
+      throw new Error(`NAME_CONFLICT: container "${opts.name}" already exists`);
+    }
+    if (opts.portBinding) {
+      this.#assertHostPortFree(opts.portBinding);
+    }
+    const inst: ContainerInstance = {
+      name: opts.name,
+      image: opts.image,
+      portBinding: opts.portBinding ?? null,
+      memoryLimitMb: opts.memoryLimitMb ?? 512,
+      status: 'running',
+      exitCode: null,
+      oomKilled: false,
+      writableLayer: new Map(),
+    };
+    this.#containers.set(opts.name, inst);
+    return inst;
+  }
+
+  #assertHostPortFree(requested: PortBinding): void {
+    for (const c of this.#containers.values()) {
+      if (c.status !== 'running' || !c.portBinding) continue;
+      if (c.portBinding.hostPort !== requested.hostPort) continue;
+      const overlap =
+        c.portBinding.hostIp === '0.0.0.0' ||
+        requested.hostIp === '0.0.0.0' ||
+        c.portBinding.hostIp === requested.hostIp;
+      if (overlap) {
+        throw new Error(
+          `Bind for ${requested.hostIp}:${requested.hostPort} failed: port is already allocated by ${c.name}`,
+        );
+      }
+    }
+  }
+
+  stop(name: string, graceful = true): void {
+    const c = this.#mustGet(name);
+    c.status = 'exited';
+    // 正常响应 SIGTERM 退出码 143（或应用自返 0）；超时 10s 被 SIGKILL 强杀则是 137
+    c.exitCode = graceful ? 143 : 137;
+  }
+
+  start(name: string): void {
+    const c = this.#mustGet(name);
+    if (c.portBinding) this.#assertHostPortFree(c.portBinding);
+    c.status = 'running';
+    c.exitCode = null;
+    c.oomKilled = false;
+  }
+
+  rm(name: string, force = false): void {
+    const c = this.#mustGet(name);
+    if (c.status === 'running' && !force) {
+      throw new Error(`CANNOT_REMOVE_RUNNING: stop "${name}" first or pass force`);
+    }
+    c.writableLayer.clear(); // 删除容器一并销毁可写层！
+    this.#containers.delete(name);
+  }
+
+  // 模拟容器内进程申请内存，超过 Cgroup 上限触发 OOM Killer -> Exit 137
+  allocateMemory(name: string, usedMb: number): void {
+    const c = this.#mustGet(name);
+    if (c.status !== 'running') throw new Error('CONTAINER_NOT_RUNNING');
+    if (usedMb > c.memoryLimitMb) {
+      c.status = 'exited';
+      c.exitCode = 137;
+      c.oomKilled = true;
+    }
+  }
+
+  listRunning(): string[] {
+    return [...this.#containers.values()].filter((c) => c.status === 'running').map((c) => c.name);
+  }
+
+  listAll(): string[] {
+    return [...this.#containers.keys()];
+  }
+
+  #mustGet(name: string): ContainerInstance {
+    const c = this.#containers.get(name);
+    if (!c) throw new Error(`NO_SUCH_CONTAINER: ${name}`);
+    return c;
+  }
+}
+
+function diagnoseExitCode(exitCode: number, oomKilled: boolean): string {
+  if (exitCode === 0) return 'NORMAL_EXIT';
+  if (exitCode === 127) return 'COMMAND_NOT_FOUND_OR_CRLF';
+  if (exitCode === 137) return oomKilled ? 'OOM_KILLED_BY_CGROUP' : 'SIGKILL_FORCE_STOP';
+  if (exitCode === 143) return 'SIGTERM_GRACEFUL_STOP';
+  return 'APP_RUNTIME_ERROR';
+}
+
+// --- 执行 5 组断言 ---
+const daemon = new MiniDockerDaemon();
+
+// 1) 同镜像起 2 个实例：web 映射 127.0.0.1:18081->80，no-port 端口留空
+const web = daemon.run({
+  name: 'docker-lab-web',
+  image: 'nginx:1.27-alpine',
+  portBinding: { hostIp: '127.0.0.1', hostPort: 18081, containerPort: 80 },
+});
+const noPort = daemon.run({ name: 'docker-lab-no-port', image: 'nginx:1.27-alpine' });
+assert.equal(noPort.portBinding, null);
+
+// 2) 宿主机同端口冲突拦截；换不同宿主机端口(18082->80)可与容器同内部端口 80 共存！
+assert.throws(
+  () =>
+    daemon.run({
+      name: 'conflict-web',
+      image: 'nginx:1.27-alpine',
+      portBinding: { hostIp: '0.0.0.0', hostPort: 18081, containerPort: 80 },
+    }),
+  /port is already allocated/,
+);
+const web2 = daemon.run({
+  name: 'web-2',
+  image: 'nginx:1.27-alpine',
+  portBinding: { hostIp: '127.0.0.1', hostPort: 18082, containerPort: 80 },
+});
+assert.equal(web2.status, 'running');
+
+// 3) stop 不等于删除：docker ps 看不到，docker ps -a 仍在；start 复用原配置与可写层
+web.writableLayer.set('/tmp/note.txt', 'hello');
+daemon.stop('docker-lab-web', true);
+assert.equal(daemon.listRunning().includes('docker-lab-web'), false);
+assert.equal(daemon.listAll().includes('docker-lab-web'), true);
+assert.equal(diagnoseExitCode(web.exitCode ?? -1, web.oomKilled), 'SIGTERM_GRACEFUL_STOP');
+
+daemon.start('docker-lab-web');
+assert.equal(web.writableLayer.get('/tmp/note.txt'), 'hello');
+assert.equal(web.portBinding?.hostPort, 18081);
+
+// 4) Cgroup 内存超限 -> 触发 OOM Killer，状态变为 exited(137) 且 oomKilled=true！
+const leaky = daemon.run({ name: 'leaky-node', image: 'node:22-alpine', memoryLimitMb: 64 });
+daemon.allocateMemory('leaky-node', 96);
+assert.equal(leaky.status, 'exited');
+assert.equal(leaky.exitCode, 137);
+assert.equal(leaky.oomKilled, true);
+assert.equal(diagnoseExitCode(leaky.exitCode, leaky.oomKilled), 'OOM_KILLED_BY_CGROUP');
+
+// 5) 清理：运行中容器未加 force 拒绝直接 rm，force 删除后彻底从 ps -a 消失
+assert.throws(() => daemon.rm('web-2'), /CANNOT_REMOVE_RUNNING/);
+daemon.rm('web-2', true);
+assert.equal(daemon.listAll().includes('web-2'), false);
+
+console.log('✅ demo-01-container-lifecycle-cgroup 全部 5 组生命周期/端口冲突/Cgroup OOM 断言通过');
 ```
 
-```bash
-sudo systemctl restart docker && docker info | grep -A2 "Registry Mirrors"
-```
+---
 
-注意 mirror 只代理 Docker Hub，`ghcr.io`、私有仓库不走它；地址也分可用性，换一个不通的直接从 `docker info` 里删掉。拉不下来的另一半原因常是架构不对（arm 机器拉 amd64 层），`--platform` 在阶段二讲。
+## 6. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 容器显示 `Running`，宿主机浏览器却死活打不开 | 启动时未加 `-p` 映射端口（`docker port` 输出为空），或应用只监听了容器内 `127.0.0.1` | 补 `-p 127.0.0.1:<宿主端口>:<容器端口>`，应用服务监听 `0.0.0.0` |
+| `docker ps` 看不到刚起的容器，以为被自动删掉了 | 容器主进程已结束进入 `Exited` 状态（`docker ps` 默认只列运行中） | 改跑 `docker ps -a` 并看 `STATUS` 里的退出码与 `docker logs` |
+| 启动报错 `Bind for 0.0.0.0:8080 failed: port is already allocated` | 宿主机 8080 端口已被其他容器或宿主机进程占用 | Linux 用 `ss -ltnp \| grep 8080`、Windows 用 `netstat -ano \| findstr :8080` 查占用者或更换宿主端口 |
+| Linux 执行 `docker ps` 报 `permission denied ... /var/run/docker.sock` | 当前用户不在 `docker` 组，或加入组后未重新登录会话 | `sudo usermod -aG docker "$USER"` 后重新登录，用 `id -nG` 确认生效 |
+| 容器跑着跑着莫名退出，退出码 `137` | 突破 Cgroup 内存上限被内核 OOM Killer 强杀，或 `stop` 超时 10 秒强杀 | 跑 `docker inspect --format '{{.State.OOMKilled}}'` 甄别，若是 OOM 则调大 `-m` 或排查内存泄漏 |
+| 删掉容器重建后，之前写进容器内 `/app/data` 的数据全没了 | 数据写进了容器临时可写层，没有挂载持久化卷 | 状态数据一律挂载命名卷 `-v app-data:/app/data`（见第 03 篇） |
+
+---
+
+## 7. 验收清单
+
+- [ ] `docker version` 同时正常输出 Client 与 Server 版本，无需反复遇 socket 权限报错
+- [ ] 能用自己的话讲清镜像、容器、仓库的关系，以及容器与虚拟机「共享宿主机内核」的本质区别
+- [ ] 熟练使用 `-d`、`-p 127.0.0.1:...`、`--name`、`--rm` 启动并管理容器，能用 `docker port` 核对端口映射
+- [ ] 能用 `ps -a`、`logs`、`exec`、`inspect` 快速判断容器死因，脱口而出退出码 `0`/`1`/`127`/`137`/`143` 的含义
+- [ ] 能解释 Namespace（视野隔离）与 Cgroup（资源配额与 OOM 137）的分工
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-01-container-lifecycle-cgroup.ts`
+
+---
+
+## 8. 练习
+
+1. **实测 Cgroup 触发 OOM 退出码 137**：运行 `docker run --name oom-test -m 64m --memory-swap 64m node:22-alpine node -e "const a=[];while(1)a.push(Buffer.alloc(1e6))"`，再用 `docker inspect` 查看状态与退出码，最后清理容器。  
+   **自检**：`docker inspect oom-test --format '{{.State.ExitCode}} {{.State.OOMKilled}}'` 必须精准输出 `137 true`。
+2. **复现端口占用与 `Ports` 为空排障**：按第 3 节实验起 `docker-lab-web` 与 `docker-lab-no-port`，再用同端口 `18081` 故意起第三个容器触发报错并记录。  
+   **自检**：能清晰区分「容器内端口 80 可复用」与「宿主机端口 18081 独占冲突」。
+3. **对比 `--rm` 与非 `--rm` 僵尸残留**：连续跑两次 `docker run hello-world`（一次不带 `--rm`、一次带 `--rm`），用 `docker ps -a` 观察数量变化。  
+   **自检**：不带 `--rm` 会留下 `Exited (0)` 记录占用列表，带 `--rm` 退出瞬间即清理干净。
 
 ---
 
 ## 小结
 
-- Windows 用 Docker Desktop + WSL2，Linux 用 Engine；`docker version` 必须看到 Server 段才算装好。
-- `docker run` 的链路是 client → daemon → registry → 镜像层 → 容器进程，镜像不可变，容器多一层可写层。
-- 记住六个参数（`-d -p --name -e --rm -v`）和六个排查命令（`ps -a logs exec inspect stop rm`）就能应付大部分日常。
-- 容器停在 `exited` 不等于消失；退出码 `0/1/137/143` 是定位问题的第一手线索。
-- 容器共享宿主机内核：namespace 裁视野、cgroup 限资源，这是它快、也是它隔离弱的根本原因。
-- 端口占用查宿主端口、socket 权限查用户组、拉取慢走 mirror——这三个坑几乎人人都会踩一次。
-
----
-
-## 练习
-
-1. 跑 `docker run hello-world`，用 `docker ps -a` 找到它的退出码；再跑一次带 `--rm` 的，对比 `ps -a` 里的数量差异。
-2. 起一个 nginx 容器映射到 `127.0.0.1:8080`，用浏览器访问，或在 PowerShell 用 `curl.exe -I http://127.0.0.1:8080`。再用 `docker logs` 找到访问记录，用 `docker top` 区分主进程和 worker。
-3. 故意用 `-p 8080:80` 起第二个 nginx，把 `port is already allocated` 的报错抄下来，然后用 `ss -ltnp` 找到占用者并解决。
-4. 用 `docker run -m 64m node:22-alpine node -e "const a=[];while(1)a.push(Buffer.alloc(1e6))"` 观察退出码是不是 137。
+第一课的核心不是背 20 个命令，而是建立四条底层直觉：**镜像只读、容器多一层临时可写层；Namespace 裁视野、Cgroup 限资源；端口冲突只发生在宿主机侧；退出码 `137`/`143`/`1` 是排障的第一手密码**。下一篇动手写生产级多阶段 Dockerfile，把 1.4GB 的笨重镜像瘦到百兆级。

@@ -1,205 +1,342 @@
 ---
 title: '06 · 生产部署：nginx、HTTPS 与回滚'
 published: 2026-10-20T15:00:00+08:00
-updated: 2026-11-30
-description: '用 Compose、nginx 和 HTTPS 部署服务，结合容器内探活、数据库恢复演练、固定镜像回滚和双实例切流。'
+updated: 2026-12-18
+description: '单机容器生产交付闭环：CI 推镜像与服务器仅 pull/up 解耦、Nginx 宿主机 vs 同网桥反代、Certbot HTTPS 自动续签钩子、代理头与 SSE 关缓冲、数据库一致备份，以及按不可变 Digest 探活回滚与双端口蓝绿切流。'
 tags: [Docker, 部署, nginx, 运维]
 category: Docker学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 第一次把容器放上生产，我以为 `docker compose up -d` 之后就结束了。现实是域名打不开、证书三个月后静默过期、流式接口被缓冲成一整块返回、要回滚时发现旧镜像已经被 `pull` 覆盖。这一篇讲我怎么把「跑起来」变成「能上线、能回滚」。
+> 很多人以为在服务器敲完 `docker compose up -d` 就大功告成了，结果线上接连翻车：HTTPS 证书三个月后静默过期、文件上传刚超过 1MB 就报 `413`、SSE 流式输出被 Nginx 攒成一整块 10 秒后一次性吐出、发版出了 Bug 却发现回滚脚本根本没保留旧版本 Digest。这一篇把「能跑」升级为「**敢发版、能观测、能自动回滚**」。
 
 ---
 
-## 1. 单机部署流程
+## 1. 核心架构：CI 构建、服务器只拉取（绝不在生产机编译）
 
-镜像在 CI 构建并推送。服务器拉取已验证的镜像，更新服务并等待容器就绪。下面是首次准备已有健康检查的 Compose 服务时的命令：
+生产服务器不需要装 Node、Maven 或 gcc——CI 把测试通过的镜像推送到仓库后，服务器只执行三步：
 
 ```bash
 cd /srv/app
-git pull --ff-only                 # 只有 compose.yaml / nginx.conf 变更时才需要
 docker compose --env-file release.env pull
 docker compose --env-file release.env up --wait --wait-timeout 120
 docker compose --env-file release.env ps
 ```
 
-镜像构建交给 CI（[05 · 镜像仓库与 CI 构建](/blog/posts/docker-roadmap-05-registry-and-ci/)），服务器只做「拉取 + 起容器」。这样服务器不需要 Node、不需要构建缓存，也就不会有「服务器上编译不过」这类事故。
+---
 
-## 2. nginx 反代容器：两种连法
+## 2. Nginx 反向代理：宿主机 Nginx vs 容器化 Nginx 怎么选
 
-容器里有三个容易搞混的「地址」：容器内的 `127.0.0.1` 是容器自己，宿主机的 `127.0.0.1` 是宿主机，服务名只在同一个 compose 网络里能解析。所以 nginx 有两种写法：
+| 架构方案 | Upstream 写法 | 优势 | 代价与适用场景 |
+| --- | --- | --- | --- |
+| **宿主机 Nginx（稳妥省心）** | `server 127.0.0.1:3010;`（容器发布 `127.0.0.1:3010:3000`） | Certbot 自动续签与 `nginx -t && systemctl reload nginx` 零门槛；单台机器同时代理容器服务 + 宿主机 PM2/静态站点极方便 | Compose 需显式映射回环端口 |
+| **同网桥容器 Nginx** | `server web:3000;`（容器不发布任何宿主机端口） | 服务名地址恒定、减少一层宿主回环转发、全栈一并收进 `compose.yaml` | 证书目录须 `:ro` 挂载进容器，Certbot 续签钩子须调用 `docker compose exec -T nginx nginx -s reload` |
+
+### 必须配齐的四项反代配置（漏一项就是线上工单）
 
 ```nginx
-# 写法 A：nginx 跑在宿主机，upstream 指向 compose 发布到宿主机的端口
-upstream notelab_c { server 127.0.0.1:3010; }
-server {
-    listen 80; server_name haolo.cloud;
-    location / { proxy_pass http://notelab_c; }
+location / {
+    proxy_pass http://notelab_c;
+    proxy_http_version 1.1;
+    proxy_set_header Connection        "";
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme; # 漏配会导致后端拼出 http:// 引发登录跳转死循环！
+    client_max_body_size 20m;                   # 默认仅 1m，上传头像/附件必撞 413！
 }
-```
 
-```nginx
-# 写法 B：nginx 也是容器，upstream 直接用 compose 里的服务名和容器内端口
-upstream notelab_c { server notelab-c:3000; }
-```
-
-差异就三点：**A** 需要 `ports: ["3010:3000"]` 把端口发布到宿主机，好处是 nginx 配置和数据在容器外、改完 reload 即可；**B** 不用发布端口（`expose` 就够），地址更稳定（容器 IP 会变，服务名不会），少一层转发，但 nginx 必须和 app 在同一个 compose 网络里，改配置要重建容器。我线上用 B，临时调试用 A。
-
-## 3. HTTPS：签发与续期
-
-```bash
-# 首次签发（80 端口上已能提供 /.well-known/acme-challenge/）
-sudo certbot --nginx -d haolo.cloud -d www.haolo.cloud
-# 之后由定时器每 12 小时检查，到期前自动续签
-sudo certbot renew --dry-run
-```
-
-续期失败最常见的原因不是 ACME 报错，而是**证书换了、nginx 没 reload**：`--nginx` 插件自己会 reload，用 webroot/standalone 模式就不会。nginx 在容器里时，续期钩子必须进容器执行：
-
-```bash
-# /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh（记得 chmod +x）
-#!/usr/bin/env bash
-set -e
-docker compose -f /srv/app/compose.yaml exec -T nginx nginx -s reload
-```
-
-证书目录用 bind mount 挂进容器（`/etc/letsencrypt:/etc/letsencrypt:ro`），**不要 `COPY` 进镜像**——那样每 90 天要重建一次镜像，还让证书进了镜像层。
-
-## 4. 代理头、上传大小与 SSE
-
-反代之后，应用看到的 `remote_addr` 是 nginx 的地址，真实 IP 只能靠头传：
-
-```nginx
-proxy_pass http://notelab_c;
-proxy_set_header Host              $host;
-proxy_set_header X-Real-IP         $remote_addr;
-proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-proxy_set_header X-Forwarded-Proto $scheme;
-client_max_body_size 20m;          # 默认 1m，传图/附件立刻 413
-```
-
-四个头里 `X-Forwarded-For` 是**追加**的链（多级代理时取最左的非可信 IP），`X-Real-IP` 是覆盖的单个值——应用里读哪个要定死，否则日志里的 IP 一会儿对一会儿错。`X-Forwarded-Proto` 决定后端拼出来的是 `http` 还是 `https` 链接，漏了它会出现登录后跳回 http 的死循环。`client_max_body_size` 默认 1m，超了直接 `413 Request Entity Too Large`，我为这个「本地好好的、线上传不上去」排查过半小时。流式接口（SSE / LLM 输出）同理必须关缓冲，否则前端要等整段生成完才一次性收到：
-
-```nginx
+# SSE / AI 流式输出接口必须独立关缓冲并拉长读超时！
 location /api/stream {
     proxy_pass http://notelab_api;
     proxy_http_version 1.1;
-    proxy_set_header Connection '';
-    proxy_buffering off;
-    proxy_read_timeout 3600s;          # 长响应别被默认 60s 掐断
+    proxy_set_header Connection "";
+    proxy_buffering off;                        # 关键：关闭缓冲，首 Token 毫秒吐出
+    proxy_read_timeout 3600s;
 }
 ```
 
-## 5. restart、日志轮转与 healthcheck
+### HTTPS 证书续签最常见的坑
 
-```yaml
-services:
-  web:
-    image: ${APP_IMAGE:?Set the web image in release.env}
-    ports: ["127.0.0.1:3010:3000"]
-    restart: unless-stopped
-    logging:
-      driver: json-file
-      options: { max-size: "10m", max-file: "3" }
-    healthcheck:
-      test:
-        - CMD
-        - node
-        - -e
-        - >-
-          fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))
-      interval: 30s
-      start_period: 20s
-      timeout: 3s
-```
+Certbot 证书每 90 天过期，定时器会提前自动续签，但**证书文件换新后如果不触发 `nginx -s reload`，Nginx 内存里拿着的依然是旧过期证书**！验证闭环：
+1. 证书目录 `/etc/letsencrypt` 一律 `:ro` 挂载进容器，**绝不 `COPY` 进镜像**；
+2. 配置续签钩子 `/etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh`（执行 `nginx -t && reload`）并跑一次 `sudo certbot renew --dry-run` 亲眼确认钩子无报错。
 
-`restart: unless-stopped` 适合随 Docker 启动的服务，并尊重手动停止。日志轮转用 `max-size` 和 `max-file`，改参数要重建容器。这个探针在 Node 镜像内访问根页面。实际部署时，可以改用专门的就绪端点验证数据库等关键依赖。
+---
 
-健康检查连续失败会把运行中的容器标记为 `unhealthy`，可用 `docker inspect` 查看探针输出。看到 `Restarting` 时，先用 `docker compose logs web` 查主进程为何退出。Docker 的容器重启策略处理进程退出，Compose 的 `--wait` 可以把就绪失败反馈给部署脚本。
+## 3. 日志轮转、一致性备份与恢复演练
 
-## 6. 数据卷备份
+1. **Docker JSON 日志不设上限会写爆硬盘**：必须在 `/etc/docker/daemon.json` 或 `compose.yaml` 配齐轮转：
+   ```yaml
+   logging:
+     driver: json-file
+     options:
+       max-size: "10m"
+       max-file: "3"
+   ```
+2. **数据库在线一致性逻辑备份**：直接 `tar` 正在写入的 MySQL 数据目录可能产生页撕裂损坏！InnoDB 热备标准姿势：
+   ```bash
+   set -euo pipefail
+   docker compose --env-file release.env exec -T mysql \
+     sh -c 'mysqldump --single-transaction --routines --triggers -uroot -p"$MYSQL_ROOT_PASSWORD" app' \
+     | gzip > "/srv/backup/app-$(date +%F).sql.gz"
+   ```
+   **没有做过恢复演练的备份等于没有备份**——每月至少把备份 `.sql.gz` 恢复进一个临时 MySQL 容器，核验核心表行数与最新业务记录！
 
-```bash
-# 在 Bash 中运行，mysqldump 失败时整条管道应报错
-set -o pipefail
-docker compose --env-file release.env exec -T mysql sh -c \
-  'mysqldump --single-transaction -uroot -p"$MYSQL_ROOT_PASSWORD" app' \
-  | gzip > /srv/backup/app-$(date +%F).sql.gz
-```
+---
 
-把 `mysql` 和 `app` 换成实际服务名与库名。MySQL 的 `--single-transaction` 对 InnoDB 表提供一致视图，备份期间应避免变更表结构。上传目录可单独归档，在线物理备份需要数据库支持的一致性机制。安排一次恢复到独立数据库的演练，验证核心表的行数并抽查业务数据。部署配置和 nginx 配置也应纳入版本管理。
+## 4. 按不可变 Digest 部署、探活失败自动回滚与蓝绿切流
 
-## 7. 部署脚本与回滚
-
-将本节的 `web.image` 接到 `release.env` 的 `APP_IMAGE`。第一次部署时，写入已知可用的 `仓库@sha256:摘要`，用 `docker compose --env-file release.env up --wait` 启动。后续脚本接收新的完整镜像引用，在正在运行的容器上读取实际的旧镜像引用。
+生产部署脚本必须守住四条防线：**① `flock` 互斥锁防并发踩踏**、**② 强制校验入参为 `@sha256:<64hex>` 不可变 Digest**、**③ 从当前运行容器记录真实的 `previous_image` 作为回滚锚点**、**④ 新容器 `--wait` 健康探活失败时自动用 `--pull never` 秒级拉回旧 Digest，仅在全绿后才原子 `mv` 更新 `release.env`！**
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 cd /srv/app
+
 next_image="${1:?usage: deploy.sh repository@sha256:digest}"
-[[ "$next_image" =~ @sha256:[0-9a-f]{64}$ ]] || exit 2
+[[ "$next_image" =~ @sha256:[0-9a-f]{64}$ ]] || { echo "Must pin @sha256 digest" >&2; exit 2; }
+
 exec 9>release.lock
 flock -n 9 || { echo "Another release is running" >&2; exit 1; }
 
 compose=(docker compose --env-file release.env)
 running_id=$("${compose[@]}" ps -q web)
-[[ -n "$running_id" ]] || { echo "No running web container" >&2; exit 1; }
 previous_image=$(docker inspect -f '{{.Config.Image}}' "$running_id")
-[[ "$previous_image" =~ @sha256:[0-9a-f]{64}$ ]] || {
-  echo "Running image is not pinned by digest" >&2; exit 1;
-}
 
-docker pull "$next_image"
+docker pull "$next_image" # 拉取失败时旧容器纹丝不动！
 pending=$(mktemp .release.env.XXXXXX)
 trap 'rm -f -- "$pending"' EXIT
 printf 'APP_IMAGE=%s\n' "$next_image" > "$pending"
 
 if APP_IMAGE="$next_image" "${compose[@]}" up --no-deps --wait --wait-timeout 120 web &&
    mv -f -- "$pending" release.env; then
-  echo "Deployed $next_image"
+  echo "✅ Deployed $next_image"
   exit 0
 fi
 
-echo "Release failed; restoring $previous_image" >&2
-APP_IMAGE="$previous_image" "${compose[@]}" up --no-deps --pull never --wait --wait-timeout 120 web ||
-  echo "Rollback failed; inspect web logs" >&2
+echo "❌ Healthcheck failed; auto rolling back to $previous_image" >&2
+APP_IMAGE="$previous_image" "${compose[@]}" up --no-deps --pull never --wait --wait-timeout 120 web
 exit 1
 ```
 
-先拉取新镜像，拉取失败时旧容器继续对外服务。`up` 可能就地重建容器，因此探活失败时脚本按旧摘要重新启动并等待就绪。成功后才更新 `release.env`。这套写法假定单个 `web` 实例和保留的旧镜像。数据库迁移要与上一版本兼容，镜像回滚无法撤销删列或修改字段类型。
+### 双端口蓝绿切流（把发版中断压到近乎零）
 
-## 8. 用两个实例切流，缩短中断
+对于极高可用要求的单机服务，可采用「**蓝端口 `3010` + 绿端口 `3011` + Nginx upstream 切流**」：
+1. 先执行**向前兼容的数据库迁移**（Expand）；
+2. 在空闲端口 `3011` 启动新版本容器并跑完整接口冒烟探活（旧版 `3010` 全程正常接客）；
+3. 探活通过后把 Nginx upstream 切向 `3011`，执行 `nginx -t && nginx -s reload`（worker 平滑替换不丢既有连接）；
+4. 观察 5 分钟错误率，异常秒切回 `3010` reload；稳定后再优雅停掉 `3010` 旧容器。
 
-需要在验证新版本时保留旧版本，可以用两个服务名或两个 Compose 项目并行运行。用 nginx 切流时，先在旧版本仍对外服务的情况下验收新版本：
+---
 
-1. 新版本起在**另一个端口**（3010 → 3011），`up -d` 只加不删，旧容器继续服务；
-2. 探活新端口，通过就把 nginx upstream 改指向 3011，`nginx -t && nginx -s reload`；
-3. 观察错误率和关键请求。需要回滚时把 upstream 改回旧端口再 reload，确认新请求已回到旧版本。如果验证通过，等旧连接结束后再下线旧容器。
+## 5. 完整可运行 Demo：`demo-06-digest-deploy-bluegreen.ts`
 
-`reload` 时已有连接不丢（worker 平滑替换），但**在途请求仍可能失败**，而且新老版本同时连着同一个数据库——所以**数据库迁移必须先于新版本启动**，且必须兼容老版本。顺序永远是：迁移 → 起新版本 → 探活 → 切流量 → 停旧版本。
+下面的零依赖 TypeScript 脚本完整还原了生产部署与蓝绿切流控制器，跑通 5 组高可靠运维断言：**① 严格拒收非 `@sha256:<64hex>` Digest 镜像部署**、**② 并发发布互斥锁（`flock`）阻止第二条部署同时闯入**、**③ 探活失败自动回滚（回退旧 Digest 且 `release.env` 绝不被坏版本覆写！）**、**④ 蓝绿双端口平滑切流与秒级回切（切流前校验新槽健康且 `nginx -t` 通过）**、**⑤ Nginx 反代配置静态审计（检测 SSE 漏关 `proxy_buffering off`、漏传 `X-Forwarded-Proto`、以及默认 1m 上传受限）**！
 
-> [!WARNING]
-> 「两个端口 + nginx 切换」不是集群编排器那种滚动发布：没有就绪探针的自动回退，没有多副本分担，切换脚本自己挂了就没人切回来，而且双份资源同时占着。单机想要真零停机，代价是一套切换编排和持续的双份开销，多数个人项目不值得。
+保存为 `demo-06-digest-deploy-bluegreen.ts`，直接运行：
+
+```ts
+// demo-06-digest-deploy-bluegreen.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-06-digest-deploy-bluegreen.ts
+// 直接运行（Node 22.18+/24）：node demo-06-digest-deploy-bluegreen.ts
+import assert from 'node:assert/strict';
+
+const DIGEST_REF_RE = /^[^@\s]+@sha256:[0-9a-f]{64}$/;
+
+// 1. 模拟带 flock 互斥锁与自动回滚的 Digest 部署器
+class DigestDeployController {
+  #locked = false;
+  releaseEnvImage: string;
+  runningImage: string;
+
+  constructor(initialDigestImage: string) {
+    if (!DIGEST_REF_RE.test(initialDigestImage)) throw new Error('INITIAL_IMAGE_NOT_DIGEST');
+    this.releaseEnvImage = initialDigestImage;
+    this.runningImage = initialDigestImage;
+  }
+
+  acquireLock(): boolean {
+    if (this.#locked) return false;
+    this.#locked = true;
+    return true;
+  }
+
+  releaseLock(): void {
+    this.#locked = false;
+  }
+
+  deploy(
+    nextImage: string,
+    opts: { pullOk: boolean; healthOk: boolean },
+  ): { ok: boolean; reason: string; activeImage: string } {
+    if (!DIGEST_REF_RE.test(nextImage)) {
+      return { ok: false, reason: 'REJECTED_NON_DIGEST_REF', activeImage: this.runningImage };
+    }
+    if (!this.acquireLock()) {
+      return { ok: false, reason: 'FLOCK_BUSY', activeImage: this.runningImage };
+    }
+
+    const previousImage = this.runningImage;
+    try {
+      // 拉镜像失败：旧容器丝毫未动！
+      if (!opts.pullOk) {
+        return { ok: false, reason: 'PULL_FAILED_UNCHANGED', activeImage: this.runningImage };
+      }
+      // 切新容器并执行 --wait 探活
+      this.runningImage = nextImage;
+      if (!opts.healthOk) {
+        // 自动回滚到 previousImage，且绝不覆写 release.env！
+        this.runningImage = previousImage;
+        return { ok: false, reason: 'HEALTH_FAILED_AUTO_ROLLED_BACK', activeImage: this.runningImage };
+      }
+      // 只有全绿才原子更新 release.env
+      this.releaseEnvImage = nextImage;
+      return { ok: true, reason: 'DEPLOYED', activeImage: this.runningImage };
+    } finally {
+      this.releaseLock();
+    }
+  }
+}
+
+// 2. 蓝绿双端口切流器（3010 <-> 3011）
+class BlueGreenSwitcher {
+  activeSlot: 'blue' | 'green' = 'blue';
+  readonly ports = { blue: 3010, green: 3011 } as const;
+  readonly images: Record<'blue' | 'green', string>;
+
+  constructor(initialImage: string) {
+    this.images = { blue: initialImage, green: '' };
+  }
+
+  get activePort(): number {
+    return this.ports[this.activeSlot];
+  }
+
+  rollout(nextImage: string, smokeOk: boolean, nginxTestOk: boolean): { switched: boolean; activePort: number } {
+    const standby: 'blue' | 'green' = this.activeSlot === 'blue' ? 'green' : 'blue';
+    this.images[standby] = nextImage;
+    // 先在空闲端口跑完冒烟 + nginx -t 语法校验，任一失败绝不切流！
+    if (!smokeOk || !nginxTestOk) {
+      return { switched: false, activePort: this.activePort };
+    }
+    this.activeSlot = standby;
+    return { switched: true, activePort: this.activePort };
+  }
+
+  rollback(): number {
+    this.activeSlot = this.activeSlot === 'blue' ? 'green' : 'blue';
+    return this.activePort;
+  }
+}
+
+// 3. Nginx 反代配置审计器
+function auditNginxProxy(conf: string): string[] {
+  const issues: string[] = [];
+  if (!/proxy_set_header\s+X-Forwarded-Proto\s+\$scheme;/.test(conf)) {
+    issues.push('MISSING_X_FORWARDED_PROTO');
+  }
+  if (!/proxy_set_header\s+X-Forwarded-For\s+\$proxy_add_x_forwarded_for;/.test(conf)) {
+    issues.push('MISSING_X_FORWARDED_FOR');
+  }
+  if (!/client_max_body_size\s+\d+[mMgG];/.test(conf)) {
+    issues.push('DEFAULT_1M_BODY_LIMIT');
+  }
+  if (/location\s+\/api\/stream/.test(conf) && !/proxy_buffering\s+off;/.test(conf)) {
+    issues.push('SSE_MISSING_PROXY_BUFFERING_OFF');
+  }
+  return issues;
+}
+
+// --- 执行 5 组生产部署断言 ---
+const imgV1 = `ghcr.io/ethzzz/web@sha256:${'1'.repeat(64)}`;
+const imgV2Bad = `ghcr.io/ethzzz/web@sha256:${'2'.repeat(64)}`;
+const imgV2Good = `ghcr.io/ethzzz/web@sha256:${'3'.repeat(64)}`;
+
+const ctrl = new DigestDeployController(imgV1);
+
+// 1) 拒绝可变 :latest 标签
+assert.equal(ctrl.deploy('ghcr.io/ethzzz/web:latest', { pullOk: true, healthOk: true }).reason, 'REJECTED_NON_DIGEST_REF');
+
+// 2) flock 并发互斥拦截
+assert.equal(ctrl.acquireLock(), true);
+assert.equal(ctrl.deploy(imgV2Good, { pullOk: true, healthOk: true }).reason, 'FLOCK_BUSY');
+ctrl.releaseLock();
+
+// 3) 探活失败自动回滚：线上与 release.env 均稳居 imgV1！
+const failRes = ctrl.deploy(imgV2Bad, { pullOk: true, healthOk: false });
+assert.equal(failRes.ok, false);
+assert.equal(failRes.reason, 'HEALTH_FAILED_AUTO_ROLLED_BACK');
+assert.equal(ctrl.runningImage, imgV1);
+assert.equal(ctrl.releaseEnvImage, imgV1);
+
+// 4) 健康新版正常上线并原子更新 release.env
+const okRes = ctrl.deploy(imgV2Good, { pullOk: true, healthOk: true });
+assert.equal(okRes.ok, true);
+assert.equal(ctrl.releaseEnvImage, imgV2Good);
+
+// 5) 蓝绿双端口切流与秒级回切 + Nginx 配置审计
+const bg = new BlueGreenSwitcher(imgV1);
+assert.equal(bg.activePort, 3010);
+assert.deepEqual(bg.rollout(imgV2Bad, false, true), { switched: false, activePort: 3010 }); // 冒烟失败不切流
+assert.deepEqual(bg.rollout(imgV2Good, true, true), { switched: true, activePort: 3011 }); // 切至 3011
+assert.equal(bg.rollback(), 3010); // 1 秒回切 3010！
+
+const badNginx = `location /api/stream { proxy_pass http://api; }`;
+assert.equal(auditNginxProxy(badNginx).length, 4);
+const goodNginx = `
+  client_max_body_size 20m;
+  location /api/stream {
+    proxy_pass http://api;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+  }
+`;
+assert.deepEqual(auditNginxProxy(goodNginx), []);
+
+console.log('✅ demo-06-digest-deploy-bluegreen 全部 5 组Digest回滚/互斥锁/蓝绿切流/Nginx审计断言通过');
+```
+
+---
+
+## 6. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 证书明明续期成功了，浏览器打开依然提示 HTTPS 证书已过期 | 证书文件更新后未触发 Nginx 重载，worker 进程仍拿着旧内存证书 | 配置 Certbot deploy-hook 自动执行 `nginx -t && nginx -s reload` 并用 `--dry-run` 验证 |
+| 登录后反复重定向回 `http://` 或陷入跳转死循环 | Nginx 反代漏传 `X-Forwarded-Proto $scheme` | 补齐四大代理头并在应用侧配置 `trust proxy` |
+| 大模型/SSE 接口在本地逐字流式吐出，上了 Nginx 后卡 10 秒才整段弹出来 | Nginx 默认开启 `proxy_buffering on` 攒包缓冲 | 对应 `location` 配 `proxy_buffering off;` + `proxy_http_version 1.1;` + `proxy_read_timeout 3600s;` |
+| 发版探活失败想回滚，但回滚镜像也被清理或 `:latest` 已覆盖 | 未使用不可变 `@sha256:<digest>` 部署，或 `docker image prune -a` 把旧版删了 | 部署严格按 Digest，保留最近 2–3 个历史版本镜像，回滚加 `--pull never` |
+| 回滚前端/应用容器后报错 500 找不到字段 | 新版数据库迁移直接删了旧列，破坏了向前兼容 | 严格遵循 Expand & Contract 两阶段迁移（先加列双写，确认永不回滚后再删旧列） |
+| 跑了半年服务器根目录 100% 写满，容器全挂 | 容器 `json-file` 日志驱动默认无体积上限 | 全局 `daemon.json` 或 `compose.yaml` 配置 `max-size: "10m", max-file: "3"` |
+
+---
+
+## 7. 验收清单
+
+- [ ] 服务器只执行 `pull` + `up --wait`，不在生产主机跑源码编译
+- [ ] Nginx 已配齐 `Host`/`X-Real-IP`/`X-Forwarded-For`/`X-Forwarded-Proto`、`client_max_body_size` 与 SSE `proxy_buffering off`
+- [ ] HTTPS 证书以 `:ro` 挂载（绝不进镜像），已验证 `certbot renew --dry-run` 自动触发 `nginx reload`
+- [ ] 所有生产容器已配 `restart: unless-stopped`、`logging` 轮转与真实探活 `healthcheck`
+- [ ] 数据库具备 `mysqldump --single-transaction`（或 `pg_dump`）定期备份，且完成过一次恢复到临时库的演练
+- [ ] 部署脚本具备 `flock` 互斥锁、不可变 `@sha256` 校验与探活失败自动回滚旧 Digest
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-06-digest-deploy-bluegreen.ts`
+
+---
+
+## 8. 练习
+
+1. **实测 SSE 反代缓冲差异**：写一个每秒吐出一条 `data: tick` 的 `/api/stream` 端点，分别在 Nginx `proxy_buffering on` 与 `off` 时执行 `curl -N https://你的域名/api/stream`。  
+   **自检**：开启缓冲时需等待缓冲满或流结束才一次性输出，关闭缓冲后每秒实时吐出一条且首字节耗时低于 100ms。
+2. **演练 Digest 部署与自动回滚**：在测试环境用第 4 节部署脚本，故意传入一个会启动失败的 Digest 镜像。  
+   **自检**：脚本非零退出，自动拉回旧 Digest 镜像恢复健康，且 `release.env` 仍指向旧版。
+3. **演练数据库备份与独立恢复**：执行 `mysqldump --single-transaction | gzip` 导出备份后，在本地起一个全新临时 MySQL 容器导入该 `.sql.gz`。  
+   **自检**：核对关键业务表行数与最新一条记录内容，确认 100% 还原无损。
 
 ---
 
 ## 小结
 
-- 服务器只做 `pull` + `up -d`，构建在 CI；部署永远传固定 tag，不用 `latest`。
-- nginx 反代容器两种连法：宿主机 upstream 指向发布端口，或同网络用服务名；后者地址稳定、少一层转发，但要和 compose 绑死。
-- 证书用 bind mount 挂进容器，续期钩子里 reload nginx，不要把证书 COPY 进镜像。
-- 四个代理头全套上，`client_max_body_size` 放大到业务需要，流式接口必须 `proxy_buffering off`。
-- `restart: unless-stopped` + json-file 轮转 + 真正打下游的 healthcheck，缺一都会在半夜出事。
-- 就地更新失败时按实际运行过的镜像摘要回滚。需要保留旧版本时，用两个实例探活后切流。
-
----
-
-## 练习
-
-1. 给现有服务加一个 nginx 反代容器，用「发布端口」和「服务名」两种写法各跑一次，比较 `docker compose ps` 与 `curl -I` 的结果差异。
-2. 写一个 `/api/stream` 的 SSE 端点，对比 `proxy_buffering on/off` 下 `curl -N` 的输出节奏，记录首字节时间。
-3. 按第 7 节的脚本部署一次，再故意传一个不存在的 tag，确认脚本失败退出后旧容器仍在正常服务。
-4. 用 `docker run --rm` 把命名卷打包再解到一个新卷，然后在临时容器里验证文件数量与关键表行数一致。
+生产部署的底气来自四层工程纪律：**构建与运行分离、反代头与流式配置齐备、日志与备份定期验证、按不可变 Digest 探活并自动回滚**。下一篇把排障做成固定流水线，让你面对任何「容器起不来 / 访问不了 / 磁盘满」都能 10 分钟定位根因。

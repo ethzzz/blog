@@ -1,37 +1,73 @@
 ---
 title: '04 · Compose：把多服务编排起来'
 published: 2026-10-20T13:00:00+08:00
-updated: 2026-11-30
-description: '用同一个笔记应用启动 Node、MySQL 和 Redis，验证服务名互访、健康启动、开发热更新，以及重建后的数据持久化。'
+updated: 2026-12-18
+description: 'Docker Compose V2 声明式多服务编排：depends_on 三种条件（service_healthy / service_completed_successfully）、.env 强制校验语法、多网络隔离、Compose Watch 开发热同步、Profiles 与数据卷持久化验收。'
 tags: [Docker, Compose, 编排, MySQL, Redis]
 category: Docker学习路线
 draft: false
 ---
 
-第 02 章构建了笔记应用镜像，第 03 章让它用命名卷保存文件。这一章把同一个应用接上 MySQL 和 Redis。MySQL 存笔记，Redis 记录读取次数，Compose 管理三项服务的启动顺序、端口、网络和数据卷。
+> [!NOTE]
+> 当你的系统长到「Node 应用 + MySQL + Redis + 一次性迁移脚本」四个容器时，靠手敲 4 条十几行长的 `docker run` 命令迟早会漏掉网络名、拼错环境变量或颠倒启动顺序。**Docker Compose 把运行期全部容器、网络、命名卷、健康依赖与环境注入收敛进一份受 Git 管理的 `compose.yaml`**，做到任何人 `git clone` 后一条 `docker compose up --build --wait` 一次拉起整套栈。
 
-## 1. 启动实验
+---
 
-沿用[配套实验项目](/blog/docker-roadmap/lab.tar.gz)的解压目录。先停止第 03 章的 `docker-lab-notes` 来释放 18080 端口。如果还没有 `.env`，PowerShell 执行 `Copy-Item .env.example .env`，Bash 执行 `cp .env.example .env`。示例密码只用于这套本地实验。
+## 1. 动手启动：一份 `compose.yaml` 串起 Node + MySQL + Redis
+
+沿用[配套实验项目](/blog/docker-roadmap/lab.tar.gz)解压目录（先停掉第 03 章的 `docker-lab-notes` 释放 18080 端口，并复制 `.env.example` 为 `.env`）：
 
 ```bash
-docker compose config --quiet
-docker compose up --build --wait
+docker compose config --quiet        # 静默语法与必填变量校验（不把展开后的密码打到屏幕！）
+docker compose up --build --wait     # 构建并等待所有带 healthcheck 的服务全部变 healthy 才返回！
 docker compose ps
 ```
 
-打开 `http://127.0.0.1:18080/`，保存一条新笔记。页面应显示「存储位置：MySQL」，刷新时 Redis 读取次数递增。端口被占用时，在 `.env` 改 `LAB_PORT`，再用新端口访问。
+打开 `http://127.0.0.1:18080/` 保存一条笔记：页面显示「存储位置：MySQL」，每次刷新 Redis 读取计数递增。
 
-## 2. Compose 管理哪些配置
+---
 
-完整的 `compose.yaml` 在实验包里。应用部分如下：
+## 2. 拆解生产级 `compose.yaml` 的五块核心骨架
 
 ```yaml
 name: docker-roadmap-lab
 
 services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: notes
+      MYSQL_USER: notes
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请在 .env 设置 MYSQL_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./mysql-init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   app:
     build: .
+    restart: unless-stopped
     ports:
       - "127.0.0.1:${LAB_PORT:-18080}:3000"
     environment:
@@ -40,47 +76,51 @@ services:
       DB_USER: notes
       DB_PASSWORD: ${MYSQL_PASSWORD:?Copy .env.example to .env first}
       REDIS_URL: redis://redis:6379
+    networks: [frontend, backend]
     depends_on:
       mysql:
         condition: service_healthy
       redis:
         condition: service_healthy
+
+  adminer:
+    image: adminer:4
+    profiles: ["tools"] # 默认不启动，仅按需 --profile tools 拉起！
+    ports:
+      - "127.0.0.1:18089:8080"
+    networks: [backend]
+
+networks:
+  frontend:
+  backend:
+    internal: true # 禁止纯后端网段直接访问公网，收窄数据面暴露风险！
+
+volumes:
+  mysql-data:
+  redis-data:
 ```
 
-- `name` 给项目命名。容器、网络和卷默认用项目名做前缀。需要并行跑两份时，用 `-p` 改项目名，也要改宿主机端口。
-- `services` 声明运行单元。应用用 `build` 从本地 Dockerfile 构建，MySQL、Redis 用 `image` 指定现成镜像。两者同时写时，拉取和构建的优先级由 `pull_policy` 决定。
-- 声明 `volumes` 时，可以给命名卷集中配置。本例的 `mysql-data` 和 `redis-data` 分别挂到数据库的数据目录。只写容器目标路径，例如 `/data`，会创建匿名卷。
-- 省略 `networks` 时，Compose 会创建项目的默认网络。各服务在这个网络上可按服务名互访。
+### 五个决定工程稳健性的关键机制
 
-## 3. 先检查服务名、端口和健康状态
-
-浏览器走 `127.0.0.1:18080`，应用容器里的数据库连接走 `mysql:3306` 和 `redis:6379`。应用是唯一发布了宿主机端口的服务。同一项目下看到多个容器是正常的，每一行对应一项服务。
-
-```bash
-docker compose port app 3000
-docker compose exec app getent hosts mysql redis
-docker compose logs --tail 50 app mysql redis
-```
-
-`depends_on` 的 `service_healthy` 会等依赖探针通过再启动应用。实验的 MySQL 探针以应用账号查询笔记表，Redis 探针执行 `PING`，应用沿用第 02 章 Dockerfile 的 Node `fetch` 探针。启动之后如果中间件中断，应用还要自行处理失败和重连。本例可以执行 `docker compose stop redis`，看到应用的 `/health` 返回 503，然后用 `docker compose up --wait redis` 恢复服务。
-
-`service_started` 只等依赖进程启动，适合不需要等待就绪的依赖。`service_completed_successfully` 可以等一次性任务成功退出，例如数据库迁移。
-
-## 4. 用环境变量注入配置
-
-Compose 默认从 `.env` 读取 `${VAR}` 的插值。要传给容器时，在 `environment` 只列它需要的变量，或用专属的 `env_file`。实验的应用仅收到自己的数据库账号，MySQL root 口令只传给 MySQL 容器。用 `docker compose config --quiet` 检查格式可以避免把展开后的密码打印到终端。
-
-MySQL 镜像在新数据目录执行 `mysql-init.sql` 并创建用户。保留旧卷时，修改 `.env` 不会重设数据库里已经初始化的密码。测试保留数据时用原密码，清空本实验数据时才删除卷。
-
-## 5. 开发时同步源码
-
-用 Compose 2.23 或更新版本执行下面的命令。开发文件将构建目标切换到 [第 02 章](/blog/posts/docker-roadmap-02-dockerfile-and-layers/)的 `dev`，改 `src/index.html` 后会同步文件并重启应用。看到同步完成再刷新，检查标题发生了变化。
-
-```bash
-docker compose -f compose.yaml -f compose.dev.yaml up --build --watch
-```
+1. **`depends_on` 的三种条件（别再只写简写数组！）**：
+   - 简写 `depends_on: [mysql]` 等价于 `condition: service_started`——它**只等容器进程刚启动，根本不等 MySQL 初始化完 3306 端口**，应用秒连立刻 `ECONNREFUSED` 崩溃！
+   - **`condition: service_healthy`**：严等上游 `healthcheck` 返回健康后再启动应用，彻底解决冷启动竞态；
+   - **`condition: service_completed_successfully`**：适合一次性初始化/数据库迁移容器（`migrate` 跑完 `prisma migrate deploy` 并以退出码 `0` 结束后，才拉起 `app`！）。
+   - ⚠️ 注意：`depends_on` **只管启动次序，不管运行中途断线**——运行中 `docker compose stop redis` 时，应用代码自身仍必须具备降级/重连容错能力。
+2. **变量插值 Fail-Fast 语法与 `$$` 转义**：
+   - `${LAB_PORT:-18080}`：缺省或为空时用默认值 `18080`；
+   - `${MYSQL_PASSWORD:?缺失提示}`：**必填门禁**！缺失时 `docker compose up` 在创建任何容器之前直接报错退出，杜绝空密码启动数据库；
+   - 在 `compose.yaml` 里若想让容器内部 shell 展开 `$MYSQL_USER`（而不是 Compose 在宿主机展开），必须写成 **`$$MYSQL_USER`** 双美元符转义！
+3. **双网络隔离（`frontend` + `internal: true` 的 `backend`）**：
+   - MySQL 和 Redis 不写 `ports`（宿主机与公网均不可直接访问），且归入内部网段 `backend`；只有 `app` 跨接 `frontend` 与 `backend`，形成清晰的最小通信面。
+4. **MySQL 初始化脚本只对「空数据卷」生效**：
+   - 官方 `mysql` / `postgres` 镜像**仅在数据目录为空时**执行 `/docker-entrypoint-initdb.d/*.sql` 并按环境变量建账号；一旦 `mysql-data` 卷已存在数据，后来在 `.env` 改 `MYSQL_PASSWORD` **不会**修改数据库里既有密码！需要重置实验环境时才显式执行 `docker compose down --volumes`。
+5. **Compose Watch 与 `profiles` 开发提效**：
+   - Compose V2.23+ 原生 `develop.watch` 支持按文件变更自动 `sync+restart`（源码）或 `rebuild`（锁文件变动），比直接全量 Bind Mount 覆盖镜像 `node_modules` 干净得多；
+   - 调试工具（Adminer、Mailhog、RedisInsight）统一加 `profiles: ["tools"]`，生产默认零启动，本地排查按需 `docker compose --profile tools up -d` 随用随开！
 
 ```yaml
+# compose.dev.yaml —— 通过 docker compose -f compose.yaml -f compose.dev.yaml up --build --watch 叠加
 services:
   app:
     build:
@@ -94,14 +134,220 @@ services:
           path: ./package-lock.json
 ```
 
-本例显式指定开发覆盖文件。用 `-f compose.yaml` 可以单独使用基础配置。换成 bind mount 时，可以只挂载 `src`，这样镜像内的 `node_modules` 仍然可用。若添加调试工具，要它按需启动可给服务配置 `profiles: [tools]`，然后用 `docker compose --profile tools up -d` 开启。
+---
 
-## 6. 验收：重建容器后数据是否还在
+## 3. 高频运维命令与破坏性操作红线
 
-1. 用 `docker compose up --build --wait` 启动，确认浏览器可访问，`docker compose ps` 显示三项服务健康。
-2. 保存一条可以辨认的笔记，记录 Redis 读取次数。执行 `docker compose down` 和 `docker compose up --wait`，刷新页面。笔记应仍在，读取次数应继续增长。
-3. 用 `docker compose down` 清理容器和网络，命名卷保留。`docker compose down --volumes` 会删除此实验的 MySQL 和 Redis 数据，只在明确需要重置练习时执行。
+| 命令 | 实际影响范围 | 风险提示 |
+| --- | --- | --- |
+| `docker compose up -d --wait` | 增量比对配置，仅重建配置/镜像有变化的服务，并等待全健康 | 生产日常更新标准命令 |
+| `docker compose stop` / `start` | 仅停/起容器，不删容器、网络与卷 | 临时暂停最安全 |
+| `docker compose down` | 停止并删除容器和网络，**完整保留命名卷** | 常规清理安全 |
+| `docker compose down -v`（`--volumes`） | **连同所有命名卷数据一并永久删除！** | ⚠️ **生产绝对禁令！** 只允许在本地重置测试数据时敲 |
 
-如果只想恢复已创建且已停止的服务，可以用 `docker compose start`。更新了端口或环境变量时用 `docker compose up -d` 应用新配置。代码或 Dockerfile 有改动时，用 `docker compose up --build --wait` 重新构建并验收。
+---
 
-完成后进入 [第 05 章](/blog/posts/docker-roadmap-05-registry-and-ci/)，把本地构建好的镜像交给仓库和 CI。
+## 4. 完整可运行 Demo：`demo-04-compose-orchestrator.ts`
+
+下面的零依赖 TypeScript 脚本手写了一台**迷你 Docker Compose 编排与校验引擎**，完整跑通 5 组核心编排断言：**① `.env` 插值器（支持 `${VAR:-default}` 与 `${VAR:?error}` 缺项 Fail-Fast 阻断）**、**② 基于 `depends_on`（`service_healthy` + `service_completed_successfully`）的拓扑启动调度器（`mysql` & `redis` 健康 → `migrate` 退出 0 → `app` 最后启动！）**、**③ 依赖死循环检测（`a -> b -> a` 报错）**、**④ `profiles` 按需激活（默认不启动 `adminer`，传 `--profile tools` 才启动）**、**⑤ 对比 `compose down` 保留命名卷数据 vs `compose down --volumes` 清空全部卷**！
+
+保存为 `demo-04-compose-orchestrator.ts`，直接运行：
+
+```ts
+// demo-04-compose-orchestrator.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-04-compose-orchestrator.ts
+// 直接运行（Node 22.18+/24）：node demo-04-compose-orchestrator.ts
+import assert from 'node:assert/strict';
+
+// 1. Compose .env 变量插值引擎：支持 ${VAR:-default} 与 ${VAR:?errMsg}
+function interpolateEnv(template: string, env: Readonly<Record<string, string | undefined>>): string {
+  return template.replace(/\$\{([A-Z0-9_]+)(?:(:-|:\?)([^}]*))?\}/g, (_full, name: string, op?: string, arg?: string) => {
+    const val = env[name];
+    if (val !== undefined && val !== '') return val;
+    if (op === ':-') return arg ?? '';
+    if (op === ':?') throw new Error(`COMPOSE_ENV_MISSING(${name}): ${arg ?? 'required'}`);
+    return '';
+  });
+}
+
+type DependCondition = 'service_started' | 'service_healthy' | 'service_completed_successfully';
+
+interface ServiceSpec {
+  readonly name: string;
+  readonly profiles?: readonly string[];
+  readonly volumes?: readonly string[];
+  readonly dependsOn?: Readonly<Record<string, DependCondition>>;
+  readonly isOneShotJob?: boolean;
+}
+
+interface ServiceRuntime {
+  readonly name: string;
+  state: 'stopped' | 'running' | 'healthy' | 'completed';
+}
+
+// 2. Compose 编排引擎（拓扑依赖、条件等待、Profiles 与 Volume 生命周期）
+class MiniComposeEngine {
+  readonly #services: Map<string, ServiceSpec>;
+  readonly #runtimes = new Map<string, ServiceRuntime>();
+  readonly #volumes = new Map<string, Map<string, string>>();
+
+  constructor(specs: readonly ServiceSpec[]) {
+    this.#services = new Map(specs.map((s) => [s.name, s]));
+  }
+
+  seedVolume(volName: string, key: string, value: string): void {
+    const store = this.#volumes.get(volName) ?? new Map<string, string>();
+    store.set(key, value);
+    this.#volumes.set(volName, store);
+  }
+
+  readVolume(volName: string, key: string): string | undefined {
+    return this.#volumes.get(volName)?.get(key);
+  }
+
+  up(activeProfiles: readonly string[] = []): string[] {
+    const profileSet = new Set(activeProfiles);
+    const selected = [...this.#services.values()].filter(
+      (s) => !s.profiles || s.profiles.length === 0 || s.profiles.some((p) => profileSet.has(p)),
+    );
+    const selectedNames = new Set(selected.map((s) => s.name));
+    const visiting = new Set<string>();
+    const visited = new Set<string>();
+    const startOrder: string[] = [];
+
+    const boot = (name: string): void => {
+      if (visited.has(name)) return;
+      if (visiting.has(name)) throw new Error(`COMPOSE_CYCLE_DETECTED: ${name}`);
+      const spec = this.#services.get(name);
+      if (!spec || !selectedNames.has(name)) {
+        throw new Error(`COMPOSE_MISSING_DEPENDENCY: ${name}`);
+      }
+
+      visiting.add(name);
+      for (const [depName, cond] of Object.entries(spec.dependsOn ?? {})) {
+        boot(depName);
+        const depRt = this.#runtimes.get(depName);
+        if (cond === 'service_healthy' && depRt?.state !== 'healthy') {
+          throw new Error(`DEPENDENCY_NOT_HEALTHY: ${depName}`);
+        }
+        if (cond === 'service_completed_successfully' && depRt?.state !== 'completed') {
+          throw new Error(`DEPENDENCY_NOT_COMPLETED: ${depName}`);
+        }
+      }
+      visiting.delete(name);
+      visited.add(name);
+
+      for (const vol of spec.volumes ?? []) {
+        if (!this.#volumes.has(vol)) this.#volumes.set(vol, new Map());
+      }
+      this.#runtimes.set(name, {
+        name,
+        state: spec.isOneShotJob ? 'completed' : 'healthy',
+      });
+      startOrder.push(name);
+    };
+
+    for (const svc of selected) boot(svc.name);
+    return startOrder;
+  }
+
+  down(removeVolumes = false): void {
+    this.#runtimes.clear();
+    if (removeVolumes) {
+      this.#volumes.clear();
+    }
+  }
+}
+
+// --- 执行 5 组断言 ---
+// 1) .env 插值：缺必填变量立刻报错，有默认值正常回落
+assert.equal(interpolateEnv('127.0.0.1:${LAB_PORT:-18080}:3000', {}), '127.0.0.1:18080:3000');
+assert.equal(interpolateEnv('127.0.0.1:${LAB_PORT:-18080}:3000', { LAB_PORT: '19000' }), '127.0.0.1:19000:3000');
+assert.throws(
+  () => interpolateEnv('${MYSQL_PASSWORD:?Copy .env.example first}', {}),
+  /COMPOSE_ENV_MISSING\(MYSQL_PASSWORD\)/,
+);
+
+// 2) 多服务拓扑启动 + profiles 隔离（默认不起 adminer；migrate 等 mysql healthy，app 等 migrate completed & redis healthy）
+const compose = new MiniComposeEngine([
+  {
+    name: 'app',
+    dependsOn: { migrate: 'service_completed_successfully', redis: 'service_healthy' },
+  },
+  {
+    name: 'migrate',
+    isOneShotJob: true,
+    dependsOn: { mysql: 'service_healthy' },
+  },
+  { name: 'mysql', volumes: ['mysql-data'] },
+  { name: 'redis', volumes: ['redis-data'] },
+  { name: 'adminer', profiles: ['tools'], dependsOn: { mysql: 'service_healthy' } },
+]);
+
+const orderDefault = compose.up();
+assert.equal(orderDefault.includes('adminer'), false);
+assert.ok(orderDefault.indexOf('mysql') < orderDefault.indexOf('migrate'));
+assert.ok(orderDefault.indexOf('migrate') < orderDefault.indexOf('app'));
+assert.ok(orderDefault.indexOf('redis') < orderDefault.indexOf('app'));
+
+// 3) 开启 --profile tools -> adminer 被拉起
+const orderWithTools = compose.up(['tools']);
+assert.equal(orderWithTools.includes('adminer'), true);
+
+// 4) down 保留命名卷数据，down --volumes 彻底清空卷！
+compose.seedVolume('mysql-data', 'note:1', 'Compose 持久化笔记');
+compose.down(false);
+assert.equal(compose.readVolume('mysql-data', 'note:1'), 'Compose 持久化笔记');
+compose.down(true);
+assert.equal(compose.readVolume('mysql-data', 'note:1'), undefined);
+
+// 5) 依赖循环拦截
+const badCompose = new MiniComposeEngine([
+  { name: 'a', dependsOn: { b: 'service_started' } },
+  { name: 'b', dependsOn: { a: 'service_started' } },
+]);
+assert.throws(() => badCompose.up(), /COMPOSE_CYCLE_DETECTED/);
+
+console.log('✅ demo-04-compose-orchestrator 全部 5 组插值/拓扑健康依赖/Profiles/卷生命周期断言通过');
+```
+
+---
+
+## 5. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 明明写了 `depends_on: [mysql]`，应用一启动还是报 `ECONNREFUSED mysql:3306` | 简写仅等待容器进程启动（`service_started`），未等 MySQL 就绪 | 给 MySQL 配 `healthcheck`，应用改为 `condition: service_healthy` 并实现连接重试 |
+| 改了 `.env` 里的 `MYSQL_PASSWORD` 重启后，应用登录 MySQL 报 `Access denied` | MySQL 镜像仅在数据卷为空时按环境变量初始化密码，旧卷不会自动改密 | 连进库手工 `ALTER USER` 改密，或仅在测试环境用 `down --volumes` 重置卷 |
+| `compose.yaml` 里写 `$MYSQL_USER` 给健康检查用，结果在宿主机被展开成空串 | Compose 会先对单 `$` 变量做宿主机插值替换 | 容器内 shell 变量在 YAML 中必须双写为 `$$MYSQL_USER` |
+| 生产上顺手敲了一句 `docker compose down -v` 想重拉镜像，整个数据库瞬间清零 | `-v` / `--volumes` 会连带删除全部声明的命名卷 | 生产更新一律用 `docker compose up -d --wait`，彻底戒掉 `-v` |
+| 同一台机器跑两份项目，第二份直接把第一份的容器给覆盖掉了 | 未设置独立 `name:` 或 `-p` 项目前缀，且宿主机端口相同 | 通过 `name:` 或 `-p` 隔离项目名，并通过 `.env` 分配不同宿主机端口 |
+| 跑 `docker compose config` 验证配置时，屏幕和 CI 日志把数据库密码全打印出来了 | `config` 默认完整输出展开后的 YAML | 校验语法一律使用 `docker compose config --quiet` |
+
+---
+
+## 6. 验收清单
+
+- [ ] 用 `docker compose config --quiet` 校验语法与必填变量（`${VAR:?...}`），无明文密码打印进日志
+- [ ] 多服务依赖使用 `condition: service_healthy`（一次性迁移用 `service_completed_successfully`），`docker compose up --build --wait` 全绿
+- [ ] 仅入口应用发布 `127.0.0.1` 宿主机端口，MySQL / Redis 不发布宿主机端口且仅同网络按服务名互访
+- [ ] 已演练 `docker compose down` 后重新 `up --wait`，确认 MySQL 笔记与 Redis 计数全部完整保留
+- [ ] 调试辅助工具通过 `profiles: ["tools"]` 隔离，开发热更新通过叠加覆盖文件（`compose.dev.yaml`）实现
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-04-compose-orchestrator.ts`
+
+---
+
+## 7. 练习
+
+1. **走通实验栈持久化与故障降级**：在[配套实验项目](/blog/docker-roadmap/lab.tar.gz)运行 `docker compose up --build --wait`，保存笔记并记录 Redis 读数；先 `docker compose stop redis` 观测 `/health` 返回 503，恢复后再跑 `docker compose down && docker compose up --wait`。  
+   **自检**：恢复后原有笔记与 Redis 计数均保留，且能区分 `depends_on` 启动顺序与运行中故障重连的职责边界。
+2. **验证 `${VAR:?}` 缺项阻断**：临时将 `.env` 里的 `MYSQL_PASSWORD` 注释掉，运行 `docker compose config --quiet`。  
+   **自检**：命令立即返回非零退出码并打印自定义的缺失提示文案，绝不会用空密码创建容器。
+3. **体验 Compose Watch 热同步**：执行 `docker compose -f compose.yaml -f compose.dev.yaml up --build --watch` 并修改 `src/index.html` 标题。  
+   **自检**：无需手动重启或重建镜像，终端显示同步后刷新浏览器立刻看到新标题。
+
+---
+
+## 小结
+
+Compose 的价值在于把一整套分布式开发环境与单机生产栈浓缩进一份可版本化、可校验、可一键重建的 `compose.yaml`：**健康依赖防竞态、双网络收窄暴露面、命名卷保状态、`config --quiet` 守秘密**。下一篇把本地镜像接入 Registry 与 GitHub Actions CI 自动构建流水线。

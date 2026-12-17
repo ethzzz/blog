@@ -1,188 +1,293 @@
 ---
 title: '07 · 排障：容器里到底发生了什么'
 published: 2026-10-20T16:00:00+08:00
-description: '容器起不来或访问不了时，一套固定的排障顺序：ps -a、logs、inspect、exec、stats/events，加上退出码、无 shell 镜像与磁盘的检查清单。'
+updated: 2026-12-18
+description: '10 分钟定位任何容器故障的固定五步排障法（ps -a → logs → inspect → exec → stats/events）：退出码 128+N 解码、无 shell 镜像（distroless）侧挂 netshoot 诊断、DNS/端口不可达四层排查与磁盘精准清理。'
 tags: [Docker, 排障, 日志]
 category: Docker学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 我第一次遇到容器起不来，把 `docker run` 的参数改了十几遍，最后发现是镜像里根本没装 `sh`。排障最贵的成本不是解决问题，是在错误的方向上试——这一篇给我的是一套**固定顺序**，每步只回答一个问题。
+> 容器化工程 80% 的真实工作量不在写 Dockerfile，而在**线上半夜出故障时能不能在 10 分钟内定性根因**。排障最昂贵的成本是乱猜和跳步（容器压根没跑起来却一直在敲 `docker exec`）。这一篇给你一套**永不跳步的五步诊断流水线**，每一步只回答一个精确问题。
 
 ---
 
-## 1. 先把顺序固定下来
+## 1. 永不跳步的五步排查顺序
 
-五步，别跳。跳步的典型后果：一上来就 `exec` 进去看，结果容器根本没在跑。
+| 步骤 | 核心命令 | 这一步唯一要回答的问题 |
+| --- | --- | --- |
+| **1. 看状态** | `docker ps -a` | 它是根本没起来（`Created`）、起来又死了（`Exited (code)`）、在死循环重启（`Restarting`），还是活着但异常（`Up (unhealthy)`）？ |
+| **2. 看自述** | `docker logs -t --tail 100 <c>` | PID 1 的 stdout/stderr 报错是什么？（注意：如果应用把日志写进容器内文件而没打 stdout，`docker logs` 会是空的！） |
+| **3. 看配置** | `docker inspect <c>` | 平台层有没有配错？重点抽 4 块：`State(ExitCode/OOMKilled/Health)`、`Mounts`、`NetworkSettings`、`Config.Env` |
+| **4. 进现场** | `docker exec` / `netshoot` | 容器内到底在监听哪个地址（`127.0.0.1` 还是 `0.0.0.0`）？DNS `getent hosts db` 通不通？磁盘目录权限对不对？ |
+| **5. 看资源与时间线** | `docker stats` / `docker events --since 30m` | 是 CPU/内存打满，还是宿主机磁盘耗尽？`die`/`oom` 的精确时间点是否与 Nginx 502 吻合？ |
 
-| 步骤 | 命令 | 回答什么问题 |
-| :-- | :-- | :-- |
-| 1 | `docker ps -a` | 它是**没起来**，还是起来又退出了？（看 STATUS 与退出码） |
-| 2 | `docker logs` | 进程自己说了什么？（应用层错误） |
-| 3 | `docker inspect` | 平台层配置对不对？（状态、挂载、网络、环境变量） |
-| 4 | `docker exec` | 容器里的**现场**是什么样？（进程、监听、文件） |
-| 5 | `docker stats` / `events` | 是资源问题还是调度问题？（内存、重启历史） |
-
-`docker events --filter container=web --since 30m` 给出 `die`、`restart`、`oom` 的**时间点**，用来对齐「几点开始 502」这类问题。
-
-## 2. 日志：先看该看的那一段
-
-`docker logs` 默认把容器从生到死的输出全吐出来，几百行里找一行报错纯属自虐。三个参数够用：
-
-```bash
-docker logs --tail 100 web                    # 只看最后 100 行
-docker logs --since 15m -f web                # 最近 15 分钟，并持续跟踪
-docker logs -t --tail 50 web                  # -t 每行带时间戳，和 nginx 日志对齐
-```
-
-宿主机侧的报错一眼能分出是端口还是应用：`Bind for 0.0.0.0:8080 failed: port is already allocated.` 前提是 `docker logs` 只看得到 **PID 1 的 stdout/stderr**——应用把日志写进 `/app/logs/app.log`，`docker logs` 永远为空，不是日志丢了，是它没走标准输出。
-
-## 3. inspect：一次把四块信息拿全
-
-`docker inspect` 输出几十 KB 的 JSON，直接翻会淹死。我固定抽这四块：
+一条黄金 `inspect` 摘要命令（直接把 30KB JSON 压成 10 行核心证据）：
 
 ```bash
 docker inspect web | jq '.[0] | {
   status: .State.Status, exit: .State.ExitCode,
   oom: .State.OOMKilled, health: .State.Health.Status,
   mounts: [.Mounts[] | "\(.Source) -> \(.Destination) rw=\(.RW)"],
-  nets: (.NetworkSettings.Networks | keys),
-  env: [.Config.Env[] | select(test("^(NODE_ENV|TZ|LOG_LEVEL)="))]
+  nets: (.NetworkSettings.Networks | keys)
 }'
 ```
 
-| 字段 | 看什么 | 典型信号 |
-| :-- | :-- | :-- |
-| `State.Status` | running / exited / restarting / created | `created` 说明从没跑起来过，命令有问题 |
-| `State.ExitCode` + `OOMKilled` | 退出码、是否被 OOM 杀 | 137 且 `OOMKilled=true` → 内存超限，不是代码 bug |
-| `State.Health` | healthy / unhealthy / starting | unhealthy 但端口通 → 检查命令本身有问题 |
-| `Mounts` | Source / Destination / RW | 宿主机空目录盖掉了镜像里的 `/app/config` |
-| `NetworkSettings` | Networks / IPAddress / Ports | 不在同一网络 → 服务名解析不到 |
-| `Config.Env` | 环境变量 | 名字拼错，或被 compose 的 `environment` 覆盖 |
+---
 
-没有 `jq` 时用 template 也够：`docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' web`。`Config.Env` 里可能有数据库密码，贴工单前先脱敏。
+## 2. 退出码 `128 + 信号号`：现场留下的第一份口供
 
-## 4. 退出码是现场留下的口供
+| 退出码 | 信号公式 | 真实死因排查方向 |
+| --- | --- | --- |
+| **`0`** | 正常退出 | 启动命令是一次性脚本，或把 nginx/应用后台化（`daemon on`）导致 PID 1 退出 |
+| **`1`** | 应用报错 | 缺环境变量、连不上数据库、未捕获异常（直看 `docker logs`） |
+| **`126` / `127`** | 不可执行 / 找不到 | 脚本缺 `+x`、`#!/bin/sh\r`（Windows CRLF 换行）、或镜像里压根没装该命令 |
+| **`137`** | `128 + 9 (SIGKILL)` | **先查 `OOMKilled`！** `true` = 内存突破 Cgroup 被内核强杀；`false` = `docker stop` 等 10 秒没停住被强杀 |
+| **`139`** | `128 + 11 (SIGSEGV)` | 原生 C++ 插件段错误，或跨架构仿真二进制崩溃 |
+| **`143`** | `128 + 15 (SIGTERM)` | **健康优雅退出**（收到 `docker stop` 正常结束），别当 Bug 查！ |
 
-`docker ps -a` 的 STATUS 列写着 `Exited (137)`，137 不是随机数，是 `128 + 信号编号`：
+---
 
-| 退出码 | 含义 | 我见过的原因 |
-| :--: | :-- | :-- |
-| 0 | 正常退出 | 启动命令是 `npm run build` 这种一次性任务；或 CMD 写成了 `node --version` |
-| 1 | 应用自己报错 | 未捕获异常、缺环境变量、连不上数据库 |
-| 137 | 128+9，SIGKILL | `OOMKilled=true`；或 `docker stop` 等 10 秒没停住被强杀 |
-| 143 | 128+15，SIGTERM | `docker stop` 的正常停止——这是**健康**的退出，别去查 bug |
-| 139 | 128+11，SIGSEGV | 原生模块崩溃；arm64 机器上跑了 amd64 编译的二进制 |
+## 3. 两大经典场景逐层解剖
 
-137 有两个来源必须分开：`docker inspect --format '{{.State.OOMKilled}}' web` 为 `true` 是内存超限，`false` 是停超时被强杀。判错方向会去改代码，实际该改的是 `--memory` 或 `stop_grace_period`。
+### 场景 A：容器活着（`Up`），为什么就是访问不了？
 
-## 5. 没有 shell 的镜像怎么进
+按四层从内到外 2 分钟必定位：
+1. **监听地址错**：容器内进程绑了 `127.0.0.1:3000` 而不是 `0.0.0.0:3000`（Next.js 需 `HOSTNAME=0.0.0.0`，Vite 需 `--host 0.0.0.0`），外部经 `eth0` 进来的 `-p` 流量全部被拒；
+2. **端口映射写反**：`-p 宿主机:容器` 写反了不报错，就是连不通；
+3. **防火墙/安全组**：在宿主机本机 `curl 127.0.0.1:<端口>` 通但公网不通 → 100% 是云安全组或宿主机防火墙；
+4. **跨容器 DNS 失败（`ENOTFOUND db`）**：先 `docker exec web cat /etc/resolv.conf` 确认 `nameserver 127.0.0.11`，再确认两边在**同一个自定义网络**且连接名用的是 Compose 的 **`service` 名**。
 
-`docker exec -it web sh` 报 `exec: "sh": executable file not found in $PATH`，不是容器坏了，是镜像里真的没有 `sh`（distroless、scratch、静态编译的 Go 镜像都这样）。四条路，从轻到重：
+### 场景 B：没有 `sh` 的 Distroless / Scratch 镜像怎么排障？
 
-```bash
-docker top web                                          # ① 不需要 shell：看进程
-docker inspect --format '{{.Path}} {{json .Args}}' web  # ① 实际执行的命令
-docker debug web                                        # ② 带工具箱的临时容器
-docker cp web:/app/bin/server ./server                   # ③ 把二进制/文件拷出来
-docker export web | tar -t | head -50                   # ③ 列出整个文件系统
-docker run --rm -it --pid=container:web --network=container:web \
-  --cap-add SYS_PTRACE nicolaka/netshoot                # ④ 不依赖 docker debug
-```
-
-`docker debug` 需要 Docker Desktop 4.27+，服务器上只有 Engine 时用 ④。`--pid=container:` 让调试容器看到目标的进程，`--network=container:` 让它共享目标网络栈——所以里面 `curl 127.0.0.1:3000` 打到的就是目标。
-
-## 6. 「容器起不来」检查清单
-
-按顺序过，八成的「起不来」在第一条就结束：
-
-| # | 检查 | 症状 / 定位方式 |
-| :--: | :-- | :-- |
-| 1 | 命令写错 | logs 里 `executable file not found`、`no such file or directory`；用 `{{.Path}}` 对一下 |
-| 2 | 端口占用 | `port is already allocated`；`ss -ltnp \| grep 8080` 找占用者，或者换映射 |
-| 3 | 依赖没起来 | `ECONNREFUSED 172.18.0.2:3306`；`depends_on` 只保证启动顺序，**不保证对方能服务** |
-| 4 | 权限 | `EACCES: permission denied, open '/app/data/x.db'`；非 root 容器 + 宿主机目录属主是 root |
-| 5 | 配置路径 | bind mount 把 `/app/config` 整个盖掉，容器里看到的是宿主机空目录 |
-| 6 | 架构不匹配 | `exec /usr/local/bin/node: exec format error` |
-
-第 6 条我踩得最冤：M 系列 Mac 上构建、推到 amd64 服务器跑，报错毫无征兆。`docker version` 里 Server 的 `Arch` 和镜像的 `Architecture` 对不上就是它，解法是构建时 `--platform linux/amd64`。
-
-## 7. 「容器活着但访问不了」检查清单
-
-`docker ps` 显示 `Up 3 minutes`，浏览器一直转圈。按四层排：
+千万别为了排障往生产镜像里硬塞 `curl`、`vim`、`net-tools`！生产无 shell 镜像有四条无侵入侧挂通道：
 
 ```bash
-docker exec web ss -ltnp     # 镜像里没有 ss 就用第 5 节的 netshoot 容器看
-# LISTEN 0 511 127.0.0.1:3000 0.0.0.0:*   ← 只监听回环，端口映射进不来
-# LISTEN 0 511 0.0.0.0:3000   0.0.0.0:*   ← 正确
-```
+# 1. 不需要 shell 直接看进程与启动参数
+docker top web
+docker inspect --format '{{.Path}} {{json .Args}}' web
 
-1. **监听地址**：容器里的 `127.0.0.1` 是容器自己的回环，`-p 8080:3000` 的流量从 `eth0` 进来，打不到它。改应用监听 `0.0.0.0`（Next：`HOSTNAME=0.0.0.0`；Vite：`--host`）。
-2. **端口映射**：`-p 8080:3000` 是**宿主机:容器**，写反了不报错，只是连不上。
-3. **防火墙 / 安全组**：先分方向——`curl 127.0.0.1:8080` 通、公网不通报的是防火墙或云安全组；两边都不通则回到第 1、2 条。
-4. **健康检查**：`(unhealthy)` 不影响端口连通性，但会让 compose 的 `depends_on: service_healthy` 一直卡住。`docker inspect --format '{{json .State.Health}}' web | jq .Log` 里最近几次输出直接给答案：命令在镜像里不存在（distroless 没有 `curl`/`wget`，输出就是 `sh: not found`，改用应用自己的健康端点）、`start_period` 比冷启动短、检查地址写错。注意 **unhealthy 只是状态，Docker 不会因此重启容器**，要自动拉起得靠编排层。
+# 2. Docker Desktop / 新版 CLI 原生临时调试壳
+docker debug web
 
-## 8. DNS 解析失败：自定义网络才有服务名
+# 3. 通用 Linux 服务器终极杀招：共享目标容器的 PID + Network 命名空间挂载 netshoot！
+docker run --rm -it --pid=container:web --network=container:web nicolaka/netshoot
+# 进去后敲 ss -ltnp、curl 127.0.0.1:3000/health、getent hosts db、tcpdump 全都有！
 
-症状很固定：`getaddrinfo EAI_AGAIN db` 或 `ENOTFOUND db`。两个前提：在同一个自定义网络上（默认 `bridge` 网络**没有内嵌 DNS**，容器之间只能靠 IP，`docker network create app_net` 之后才按服务名解析）；容器的 `/etc/resolv.conf` 指向 `127.0.0.11`（Docker 内嵌 DNS，在容器里改、或只改宿主机的 `/etc/resolv.conf` 都不生效）。
-
-```bash
-docker exec web cat /etc/resolv.conf       # nameserver 127.0.0.11
-docker exec web getent hosts db            # 最直接的验证，比 nslookup 靠谱
-docker network inspect app_net --format '{{range .Containers}}{{.Name}} {{end}}'
-```
-
-解析不了时先确认两边在同一网络，再确认服务名——compose 里的解析名是 **service 名**，`container_name` 不是。宿主机要指定上游 DNS，得写进 `daemon.json` 的 `dns` 并重启 Docker。
-
-## 9. 磁盘被镜像和日志吃满
-
-容器里报 `no space left on device`，先别删文件——很可能是宿主机的 `/var/lib/docker` 满了：
-
-```bash
-docker system df          # 镜像/容器/卷/构建缓存各占多少、能回收多少
-docker system df -v       # 细到单个镜像和卷，找出那个 8GB 的
-du -sh /var/lib/docker/containers/*/*-json.log | sort -h | tail -5
-```
-
-三种吃法，对应三种正确姿势：
-
-- **容器日志**：json-file 默认不轮转。`docker inspect --format '{{.LogPath}}' web` 找到文件；长期做法是 daemon.json 加 `log-opts` 的 `max-size: "10m"` 与 `max-file: "3"`（[06 篇](/blog/posts/docker-roadmap-06-production-deploy/) 配过 compose 版）。
-- **旧镜像**：`docker image prune` 只删 dangling 的 `<none>`，安全；`docker image prune -a` 删所有没被容器引用的镜像，会把留着回滚的部署 tag 一起清掉。
-- **构建缓存**：`docker builder prune`，用 buildx 的项目一次能回收好几个 G。
-
-`docker system prune -a --volumes` 请当成 `rm -rf` 看待：它连**卷**一起删，而数据库数据就在卷里。真要用，先 `docker system df` 记数、`docker volume ls` 确认没有要留的，再考虑加 `--filter "until=168h"` 限定时间窗。
-
-## 10. 用 nsenter 站到宿主机上看
-
-容器里没有 `ss`、`iptables`、`tcpdump` 时，硬装工具是下策——起一个带工具的容器进入宿主机命名空间：
-
-```bash
-docker run --rm -it --privileged --pid=host nicolaka/netshoot \
-  nsenter -t 1 -n -m -u -i -p -- sh
-ss -ltnp | grep 8080                        # 宿主机上谁在监听
-iptables -t nat -L DOCKER -n | head -20     # 端口映射有没有写进 NAT
-# 反方向：从宿主机进容器的网络命名空间
+# 4. 从宿主机直接 nsenter 钻进目标网络命名空间（零额外镜像）
 sudo nsenter -t "$(docker inspect -f '{{.State.Pid}}' web)" -n ss -ltnp
 ```
 
-`--privileged --pid=host` 等于拿到了宿主机 root 权限，只在自己的机器上临时用，查完立刻退出。
+---
+
+## 4. 磁盘爆满（`no space left on device`）精准清理
+
+先跑 `docker system df -v` 和 `du -sh /var/lib/docker/containers/*/*-json.log | sort -h | tail -5` 看清是谁吃的盘，再对症下药：
+- **日志膨胀**：配置 `json-file` 轮转（第 06 篇），切忌直接 `rm` 正在写的日志文件（inode 仍被 daemon 占着空间不释放，紧急止血用 `truncate -s 0 <logpath>`）；
+- **构建缓存**：`docker builder prune --filter "until=168h"`（安全释放数 GB）；
+- **悬空镜像**：`docker image prune`（仅删 `<none>` 安全）；⚠️ 慎用 `docker image prune -a`（会把你留着回滚的旧版本镜像全清掉！），**严禁随手敲 `docker system prune -a --volumes`**（会连数据库命名卷一起端掉！）。
+
+---
+
+## 5. 完整可运行 Demo：`demo-07-container-triage-engine.ts`
+
+下面的零依赖 TypeScript 脚本把本文的五步排障决策树编码成了一个**自动化容器故障诊断引擎**，输入模拟的 `docker inspect` + 网络/磁盘快照，一口气跑通 7 组高频线上现场的精准定性断言：**① `Exit 137 + OOMKilled=true`（Cgroup OOM）vs `Exit 137 + OOMKilled=false`（`stop` 超时被强杀）**、**② `Exit 143`（健康优雅停机，非故障）**、**③ 容器 `Up` 但只监听 `127.0.0.1` 导致访问不通**、**④ 默认 `bridge` 导致服务名 DNS 解析失败**、**⑤ Distroless 镜像无 shell 推荐侧挂 `netshoot` 命名空间**、**⑥ 磁盘占满但日志未配轮转**！
+
+保存为 `demo-07-container-triage-engine.ts`，直接运行：
+
+```ts
+// demo-07-container-triage-engine.ts
+// 类型检查：npx tsc --noEmit --strict --noUncheckedIndexedAccess --erasableSyntaxOnly --target ES2022 --module NodeNext --moduleResolution NodeNext demo-07-container-triage-engine.ts
+// 直接运行（Node 22.18+/24）：node demo-07-container-triage-engine.ts
+import assert from 'node:assert/strict';
+
+interface InspectSnapshot {
+  readonly name: string;
+  readonly status: 'created' | 'running' | 'exited' | 'restarting';
+  readonly exitCode: number;
+  readonly oomKilled: boolean;
+  readonly healthStatus?: 'healthy' | 'unhealthy' | 'starting';
+  readonly listenAddr?: '0.0.0.0' | '127.0.0.1';
+  readonly networkMode: 'bridge' | 'custom-bridge';
+  readonly dnsTargetFailed?: boolean;
+  readonly hasShell: boolean;
+  readonly logMaxSizeConfigured: boolean;
+  readonly diskUsagePct: number;
+}
+
+interface TriageReport {
+  readonly code: string;
+  readonly summary: string;
+  readonly nextCommand: string;
+}
+
+function triageContainer(snap: InspectSnapshot): TriageReport {
+  // 1. 磁盘紧急检查（容器报错 no space left on device 的头号元凶）
+  if (snap.diskUsagePct >= 95 && !snap.logMaxSizeConfigured) {
+    return {
+      code: 'DISK_FULL_UNROTATED_LOGS',
+      summary: '宿主机磁盘已满且容器 json-file 日志未配置轮转',
+      nextCommand: 'docker system df -v && truncate -s 0 $(docker inspect -f "{{.LogPath}}" ' + snap.name + ')',
+    };
+  }
+
+  // 2. 退出态按退出码 + OOMKilled 精准分流
+  if (snap.status === 'exited' || snap.status === 'restarting') {
+    if (snap.exitCode === 137) {
+      return snap.oomKilled
+        ? {
+            code: 'OOM_KILLED_137',
+            summary: '突破 Cgroup 内存上限被内核 OOM Killer 强杀（非代码语法错）',
+            nextCommand: `docker stats ${snap.name} # 调大 --memory 或抓双堆快照排查泄漏`,
+          }
+        : {
+            code: 'STOP_TIMEOUT_SIGKILL_137',
+            summary: '未在 10s 内响应 SIGTERM 被强杀（检查 CMD 是否误用 shell form）',
+            nextCommand: `docker inspect -f '{{json .Config.Cmd}}' ${snap.name}`,
+          };
+    }
+    if (snap.exitCode === 143) {
+      return {
+        code: 'GRACEFUL_SIGTERM_143',
+        summary: '收到 SIGTERM 正常优雅退出（健康行为，无需当 Bug 查）',
+        nextCommand: `docker events --filter container=${snap.name} --since 30m`,
+      };
+    }
+    if (snap.exitCode === 127) {
+      return {
+        code: 'EXEC_NOT_FOUND_127',
+        summary: '启动命令找不到或脚本含 Windows CRLF 换行符',
+        nextCommand: `docker inspect -f '{{.Path}} {{json .Args}}' ${snap.name}`,
+      };
+    }
+    return {
+      code: 'APP_EXIT_ERROR',
+      summary: `应用异常退出 (Exit ${snap.exitCode})，优先检查标准输出日志与必填环境变量`,
+      nextCommand: `docker logs --tail 100 ${snap.name}`,
+    };
+  }
+
+  // 3. 运行中但网络/访问异常排查
+  if (snap.status === 'running') {
+    if (snap.dnsTargetFailed && snap.networkMode === 'bridge') {
+      return {
+        code: 'DEFAULT_BRIDGE_NO_DNS',
+        summary: '运行在默认 bridge 网络（无 127.0.0.11 内嵌 DNS），无法按服务名解析',
+        nextCommand: 'docker network create app-net # 迁入自定义网桥或 Compose 网络',
+      };
+    }
+    if (snap.listenAddr === '127.0.0.1') {
+      return {
+        code: 'LOOPBACK_BIND_UNREACHABLE',
+        summary: '进程只监听容器内部 127.0.0.1，宿主机 -p 转发流量无法触达',
+        nextCommand: snap.hasShell
+          ? `docker exec ${snap.name} ss -ltnp`
+          : `docker run --rm -it --network=container:${snap.name} nicolaka/netshoot ss -ltnp`,
+      };
+    }
+    if (!snap.hasShell && snap.healthStatus === 'unhealthy') {
+      return {
+        code: 'DISTROLESS_UNHEALTHY_SIDECAR',
+        summary: '无 shell 镜像不健康，使用命名空间共享 netshoot 侧挂诊断而不污染镜像',
+        nextCommand: `docker run --rm -it --pid=container:${snap.name} --network=container:${snap.name} nicolaka/netshoot`,
+      };
+    }
+  }
+
+  return {
+    code: 'HEALTHY_NO_ISSUE',
+    summary: '容器运行正常',
+    nextCommand: `docker stats --no-stream ${snap.name}`,
+  };
+}
+
+// --- 执行 7 组排障决策断言 ---
+const base: InspectSnapshot = {
+  name: 'web',
+  status: 'running',
+  exitCode: 0,
+  oomKilled: false,
+  healthStatus: 'healthy',
+  listenAddr: '0.0.0.0',
+  networkMode: 'custom-bridge',
+  hasShell: true,
+  logMaxSizeConfigured: true,
+  diskUsagePct: 45,
+};
+
+// 1) 同为 Exit 137：精准区分 OOM vs 停机超时强杀！
+assert.equal(triageContainer({ ...base, status: 'exited', exitCode: 137, oomKilled: true }).code, 'OOM_KILLED_137');
+assert.equal(
+  triageContainer({ ...base, status: 'exited', exitCode: 137, oomKilled: false }).code,
+  'STOP_TIMEOUT_SIGKILL_137',
+);
+
+// 2) Exit 143 识别为健康停机
+assert.equal(triageContainer({ ...base, status: 'exited', exitCode: 143 }).code, 'GRACEFUL_SIGTERM_143');
+
+// 3) 监听 127.0.0.1 不可达（且无 shell 镜像自动推荐 netshoot 命令！）
+const loopDistroless = triageContainer({ ...base, listenAddr: '127.0.0.1', hasShell: false });
+assert.equal(loopDistroless.code, 'LOOPBACK_BIND_UNREACHABLE');
+assert.ok(loopDistroless.nextCommand.includes('nicolaka/netshoot'));
+
+// 4) 默认 bridge 导致服务名 DNS 解析失败
+assert.equal(
+  triageContainer({ ...base, networkMode: 'bridge', dnsTargetFailed: true }).code,
+  'DEFAULT_BRIDGE_NO_DNS',
+);
+
+// 5) Distroless 不健康自动切侧挂诊断
+assert.equal(
+  triageContainer({ ...base, hasShell: false, healthStatus: 'unhealthy' }).code,
+  'DISTROLESS_UNHEALTHY_SIDECAR',
+);
+
+// 6) 磁盘 98% 且未配日志轮转 -> 立即建议 truncate 而非直接 rm！
+const diskFull = triageContainer({ ...base, diskUsagePct: 98, logMaxSizeConfigured: false });
+assert.equal(diskFull.code, 'DISK_FULL_UNROTATED_LOGS');
+assert.ok(diskFull.nextCommand.includes('truncate -s 0'));
+
+console.log('✅ demo-07-container-triage-engine 全部 7 组排障决策树断言通过');
+```
+
+---
+
+## 6. 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| `docker logs web` 输出完全为空，但应用确实在疯狂报错 | 应用把日志写进了容器内 `/app/logs/app.log` 而非 stdout/stderr | 将日志输出改为 stdout/stderr（由 Docker 统一轮转与采集） |
+| 删掉了 20GB 的 `*-json.log` 文件，但 `df -h` 显示宿主机磁盘可用空间一点没涨 | `dockerd` 仍持有已删除文件的打开句柄，空间未释放 | 不要直接 `rm` 正在写的日志；紧急清空用 `truncate -s 0 <logpath>`，长期配轮转 |
+| `docker exec -it web sh` 报 `executable file not found in $PATH` | 生产镜像为 Distroless / Scratch，本就不包含 shell | 用 `docker debug` 或 `docker run --rm -it --network=container:web --pid=container:web nicolaka/netshoot` |
+| 看到 `Exited (137)` 就一通猛查代码内存泄漏，结果白查半天 | 没查 `OOMKilled`，实际是 `docker stop` 时 shell form 吞掉 SIGTERM 导致 10s 强杀 | 先跑 `docker inspect -f '{{.State.OOMKilled}}'` 区分内存 OOM 还是停机超时 |
+| 用 `docker system prune -a --volumes` 清完磁盘，第二天发现数据库清空了 | `--volumes` 会把当前未挂载的全部命名卷一锅端 | 清理磁盘分项执行 `docker builder prune` / `docker image prune`，绝不盲敲 `--volumes` |
+| 宿主机挂载空目录 `-v ./cfg:/app/config`，容器启动报找不到原本镜像里的默认配置 | Bind Mount 会直接覆盖遮蔽容器内目标目录原有文件 | 仅挂载单个配置文件，或改用命名卷初始化 |
+
+---
+
+## 7. 验收清单
+
+- [ ] 牢记五步固定排查法（`ps -a` → `logs` → `inspect` → `exec`/`netshoot` → `stats`/`events`），不跳步乱猜
+- [ ] 能用 `docker inspect` + `jq`/`--format` 在 15 秒内一次抽出 Status、ExitCode、OOMKilled、Health、Mounts 与 Networks
+- [ ] 能精准解读 `0`/`1`/`127`/`137`/`139`/`143` 退出码，并会用 `OOMKilled` 区分两类 137
+- [ ] 掌握无 shell 镜像的侧挂排障法（`--network=container:` + `--pid=container:` 挂 `netshoot`）
+- [ ] 会用 `docker system df -v` 定位磁盘大户，知道紧急释放日志用 `truncate -s 0` 且绝不误用 `--volumes` 清理
+- [ ] 本地同时通过 `tsc --noEmit --strict` 和 `node demo-07-container-triage-engine.ts`
+
+---
+
+## 8. 练习
+
+1. **区分两类 Exit 137**：分别用 `-m 64m` 内存溢出制造 `OOMKilled=true` 的 137，以及起一个忽略 `SIGTERM` 的容器执行 `docker stop -t 2` 制造 `OOMKilled=false` 的 137。  
+   **自检**：用 `docker inspect -f '{{.State.ExitCode}} oom={{.State.OOMKilled}}'` 验证两者准确差异。
+2. **演练无 Shell 镜像侧挂诊断**：起一个精简容器，使用 `docker run --rm -it --network=container:<目标> --pid=container:<目标> nicolaka/netshoot` 进去执行 `ss -ltnp` 与 `ps aux`。  
+   **自检**：能在调试容器里直接看到目标服务的 PID 与监听端口，且无需对目标镜像做任何修改。
+3. **演练磁盘体检**：在开发机运行 `docker system df -v`，分别列出镜像、构建缓存与可回收空间占用前 3 名。  
+   **自检**：给出精准占用数据，并说出清理构建缓存的安全命令（不伤业务数据卷）。
 
 ---
 
 ## 小结
 
-- 顺序固定：`ps -a` → `logs` → `inspect` → `exec` → `stats`/`events`，每步只回答一个问题，答完再走。
-- 退出码 137 先查 `OOMKilled`，143 是正常停止；`128+信号号` 是通式，别背孤立数字。
-- 没有 shell 的镜像用 `docker debug`、共享命名空间的 netshoot、或 `docker cp`，别为排障往生产镜像里装 `curl`。
-- 「起不来」看命令、端口、依赖、权限、路径、架构；「活着访问不了」看监听地址、端口映射、防火墙、健康检查。
-- `unhealthy` 不会自动重启；磁盘先看 `docker system df`，`prune -a --volumes` 之前确认卷里的数据不要了。
-
----
-
-## 练习
-
-1. 跑一个必然 OOM 的容器（别加 `--rm`，否则退出后查不到）：`docker run --memory 64m node:22-alpine node -e "const a=[];while(true)a.push(Buffer.alloc(1e6).fill(1))"`，再用 `docker inspect` 确认 `ExitCode=137` 且 `OOMKilled=true`。
-2. 用 distroless 镜像起一个服务，分别用 `docker debug` 和 netshoot 共享命名空间查出它的监听端口，比较两条路的代价。
-3. 故意制造两个故障：一个 `port is already allocated`，一个「监听 127.0.0.1 导致映射不可达」。各写一句根因和修复动作。
-4. 在自定义网络里起 web + db，用 `getent hosts db` 验证解析；再把 db 挪到默认 bridge，复现失败并记下报错原文。
+排障高手和新手的差别不在记性好，而在于**按固定顺序排除变量**：先看生死和退出码，再看日志和配置，最后进现场或侧挂工具箱。下一篇补上容器生产上线的最后一道硬防线：最小权限安全加固与理性的镜像瘦身。

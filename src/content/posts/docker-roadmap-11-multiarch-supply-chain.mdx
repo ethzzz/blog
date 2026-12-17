@@ -1,224 +1,497 @@
 ---
 title: '11 · BuildKit、多架构镜像与供应链安全（扩展篇）'
 published: 2026-11-05T19:00:00+08:00
-description: '补 Docker 路线缺的交付工程：BuildKit 缓存挂载与构建密钥、buildx 一次构建 amd64/arm64 多架构镜像、provenance/SBOM、cosign 签名与 trivy 扫描，以及非 root、distroless 与可复现构建的落地清单。'
+updated: 2026-12-18
+description: '容器交付工程进阶：深入 BuildKit LLB 并行图、缓存/密钥/绑定挂载、buildx 一次构建 amd64/arm64 多架构 OCI Index、SBOM 与 SLSA Provenance 证明、Cosign 无密钥 OIDC 签名、Trivy CI 漏洞门禁与可复现构建。'
 tags: [Docker, BuildKit, buildx, 多架构, SBOM, 供应链, 安全]
 category: Docker学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 前 10 篇把镜像、Dockerfile、Compose、部署、排障与安全都过了一遍，但真实交付还差三件事：
-> **构建要快且可复现**（BuildKit 缓存 / 构建密钥）、**镜像要能跑在别人的机器上**（多架构）、
-> **产物要能证明没被换过**（签名 / SBOM / 扫描）。这一篇把它们补齐。
+> 前 10 篇已经让你能把一套完整项目写进 Dockerfile、编排成 Compose、上线排障并做好运行期加固。但在真实的跨平台团队交付中，还差最后三块硬骨头：**构建怎么又快又不泄密**（BuildKit 挂载）、**镜像怎么在开发者的 Apple Silicon 和云端 x86/ARM 服务器上无缝通用**（多架构 OCI Index）、**上线前怎么用密码学证明这个镜像没被篡改且没有已知高危漏洞**（SBOM / Provenance / Cosign / Trivy）。这一篇把现代容器供应链工程一次补齐。
 
-## 1. BuildKit：现在默认，但你可能没用对
+---
 
-Docker 23+ 默认启用 BuildKit。它带来的不只是并行构建，还有：
+## 1. BuildKit 底层机制：为什么它不只是「快一点」
+
+Docker 23+ 默认启用 BuildKit 取代了经典构建引擎。经典构建器是逐行线性执行 Dockerfile，每行产生一层提交；而 BuildKit 先把 Dockerfile 编译成 **LLB（Low-Level Builder）有向无环图（DAG）**：
+
+1. **自动并行与死代码剪枝**：多个彼此独立的构建 stage（比如前端资源构建 stage 和后端编译 stage）会并行执行；最终产物 `FROM` 链没有引用到的 stage 会直接被跳过不构建。
+2. **文件级按需传输与内容寻址缓存**：只传输真正被 `COPY` 引用的文件增量，并按文件内容哈希（Content-Addressable）命中缓存，大幅减少无意义的层失效。
+3. **可扩展前端语法**：在 Dockerfile 首行声明 `# syntax=docker/dockerfile:1.7`，构建时会自动拉取固定版本的 Dockerfile 解析前端，保证所有开发者机器与 CI 服务器支持完全一致的高级挂载语法，不随宿主机 Docker 版本漂移。
 
 ```dockerfile
-# 语法声明：固定 frontend 版本，避免不同机器行为漂移
+# 固定前端语法版本，确保 --mount 与 COPY --link 行为跨机器一致
 # syntax=docker/dockerfile:1.7
 
-FROM node:22-alpine AS deps
+FROM node:22-alpine@sha256:9bef0ef1e268f60627da9ba7d7605e8831d5b56ad07487d24d1aa386336d1944 AS deps
 WORKDIR /app
-COPY package.json package-lock.json ./
-# 缓存挂载：npm 缓存放在构建缓存里，不写进镜像层
-RUN --mount=type=cache,target=/root/.npm \
-    npm ci --no-audit --no-fund
+COPY package.json pnpm-lock.yaml ./
+RUN corepack enable
+# 1. cache mount：把包管理器全局缓存留在 BuildKit 缓存卷中，永不落进镜像层
+# 2. secret mount：构建期临时只读挂载私有源凭据，执行完即销毁，docker history 零痕迹
+RUN --mount=type=cache,id=pnpm-store,target=/root/.local/share/pnpm/store \
+    --mount=type=secret,id=npmrc,target=/root/.npmrc \
+    pnpm install --frozen-lockfile
 
-FROM node:22-alpine AS build
+FROM node:22-alpine@sha256:9bef0ef1e268f60627da9ba7d7605e8831d5b56ad07487d24d1aa386336d1944 AS build
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
-RUN npm run build
+RUN corepack enable && pnpm build
 
-FROM node:22-alpine
+# 生产运行态优先 distroless 或精简 nonroot 镜像，剔除 shell 与包管理器
+FROM gcr.io/distroless/nodejs22-debian12:nonroot
 WORKDIR /app
 ENV NODE_ENV=production
-COPY --from=build /app/.next/standalone ./
-COPY --from=build /app/.next/static ./.next/static
-USER node
+# COPY --link 生成与父层解耦的独立层，基础镜像安全打补丁时无需重算应用层快照
+COPY --link --from=build /app/.next/standalone ./
+COPY --link --from=build /app/.next/static ./.next/static
+COPY --link --from=build /app/public ./public
 EXPOSE 3000
-CMD ["node", "server.js"]
+CMD ["server.js"]
 ```
 
-四个高频特性：
+### BuildKit 四大高频增强特性速查
 
-| 特性 | 作用 | 注意 |
-| :-- | :-- | :-- |
-| `--mount=type=cache` | 复用包管理器缓存，不落镜像层 | 缓存 key 要含 lock 文件 hash |
-| `--mount=type=secret` | 构建期读密钥，不进层历史 | 运行 `--secret id=npmrc,src=$HOME/.npmrc` |
-| `--mount=type=bind` | 只读挂载源码/脚本 | 比 `COPY` 更适合临时工具 |
-| `COPY --link` | 层独立，提升缓存命中与并行 | 需要较新 Docker |
-
-构建密钥示例（私有 npm 源）：
-
-```dockerfile
-RUN --mount=type=secret,id=npmrc,target=/root/.npmrc \
-    npm ci --no-audit --no-fund
-```
+| 特性 | 底层作用 | 典型踩坑与注意点 |
+| --- | --- | --- |
+| `--mount=type=cache` | 在构建主机/CI 缓存目录持久化包管理器下载缓存，绝不写入最终镜像层 | 多项目并发构建时建议显式指定 `id=` 避免冲突；`apt-get` 使用时需配合 `sharing=locked` 且删除 `/etc/apt/apt.conf.d/docker-clean` |
+| `--mount=type=secret` | 以内存 `tmpfs` 临时把宿主机文件（`.npmrc`、SSH Token、私有证书）挂载给单条 `RUN` | 命令行需配套 `--secret id=npmrc,src="$HOME/.npmrc"`；**严禁用 `ARG` 或 `ENV` 传密钥**，因为 `ARG` 会写进镜像历史明文泄露 |
+| `--mount=type=bind` | 只读绑定构建上下文里的脚本或目录供该 `RUN` 使用，不产生额外的 `COPY` 镜像层 | 适合读取临时构建脚本或 `go.mod` / `package.json` 做依赖计算 |
+| `COPY --link` | 将复制的文件打包成不依赖父层文件系统的独立 tar 层，直接 rebase 到新基础镜像 | 上游 `distroless` 或 `alpine` 发 CVE 补丁后，无需重新传输整个应用层，CI 推送速度倍增 |
 
 ```bash
-docker build --secret id=npmrc,src="$HOME/.npmrc" -t app:local .
+# 正确传递构建期私有 npm 源密钥（不会进入任何层或 docker history）
+docker buildx build \
+  --secret id=npmrc,src="$HOME/.npmrc" \
+  -t my-app:local \
+  --load .
 ```
 
-**别用 `ARG` 传密钥**：`ARG` 会留在镜像历史里（`docker history` 可见），`--secret` 不会。
+---
 
-## 2. 多架构：一次构建，amd64 + arm64 都能跑
+## 2. 多架构镜像：一次构建，amd64 与 arm64 无缝通吃
 
-Mac M 系列、ARM 服务器、云厂商的 Graviton 都是 arm64。单架构镜像在对方机器上会报 `exec format error`。
+如今研发团队的真实硬件已经分裂为两种主流架构：开发机多为 Apple Silicon（`linux/arm64`），线上服务器既有传统 x86（`linux/amd64`），也有性价比更高的云厂商 ARM 实例（如 AWS Graviton、阿里云倚天）。如果只构建了单一架构镜像，放到异构节点运行会立刻抛出经典报错：`exec /usr/local/bin/node: exec format error`。
+
+### 2.1 OCI Image Index（Manifest List）原理
+
+多架构镜像并不是把两套二进制硬塞进同一个大镜像里，而是利用 **OCI Image Index**（Docker 旧称 Manifest List）做了一层轻量级路由清单：
+
+1. CI 为 `linux/amd64` 和 `linux/arm64` 分别构建独立镜像并推送各自的分层 Blob 与架构 Manifest。
+2. 再推送一个顶层 `Index Manifest`（`application/vnd.oci.image.index.v1+json`），里面记录架构映射表与各自的 `@sha256:` Digest。
+3. 当不同架构的 Docker 或 containerd 拉取同一个 Tag 或 Index Digest 时，客户端会自动匹配本机 CPU 架构，只下载对应那一份镜像层，**既不浪费带宽也不涨镜像体积**。
+
+### 2.2 用 `buildx` 构建并验证多架构镜像
+
+默认的 `docker` 驱动不支持直接导出多平台清单索引，必须创建一个 `docker-container` 驱动的 builder 实例：
 
 ```bash
-# 一次性创建 builder（QEMU 模拟另一种架构；有条件用原生节点更快）
-docker buildx create --name multi --driver docker-container --use
-docker buildx inspect --bootstrap
+# 1. 创建独立容器驱动的 builder 并初始化
+docker buildx create --name multi --driver docker-container --bootstrap --use
 
-# 构建并直接推送 manifest list（多架构不能 --load 到本地）
+# 2. 构建双架构并直接推送到仓库（启用 registry 远程缓存加速 CI）
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
-  -t registry.example.com/app:1.2.3 \
+  --provenance=mode=max \
+  --sbom=true \
+  --cache-from type=registry,ref=ghcr.io/ethzzz/my-app:buildcache \
+  --cache-to type=registry,ref=ghcr.io/ethzzz/my-app:buildcache,mode=max \
+  -t ghcr.io/ethzzz/my-app:1.4.2 \
   --push .
+
+# 3. 验收 OCI Index 结构与双平台 Manifest
+docker buildx imagetools inspect ghcr.io/ethzzz/my-app:1.4.2
 ```
 
-验证：
+### 多架构实践里的三条硬规律
+
+1. **多平台不能配 `--load`**：传统本地 Docker 镜像存储（未开启 containerd image store 时）无法同时装载多架构 Index，执行 `--platform linux/amd64,linux/arm64 --load` 会直接报错；本地自测只传当前单平台加 `--load`，多架构统一用 `--push`（或 `--output type=oci,dest=image.tar`）。
+2. **警惕 QEMU 模拟编译的性能悬崖**：在 x86 GitHub Runner 上靠 QEMU 模拟 `arm64` 编译 C++/Rust/原生 Node C++ 插件，速度会比原生慢 5 到 15 倍。优化手段有两条：
+   - **原生交叉编译（最优）**：在 `FROM --platform=$BUILDPLATFORM golang:1.23 AS build` 里使用宿主机原生架构运行编译器，通过 `GOOS=$TARGETOS GOARCH=$TARGETARCH` 编译出目标架构产物，再 `COPY` 进目标架构的运行镜像（零 QEMU 开销！）。
+   - **分布式多节点 Builder**：用 `docker buildx create --append` 把一台 amd64 机器和一台 arm64 机器绑进同一个 builder，BuildKit 自动把任务分发给原生节点并行跑。
+3. **锁定基础镜像的多架构 Index Digest**：写 `FROM node:22-alpine@sha256:...` 时，必须填**顶层 OCI Index 的 Digest**（通过 `docker buildx imagetools inspect` 查到），千万别误填某单个 amd64 子 Manifest 的 Digest，否则 arm64 构建会直接拿错架构基础层。
+
+---
+
+## 3. 容器供应链安全：从「能跑起来」到「密码学可证明」
+
+SolarWinds、XZ Utils 与多起公开镜像投毒事件说明，仅靠运行期加固还不够——生产集群在拉起一个镜像之前，必须能用机器可验证的证据回答四个核心问题：
+
+| 供应链问题 | 工业标准产物 | 常用工具 | 解决的风险 |
+| --- | --- | --- | --- |
+| **里面装了什么组件？** | **SBOM**（SPDX / CycloneDX 软件物料清单） | BuildKit `--sbom=true` / Syft | 爆出 Log4j 或 OpenSSL 0-day 时，秒级检索全线哪些镜像受影响 |
+| **它从哪次提交、由谁构建？** | **SLSA Provenance**（构建溯源证明） | BuildKit `--provenance=mode=max` | 证明镜像来自受控 CI 流水线与指定 Git Commit，而非某人笔记本私自打包推送 |
+| **有没有已知高危漏洞？** | 漏洞扫描报告（SARIF / JSON） | Trivy / Grype | 在推送后、上线前自动拦截带可修复 `HIGH`/`CRITICAL` CVE 的产物 |
+| **推送后有没有被人掉包？** | 数字签名与透明日志（Sigstore） | **Cosign**（Keyless OIDC + Fulcio + Rekor） | 验证镜像 Digest 确实由指定 GitHub Actions 工作流签发且未被篡改 |
+
+### 3.1 Cosign Keyless（OIDC）签名与部署准入校验
+
+传统密钥对签名最大的运维痛点是「私钥放哪、怎么轮换、泄露怎么办」。Sigstore 的 **Keyless**（无长期私钥）机制极其优雅：CI 流水线向 GitHub OIDC 申请短期身份令牌 → 向 Fulcio 换取有效期仅 10 分钟的临时代码签名证书 → 对镜像 **不可变 Digest** 签名并写入公开不可篡改的 Rekor 透明日志 → 临时私钥随即销毁。
 
 ```bash
-docker buildx imagetools inspect registry.example.com/app:1.2.3
-# 应看到 MediaType: application/vnd.oci.image.index.v1+json
-# 以及 linux/amd64、linux/arm64 两个 manifest
+# 1. CI 构建完成后拿到不可变 Digest（严禁只签可变 tag！）
+IMAGE_DIGEST="ghcr.io/ethzzz/my-app@sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+
+# 2. 使用 Trivy 扫描已知可修复高危漏洞，命中直接阻断流水线
+trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "${IMAGE_DIGEST}"
+
+# 3. 无私钥 OIDC 签名（GitHub Actions 只需开启 id-token: write 权限）
+cosign sign --yes "${IMAGE_DIGEST}"
+
+# 4. 生产部署机 / K8s Admission Controller 拉起前强验签
+cosign verify "${IMAGE_DIGEST}" \
+  --certificate-identity="https://github.com/ethzzz/my-app/.github/workflows/release.yml@refs/tags/v1.4.2" \
+  --certificate-oidc-issuer="https://token.actions.githubusercontent.com"
 ```
 
-三个易错点：
+---
 
-1. **多平台 + `--load` 会失败**：本地镜像库只能装一个架构；要么 `--push`，要么 `--output type=oci`；
-2. QEMU 模拟编译很慢，CI 里最好用原生 arm runner 或远程 builder；
-3. 语言工具链要支持交叉（Go 用 `GOARCH`，Rust 用 target，Node/Java 多为基础镜像差异）。
-
-## 3. 供应链：从「能跑」到「可证明」
-
-交付一个镜像，至少要回答四个问题：
-
-1. 它里面有什么？（SBOM）
-2. 它从哪来、怎么构建的？（provenance）
-3. 它有没有已知漏洞？（扫描）
-4. 它是不是我签的那个？（签名）
-
-### 3.1 生成 SBOM 与 provenance
-
-BuildKit 内置：
-
-```bash
-docker buildx build \
-  --platform linux/amd64,linux/arm64 \
-  --provenance=true --sbom=true \
-  -t registry.example.com/app:1.2.3 --push .
-```
-
-产物会作为 attestation 附在 manifest 上，可用 `docker buildx imagetools inspect` 或 `cosign` 查看。
-
-### 3.2 签名与验证（cosign）
-
-```bash
-# 生成密钥（或使用 OIDC keyless）
-cosign generate-key-pair
-
-cosign sign --key cosign.key registry.example.com/app:1.2.3
-
-# 部署/拉取前验证
-cosign verify --key cosign.pub registry.example.com/app:1.2.3
-```
-
-生产建议用 **keyless（OIDC + Fulcio/Rekor）**，避免私钥管理；至少要做到「部署流水线只接受已签名 digest」。
-
-### 3.3 漏洞扫描
-
-```bash
-trivy image --severity HIGH,CRITICAL --exit-code 1 registry.example.com/app:1.2.3
-# 或 grype / docker scout
-```
-
-扫描要卡在 CI，而不是上线后才发现。**按 digest 扫描与部署**，不要用可变的 `latest`。
-
-### 3.4 基础镜像与运行用户
-
-```dockerfile
-FROM gcr.io/distroless/nodejs22-debian12
-WORKDIR /app
-COPY --from=build /app/.next/standalone ./
-USER nonroot
-```
-
-- 优先 distroless / alpine / slim，减少攻击面；
-- 非 root 运行（`USER node` / `USER 10001`）；
-- 只读根文件系统（`--read-only`）与 `--cap-drop=ALL`；
-- 固定基础镜像 digest：`FROM node:22-alpine@sha256:...`。
-
-## 4. CI 里的一条完整流水线
+## 4. 一条现代生产级 CI/CD 交付流水线骨架
 
 ```yaml
-# 伪代码，按你的 CI 语法改写
-steps:
-  - checkout
-  - docker/setup-buildx-action
-  - docker/login-action           # registry 登录
-  - docker/build-push-action:
-      platforms: linux/amd64,linux/arm64
-      push: true
-      tags: registry.example.com/app:${{ github.sha }}
-      provenance: true
-      sbom: true
-      cache-from: type=registry,ref=registry.example.com/app:buildcache
-      cache-to: type=registry,ref=registry.example.com/app:buildcache,mode=max
-  - trivy scan (HIGH/CRITICAL 失败)
-  - cosign sign (keyless)
-  - 部署：按 digest 更新 Compose/K8s
+# .github/workflows/release.yml 核心步骤示意
+permissions:
+  contents: read
+  packages: write
+  id-token: write        # Cosign Keyless OIDC 签发短期证书所需权限
+
+jobs:
+  build-scan-sign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/ethzzz/my-app:${{ github.ref_name }}
+            ghcr.io/ethzzz/my-app:sha-${{ github.sha }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=registry,ref=ghcr.io/ethzzz/my-app:buildcache
+          cache-to: type=registry,ref=ghcr.io/ethzzz/my-app:buildcache,mode=max
+
+      - name: Trivy 漏洞门禁（按不可变 Digest 扫描）
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/ethzzz/my-app@${{ steps.build.outputs.digest }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Cosign Keyless 签名（绑定不可变 Digest）
+        uses: sigstore/cosign-installer@v3
+      - run: cosign sign --yes "ghcr.io/ethzzz/my-app@${{ steps.build.outputs.digest }}"
 ```
 
-关键点：
+串联整条流水线的唯一核心纽带是 **`steps.build.outputs.digest`**——构建产出它、扫描校验它、签名绑定它、生产 Compose/K8s 部署锁定它。这样即便有人恶意覆盖了 `:1.4.2` 标签，生产节点仍然只认那个通过密码学验签的 `@sha256:...` 不可变快照。
 
-- **不可变 tag**：用 commit sha 或版本号；`latest` 只作为别名；
-- **缓存**：CI 每次都是新机器，用 registry 缓存（`type=registry`）而不是本地缓存；
-- **部署按 digest**：`app@sha256:...`，避免 tag 被覆盖导致「回滚到同名不同内容」。
+---
 
-## 5. 可复现构建
+## 5. 可复现构建：让两次构建逼近字节一致
 
-「同样的源码，构建出同样的镜像」在现实中很难 100% 做到，但可以逼近：
+做到绝对字节级可复现很难，但在工程上只需要守住五条纪律，就能消除 95% 的「上周能跑、今天重打就崩」：
 
-- 固定基础镜像 digest；
-- 锁定依赖（`package-lock.json` / `pnpm-lock.yaml` / `go.sum`）；
-- 避免在构建期执行 `apt-get update` 后不固定版本；
-- 清理时间戳/随机数（必要时用 `SOURCE_DATE_EPOCH`）；
-- 用 BuildKit 的 `--build-arg BUILDKIT_INLINE_CACHE=1` 只是缓存，不等于可复现。
+1. **基础镜像锁 Index Digest**：`FROM node:22-alpine@sha256:...`，更新靠 Renovate/Dependabot 发 PR 审计，不靠玄学自动漂移。
+2. **锁定全部依赖树**：`pnpm install --frozen-lockfile`、`npm ci`、`go build -mod=readonly`，拒绝构建期自由解析语义化版本范围。
+3. **清理包管理器不确定性**：尽量减少运行期 `apt-get install`；若必须安装，显式固定包版本并清理 `/var/lib/apt/lists/*`。
+4. **固定构建时间戳**：在 BuildKit 中传入 `--build-arg SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)`，避免 tar 层文件修改时间每次变化导致哈希不同。
+5. **用 `diffoscope` 或 `dive` 验证 rootfs 差异**：当两次构建的 Digest 略有差异时，区分究竟是 Attestation 时间戳变动，还是应用依赖真的发生了漂移。
 
-验收方式：两次构建比较镜像 digest（允许 attestation 引起的差异时，比较 rootfs diff）。
+---
 
-## 6. 常见坑
+## 6. 实战脚本：BuildKit 审计、多架构约束检查与供应链准入控制器
 
-| 现象 | 原因 | 处理 |
-| :-- | :-- | :-- |
-| arm 机器 `exec format error` | 只推了 amd64 | buildx 多平台或原生构建 |
-| 本地 `--load` 多平台失败 | 本地库不支持 manifest list | 改 `--push` |
-| 构建缓存不命中 | 先 COPY 了全部源码 | 先 copy lock 文件安装依赖，再 copy 源码 |
-| 密钥进了镜像 | 用 `ARG`/`ENV` 传 secret | `--mount=type=secret` |
-| 镜像越来越大 | 单阶段构建、缓存目录写进层 | 多阶段 + cache mount |
-| 扫描一堆漏洞 | 基础镜像太旧/太大 | 固定 digest、定期重建、distroless |
-| 部署后行为变了 | 用了可变 tag | 按 digest 部署 |
-| 签名验证失败 | 构建机与验证机 keyless 身份不一致 | 固定 OIDC issuer/identity 策略 |
+把本篇的三大核心防线写成一份零依赖、严格类型检查的可运行 TypeScript 脚本 `demo-11-buildkit-supply-chain-gate.ts`：
 
-## 小结
+1. **BuildKit Dockerfile 审计器**：检查 `# syntax=` 语法锁定、拦截用 `ARG`/`ENV` 泄露密钥的反模式、验证 `--mount=type=cache` / `secret` 与基础镜像 `@sha256:` Digest 锁定；
+2. **多架构 `buildx` 命令校验器**：拦截 `--platform` 多架构与 `--load` 的经典冲突，检查远程 Registry 缓存与 `provenance`/`sbom` 开关；
+3. **生产准入控制器（Supply Chain Admission Gate）**：对拟上线的镜像逐条校验证据链——不可变 `@sha256:` 引用、OCI Index 双架构覆盖、SBOM + SLSA Provenance 附带、Trivy 0 个可修复 `HIGH`/`CRITICAL` CVE、以及 Cosign OIDC Issuer/Identity 精确匹配，缺一不可放行！
 
-- BuildKit 的价值是缓存、密钥与 attestation，不只是「并行」；
-- 多架构用 buildx + `--push`，本地 `--load` 只适合单架构；
-- 供应链四件套：SBOM、provenance、扫描、签名，全部绑定 digest；
-- 运行侧：非 root、只读、最小基础镜像、固定 digest；
-- 「按 digest 部署」是可回滚与可验证的前提。
+保存为 `demo-11-buildkit-supply-chain-gate.ts`，直接执行 `node demo-11-buildkit-supply-chain-gate.ts` 运行：
+
+```ts
+// demo-11-buildkit-supply-chain-gate.ts
+// 零依赖严格 TypeScript 实战：BuildKit 审计 + 多架构 buildx 校验 + 供应链准入控制门禁
+import { strict as assert } from 'node:assert';
+
+function auditBuildkitDockerfile(dockerfile: string): readonly string[] {
+  const findings: string[] = [];
+  const lines = dockerfile.split('\n').map((l) => l.trim());
+
+  const firstNonEmpty = lines.find((l) => l.length > 0) ?? '';
+  if (!/^#\s*syntax=docker\/dockerfile:1(\.\d+)?/.test(firstNonEmpty)) {
+    findings.push('首行缺少 `# syntax=docker/dockerfile:1.x` 前端语法声明，跨机器 BuildKit 特性可能漂移');
+  }
+
+  for (const line of lines) {
+    if (/^(ARG|ENV)\s+[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|API_KEY|NPMRC)/i.test(line)) {
+      findings.push(`密钥泄露风险：禁止通过 ARG/ENV 传递凭据 (${line})，请改用 RUN --mount=type=secret`);
+    }
+    if (/^FROM\s+/i.test(line) && !line.includes('@sha256:')) {
+      findings.push(`基础镜像未锁定不可变 Digest：${line}`);
+    }
+  }
+
+  if (!dockerfile.includes('--mount=type=cache')) {
+    findings.push('未使用 --mount=type=cache 挂载包管理器缓存，CI 构建速度与层体积未优化');
+  }
+
+  return findings;
+}
+
+interface BuildxInvocation {
+  readonly platforms: readonly ('linux/amd64' | 'linux/arm64')[];
+  readonly outputMode: 'load' | 'push' | 'oci-tar';
+  readonly provenance: boolean;
+  readonly sbom: boolean;
+  readonly usesRegistryCache: boolean;
+}
+
+function validateBuildxCommand(cmd: BuildxInvocation): readonly string[] {
+  const errors: string[] = [];
+  if (cmd.platforms.length > 1 && cmd.outputMode === 'load') {
+    errors.push('多平台构建严禁搭配 --load（本地经典镜像库无法装载 OCI Index），请改用 --push 或 --output type=oci');
+  }
+  if (!cmd.provenance || !cmd.sbom) {
+    errors.push('生产构建应同时开启 --provenance 与 --sbom 生成供应链证明');
+  }
+  if (!cmd.usesRegistryCache) {
+    errors.push('CI 临时构建机缺少本地状态，建议配置 --cache-from/--cache-to type=registry');
+  }
+  return errors;
+}
+
+interface VulnerabilityFinding {
+  readonly cve: string;
+  readonly severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+  readonly fixable: boolean;
+}
+
+interface CosignSignature {
+  readonly digestSigned: string;
+  readonly oidcIssuer: string;
+  readonly certificateIdentity: string;
+  readonly rekorLogVerified: boolean;
+}
+
+interface ImageReleaseArtifact {
+  readonly ref: string;
+  readonly platforms: readonly string[];
+  readonly hasSbomAttestation: boolean;
+  readonly hasProvenanceAttestation: boolean;
+  readonly trivyFindings: readonly VulnerabilityFinding[];
+  readonly signature?: CosignSignature;
+}
+
+interface AdmissionPolicy {
+  readonly requiredPlatforms: readonly string[];
+  readonly trustedOidcIssuer: string;
+  readonly trustedIdentityPrefix: string;
+  readonly blockFixableHighOrCritical: boolean;
+}
+
+function evaluateSupplyChainAdmission(
+  artifact: ImageReleaseArtifact,
+  policy: AdmissionPolicy,
+): { readonly admitted: boolean; readonly reasons: readonly string[] } {
+  const reasons: string[] = [];
+
+  // 1. 强制不可变 Digest 引用
+  const digestMatch = artifact.ref.match(/@(sha256:[a-f0-9]{64})$/);
+  if (!digestMatch) {
+    reasons.push('拒绝：部署引用必须包含完整 @sha256:<64位十六进制> 不可变摘要，禁止按可变 tag 上线');
+  }
+  const actualDigest = digestMatch?.[1] ?? '';
+
+  // 2. 校验多架构覆盖
+  for (const reqPlat of policy.requiredPlatforms) {
+    if (!artifact.platforms.includes(reqPlat)) {
+      reasons.push(`拒绝：OCI Index 缺少目标架构 ${reqPlat}，在异构节点将触发 exec format error`);
+    }
+  }
+
+  // 3. 校验 SBOM 与 Provenance 证明
+  if (!artifact.hasSbomAttestation) {
+    reasons.push('拒绝：缺少 SBOM 物料清单 Attestation');
+  }
+  if (!artifact.hasProvenanceAttestation) {
+    reasons.push('拒绝：缺少 SLSA Provenance 构建溯源证明');
+  }
+
+  // 4. 校验 Trivy 漏洞门禁
+  if (policy.blockFixableHighOrCritical) {
+    const blockingCves = artifact.trivyFindings.filter(
+      (f) => f.fixable && (f.severity === 'HIGH' || f.severity === 'CRITICAL'),
+    );
+    if (blockingCves.length > 0) {
+      reasons.push(`拒绝：存在可修复高危漏洞 (${blockingCves.map((c) => c.cve).join(', ')})`);
+    }
+  }
+
+  // 5. 校验 Cosign Keyless OIDC 签名与 Rekor 透明日志
+  if (!artifact.signature) {
+    reasons.push('拒绝：镜像未经 Cosign 签名');
+  } else {
+    if (actualDigest && artifact.signature.digestSigned !== actualDigest) {
+      reasons.push('拒绝：签名绑定的 Digest 与待部署镜像 Digest 不一致（疑似标签掉包）');
+    }
+    if (artifact.signature.oidcIssuer !== policy.trustedOidcIssuer) {
+      reasons.push(`拒绝：不受信任的 OIDC Issuer (${artifact.signature.oidcIssuer})`);
+    }
+    if (!artifact.signature.certificateIdentity.startsWith(policy.trustedIdentityPrefix)) {
+      reasons.push(`拒绝：签发工作流身份不在白名单内 (${artifact.signature.certificateIdentity})`);
+    }
+    if (!artifact.signature.rekorLogVerified) {
+      reasons.push('拒绝：Rekor 透明日志校验未通过');
+    }
+  }
+
+  return { admitted: reasons.length === 0, reasons };
+}
+
+// ---------- 1. 验证 BuildKit Dockerfile 审计 ----------
+const insecureDockerfile = `
+FROM node:22-alpine
+ARG NPM_TOKEN
+ENV API_SECRET=inline-leak
+RUN npm ci
+`;
+const badDfFindings = auditBuildkitDockerfile(insecureDockerfile);
+assert.equal(badDfFindings.length, 5);
+
+const hardenedDockerfile = `
+# syntax=docker/dockerfile:1.7
+FROM node:22-alpine@sha256:9bef0ef1e268f60627da9ba7d7605e8831d5b56ad07487d24d1aa386336d1944 AS build
+RUN --mount=type=cache,target=/root/.npm --mount=type=secret,id=npmrc,target=/root/.npmrc npm ci
+FROM gcr.io/distroless/nodejs22-debian12@sha256:1111111111111111111111111111111111111111111111111111111111111111
+`;
+assert.equal(auditBuildkitDockerfile(hardenedDockerfile).length, 0);
+
+// ---------- 2. 验证多架构 buildx 约束 ----------
+const badBuildx = validateBuildxCommand({
+  platforms: ['linux/amd64', 'linux/arm64'],
+  outputMode: 'load',
+  provenance: false,
+  sbom: false,
+  usesRegistryCache: false,
+});
+assert.equal(badBuildx.length, 3);
+
+const goodBuildx = validateBuildxCommand({
+  platforms: ['linux/amd64', 'linux/arm64'],
+  outputMode: 'push',
+  provenance: true,
+  sbom: true,
+  usesRegistryCache: true,
+});
+assert.equal(goodBuildx.length, 0);
+
+// ---------- 3. 验证供应链准入控制器 ----------
+const prodPolicy: AdmissionPolicy = {
+  requiredPlatforms: ['linux/amd64', 'linux/arm64'],
+  trustedOidcIssuer: 'https://token.actions.githubusercontent.com',
+  trustedIdentityPrefix: 'https://github.com/ethzzz/my-app/.github/workflows/release.yml@',
+  blockFixableHighOrCritical: true,
+};
+
+const validDigest = 'sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b';
+const tamperedDigest = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+// 场景 A：标签被掉包、缺 arm64 且带可修复 CRITICAL CVE → 全面拦截
+const rejected = evaluateSupplyChainAdmission(
+  {
+    ref: `ghcr.io/ethzzz/my-app@${tamperedDigest}`,
+    platforms: ['linux/amd64'],
+    hasSbomAttestation: false,
+    hasProvenanceAttestation: true,
+    trivyFindings: [{ cve: 'CVE-2026-9999', severity: 'CRITICAL', fixable: true }],
+    signature: {
+      digestSigned: validDigest,
+      oidcIssuer: 'https://token.actions.githubusercontent.com',
+      certificateIdentity: 'https://github.com/evil/fork/.github/workflows/release.yml@refs/heads/main',
+      rekorLogVerified: true,
+    },
+  },
+  prodPolicy,
+);
+assert.equal(rejected.admitted, false);
+assert.equal(rejected.reasons.length, 5);
+
+// 场景 B：完整双架构 + SBOM + Provenance + 无可修复高危漏洞（允许尚无官方补丁的 unfixed）+ 验签通过 → 放行
+const admitted = evaluateSupplyChainAdmission(
+  {
+    ref: `ghcr.io/ethzzz/my-app@${validDigest}`,
+    platforms: ['linux/amd64', 'linux/arm64'],
+    hasSbomAttestation: true,
+    hasProvenanceAttestation: true,
+    trivyFindings: [{ cve: 'CVE-2026-0001', severity: 'HIGH', fixable: false }],
+    signature: {
+      digestSigned: validDigest,
+      oidcIssuer: 'https://token.actions.githubusercontent.com',
+      certificateIdentity: 'https://github.com/ethzzz/my-app/.github/workflows/release.yml@refs/tags/v1.4.2',
+      rekorLogVerified: true,
+    },
+  },
+  prodPolicy,
+);
+assert.equal(admitted.admitted, true);
+assert.equal(admitted.reasons.length, 0);
+
+console.log('✅ demo-11 全部断言通过：');
+console.log('  不安全 Dockerfile 命中:', badDfFindings.length, '条 | 规范 Dockerfile 命中: 0 条');
+console.log('  错误 buildx 命中:', badBuildx.length, '条 | 规范 buildx 命中: 0 条');
+console.log('  篡改镜像准入:', rejected.admitted, `(${rejected.reasons.length} 项阻断)`, '| 规范镜像准入:', admitted.admitted);
+```
+
+---
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| ARM 服务器或 M 系列 Mac 启动镜像报 `exec format error` | 只构建并推送了单一 `linux/amd64` 镜像 | 使用 `docker buildx build --platform linux/amd64,linux/arm64 --push` 推送 OCI Index |
+| 执行 `docker buildx build --platform linux/amd64,linux/arm64 --load` 失败 | 本地传统镜像库无法同时加载多平台 Manifest List | 多架构构建改用 `--push` 推仓库，或本地单测时只传单一本机平台 |
+| `docker history` 里出现明文私有 npm/pip Token | 使用了 `ARG` 或 `ENV` 传入构建期凭据 | 全部替换为 `RUN --mount=type=secret,id=...,target=...` 临时只读内存挂载 |
+| CI 每次构建耗时极长、缓存完全不命中 | CI Runner 每次销毁重置，本地构建缓存丢失；或先 `COPY . .` 再装依赖 | 先 `COPY` 锁文件再装依赖，并配 `--cache-from`/`--cache-to type=registry,mode=max` |
+| QEMU 模拟编译 `arm64` 慢到 CI 超时 | 全程靠指令集翻译跑编译器（尤其是 Go/Rust/C++） | 用 `FROM --platform=$BUILDPLATFORM` 原生交叉编译，或接入原生 ARM Runner / 远程 builder |
+| Cosign Keyless 验签失败报错 `identity mismatch` | 构建分支/标签或工作流文件路径与验证策略里的 `--certificate-identity` 不一致 | 按正则或固定发布工作流路径约束 `--certificate-identity-regexp` 与 `--certificate-oidc-issuer` |
+| 锁定了基础镜像 Digest 却导致另一架构构建拉错平台 | 误填了单平台子 Manifest Digest 而非顶层 OCI Index Digest | 用 `docker buildx imagetools inspect` 取顶层 Index 的 Digest 写入 `FROM` |
+| 明明没改代码，部署后线上行为却变了 | 上线引用的是可变标签（如 `:latest` 或 `:1.4`），仓库被重新覆盖推送 | 扫描、签名与生产部署全链路统一绑定 `@sha256:` 不可变 Digest |
+
+---
+
+## 验收清单
+
+- [ ] Dockerfile 首行声明 `# syntax=docker/dockerfile:1.7`，并使用 `--mount=type=cache` 与 `COPY --link` 优化构建速度与分层
+- [ ] 构建期私有凭据全部走 `--mount=type=secret`，用 `docker history --no-trunc` 验证零密钥残留
+- [ ] 能用 `docker buildx` 构建 `linux/amd64,linux/arm64` 双架构镜像并用 `imagetools inspect` 查验 OCI Index 结构
+- [ ] CI 流水线开启 `--provenance` 与 `--sbom`，并通过 Registry 远程缓存加速跨 Runner 增量构建
+- [ ] 在 CI 接入 Trivy 扫描门禁（拦截可修复 `HIGH`/`CRITICAL`）与 Cosign Keyless OIDC 签名，且部署侧按 `@sha256:` Digest 验签拉取
+- [ ] 成功在本地运行 `demo-11-buildkit-supply-chain-gate.ts` 且全部断言通过
+
+---
 
 ## 练习
 
-1. 给一个 Node 项目写多阶段 Dockerfile，要求依赖层可缓存、最终镜像非 root、体积 < 200MB。
-2. 用 `--mount=type=secret` 接入私有 npm 源，并验证 `docker history` 里看不到 token。
-3. 构建 amd64/arm64 双架构镜像推到本地 registry，用 `imagetools inspect` 验证两个 manifest。
-4. 开启 provenance + SBOM，用 `docker buildx imagetools inspect` 找到 attestation。
-5. 用 trivy 扫描并在 HIGH/CRITICAL 时让 CI 失败；修复一个基础镜像漏洞后重跑。
-6. 用 cosign 签名并按 digest 部署，再故意改 tag 指向另一镜像，验证部署侧仍按 digest 拉取。
+1. **BuildKit 密钥零残留验证**：在本地创建一个临时 `.npmrc`（填入占位测试 token），分别用 `ARG` 与 `--mount=type=secret` 构建两版测试镜像，然后执行 `docker history --no-trunc` 与 `docker image save | tar -xO | grep` 检查。
+   **自检**：确认 `ARG` 版本在 `docker history` 中直接暴露明文 token，而 `--mount=type=secret` 版本在历史与镜像层中均搜索不到任何残留。
+2. **多架构 OCI Index + Attestation 实测**：在本机起一个临时本地 Registry（`registry:2`），用 `docker buildx` 构建 `linux/amd64,linux/arm64` 双架构镜像并开启 `--sbom=true --provenance=mode=max` 推送。
+   **自检**：执行 `docker buildx imagetools inspect` 输出的 `MediaType` 为 `application/vnd.oci.image.index.v1+json`，且清单里同时包含 `amd64`、`arm64` 与对应的 `attestation-manifest`。
+3. **Trivy 漏洞门禁与基础镜像升级对比**：用 `trivy image --severity HIGH,CRITICAL --ignore-unfixed` 分别扫描一个老旧 `node:18` 完整镜像与你用 `distroless/nodejs22-debian12:nonroot` 构建的多阶段镜像。
+   **自检**：能直观看到 OS 包层的高危 CVE 数量从几十条骤降到个位数甚至 0，且退出码在清零后变为 `0`。
+4. **演练 Digest 防掉包**：在 `demo-11-buildkit-supply-chain-gate.ts` 中新增一条测试用例，传入只写 `:1.4.2`（不带 `@sha256:`）的镜像引用与一个可修复 `MEDIUM` 漏洞的镜像，验证准入控制器的放行与阻断逻辑。
+   **自检**：不带 Digest 的引用被明确阻断并输出原因，满足全部条件且仅含 `MEDIUM` 漏洞的规范 Digest 镜像顺利放行。
