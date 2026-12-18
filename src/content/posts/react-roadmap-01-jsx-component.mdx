@@ -1,210 +1,442 @@
 ---
 title: '01 · JSX 与组件模型'
 published: 2026-09-29T23:00:00+08:00
-description: 'JSX 编译成什么、组件为什么必须是纯函数、props.children 的三种用法、组合优于继承的落地写法，以及"组件拆分"到底按什么拆。'
+updated: 2026-12-18
+description: '深入理解 JSX 自动运行时编译产物、$$typeof 防 XSS 机制、组件纯函数与 StrictMode 双调用原理、props.children 与插槽组合模式、组件拆分边界，以及零依赖可跑虚拟树与纯度检测实战脚本。'
 tags: [React, JSX, 组件, 组合, createElement]
 category: React学习路线
 draft: false
 ---
 
-JSX 看起来像模板语言，其实不是。它是 `React.createElement` 的语法糖，编译后就是一堆函数调用——**理解这一点，后面几乎所有"为什么不能这么写"都能自己推出来**。
+> [!NOTE]
+> JSX 看起来像 HTML 模板，其实它**不是模板语言**，而是编译期语法糖。Babel、SWC 或 TypeScript 会把每一段尖括号直接翻译成普通 JavaScript 函数调用，产出轻量级的描述对象（React Element）。一旦建立「**JSX = 函数调用，Element = 不可变描述对象，组件 = 纯映射函数**」的心智模型，后面 90% 看似武断的规则（组件为何大写、为何不能写 `if`、为何 `0 && <List />` 会渲染出 `0`、为何渲染期不能改外部变量）都能自己推演出来。
 
-## JSX 编译成什么
+---
 
-```jsx
-const el = <button className="btn" onClick={fn}>点我</button>;
+## 1. JSX 到底编译成什么
+
+写下这一行 JSX：
+
+```tsx
+const el = (
+  <button type="button" className="btn" onClick={handleClick}>
+    点我
+  </button>
+);
 ```
 
-Babel/SWC 编译后（新版自动运行时）：
+在 React 17+ 默认启用的**自动运行时**（`jsx: "react-jsx"`）下，编译器会把它翻译成：
 
 ```js
 import { jsx as _jsx } from "react/jsx-runtime";
+
 const el = _jsx("button", {
-	className: "btn",
-	onClick: fn,
-	children: "点我",
+  type: "button",
+  className: "btn",
+  onClick: handleClick,
+  children: "点我",
 });
 ```
 
-三件事必须记住：
+而 `_jsx(...)` 返回的根本不是真实 DOM 节点，而是一个极轻的普通对象（React Element）：
 
-1. **标签名不是字符串就是变量**。`<div>` 编译成 `"div"`，`<MyComp>` 编译成 `MyComp`（变量引用）——所以组件名必须大写，小写会被当字符串传给 `createElement`，报"未知标签"。
-2. **`{}` 里是真正的 JS 表达式**，不是模板占位符。所以 `if` 语句不能直接写（语句不是表达式），要用三元或 `&&`。
-3. **`props` 是一个普通对象**，没有任何魔法。你在组件里 `props.children` 拿到的就是父组件传进来的那个值。
-
-### 容易踩的三个语法点
-
-```jsx
-// ❌ 编译错误：if 是语句不是表达式
-<div>{ if (ok) 'yes' }</div>
-
-// ✅ 三元
-<div>{ok ? 'yes' : null}</div>
-
-// ⚠️ 这个坑很经典：count 为 0 时会渲染出 "0"
-<div>{count && <List />}</div>
-
-// ✅ 显式转布尔
-<div>{count > 0 && <List />}</div>
-```
-
-`0 && x` 返回 `0`，而 React 会渲染数字 `0`（只有 `null`/`undefined`/`false`/`true` 不渲染）。这类"渲染出 `0`"的 bug 在列表计数、搜索命中数为 0 时必现。
-
-## 组件就是函数
-
-```tsx
-type Props = { title: string; children?: React.ReactNode };
-
-function Card({ title, children }: Props) {
-	return (
-		<section>
-			<h2>{title}</h2>
-			{children}
-		</section>
-	);
+```js
+{
+  $$typeof: Symbol.for("react.transitional.element"), // React 19（React 18 为 react.element）
+  type: "button",
+  key: null,
+  props: {
+    type: "button",
+    className: "btn",
+    onClick: handleClick,
+    children: "点我",
+  },
 }
 ```
 
-**关键约束：组件必须是纯函数。** 同样的 props 和 state，必须返回同样的 UI。渲染期间不能：
+### 三个直接推论与 `$$typeof` 的安全机制
 
-- 改外部变量（`let count = 0` 在组件外，渲染时 `count++`）
-- 发请求、写 localStorage、改 document.title
-- 用 `Math.random()` / `Date.now()` 直接决定渲染结果（会导致两棵树不一致）
+1. **首字母大小写决定 `type` 是字符串还是变量引用**：`<div>` 编译成 `"div"`（宿主元素），`<Button>` 编译成 `Button`（函数变量）。如果你写了小写 `<myCard />`，编译器会传 `"myCard"` 字符串，浏览器只把它当成未知 HTML 标签，你的组件函数压根不会被调用。
+2. **花括号 `{}` 里只能放 JS 表达式，不能放语句**：因为 `{...}` 编译后就是对象字面量的属性值或函数参数，所以 `if` / `for` 语句无法出现在参数位，必须使用三元运算符、`&&`、`.map()` 或提前在函数体计算好变量。
+3. **`$$typeof` 使用全局 Symbol 防止 JSON 注入 XSS**：为什么 React 非要挂一个 `Symbol.for(...)` 字段？假设后端接口被攻破，返回了一段恶意构造的 JSON `{ "type": "script", "props": { "dangerouslySetInnerHTML": ... } }`，并且前端不小心直接 `{serverData}` 渲染它。因为 **JSON 永远无法序列出 JavaScript `Symbol`**，React 渲染器检查 `element.$$typeof` 不匹配就会直接拒绝把它当作 React Element 渲染，从根源阻断了这类对象伪造攻击。
 
-为什么要求这么严？因为**React 可能多次调用你的组件**：
+### 最经典的渲染陷阱：`0 && <List />`
 
-- 开发环境的 StrictMode 会故意双调用，帮你提前发现不纯；
-- 并发渲染下，渲染可能被中断后重来；
-- 父组件重渲染就会重新调用子组件。
+React 对子节点有明确的渲染规则：
 
-不纯的组件在这些场景下会出双倍请求、双倍副作用、随机数闪烁。**"纯"不是道德要求，是运行时的硬性前提。**
-
-> 副作用不是不能做，是必须放在事件处理函数或 `useEffect` 里——那才是渲染之外的地方。
-
-## props.children：组合的主要入口
-
-`children` 是 React 组合模型的基石，它能让你在不引入继承、不引入配置对象的情况下扩展组件：
+| 子节点值 | React 渲染结果 | 原因 |
+| --- | --- | --- |
+| `null` / `undefined` / `true` / `false` | 忽略，不输出任何节点 | 方便做条件渲染 |
+| `""`（空字符串） | 空文本 | 无可见内容 |
+| `0` / `NaN` | **真实渲染出文本 `"0"` / `"NaN"`** | 数字属于合法可渲染内容，不能被当作逻辑假丢弃 |
 
 ```tsx
-// 1) 直接嵌内容
-<Card title="订单">
-	<p>共 3 件</p>
-</Card>
+// ❌ 当 items.length === 0 时，JS 短路返回 0，页面上会凭空多出一个 "0"
+<div>{items.length && <ItemList items={items} />}</div>
 
-// 2) 用 slot 做具名插槽（本质还是 props，只是值是 JSX）
-<Layout
-	header={<Header />}
-	sidebar={<Nav />}
->
-	<Main />
-</Layout>
+// ✅ 显式转为布尔值，false 会被 React 安全忽略
+<div>{items.length > 0 && <ItemList items={items} />}</div>
 
-// 3) 函数作为 children（渲染回调，需要时再传数据）
-<MouseTracker>
-	{({ x, y }) => <p>{x}, {y}</p>}
-</MouseTracker>
+// ✅ 或者直接用三元处理空状态
+<div>{items.length > 0 ? <ItemList items={items} /> : <EmptyState />}</div>
 ```
 
-第二种写法没有 `children` 关键字的特殊性——**`header` 就是一个普通 prop，只是值是 JSX 元素**。想明白这一点，就不需要"插槽"这个概念了。
+---
 
-## 组合优于继承
+## 2. 组件即纯函数：为什么「纯」是运行时的硬前提
 
-React 官方明确不推荐用继承复用 UI。原因：继承耦合的是"实现"，组合耦合的是"接口"，而 UI 的变化方向恰恰是实现。
-
-```tsx
-// ❌ 继承：Dialog 的所有内部细节都被 AlertDialog 继承，改不动
-class AlertDialog extends Dialog { ... }
-
-// ✅ 组合：行为（弹窗）和内容（警告文案）解耦
-<Dialog open={open} onClose={close} title="确认删除">
-	<p>删除后不可恢复，确定吗？</p>
-	<Button onClick={close}>取消</Button>
-	<Button danger onClick={confirm}>删除</Button>
-</Dialog>
-```
-
-如果确实需要共享行为逻辑（不是 UI 结构），用**自定义 Hook**——它就是 React 世界里替代"多重继承"的东西（见 07）。
-
-## 组件该按什么拆
-
-新手按"HTML 结构"拆，老手按"变化的原因"拆。三条可操作的判据：
-
-1. **拆出会被复用的**：超过一次使用，或预计会被别的页面用。
-2. **拆出会独立变化的**：列表项和列表容器变化频率不同（一个随数据变，一个随布局变），就该分开。
-3. **拆出能独立测试的**：一段有分支的渲染逻辑，单独成组件后才好写测试。
-
-反过来，**不要为了"文件短"而拆**。一个 80 行、只服务一个页面的组件，拆成 5 个文件只会增加跳转成本。判断标准是：*这个组件的 props 是不是多到需要写 3 个 interface 才说得清*——那说明边界画错了。
-
-## 一个完整的组件写法样板
-
-把上面所有规则揉在一起，这是本路线后面所有代码的风格基线：
+在 React 中，函数组件接收 `props`（并结合挂载在 Fiber 节点上的 `state`），返回描述界面长什么样的 React Element 树：
 
 ```tsx
 import type { ReactNode } from "react";
 
-type ButtonProps = {
-	variant?: "primary" | "ghost" | "danger";
-	loading?: boolean;
-	children: ReactNode;
-	onClick?: () => void;
+type CardProps = {
+  title: string;
+  children?: ReactNode;
 };
 
-export function Button({
-	variant = "primary",
-	loading = false,
-	children,
-	onClick,
-}: ButtonProps) {
-	return (
-		<button
-			type="button"
-			className={`btn btn-${variant}`}
-			disabled={loading}
-			onClick={onClick}
-		>
-			{loading ? "处理中…" : children}
-		</button>
-	);
+export function Card({ title, children }: CardProps) {
+  return (
+    <section className="card">
+      <h2>{title}</h2>
+      {children}
+    </section>
+  );
 }
 ```
 
-注意几个细节，都是"生产环境才会疼"的点：
+React 要求组件在 **Render 阶段**严格保持纯函数特性（相同的输入永远产出相同的输出，且不产生可观测的外部副作用）。在渲染体顶层**禁止**做三件事：
 
-- `type="button"` 必须显式写。不写默认是 `submit`，放进表单里点一下就把表单提交了——这是最经典的"按钮点了页面刷新"。
-- 默认值写在解构里（`variant = "primary"`），不用 `defaultProps`（函数组件已废弃）。
-- 类型用 `type` 而不是 `interface`：`type` 能写联合类型，且不会被声明合并污染。
-- `children: ReactNode` 而不是 `JSX.Element`：后者不接受字符串、数字、`null`。
+1. **修改外部可变变量**：例如在模块顶层写 `let seq = 0;` 然后渲染时 `seq += 1`。
+2. **触发外部系统副作用**：发 `fetch` 请求、写 `localStorage`、改 `document.title`、注册全局监听。
+3. **直接把非确定性值写入渲染结果**：例如用 `Math.random()` 生成 `key`，或直接用 `Date.now()` 决定 SSR/客户端水合文本。
 
-## 常见坑
+**底层为什么必须这么苛刻？**
 
-| 现象 | 根因 | 解法 |
-|---|---|---|
-| `Warning: React.jsx: type is invalid` | 组件名小写，或 import 写错（默认导出 vs 具名） | 首字母大写；检查 `import { X }` / `import X` |
-| 页面莫名渲染出一个 `0` | `{count && ...}` 中 count 为 0 | `{count > 0 && ...}` 或 `{!!count && ...}` |
-| 点击按钮页面刷新 | `<button>` 默认 `type="submit"` | 显式 `type="button"` |
-| 组件渲染两次、请求发两次 | StrictMode 双调用；或组件不纯 | 先确认是开发环境，再把副作用挪出渲染期 |
-| 返回相邻两个元素报错 | 多根节点 | 用 Fragment 包裹，或 `<>...</>` |
-| `key` 写在自定义组件里但无效 | key 必须写在**数组元素**上，不能透传 | 在 map 的那一层加 key |
+- **开发环境 StrictMode 故意双调用**：React 在开发模式会把每个组件渲染函数连续调用两次，并丢弃第一次的返回值——专门用来把「依赖外部计数器自增」或「渲染期原地 push 数组」这类不纯代码提前炸出来。
+- **并发渲染允许中断与重算**：在 React 18/19 并发模式下，低优先级的树渲染计算进行到一半时，如果用户敲了键盘，React 可以直接丢弃半成品树，先响应输入，稍后再从头重新调用你的组件函数。
+- **React Compiler（React 19 自动记忆化）的前提**：编译器之所以敢自动缓存组件与 JSX 子树，全靠假定组件遵循纯函数与不可变规则。
 
-## 拦路的几道题
+> [!TIP]
+> 副作用不是不能做，而是要放在**渲染之外**的时机：用户触发的副作用放事件处理函数（`onClick` / `onSubmit`），需要与外部系统保持同步的副作用放 `useEffect`（见 [05 · Hooks 基础](/blog/posts/react-roadmap-05-hooks-basic/)）。
 
-1. 把 `<div className={styles.box}>{items.length && <List />}</div>` 在 `items` 为空时的输出写出来，并说明为什么。
-2. 写出 `<Modal title="x" open>正文</Modal>` 编译后的 `jsx()` 调用（含 `open` 为 `true`）。
-3. 下面这个组件为什么在 StrictMode 下会打印两次，怎么改才对？
+---
+
+## 3. 组合模型：`children`、具名插槽与渲染回调
+
+React 官方从一开始就明确**组合优于继承**。继承耦合的是父类的内部实现细节，一旦弹窗既要支持警告图标又要支持表单校验，类继承树会迅速膨胀失控；而组合只耦合清晰的接口边界。
 
 ```tsx
-function Bad() {
-	console.log("render");
-	localStorage.setItem("seen", String(Date.now()));
-	return <p>hi</p>;
+import type { ReactNode } from "react";
+
+type DialogProps = {
+  open: boolean;
+  title: string;
+  headerExtra?: ReactNode; // 具名插槽：本质就是一个值为 ReactNode 的普通 prop
+  footer?: ReactNode;      // 具名插槽
+  children: ReactNode;     // 默认主内容区
+  onClose: () => void;
+};
+
+export function Dialog({
+  open,
+  title,
+  headerExtra,
+  footer,
+  children,
+  onClose,
+}: DialogProps) {
+  if (!open) return null;
+  return (
+    <div role="dialog" aria-modal="true" className="dialog-backdrop">
+      <header className="dialog-header">
+        <h3>{title}</h3>
+        <div className="dialog-header-actions">
+          {headerExtra}
+          <button type="button" onClick={onClose} aria-label="关闭">
+            ×
+          </button>
+        </div>
+      </header>
+      <div className="dialog-body">{children}</div>
+      {footer ? <footer className="dialog-footer">{footer}</footer> : null}
+    </div>
+  );
 }
 ```
 
-4. 有一个 `Dialog` 需要支持"标题右侧有操作按钮"和"底部有额外内容"，用组合写出来，不要加 `showActions` 这类布尔 prop。
-5. 判断：把一个大表单拆成 6 个子组件，一定更好维护吗？说出反例。
+三种组合手法各自适用场景：
 
-**自检标准**：第 1 题能说出"渲染出 `0`"；第 3 题能说出"写 localStorage 是副作用，应放进 effect 或用事件触发"，并知道生产环境不会双调用。
+| 组合模式 | 写法 | 最佳场景 |
+| --- | --- | --- |
+| **默认容器组合** | `<Card><p>内容</p></Card>` | 通用容器、布局外壳、弹窗主体 |
+| **具名插槽（JSX Prop）** | `<Dialog headerExtra={<Badge />} footer={<Actions />}>` | 多区域固定结构布局，替代一堆 `showXxx` 布尔开关 |
+| **Render Props（函数子元素）** | `<List items={rows}>{(row) => <Row item={row} />}</List>` | 子组件掌握内部数据/坐标/虚拟列表窗口，由调用方决定怎么画 |
+
+而且「具名插槽」顺带还附赠一个隐藏性能红利：**通过 `children` 或 JSX prop 传入的子元素是在父组件里创建好的**——当外层布局组件自身的局部状态（比如侧边栏折叠、滚动条位置）变化导致布局重渲染时，调用方传进来的 `children` 引用完全没变，React 会直接复用整棵 `children` 子树，跳过不必要的重渲染！
+
+---
+
+## 4. 组件拆分的工程判据与 React 19 基线样板
+
+新手容易按「文件行数」机械拆分，把一个 80 行的页面硬拆成 6 个互相透传 10 个 prop 的碎片文件；老手则按**变化原因与复用边界**来拆：
+
+1. **独立复用边界**：至少两个页面会用到，或属于设计系统基础原语（Button、Modal、EmptyState）。
+2. **独立变化频率**：例如表单容器状态很少变，但里面的高频输入框每秒触发十几次更新——把高频变化部分拆成独立子组件，把状态关进小笼子里（State Colocation）。
+3. **独立条件/测试分支**：复杂的权限态、空态、错误态或业务规则分支，拆出来后单测只需喂入纯 `props` 即可验证。
+
+反面信号：**当你发现一个组件需要接收 12 个以上的 props，或者一半的 props 只是原封不动往下传给孙子组件时**，说明拆分边界画错了——应考虑用 `children` 组合拍平层级。
+
+### React 19 + TypeScript 生产级基础组件样板
+
+注意 React 19 的一项重要变化：**`ref` 已经直接作为普通 prop 传递，不再需要用 `forwardRef` 包裹**；同时函数组件彻底移除了 `defaultProps`，统一使用 ES 参数解构默认值。
+
+```tsx
+import type { ComponentPropsWithoutRef, ReactNode, Ref } from "react";
+
+type ButtonVariant = "primary" | "ghost" | "danger";
+
+type ButtonProps = {
+  variant?: ButtonVariant;
+  loading?: boolean;
+  ref?: Ref<HTMLButtonElement>;
+  children: ReactNode;
+} & Omit<ComponentPropsWithoutRef<"button">, "children">;
+
+export function Button({
+  variant = "primary",
+  loading = false,
+  type = "button", // 显式默认 button，防止放进 <form> 里误触发表单整页提交！
+  disabled,
+  className = "",
+  ref,
+  children,
+  ...rest
+}: ButtonProps) {
+  return (
+    <button
+      ref={ref}
+      type={type}
+      disabled={loading || disabled}
+      aria-busy={loading || undefined}
+      className={`btn btn-${variant} ${className}`.trim()}
+      {...rest}
+    >
+      {loading ? "处理中…" : children}
+    </button>
+  );
+}
+```
+
+---
+
+## 5. 实战脚本：手写最小 JSX 运行时、XSS 防护与 StrictMode 纯度检测器
+
+下面这份零依赖、严格类型检查的 TypeScript 脚本 `demo-01-jsx-vnode-purity-sim.ts` 完整模拟了本篇的四个底层机制：
+
+1. `jsx()` 与 `Fragment` 构造带全局 Symbol `$$typeof` 的不可变 React Element；
+2. 渲染器校验证书 `$$typeof`，拦截伪造的纯 JSON 恶意节点（模拟防 XSS）；
+3. 精确复现 `0 && <List />` 渲染出文本 `"0"` 与 `false` / `null` 被忽略的差异；
+4. 实现一个 `renderWithStrictMode()`，通过双调用比较输出与外部环境快照，精准捕获渲染期修改外部变量的不纯组件！
+
+保存为 `demo-01-jsx-vnode-purity-sim.ts`，直接执行 `node demo-01-jsx-vnode-purity-sim.ts` 运行：
+
+```ts
+// demo-01-jsx-vnode-purity-sim.ts
+// 零依赖严格 TypeScript 实战：最小 JSX 运行时 + $$typeof XSS 防护 + StrictMode 纯度检测
+import { strict as assert } from 'node:assert';
+
+const REACT_TRANSITIONAL_ELEMENT = Symbol.for('react.transitional.element');
+const REACT_FRAGMENT = Symbol.for('react.fragment');
+
+type ChildValue = VNode | string | number | boolean | null | undefined | readonly ChildValue[];
+type ComponentFn<P extends Record<string, unknown> = Record<string, unknown>> = (props: P) => ChildValue;
+type ElementType = string | typeof REACT_FRAGMENT | ComponentFn<Record<string, unknown>>;
+
+interface VNode {
+  readonly $$typeof: symbol;
+  readonly type: ElementType;
+  readonly key: string | null;
+  readonly props: Readonly<Record<string, unknown>>;
+}
+
+function jsx<P extends Record<string, unknown>>(
+  type: string | typeof REACT_FRAGMENT | ComponentFn<P>,
+  props: P & { readonly children?: ChildValue },
+  key: string | null = null,
+): VNode {
+  return Object.freeze({
+    $$typeof: REACT_TRANSITIONAL_ELEMENT,
+    type: type as ElementType,
+    key,
+    props: Object.freeze({ ...props }),
+  });
+}
+
+function isValidElement(value: unknown): value is VNode {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { $$typeof?: unknown }).$$typeof === REACT_TRANSITIONAL_ELEMENT
+  );
+}
+
+function renderToMarkup(node: unknown, strictMode = false): string {
+  if (node === null || node === undefined || typeof node === 'boolean') {
+    return '';
+  }
+  if (typeof node === 'string' || typeof node === 'number') {
+    // 关键语义：数字 0 会变成 "0"，不会被当作 falsy 忽略！
+    return String(node);
+  }
+  if (Array.isArray(node)) {
+    return node.map((item) => renderToMarkup(item, strictMode)).join('');
+  }
+  if (!isValidElement(node)) {
+    // 伪造的 JSON 对象缺少 Symbol $$typeof，直接拒绝渲染防止 XSS 注入
+    throw new Error('SECURITY_BLOCK: 检测到非法 React Element（缺少 $$typeof Symbol）');
+  }
+
+  if (node.type === REACT_FRAGMENT) {
+    return renderToMarkup(node.props.children, strictMode);
+  }
+
+  if (typeof node.type === 'function') {
+    const first = node.type(node.props);
+    if (strictMode) {
+      // 模拟 React 开发态 StrictMode：双调用组件函数，验证纯函数幂等性
+      const second = node.type(node.props);
+      const firstMarkup = renderToMarkup(first, strictMode);
+      const secondMarkup = renderToMarkup(second, strictMode);
+      if (firstMarkup !== secondMarkup) {
+        throw new Error(`IMPURE_COMPONENT: 组件 ${node.type.name || 'Anonymous'} 在双调用时产出不一致 (${firstMarkup} vs ${secondMarkup})`);
+      }
+      return secondMarkup;
+    }
+    return renderToMarkup(first, strictMode);
+  }
+
+  // 宿主标签渲染
+  const attrPairs: string[] = [];
+  for (const [k, v] of Object.entries(node.props)) {
+    if (k === 'children' || v === undefined || v === false || typeof v === 'function') continue;
+    const attrName = k === 'className' ? 'class' : k;
+    attrPairs.push(v === true ? attrName : `${attrName}="${String(v)}"`);
+  }
+  const attrs = attrPairs.length > 0 ? ` ${attrPairs.join(' ')}` : '';
+  const inner = renderToMarkup(node.props.children, strictMode);
+  return `<${node.type}${attrs}>${inner}</${node.type}>`;
+}
+
+// ---------- 1. 验证 0 && <List /> 陷阱与显式布尔修复 ----------
+const emptyCount = 0;
+const buggyZeroTree = jsx('div', {
+  className: 'box',
+  children: emptyCount && jsx('ul', { children: jsx('li', { children: 'item' }) }),
+});
+assert.equal(renderToMarkup(buggyZeroTree), '<div class="box">0</div>');
+
+const safeZeroTree = jsx('div', {
+  className: 'box',
+  children: emptyCount > 0 && jsx('ul', { children: jsx('li', { children: 'item' }) }),
+});
+assert.equal(renderToMarkup(safeZeroTree), '<div class="box"></div>');
+
+// ---------- 2. 验证 $$typeof 防 JSON 伪造 XSS ----------
+const forgedJsonNode = JSON.parse(
+  '{"type":"script","props":{"children":"alert(1)"}}',
+) as unknown;
+assert.throws(
+  () => renderToMarkup(forgedJsonNode),
+  /SECURITY_BLOCK/,
+);
+
+// ---------- 3. 验证具名插槽组合 + Fragment ----------
+function Dialog(props: { readonly title: string; readonly headerExtra?: ChildValue; readonly children?: ChildValue }) {
+  return jsx(REACT_FRAGMENT, {
+    children: [
+      jsx('header', { children: [jsx('h3', { children: props.title }), props.headerExtra] }),
+      jsx('main', { children: props.children }),
+    ],
+  });
+}
+
+const dialogTree = jsx(Dialog, {
+  title: '确认删除',
+  headerExtra: jsx('span', { className: 'badge', children: '高危' }),
+  children: jsx('p', { children: '删除后不可恢复' }),
+});
+assert.equal(
+  renderToMarkup(dialogTree, true),
+  '<header><h3>确认删除</h3><span class="badge">高危</span></header><main><p>删除后不可恢复</p></main>',
+);
+
+// ---------- 4. 验证 StrictMode 双调用捕获不纯组件 ----------
+let leakedCounter = 0;
+function ImpureCounterBadge() {
+  leakedCounter += 1; // 渲染期修改外部可变状态！
+  return jsx('span', { children: `render#${leakedCounter}` });
+}
+
+assert.throws(
+  () => renderToMarkup(jsx(ImpureCounterBadge, {}), true),
+  /IMPURE_COMPONENT/,
+);
+
+function PureCounterBadge(props: { readonly count: number }) {
+  return jsx('span', { children: `count=${props.count}` });
+}
+assert.equal(renderToMarkup(jsx(PureCounterBadge, { count: 3 }), true), '<span>count=3</span>');
+
+console.log('✅ demo-01 全部断言通过：JSX 编译对象、0&&陷阱、$$typeof防XSS、插槽组合与StrictMode纯度检测均验证完成');
+```
+
+---
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| `Warning: React.jsx: type is invalid` | 组件首字母小写被编成字符串，或默认导出与具名导出混用 | 组件名严格 PascalCase；核对 `export function X` 与 `import { X }` |
+| 列表为空时页面角落凭空渲染出数字 `0` | `{items.length && <List />}` 中 `0` 被短路返回且数字会渲染 | 改为 `{items.length > 0 && <List />}` 或三元表达空状态 |
+| 点表单里的普通操作按钮导致整页刷新 | `<button>` 在表单内默认 `type="submit"` | 封装基础组件默认 `type="button"`，只有真正提交按钮显式写 `type="submit"` |
+| 开发环境组件打印两遍、外部数组被 push 两次 | StrictMode 故意双调用渲染函数暴露不纯代码 | 严禁在渲染期修改外部状态或发副作用，副作用迁入事件或 `useEffect` |
+| JSX 返回两个同级标签报语法错误 | JSX 表达式只能编译成单个 `_jsx(...)` 返回值 | 用 `<>...</>` 或 `<Fragment key={...}>` 包裹 |
+| 子组件接收不到 `props.key` 且控制台告警 | `key` 是协调器保留字，不进入子组件 `props` 对象 | `key` 写在 `.map()` 最外层元素上；子组件需要 id 另传 `id={item.id}` |
+| React 19 新项目还在到处套 `forwardRef` | 沿用了 React 18 旧习惯 | React 19 直接在 props 中解构 `ref` 并透传给宿主元素 |
+
+---
+
+## 验收清单
+
+- [ ] 能不看文档把一段带属性与子元素的 JSX 手写成 `react/jsx-runtime` 的 `_jsx(...)` 调用
+- [ ] 能解释 `$$typeof` 为何用 `Symbol.for(...)` 而非普通字符串（防范 JSON 注入伪造元素）
+- [ ] 能解释为什么 `{count && <List />}` 在 `count === 0` 时渲染出 `"0"`，并在代码中统一用显式布尔判断
+- [ ] 能说明开发环境 StrictMode 双调用组件的底层目的，以及并发渲染为何要求组件函数绝对纯
+- [ ] 能用 `children` + 具名 JSX prop 重构充斥着 `showHeader`/`showFooter` 布尔开关的臃肿弹窗组件
+- [ ] 成功在本地运行 `demo-01-jsx-vnode-purity-sim.ts` 且全部断言通过
+
+---
+
+## 练习
+
+1. **手写 JSX 编译产物与 `0` 陷阱排查**：把 `<Modal title="删除" open>{items.length && <List />}</Modal>` 手写翻译成 `_jsx()` 调用，并指出当 `items = []` 时页面会出现什么现象及两种改法。
+   **自检**：能写出 `open: true` 显式布尔属性与 `children` 属性，并准确说出空数组会渲染出数字 `0`，改法为 `items.length > 0 && ...` 或三元表达式。
+2. **修复不纯组件**：下面这段代码在 StrictMode 下会触发两次写入与时间闪烁，请指出两处不纯之处并给出符合 React 模型的改写：
+   ```tsx
+   let renderTimes = 0;
+   function Greeting() {
+     renderTimes += 1;
+     localStorage.setItem("lastVisit", String(Date.now()));
+     return <p>第 {renderTimes} 次访问</p>;
+   }
+   ```
+   **自检**：能指出模块变量自增与渲染期写 `localStorage` 两处问题；把持久化移到 `useEffect` 或事件回调，把展示次数改成受控状态或外部传入 `props`。
+3. **用组合重构配置爆炸的弹窗**：给一个 `Dialog` 组件设计支持「标题栏右侧自定义标签」「主体内容」「底部自定义按钮区」的 TypeScript 类型与实现，禁止出现 `showFooter` / `confirmText` 等配置布尔开关。
+   **自检**：调用方能自由传入任意 ReactNode 到 `headerExtra`、`children` 与 `footer`，且 `Button` 默认携带 `type="button"`。
+4. **扩展纯度检测脚本**：在 `demo-01-jsx-vnode-purity-sim.ts` 中新增一个使用 `Math.random()` 的不纯组件测试用例，运行脚本验证 `renderToMarkup(..., true)` 能将其稳定拦截。
+   **自检**：执行 `node demo-01-jsx-vnode-purity-sim.ts` 时新增的 `assert.throws(..., /IMPURE_COMPONENT/)` 通过且退出码为 `0`。
 
 ## 下一步
 
-组件会写了，接下来是最容易写错的地方：**状态放哪、什么时候该更新**。02 讲"状态归属"，03 讲"什么时候会重渲染"——这两篇是后面所有 bug 的解药。
+组件与 JSX 的运行机制已经打通，接下来最容易写出结构债的问题是：**状态该归谁管、什么时候不该存 state、为什么 `setState` 后值没立刻变**——进入 [02 · Props、State 与单向数据流](/blog/posts/react-roadmap-02-props-state/)。

@@ -1,220 +1,380 @@
 ---
 title: '11 · 路由与 URL 状态'
 published: 2026-10-05T00:00:00+08:00
-description: 'URL 即状态、useSearchParams 的正确用法、路由表设计、数据路由与 loader、代码分割与懒加载边界、错误路由与 404、路由层的权限控制，以及"筛选没进 URL"带来的三个长期债务。'
+updated: 2026-12-18
+description: '掌握 SPA 路由架构核心：URL 即状态与 useSearchParams 合并更新、replace 防历史栈污染、嵌套布局与分层 errorElement、数据路由 loader 结合 TanStack Query 预热缓存、按路由懒加载边界，以及前端路由守卫绝非安全边界。'
 tags: [React, 路由, ReactRouter, URL状态, 代码分割]
 category: React学习路线
 draft: false
 ---
 
-路由不只是"切换页面"。在单页应用里，**URL 是唯一能持久、可分享、可回退的状态载体**。把状态放进 URL，很多功能几乎是白送的；不放进 URL，就要自己造轮子，而且造不好。
+> [!NOTE]
+> 在单页应用（SPA）里，路由绝不只是「点一下链接换一个组件」。**URL 是浏览器原生提供的、唯一同时具备「刷新持久」「可复制分享」「支持前进后退历史栈」三大能力的免费状态载体**。凡是把列表筛选、排序、分页和 Tab 藏进组件 `useState` 里的项目，日后都会被迫手写一堆补丁去补这三件事。这一篇把 URL 状态、数据路由预热、代码分割粒度与权限安全边界一次讲透。
 
-## URL 即状态：三个白送的能力
+---
+
+## 1. URL 即状态：三项白送的能力与更新铁律
+
+假设列表页地址为 `/tasks?status=todo&page=2&q=auth`：
+
+1. **刷新零丢失**：用户按 F5 或误关重开标签页，依然精准停在第 2 页的待办筛选结果；
+2. **所见即所得可分享**：把链接粘贴给测试或同事，对方点开看到完全一致的筛选视图，无需截图加文字解释「你先点左上角选待办再翻第 2 页」；
+3. **浏览器后退符合直觉**：切换状态或翻页生成一条合理历史记录，点后退立刻回到上一页结果。
+
+### 什么进 URL，什么绝不进 URL？
+
+| 放进 URL (`useSearchParams`) | 留在局部 `useState` / 内存 |
+| --- | --- |
+| 筛选条件、排序字段/方向、分页页码与每页条数、已提交搜索词、当前 Tab、抽屉/详情实体 ID | 搜索框尚未提交的实时拼音草稿、表单校验错误、按钮 Hover、动画开关、敏感令牌（Token 严禁放 URL Query，会留在日志和 Referer 里泄露！） |
+
+### 两大高频陷阱：`setParams` 覆盖抹除 & 历史栈爆炸
+
+1. **永远基于 `prev` 合并更新，不要传全新对象覆盖**：写 `setParams({ page: "3" })` 会把原有的 `status=todo&q=auth` 全部抹掉！并且当修改筛选条件（如 `status` 或 `q`）时，**必须顺手把 `page` 重置为 `1`**，否则原本在第 5 页、新筛选只有 3 条数据时直接看到空页面！
+2. **高频更新用 `{ replace: true }`**：「输入即筛选」场景下如果每次防抖更新都 `push` 历史栈，用户想返回上一页得狂按 15 次浏览器后退键。连续调整型参数应使用 `replace: true` 覆盖当前历史条目。
 
 ```tsx
-// 一个列表页：/tasks?status=todo&page=2&q=bug
-const [params, setParams] = useSearchParams();
-const status = params.get("status") ?? "all";
-const page = Number(params.get("page") ?? 1);
-const q = params.get("q") ?? "";
+import { useCallback, useMemo } from "react";
+import { useSearchParams } from "react-router-dom";
+
+export function useUrlFilters<T extends Record<string, string>>(defaults: T) {
+  const [params, setParams] = useSearchParams();
+
+  const values = useMemo(() => {
+    const out = { ...defaults };
+    for (const key of Object.keys(defaults) as (keyof T)[]) {
+      const raw = params.get(String(key));
+      if (raw !== null && raw !== "") {
+        out[key] = raw as T[keyof T];
+      }
+    }
+    return out;
+  }, [params, defaults]);
+
+  const patch = useCallback(
+    (
+      changes: Partial<Record<keyof T, string | null>>,
+      options?: { readonly replace?: boolean; readonly resetPage?: boolean },
+    ) => {
+      setParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          for (const [k, v] of Object.entries(changes)) {
+            const defaultVal = defaults[k as keyof T];
+            // 空值或等于默认值时直接删掉参数，保持 URL 干净可读！
+            if (v === null || v === "" || v === defaultVal) {
+              next.delete(k);
+            } else {
+              next.set(k, v);
+            }
+          }
+          if (options?.resetPage) {
+            next.delete("page");
+          }
+          return next;
+        },
+        { replace: options?.replace ?? false },
+      );
+    },
+    [setParams, defaults],
+  );
+
+  return { values, patch, reset: () => setParams({}, { replace: false }) };
+}
 ```
 
-放进 URL 之后自动获得：
+---
 
-1. **刷新不丢**——用户 F5 或误刷新，回来还是那一页；
-2. **可分享**——把链接发给同事，他看到的是同一个筛选结果；
-3. **后退可用**——浏览器后退键符合直觉（改筛选 = 产生一条历史记录）。
+## 2. 嵌套路由、分层错误兜底与数据路由 `loader` 预热
 
-**什么该进 URL**：筛选、分页、排序、tab、搜索词、展开的详情 id。
-**什么不该进 URL**：输入框里还没提交的字符、弹窗动画状态、hover、临时校验错误。
-
-### 更新要"合并"而不是"覆盖"
+现代 React Router（v6.4+ / v7）的核心进化是把「布局嵌套」「局部错误边界」与「导航期数据预热」融进同一棵路由树：
 
 ```tsx
-// ❌ 会把 status 之外的参数全清掉
-setParams({ page: "3" });
+import { createBrowserRouter, Navigate, type LoaderFunctionArgs } from "react-router-dom";
+import { queryClient } from "./queryClient";
+import { taskKeys, api } from "./api/tasks";
 
-// ✅ 合并，且删除空值
-function patchParams(patch: Record<string, string | null>) {
-	setParams(prev => {
-		const next = new URLSearchParams(prev);
-		for (const [k, v] of Object.entries(patch)) {
-			if (v === null || v === "") next.delete(k);
-			else next.set(k, v);
-		}
-		return next;
-	}, { replace: false });
+async function taskListLoader({ request }: LoaderFunctionArgs) {
+  const url = new URL(request.url);
+  const params = {
+    page: Number(url.searchParams.get("page") ?? 1),
+    limit: 20,
+    status: url.searchParams.get("status") ?? undefined,
+    q: url.searchParams.get("q") ?? undefined,
+  };
+  // 黄金组合：loader 不自己维护第二套缓存，而是预热 TanStack Query 缓存！
+  // 导航点击瞬间就开始并发拉数，告别“先下 JS → 挂载组件 → useEffect 才发请求”的瀑布流
+  await queryClient.ensureQueryData({
+    queryKey: taskKeys.list(params),
+    queryFn: ({ signal }) => api.listTasks(params, { signal }),
+    staleTime: 30_000,
+  });
+  return null;
 }
 
-patchParams({ page: "3" });
-patchParams({ q: null });     // 清掉搜索词
-```
-
-`replace: true` 用在哪：**输入即筛选**时（每敲一个字都写一条历史，后退要按 20 次）。这时用 `replace` 只更新当前记录。
-
-### 一个实用的"筛选 hook"
-
-```tsx
-export function useFilters<T extends Record<string, string>>(defaults: T) {
-	const [params, setParams] = useSearchParams();
-
-	const values = useMemo(
-		() => Object.fromEntries(
-			Object.keys(defaults).map(k => [k, params.get(k) ?? defaults[k]])
-		) as T,
-		[params, defaults],
-	);
-
-	const patch = useCallback((p: Partial<Record<keyof T, string | null>>) => {
-		setParams(prev => {
-			const next = new URLSearchParams(prev);
-			for (const [k, v] of Object.entries(p)) {
-				if (v == null || v === "") next.delete(k);
-				else next.set(k, v);
-			}
-			return next;
-		});
-	}, [setParams]);
-
-	return { values, patch, reset: () => setParams({}) };
-}
-```
-
-这个 hook 就是"URL 即状态"的落地件，第 17 篇的毕业项目直接用它。
-
-## 路由表：别写成 300 行的一个数组
-
-```tsx
-// src/router.tsx
-const router = createBrowserRouter([
-	{
-		path: "/",
-		element: <AppLayout />,          // 布局：导航 + <Outlet />
-		errorElement: <RootError />,     // 兜住这一层的渲染错误（14）
-		children: [
-			{ index: true, element: <Navigate to="/tasks" replace /> },
-			{
-				path: "tasks",
-				element: <TaskListPage />,
-				loader: taskListLoader,       // 数据路由：进页面前先拿数据
-			},
-			{
-				path: "tasks/:id",
-				element: <TaskDetailPage />,
-				errorElement: <NotFound />,   // 只兜这一支
-				children: [{ path: "edit", element: <TaskEditPage /> }],
-			},
-			{ path: "*", element: <NotFound /> },
-		],
-	},
+export const router = createBrowserRouter([
+  {
+    path: "/",
+    element: <AppShellLayout />,     // 顶栏 + 侧边栏 + <Outlet />
+    errorElement: <RootErrorPage />, // 兜住顶层意外崩溃，绝不白屏
+    children: [
+      { index: true, element: <Navigate to="/tasks" replace /> },
+      {
+        path: "tasks",
+        loader: taskListLoader,
+        // 数据路由原生支持按路由懒加载，JS chunk 与 loader 请求并行跑！
+        lazy: () => import("./pages/TaskListPage"),
+      },
+      {
+        path: "tasks/:id",
+        errorElement: <TaskNotFound />, // 局部错误边界：只替换内容区，侧边栏导航照常可点！
+        lazy: () => import("./pages/TaskDetailPage"),
+      },
+      { path: "*", element: <NotFoundPage /> },
+    ],
+  },
 ]);
 ```
 
-三条设计原则：
+为什么 `loader` + `queryClient.ensureQueryData` 是目前 SPA 最优雅的组合？
+- **消除请求瀑布流**：传统模式必须等页面组件 JS 下载解析并挂载完成才发接口；数据路由在点击链接那一刻同步拉 chunk 并预热 Query 缓存。
+- **不造两套缓存**：进入组件后依然照常调用 `useQuery`，瞬间命中预热缓存（0 闪烁），同时完整享受 Query 的窗口聚焦刷新、`invalidateQueries` 与乐观更新能力。
 
-1. **布局用嵌套路由**，不要每个页面重复写导航栏；
-2. **`errorElement` 分层放**：根层兜"白屏"，叶子层兜"这一页坏了"；
-3. **路径直接对应功能**，不要 `/:type/:id?/:action?` 这种万能路径——它会让权限控制和埋点都变难。
+---
 
-## 数据路由：把"取数"提前到导航阶段
+## 3. 代码分割粒度：按路由切，按重型功能切，别按小组件切
 
-React Router 的数据路由（6.4+）允许在渲染前拿数据：
+| 切分策略 | 是否推荐 | 原因 |
+| --- | :---: | --- |
+| **按路由页面切（`lazy`）** | ✅ 首选 | 访问列表页时无需下载报表页、系统设置页和编辑器页的 JS |
+| **按超重型独立库切**（ECharts、Monaco 编辑器、PDF 预览、地图） | ✅ 强烈推荐 | 单库动辄 300KB–1MB，只在用户打开对应弹窗/Tab 时按需拉取 |
+| **把同一页面的 5 个小卡片分别 `React.lazy`** | ❌ 反优化 | 把 1 次 80KB 下载拆成 5 次串行/并发小请求 + 5 个骨架屏错落闪烁，首屏反而更慢 |
+
+---
+
+## 4. 权限守卫与部署配置的两条红线
+
+### 红线 1：前端路由守卫只是体验优化，绝非安全边界！
 
 ```tsx
-export async function taskListLoader({ request }: LoaderFunctionArgs) {
-	const url = new URL(request.url);
-	const params = {
-		page: Number(url.searchParams.get("page") ?? 1),
-		status: url.searchParams.get("status") ?? undefined,
-		q: url.searchParams.get("q") ?? undefined,
-	};
-	return { params, promise: api.listTasks(params) };   // 返回未 await 的 promise，让 Suspense 接管
+export function RequireAuth({ children }: { children: React.ReactNode }) {
+  const { user, isPending } = useCurrentUser();
+  const location = useLocation();
+
+  if (isPending) return <FullPageSpinner />;
+  if (!user) {
+    // 记录来源完整路径（含 search 筛选参数！），登录完成后精准跳回原址
+    const next = `${location.pathname}${location.search}`;
+    return <Navigate to={`/login?next=${encodeURIComponent(next)}`} replace />;
+  }
+  return children;
 }
 ```
 
-优点：**进入页面前就知道"没权限/没找到"**，可以 redirect 或抛 404，不会先闪一下空页面。
+**必须警惕开放重定向漏洞（Open Redirect）**：登录页读回 `next` 参数准备跳转时，必须校验它以单个 `/` 开头且不以 `//` 开头（防止恶意链接 `?next=https://evil.com` 或 `?next=//evil.com` 把用户引去钓鱼站）。
+同时牢记：**任何人都能在 DevTools 里改本地状态绕过前端路由守卫，真正的鉴权必须由后端每个 API 端点独立校验 Session/Token 与角色权限！**
 
-但要注意：**如果你用 TanStack Query，两套缓存会打架**。实践中的选择是：
+### 红线 2：SPA History 路由上线必须配服务器 Fallback
 
-- 只用 React Router loader（不用 Query）：适合页面级、粗粒度数据；
-- 只用 Query：适合组件级、需要后台刷新/失效的数据；
-- 混用：loader 里 `await queryClient.ensureQueryData(...)`，把 loader 当成"预热缓存"的入口——这是最干净的组合。
+采用 `BrowserRouter`（如 `/tasks/123`）部署到 Nginx 静态托管时，直接刷新 `/tasks/123` 会让 Nginx 去磁盘找 `/tasks/123/index.html` 从而返回 404。必须在站点配置中将未知静态路径回落到入口 `index.html`，且如果挂载在子路径（如 `/admin/`），构建工具 `base` 与路由 `basename` 必须严格一致：
 
-```tsx
-export async function taskListLoader({ request, params }: LoaderFunctionArgs) {
-	const qc = queryClient;   // 从模块导入同一个实例
-	await qc.ensureQueryData({
-		queryKey: taskKeys.list(parseParams(request)),
-		queryFn: () => api.listTasks(parseParams(request)),
-	});
-	return null;   // 组件里 useQuery 直接命中缓存
+```nginx
+location /admin/ {
+    alias /var/www/notelab-b/;
+    try_files $uri $uri/ /admin/index.html;
 }
 ```
 
-## 代码分割：按路由切，不按组件切
+---
 
-```tsx
-// React.lazy：只在首次访问时下载该路由的 chunk
-const TaskListPage = lazy(() => import("./pages/TaskList"));
+## 5. 实战脚本：URL 参数合并/历史栈引擎 + 安全跳转校验 + 数据路由预热模拟
 
-// 或者数据路由的 lazy 写法（React Router 6.4+，能并行加载）
-{ path: "tasks", lazy: () => import("./pages/TaskList.route") }
-```
+下面这份零依赖严格 TypeScript 脚本 `demo-11-url-filter-router-guard.ts` 把本篇最容易写坏的四个路由工程点做成可跑验证：
 
-**边界怎么定**：
+1. **`UrlFilterController`**：验证合并更新保留其它参数、空值与默认值自动从 URL 剥离、修改筛选自动重置 `page=1`、以及 `replace: true` 防止连续搜索打爆浏览器历史栈；
+2. **`sanitizeNextUrl()` 安全守卫**：拦截 `https://evil.com`、`//evil.com`、`javascript:alert(1)` 等开放重定向与 XSS 载荷，仅放行安全的站内相对路径；
+3. **数据路由 `loader` + 缓存预热时序模拟**：对比「挂载后再请求」串行瀑布（`chunkMs + apiMs`）与「数据路由并行预热」（`max(chunkMs, apiMs)`）的总耗时节省；
+4. **前后端双层鉴权断言**：证明即使客户端伪造已登录绕过前端守卫，后端接口鉴权依然精准返回 `401`。
 
-- **按路由切**是对的：用户不会同时需要"订单列表"和"设置页"；
-- **按组件切常常是错的**：把一个页面拆成 5 个 chunk，首屏要多发 5 个请求，反而更慢；
-- **例外**：体积巨大的独立功能（富文本编辑器、图表库、地图），它们只在特定交互下才需要，这时按组件切值得。
+保存为 `demo-11-url-filter-router-guard.ts`，执行 `node demo-11-url-filter-router-guard.ts`：
 
-配套的骨架屏很关键：懒加载期间必须有 fallback，否则用户看到的是空白。
+```ts
+// demo-11-url-filter-router-guard.ts
+// 零依赖严格 TypeScript 实战：URL 筛选状态机 + 防历史爆炸 + 安全 next 校验 + 并行 loader 提速
+import { strict as assert } from 'node:assert';
 
-```tsx
-<Suspense fallback={<PageSkeleton />}>
-	<Outlet />
-</Suspense>
-```
-
-## 权限：路由层只做"粗筛"
-
-```tsx
-function RequireAuth({ children }: { children: React.ReactNode }) {
-	const { user, loading } = useAuth();
-	const location = useLocation();
-
-	if (loading) return <FullPageSpinner />;
-	if (!user) return <Navigate to="/login" state={{ from: location }} replace />;
-	return children;
+// ---------- 1. URL 参数合并、默认值清理与历史栈管理 ----------
+interface FilterDefaults {
+  readonly status: string;
+  readonly page: string;
+  readonly q: string;
 }
+
+class UrlHistoryController {
+  private stack: string[] = ['/tasks'];
+  private readonly defaults: FilterDefaults = { status: 'all', page: '1', q: '' };
+
+  currentUrl(): string {
+    return this.stack[this.stack.length - 1]!;
+  }
+
+  historyLength(): number {
+    return this.stack.length;
+  }
+
+  readFilters(): FilterDefaults {
+    const url = new URL(this.currentUrl(), 'https://haolo.cloud');
+    return {
+      status: url.searchParams.get('status') ?? this.defaults.status,
+      page: url.searchParams.get('page') ?? this.defaults.page,
+      q: url.searchParams.get('q') ?? this.defaults.q,
+    };
+  }
+
+  patch(
+    changes: Partial<Record<keyof FilterDefaults, string | null>>,
+    options?: { readonly replace?: boolean; readonly resetPage?: boolean },
+  ): string {
+    const url = new URL(this.currentUrl(), 'https://haolo.cloud');
+    for (const [k, v] of Object.entries(changes)) {
+      const defVal = this.defaults[k as keyof FilterDefaults];
+      if (v === null || v === '' || v === defVal) {
+        url.searchParams.delete(k);
+      } else {
+        url.searchParams.set(k, v);
+      }
+    }
+    if (options?.resetPage) {
+      url.searchParams.delete('page');
+    }
+
+    const nextPath = `${url.pathname}${url.search}`;
+    if (options?.replace) {
+      this.stack[this.stack.length - 1] = nextPath;
+    } else {
+      this.stack.push(nextPath);
+    }
+    return nextPath;
+  }
+
+  back(): string {
+    if (this.stack.length > 1) this.stack.pop();
+    return this.currentUrl();
+  }
+}
+
+const nav = new UrlHistoryController();
+assert.equal(nav.patch({ status: 'todo', page: '3' }), '/tasks?status=todo&page=3');
+
+// 合并更新 q，不丢 status；同时因为改了筛选，自动 resetPage 删掉旧 page=3！
+assert.equal(
+  nav.patch({ q: 'auth' }, { replace: false, resetPage: true }),
+  '/tasks?status=todo&q=auth',
+);
+assert.deepEqual(nav.readFilters(), { status: 'todo', page: '1', q: 'auth' });
+
+// 连续实时搜索用 replace: true，历史栈不膨胀！
+const lenBeforeTyping = nav.historyLength();
+nav.patch({ q: 'aut' }, { replace: true });
+nav.patch({ q: 'au' }, { replace: true });
+nav.patch({ q: 'oauth' }, { replace: true });
+assert.equal(nav.historyLength(), lenBeforeTyping);
+assert.equal(nav.currentUrl(), '/tasks?status=todo&q=oauth');
+
+// 恢复默认值 status='all' 时自动从 URL 清理干净
+nav.patch({ status: 'all', q: null }, { replace: false });
+assert.equal(nav.currentUrl(), '/tasks');
+
+// 点一次后退直接回到上一个稳定筛选状态
+assert.equal(nav.back(), '/tasks?status=todo&q=oauth');
+
+// ---------- 2. 登录后跳回原址的 Open Redirect 安全校验 ----------
+function sanitizeNextUrl(rawNext: string | null, fallback = '/tasks'): string {
+  if (!rawNext) return fallback;
+  const trimmed = rawNext.trim();
+  // 只允许单斜杠开头的站内路径，拒绝 //evil.com、https://evil.com、javascript:、反斜杠绕过
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+assert.equal(sanitizeNextUrl('/tasks/42?tab=comments'), '/tasks/42?tab=comments');
+assert.equal(sanitizeNextUrl('https://evil.com/phish'), '/tasks');
+assert.equal(sanitizeNextUrl('//evil.com/phish'), '/tasks');
+assert.equal(sanitizeNextUrl('/\\evil.com'), '/tasks');
+assert.equal(sanitizeNextUrl('javascript:alert(1)'), '/tasks');
+
+// ---------- 3. 数据路由并行预热 vs 传统渲染后拉数瀑布耗时对比 ----------
+function compareNavigationWaterfall(chunkDownloadMs: number, apiLatencyMs: number): {
+  readonly waterfallMs: number;
+  readonly parallelLoaderMs: number;
+  readonly savedMs: number;
+} {
+  const waterfallMs = chunkDownloadMs + apiLatencyMs;
+  const parallelLoaderMs = Math.max(chunkDownloadMs, apiLatencyMs);
+  return { waterfallMs, parallelLoaderMs, savedMs: waterfallMs - parallelLoaderMs };
+}
+
+const perf = compareNavigationWaterfall(180, 220);
+assert.equal(perf.waterfallMs, 400);
+assert.equal(perf.parallelLoaderMs, 220);
+assert.equal(perf.savedMs, 180);
+
+// ---------- 4. 证明前端守卫不是安全边界：后端 API 独立鉴权 ----------
+function mockBackendGetAdminAudit(sessionToken: string | null): { readonly status: number } {
+  if (sessionToken !== 'valid-admin-session') {
+    return { status: 401 };
+  }
+  return { status: 200 };
+}
+
+// 即使攻击者篡改前端状态绕过了 RequireAuth 渲染了组件，后端仍严格拒之门外
+assert.equal(mockBackendGetAdminAudit(null).status, 401);
+assert.equal(mockBackendGetAdminAudit('forged-token').status, 401);
+assert.equal(mockBackendGetAdminAudit('valid-admin-session').status, 200);
+
+console.log('✅ demo-11 全部断言通过：URL 参数合并/去默认值/防历史爆炸、Open Redirect 防护与并行 loader 均验证完成');
 ```
 
-两点必须清楚：
+---
 
-1. **前端路由守卫不是安全边界**。它只是体验优化——真正的权限校验必须在后端每个接口上做。把数据藏在"用户进不去的页面"里，等于没藏。
-2. **登录后要跳回原页面**：`state={{ from: location }}`，登录成功后 `navigate(from ?? "/tasks")`。不做这一步，用户点收藏链接 → 登录 → 被丢到首页，体验很差。
-
-## 常见坑
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| 刷新 404 | 静态服务器没配 fallback 到 index.html | nginx `try_files ... /index.html` |
-| 子路径部署后资源 404 | `base` 没设 | Vite `base: "/admin/"`，路由 `basename` 同步 |
-| 改了筛选，后退要按 20 次 | 每次输入都 push | 输入类更新用 `replace: true` |
-| 更新参数把别的参数清空了 | `setParams` 传了新对象 | 基于 `prev` 合并 |
-| 切页后滚动位置错乱 | 没重置滚动 | 监听 pathname 变化 `scrollTo(0,0)`，或 `ScrollRestoration` |
-| 弹窗关掉后还能后退回去 | 弹窗用了路由但没处理历史 | 关闭用 `navigate(-1)` 或 `replace` |
-| 首屏太大 | 全量 import 页面 | 按路由 `lazy` |
+| --- | --- | --- |
+| 翻到第 2 页后，`status` 和 `q` 筛选条件全没了 | `setParams({ page: '2' })` 用新对象覆盖了整个查询串 | 基于 `new URLSearchParams(prev)` 增量合并 |
+| 在第 5 页改了关键词搜索，页面显示「暂无数据」但实际第 1 页有数据 | 改筛选时没有同步重置 `page` 为 1 | 修改搜索/状态条件时强制 `next.delete('page')` |
+| 搜索框打完几个字想返回上一页，得狂点十几次后退键 | 高频输入更新默认用了历史 `push` 而不是 `replace` | 实时筛选类参数更新一律传 `{ replace: true }` |
+| SPA 线上直接访问或刷新 `/tasks/123` 报 Nginx 404 | 静态服务器把路由路径当物理文件查找，未配回落 | Nginx 配置 `try_files $uri $uri/ /index.html;` |
+| 部署在子路径 `/admin/` 下所有静态资源 404 | 构建 `base` 与路由 `basename` 没对齐 | Vite `base: '/admin/'` 与 Router `basename: '/admin'` 严格一致 |
+| 登录页支持 `?next=` 跳回却被安全审计报开放重定向漏洞 | 直接把未校验的 `next` 传给 `window.location` 或 `navigate` | 严格限制 `next` 必须单 `/` 开头且不含 `//` 与 `\` |
+| 把一个 120KB 页面拆成 6 个 `React.lazy` 卡片反而更慢 | 过度碎片化导致多次 HTTP 往返与骨架屏接连抖动 | 坚持按路由与超重型三方库（图表/编辑器）切分 |
 
-## 拦路的几道题
+---
 
-1. 把"筛选 + 分页 + 搜索"三件事做成 URL 状态，要求：刷新保持、可分享、清空某个筛选不影响其它参数。
-2. `setParams({ page: "2" })` 为什么会把 `status` 弄丢？写出正确写法。
-3. 一个页面 200KB，拆成 5 个 lazy 组件后首屏更慢了，为什么？该怎么切？
-4. 用户从收藏链接进入详情页 → 未登录 → 登录后应该回到哪？写出实现。
-5. 判断：前端路由守卫拦住了 `/admin`，是否等于后台安全了？
+## 验收清单
 
-**自检标准**：第 2 题能说出"新对象覆盖了整个 query"；第 5 题能明确说出"不是，接口必须自己鉴权"。
+- [ ] 列表页的筛选、排序、分页、搜索词全部托管在 URL Query，支持刷新保态、复制分享与正常后退
+- [ ] 更新 URL 参数采用基于 `prev` 的合并模式，修改筛选自动重置页码，实时输入类更新使用 `replace: true`
+- [ ] 路由表使用嵌套布局 `<Outlet />` 与分层 `errorElement`，局部路由报错不冲毁全站导航
+- [ ] 使用数据路由 `loader` 配合 `queryClient.ensureQueryData` 并行预热缓存，消除 chunk 与接口串行瀑布
+- [ ] 明确按路由与重型三方库做代码分割，并用 `<Suspense fallback={<Skeleton />}>` 兜底加载态
+- [ ] 登录后回跳原址严格防范 Open Redirect，且明确所有权限校验以服务端 API 为唯一安全边界
+- [ ] 成功在本地运行 `demo-11-url-filter-router-guard.ts` 且全部断言通过
+
+---
+
+## 练习
+
+1. **升级 `useUrlFilters` 解决翻页空态**：给一个带 `status`、`sort`、`page` 的列表页接入 `useUrlFilters`，测试先翻到第 4 页再切换 `status` 筛选。
+   **自检**：切换 `status` 后地址栏中的 `page=4` 自动移除（回到第 1 页），刷新浏览器后筛选条件完全保留。
+2. **修复开放重定向隐患**：写出一个处理 `?next=` 参数的跳转辅助函数，并用 6 个测试用例（`/tasks`、`/tasks?page=2`、`https://evil.com`、`//evil.com`、`javascript:void(0)`、`""`）跑通断言。
+   **自检**：只有前 2 个合法站内路径原样返回，后 4 个全部安全降级回 `/tasks`。
+3. **验证分层 `errorElement`**：在路由表中给根路由和 `tasks/:id` 子路由分别配置不同的 `errorElement`，访问一个不存在的任务 ID 触发子路由抛错。
+   **自检**：页面左侧导航栏与顶栏完好无损可继续点击跳转，只有右侧内容区渲染了 `<TaskNotFound />`。
+4. **扩展 Demo 验证 Nginx 子路径与 `basename` 对齐**：在 `demo-11-url-filter-router-guard.ts` 中新增一个 `resolveAppPath(basename, fullPathname)` 函数，校验当 `basename="/admin"` 时 `/admin/tasks/1` 解析为 `/tasks/1`，而 `/tasks/1` 判定为不匹配。
+   **自检**：运行 `node demo-11-url-filter-router-guard.ts` 全部断言通过且退出码为 `0`。
 
 ## 下一步
 
-L2 到此结束。接下来是 L3 交付层：12 讲性能——从 Profiler 的数字出发，而不是从 `memo` 出发。
+L2 应用设计层至此圆满收官。进入 **L3 交付层**第一课——**如何用 React Profiler 读懂真实火焰图数字，按 ROI 顺序做架构级优化与万行列表虚拟化，告别盲目套 `memo`**——阅读 [12 · 性能优化：从 Profiler 的数字出发](/blog/posts/react-roadmap-12-performance/)。

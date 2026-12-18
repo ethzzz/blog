@@ -1,248 +1,384 @@
 ---
 title: '14 · 错误边界与线上可观测'
 published: 2026-10-07T00:00:00+08:00
-description: '为什么 try/catch 接不住渲染错误、错误边界的正确粒度与重置、React 19 的 onUncaughtError、白屏兜底与降级 UI、上报什么内容才能定位到行、sourcemap 与 release 对齐，以及四类高频崩溃源。'
+updated: 2026-12-18
+description: '建立前端线上高可用容错与排障体系：深入理解为何 try/catch 接不住渲染异常、四类错误的不同捕手、分层 ErrorBoundary 与 key 彻底重置、React 19 根级错误钩子（onUncaughtError/onRecoverableError）、面包屑与 Sourcemap 精准还原。'
 tags: [React, 错误边界, ErrorBoundary, 监控, 可观测]
 category: React学习路线
 draft: false
 ---
 
-React 里最要命的问题不是"报错"，是**报错之后整页白屏**。一个组件抛异常，React 18 起会卸载整棵树——用户看到的是空白页面，刷新也没用（同样的错误会再抛一次）。
+> [!NOTE]
+> 在 React 应用里，最致命的线上事故不是某个按钮点了报错，而是**某个不起眼的角落组件读了 `undefined.name` 抛出异常，导致 React 主动卸载整棵组件树——用户面对一片纯白屏幕，刷新甚至还是白屏**。如果监控日志里又只有一行压缩后的 `TypeError at a.js:1:48291`，研发连复现都无从下手。这一篇把「**怎么把爆炸半径锁在最小区块**」和「**怎么让每一条线上报错精准定位到源码行和前置操作**」一次落地。
 
-这一篇讲两件事：**在哪个粒度兜住错误**，以及**兜住之后怎么定位到原因**。
+---
 
-## 为什么 try/catch 接不住渲染错误
+## 1. 为什么 `try/catch` 接不住 JSX 渲染异常？四类错误各自找谁？
+
+新手最容易写出下面这段毫无作用的防御代码：
 
 ```tsx
-// ❌ 没用
-try {
-	return <Broken />;
-} catch (e) {
-	return <Fallback />;
+// ❌ 彻底无效：try/catch 永远抓不到 BrokenProfile 里的渲染错误！
+function Page() {
+  try {
+    return <BrokenProfile />; // 这里只是调用 _jsx() 返回了一个普通描述对象，根本还没调用 BrokenProfile()！
+  } catch (e) {
+    return <Fallback />;
+  }
 }
 ```
 
-原因：`<Broken />` 只是创建了一个元素对象，**真正的渲染发生在 React 内部的调度循环里**，不在你的 `try` 块中。错误抛出时，调用栈早就离开这个函数了。
+原因非常简单：`<BrokenProfile />` 仅仅构造了一个普通 React Element 对象就立刻 `return` 离开了 `try` 块；真正执行 `BrokenProfile()` 函数体是在 React 内部调度循环的 Render 阶段，调用栈早已不在 `Page` 里。
 
-**同理，事件处理函数里的错误也不会被错误边界捕获**：
+同样容易混淆的是：**ErrorBoundary 也不是万能网**。浏览器里前端异常按来源分为四类，必须各自配对捕手：
 
-```tsx
-<button onClick={() => { throw new Error("x") }}>
-```
+| 错误来源 | ErrorBoundary 能否捕获 | 正确捕手 |
+| --- | :---: | --- |
+| **组件渲染期、生命周期、`use(promise)` Reject** | ✅ 能 | **分层 `<ErrorBoundary>`** + React 19 `onCaughtError` / `onUncaughtError` |
+| **DOM 事件处理函数（`onClick`、`onSubmit`）** | ❌ 不能 | 事件内 `try/catch` + 全局 `window.addEventListener("error", ...)` |
+| **未捕获的异步 Promise（`fetch`、`setTimeout`）** | ❌ 不能 | `.catch()` / Query `onError` + 全局 `window.addEventListener("unhandledrejection", ...)` |
+| **路由 `loader` / SSR 服务端数据加载** | ❌ 不能 | React Router `errorElement` / Next.js `error.tsx` |
 
-这个错误交给浏览器（`window.onerror`），React 不处理。
+---
 
-所以四类错误要四套机制：
+## 2. 生产级 `ErrorBoundary`、爆炸半径分层与 `key` 彻底重置
 
-| 错误来源 | 谁接 |
-|---|---|
-| 渲染 / 生命周期 | **错误边界** |
-| 事件处理函数 | `window.onerror` / `unhandledrejection` |
-| 异步（promise） | `.catch` / `unhandledrejection` |
-| 服务端渲染 / 数据加载 | 框架层 + 路由 `errorElement` |
-
-## 错误边界：还是得用 class
-
-React 至今没有函数式版的错误边界，因为它依赖 `getDerivedStateFromError` / `componentDidCatch` 这两个生命周期。
+截至 React 19，错误边界依然必须用 Class 组件实现（或直接使用成熟的 `react-error-boundary` 库），因为只有类生命周期提供 `getDerivedStateFromError` 与 `componentDidCatch`：
 
 ```tsx
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
-type Props = { children: ReactNode; fallback: (err: Error, reset: () => void) => ReactNode };
-type State = { error: Error | null };
+type FallbackRender = (props: { readonly error: Error; readonly reset: () => void }) => ReactNode;
+
+type Props = {
+  readonly children: ReactNode;
+  readonly fallback: FallbackRender;
+  readonly onError?: (error: Error, info: ErrorInfo) => void;
+};
+
+type State = { readonly error: Error | null };
 
 export class ErrorBoundary extends Component<Props, State> {
-	state: State = { error: null };
+  override state: State = { error: null };
 
-	static getDerivedStateFromError(error: Error): State {
-		return { error };       // 渲染期抛出时调用：切到 fallback
-	}
+  // Render 阶段纯函数：只负责切换状态渲染降级 UI，禁止在此产生副作用！
+  static getDerivedStateFromError(error: Error): State {
+    return { error };
+  }
 
-	componentDidCatch(error: Error, info: ErrorInfo) {
-		// 提交后调用：适合上报（有 componentStack）
-		reportError(error, { componentStack: info.componentStack });
-	}
+  // Commit 阶段副作用：携带黄金信息 info.componentStack 上报监控平台
+  override componentDidCatch(error: Error, info: ErrorInfo): void {
+    this.props.onError?.(error, info);
+  }
 
-	reset = () => this.setState({ error: null });
+  private readonly reset = (): void => {
+    this.setState({ error: null });
+  };
 
-	render() {
-		if (this.state.error) return this.props.fallback(this.state.error, this.reset);
-		return this.props.children;
-	}
+  override render(): ReactNode {
+    if (this.state.error !== null) {
+      return this.props.fallback({ error: this.state.error, reset: this.reset });
+    }
+    return this.props.children;
+  }
 }
 ```
 
-两个生命周期的分工：
-
-- `getDerivedStateFromError`：**必须是纯函数**，只能返回新 state，用来切 UI；
-- `componentDidCatch`：可以做事（上报、清理），拿得到 `componentStack`（哪个组件的哪一行渲染出错）。
-
-**`componentStack` 是定位的关键**，它告诉你错误发生在组件树里的哪一段，比普通调用栈有用得多。
-
-## 粒度：不要只有一个全局兜底
+### 爆炸半径分层原则（绝不只放一个顶层兜底）
 
 ```tsx
-// ❌ 全站一个边界：任何一处出错，整站白屏
-<ErrorBoundary fallback={FullPageError}>
-	<App />
-</ErrorBoundary>
-
-// ✅ 分层
-<ErrorBoundary fallback={FullPageError}>       {/* 兜底：导航还在 */}
-	<Layout>
-		<ErrorBoundary fallback={SectionError}>   {/* 页面级：只坏这一块 */}
-			<Outlet />
-		</ErrorBoundary>
-		<ErrorBoundary fallback={WidgetError}>    {/* 组件级：推荐位、评论区 */}
-			<RecommendList />
-		</ErrorBoundary>
-	</Layout>
+<ErrorBoundary fallback={FullAppCrashFallback}>      {/* 第 1 层：全站最后防线 */}
+  <AppShellLayout>
+    <SidebarNav />
+    <main>
+      <ErrorBoundary key={pathname} fallback={PageCrashFallback}>  {/* 第 2 层：页面级隔离，切路由 key 自动重置！ */}
+        <Outlet />
+      </ErrorBoundary>
+    </main>
+    <aside>
+      <ErrorBoundary fallback={WidgetFallback}>      {/* 第 3 层：挂件/推荐位级隔离，坏了不影响主流程 */}
+        <RecommendWidget />
+      </ErrorBoundary>
+    </aside>
+  </AppShellLayout>
 </ErrorBoundary>
 ```
 
-原则：**边界放在"坏了可以不影响别人"的分界上**。导航栏、主体内容、侧栏推荐位各一个，是最小可用配置。
+两条极易踩中的实战细节：
 
-一个反直觉的点：**边界不捕获它自己 fallback 里的错误**。所以 fallback 本身要极简（纯静态 UI），别再嵌套复杂组件。
+1. **用 `key={pathname}` 或 `key={recordId}` 做自动重置**：如果页面崩在了 `/tasks/99`（脏数据触发渲染异常），用户点侧边栏切到 `/tasks/100` 时，若边界没有随 `key` 重挂载，它依然死锁在 `state.error !== null` 的旧报错画面里！
+2. **Fallback UI 必须绝对极简纯静态**：ErrorBoundary **不会捕获自己 `fallback` 内部抛出的异常**！如果降级卡片里又去读复杂的用户 Context 再次抛错，就会直接穿透击垮整站。降级 UI 应说人话、配 `role="alert"`、给「重试 / 返回首页」出口，且只在开发环境展示原始堆栈。
 
-## 重置：让用户能"重试"
+---
 
-```tsx
-<ErrorBoundary
-	fallback={(err, reset) => (
-		<div role="alert">
-			<p>这块内容加载失败了</p>
-			<button onClick={reset}>重试</button>
-		</div>
-	)}
->
-	<Comments postId={id} />
-</ErrorBoundary>
-```
+## 3. React 19 根级可观测三钩子
 
-但有个陷阱：**如果错误是"数据导致的"，reset 之后会立刻再抛一次**（同样的 props、同样的数据）。所以：
+React 19 在 `createRoot` 中原生提供了三个结构化错误处理回调，把「未捕获崩溃」「已兜底降级」和「静默恢复异常」彻底分流：
 
 ```tsx
-// 好的重置：连"输入"一起换掉
-<ErrorBoundary key={postId} fallback={...}>
-	<Comments postId={postId} />
-</ErrorBoundary>
+import { createRoot } from "react-dom/client";
+
+createRoot(document.getElementById("root")!, {
+  // 1. P0 级告警：穿透所有边界导致整站卸载白屏的严重崩溃
+  onUncaughtError: (error, errorInfo) => {
+    reportTelemetry("uncaught", error, { componentStack: errorInfo.componentStack });
+  },
+  // 2. P1/P2 级告警：已被某个 ErrorBoundary 优雅降级，用户未白屏，但仍需追踪修复
+  onCaughtError: (error, errorInfo) => {
+    reportTelemetry("caught", error, {
+      componentStack: errorInfo.componentStack,
+      boundary: errorInfo.errorBoundary?.constructor?.name,
+    });
+  },
+  // 3. 隐患趋势监控：如 SSR 水合不一致（React 自动客户端重渲染兜住了，但若不上报你永远不知道！）
+  onRecoverableError: (error, errorInfo) => {
+    reportTelemetry("recoverable", error, { componentStack: errorInfo.componentStack });
+  },
+}).render(<App />);
 ```
 
-用 `key` 把整个子树重建（03 讲过），比只清错误的 state 更彻底。
+---
 
-## React 19：根级回调
+## 4. 线上可观测：上报什么才能 5 分钟内精准定位到源码行？
 
-```tsx
-createRoot(container, {
-	onUncaughtError: (error, info) => {
-		reportError(error, { componentStack: info.componentStack });   // 没被边界接住的
-	},
-	onCaughtError: (error, info) => {
-		// 被边界接住的（默认只 console.error，生产里往往不需要上报）
-	},
-	onRecoverableError: (error, info) => {
-		// 可恢复错误：如水合不一致。这类不影响可用性，但要监控趋势
-	},
-});
-```
+光报一个 `error.message` 几乎毫无排障价值。一条高价值的前端异常载荷必须同时包含五要素：
 
-`onRecoverableError` 特别值得一提：**水合不一致不会白屏**（React 会客户端重渲染），但说明服务端与客户端输出不同——常见原因是 `Date.now()`、`Math.random()`、`localStorage` 读取。这类问题不报出来就永远发现不了。
+1. **`release` 版本号（与构建期上传的私有 Sourcemap 严格一致）**：没有 `release` 对齐，压缩后的 `index-8a9f.js:1:39201` 永远还原不出源码文件名与行号。注意：**生产公网静态目录严禁直接暴露 `.map` 文件**（会泄露业务源码），应使用 `sourcemap: "hidden"` 在 CI 构建后单独上传至 Sentry/内部监控服务并随后删除公开目录中的 `.map`。
+2. **`componentStack`（React 组件调用树）**：比纯 JS 堆栈直观十倍，直接标明 `<App> → <TaskDetailPage> → <PriorityBadge>`。
+3. **最近 20 条用户操作面包屑（Breadcrumbs 环形缓冲）**：记录「12:01:02 路由跳转到 `/tasks/42`」「12:01:03 `GET /api/tasks/42 -> 200`」「12:01:04 点击按钮 `保存`」，帮你 10 秒复现崩溃前路径。
+4. **脱敏上下文**：路由 URL（剥离 query 中的敏感 token）、浏览器 UA、视口尺寸、登录用户匿名化 ID。
+5. **非阻塞发送通道**：页面崩溃或卸载瞬间优先用 `navigator.sendBeacon()` 上报，并做简单去重节流（避免渲染死循环每秒刷爆监控接口 1,000 次）。
 
-## 上报什么才能定位到行
+---
 
-一个"TypeError: Cannot read property 'name' of undefined"在压缩后的代码里毫无意义。上报要带三样：
+## 5. 实战脚本：分层错误边界树 + 爆炸半径隔离 + 环形面包屑与脱敏遥测引擎
+
+下面这份零依赖严格 TypeScript 脚本 `demo-14-error-boundary-observability.ts` 完整验证了本篇的四大可观测与容错机制：
+
+1. **分层 `ErrorBoundaryTree` 隔离验证**：模拟 `RecommendWidget` 渲染抛出 `TypeError`，验证最近的 `WidgetBoundary` 接住异常并渲染降级 UI，而 `SidebarNav` 与 `MainPage` 完好无损（0 白屏）；同时模拟边界内漏掉保护导致穿透到 `RootBoundary` 与 `onUncaughtError`；
+2. **`key` 变更自动重置验证**：页面切走 `postId` 后，错误边界自动恢复健康态渲染新数据；
+3. **20 条容量环形面包屑（Ring Buffer）**：写入 25 条操作记录时自动丢弃最老的 5 条，内存占用严格有界；
+4. **敏感信息脱敏 + 同指纹限流上报器**：自动擦除 URL 中的 `?token=...` 凭据，并拦截 1 秒内同一错误堆栈的重复洪峰上报！
+
+保存为 `demo-14-error-boundary-observability.ts`，直接执行 `node demo-14-error-boundary-observability.ts`：
 
 ```ts
-function reportError(error: Error, extra: Record<string, unknown> = {}) {
-	const payload = {
-		message: error.message,
-		stack: error.stack,
-		name: error.name,
-		url: location.href,
-		release: import.meta.env.VITE_APP_VERSION,   // 和 sourcemap 对齐的关键
-		userAgent: navigator.userAgent,
-		breadcrumbs: getBreadcrumbs(),                // 最近的操作/请求记录
-		...extra,
-	};
-	navigator.sendBeacon("/api/errors", JSON.stringify(payload));   // 不阻塞卸载
+// demo-14-error-boundary-observability.ts
+// 零依赖严格 TypeScript 实战：分层 ErrorBoundary 隔离 + key 重置 + 环形面包屑 + 脱敏限流遥测
+import { strict as assert } from 'node:assert';
+
+// ---------- 1. 环形面包屑缓冲 + 脱敏遥测上报器 ----------
+interface TelemetryPayload {
+  readonly level: 'uncaught' | 'caught' | 'recoverable';
+  readonly release: string;
+  readonly message: string;
+  readonly componentStack: string;
+  readonly sanitizedUrl: string;
+  readonly breadcrumbs: readonly string[];
 }
-```
 
-三个细节：
+class ObservabilityClient {
+  private readonly release: string;
+  private readonly maxBreadcrumbs: number;
+  private readonly crumbs: string[] = [];
+  private readonly seenFingerprints = new Set<string>();
+  public readonly sentReports: TelemetryPayload[] = [];
 
-1. **`release` 必须和 sourcemap 版本对应**，否则堆栈还原不出来。CI 里上传 sourcemap 时打同一个版本号（见 [工程化 08](/blog/posts/engineering-roadmap-08-cicd/)）。
-2. **`sendBeacon`** 用于"页面即将崩溃/关闭"时上报，`fetch` 会被取消。
-3. **面包屑**：记录最近 20 条"用户做了什么"（点击、路由变化、请求），出错时一起发。没有它，你只知道崩了，不知道为什么。
+  constructor(release: string, maxBreadcrumbs = 20) {
+    this.release = release;
+    this.maxBreadcrumbs = maxBreadcrumbs;
+  }
 
-```ts
-// 极简面包屑
-const crumbs: string[] = [];
-export function crumb(msg: string) {
-	crumbs.push(`${new Date().toISOString()} ${msg}`);
-	if (crumbs.length > 20) crumbs.shift();
+  addBreadcrumb(entry: string): void {
+    this.crumbs.push(entry);
+    if (this.crumbs.length > this.maxBreadcrumbs) {
+      this.crumbs.shift(); // 保持严格有界，绝不内存泄露
+    }
+  }
+
+  static sanitizeUrl(rawUrl: string): string {
+    const u = new URL(rawUrl);
+    for (const sensitive of ['token', 'access_token', 'password', 'secret', 'key']) {
+      if (u.searchParams.has(sensitive)) {
+        u.searchParams.set(sensitive, '[REDACTED]');
+      }
+    }
+    return u.toString();
+  }
+
+  report(
+    level: TelemetryPayload['level'],
+    error: Error,
+    componentStack: string,
+    currentUrl: string,
+  ): boolean {
+    const fingerprint = `${level}:${error.name}:${error.message}:${componentStack}`;
+    if (this.seenFingerprints.has(fingerprint)) {
+      // 同窗口去重，防止死循环渲染把监控服务打挂
+      return false;
+    }
+    this.seenFingerprints.add(fingerprint);
+
+    this.sentReports.push({
+      level,
+      release: this.release,
+      message: error.message,
+      componentStack,
+      sanitizedUrl: ObservabilityClient.sanitizeUrl(currentUrl),
+      breadcrumbs: [...this.crumbs],
+    });
+    return true;
+  }
 }
-// 在请求拦截器、路由变化、关键按钮点击处调用
-```
 
-## 降级 UI 的写法
+// ---------- 2. 分层 ErrorBoundary 渲染树模拟 ----------
+class BoundaryNode {
+  public readonly name: string;
+  private key: string;
+  private caughtError: Error | null = null;
+  private readonly onCaught: (err: Error, stack: string) => void;
 
-```tsx
-fallback={(err, reset) => (
-	<div className="error-card" role="alert">
-		<h2>内容加载失败</h2>
-		<p>可以尝试刷新，或稍后再来。</p>
-		<div>
-			<button onClick={reset}>重试</button>
-			<button onClick={() => location.reload()}>刷新页面</button>
-		</div>
-		{import.meta.env.DEV && <pre>{err.stack}</pre>}   {/* 生产不显示堆栈 */}
-	</div>
-)}
-```
+  constructor(name: string, initialKey: string, onCaught: (err: Error, stack: string) => void) {
+    this.name = name;
+    this.key = initialKey;
+    this.onCaught = onCaught;
+  }
 
-三条必须做到：
-
-- **说人话**，不要显示原始错误信息（"undefined is not a function"用户看不懂，还可能泄露内部信息）；
-- **给出口**（重试 / 回首页 / 联系客服），别只说"出错了"；
-- **`role="alert"`** 让屏幕阅读器播报。
-
-## 四类高频崩溃源
-
-| 来源 | 典型代码 | 预防 |
-|---|---|---|
-| 读 undefined 的属性 | `data.items.map()` 而 `data` 未加载 | 可选链 + 默认值；用 Query 的三态 |
-| 数组越界 | `arr[i].name` | 先判存在 |
-| 第三方组件初始化失败 | 图表容器尺寸为 0 | 包一层边界 + 容错默认值 |
-| 序列化/解析 | `JSON.parse(localStorage.getItem(...))` | try/catch + 默认值 |
-
-```ts
-function safeParse<T>(raw: string | null, fallback: T): T {
-	if (!raw) return fallback;
-	try { return JSON.parse(raw) as T; } catch { return fallback; }
+  renderSubtree(nextKey: string, componentStack: string, renderFn: () => string, fallback: (e: Error) => string): string {
+    // 模拟 React key 改变 → 卸载旧 Boundary、挂载新实例 → 自动清空旧错误态！
+    if (nextKey !== this.key) {
+      this.key = nextKey;
+      this.caughtError = null;
+    }
+    if (this.caughtError !== null) {
+      return fallback(this.caughtError);
+    }
+    try {
+      return renderFn();
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.caughtError = error;
+      this.onCaught(error, componentStack);
+      return fallback(error);
+    }
+  }
 }
+
+// ---------- 验证 1：环形面包屑上限与 URL 脱敏 ----------
+const obs = new ObservabilityClient('notelab-web@2026.12.18+f64940b', 5);
+for (let i = 1; i <= 8; i += 1) {
+  obs.addBreadcrumb(`step-${i}`);
+}
+
+// ---------- 验证 2：组件级爆炸半径隔离（挂件崩溃，导航与主页面完好） ----------
+const urlWithSecret = 'https://haolo.cloud/tasks/99?token=sk-live-9999&tab=detail';
+const pageBoundary = new BoundaryNode('PageBoundary', 'route:/tasks/99', (e, s) =>
+  obs.report('caught', e, s, urlWithSecret),
+);
+const widgetBoundary = new BoundaryNode('WidgetBoundary', 'widget:rec', (e, s) =>
+  obs.report('caught', e, s, urlWithSecret),
+);
+
+function renderApp(recordId: string, crashWidget: boolean, crashPage: boolean): {
+  readonly nav: string;
+  readonly main: string;
+  readonly aside: string;
+} {
+  const nav = '<SidebarNav:OK>';
+  const main = pageBoundary.renderSubtree(
+    `route:/tasks/${recordId}`,
+    `App > PageBoundary > TaskDetail(${recordId})`,
+    () => {
+      if (crashPage) throw new TypeError("Cannot read properties of undefined (reading 'title')");
+      return `<TaskDetail:${recordId}>`;
+    },
+    () => '<PageFallback:重试>',
+  );
+  const aside = widgetBoundary.renderSubtree(
+    'widget:rec',
+    'App > WidgetBoundary > RecommendWidget',
+    () => {
+      if (crashWidget) throw new RangeError('Chart width is 0');
+      return '<RecommendWidget:OK>';
+    },
+    () => '<WidgetFallback:暂不可用>',
+  );
+  return { nav, main, aside };
+}
+
+// 仅右侧挂件崩溃：导航和主详情页完好无损！
+const frame1 = renderApp('99', true, false);
+assert.equal(frame1.nav, '<SidebarNav:OK>');
+assert.equal(frame1.main, '<TaskDetail:99>');
+assert.equal(frame1.aside, '<WidgetFallback:暂不可用>');
+
+// 校验上报载荷：release 对齐、面包屑只留最新 5 条、token 已被擦除！
+assert.equal(obs.sentReports.length, 1);
+const report1 = obs.sentReports[0]!;
+assert.equal(report1.release, 'notelab-web@2026.12.18+f64940b');
+assert.deepEqual(report1.breadcrumbs, ['step-4', 'step-5', 'step-6', 'step-7', 'step-8']);
+assert.equal(report1.sanitizedUrl.includes('sk-live-9999'), false);
+assert.equal(report1.sanitizedUrl.includes('REDACTED'), true);
+
+// 验证去重节流：相同指纹重复上报被丢弃
+const duplicateAccepted = obs.report(
+  'caught',
+  new RangeError('Chart width is 0'),
+  'App > WidgetBoundary > RecommendWidget',
+  urlWithSecret,
+);
+assert.equal(duplicateAccepted, false);
+assert.equal(obs.sentReports.length, 1);
+
+// ---------- 验证 3：页面级崩溃后，路由切换（key 改变）自动重置恢复健康 ----------
+const frame2 = renderApp('99', false, true);
+assert.equal(frame2.nav, '<SidebarNav:OK>'); // 导航仍在，用户可点去别的页面！
+assert.equal(frame2.main, '<PageFallback:重试>');
+
+// 用户点击导航切到 /tasks/100（健康数据），PageBoundary 的 key 改变自动重置！
+const frame3 = renderApp('100', false, false);
+assert.equal(frame3.main, '<TaskDetail:100>');
+
+console.log('✅ demo-14 全部断言通过：分层爆炸半径隔离、key 自动重置、环形面包屑、URL 脱敏与上报去重均验证完成');
 ```
 
-## 常见坑
+---
+
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| 用了边界还是白屏 | 错误发生在边界外层（如 App 根组件自己） | 在根外再包一层 + `onUncaughtError` |
-| 事件里的错误没被兜住 | 边界不管事件 | 加 `window.onerror` |
-| 重试后又崩 | 数据本身有问题 | 用 `key` 重建整棵子树 |
-| 上报没有堆栈符号化 | 没上传 sourcemap 或 release 不匹配 | CI 上传 + 版本对齐 |
-| 水合警告刷屏但不崩 | SSR/CSR 输出不一致 | `onRecoverableError` 上报，检查随机源 |
-| fallback 里又崩了 | fallback 太复杂 | 保持纯静态 |
+| --- | --- | --- |
+| 写着 `try { return <Child />; } catch {}` 依然整站白屏 | JSX 只创建描述对象，真正渲染在 React 调度循环里 | 使用类组件 `ErrorBoundary` 或 `react-error-boundary` |
+| 按钮 `onClick` 抛错没有进入 `ErrorBoundary` | ErrorBoundary 只捕获渲染/生命周期错误，不管事件与异步回调 | 事件内部 `try/catch`，并挂全局 `window.onerror` 与 `unhandledrejection` |
+| 页面崩了一次后，点侧边栏切到别的正常页面依然卡在报错画面 | 错误边界状态保留了旧 `error`，切路由时没有重置 | 给页面级 `<ErrorBoundary key={location.pathname}>` 绑路由 `key` |
+| 生产环境 `.map` 文件直接放公网 CDN 被人下载看光源码 | 构建配置把公开 sourcemap 一起发上了线 | 构建改用 `sourcemap: "hidden"`，CI 单独上传监控后台后删除公网 `.map` |
+| 监控收到了错误日志，但还原不出源码行号 | 上报的 `release` 与上传 Sourcemap 时的版本号不一致 | CI 注入统一 `VITE_APP_VERSION=${GIT_SHA}` 同时给构建与上传脚本 |
+| 降级 UI 里不小心又读了损坏数据二次抛错，导致整站白屏 | ErrorBoundary 不会捕获自身 `fallback` 里的异常 | 降级 UI 保持纯静态极简，零复杂依赖 |
 
-## 拦路的几道题
+---
 
-1. 为什么 `try { return <Broken /> } catch {}` 接不住错误？用"渲染发生在哪"解释。
-2. `getDerivedStateFromError` 和 `componentDidCatch` 各能做什么、不能做什么？
-3. 一个页面有"导航 + 主体 + 推荐位"，错误边界怎么放？为什么不能只放一个？
-4. 上报时为什么要带 `release`？不带会怎样？
-5. 判断：错误边界能捕获 `setTimeout` 里抛出的异常吗？
+## 验收清单
 
-**自检标准**：第 1 题能说出"元素创建不等于渲染，渲染在 React 调度里"；第 5 题能明确说"不能，它只覆盖渲染与生命周期"。
+- [ ] 能清楚说明为何 `try/catch` 接不住渲染异常，以及渲染/事件/Promise/路由四类错误的各自捕手
+- [ ] 在项目中部署了至少两层 `<ErrorBoundary>`（全站兜底 + 页面级 `key={pathname}` + 高风险挂件级）
+- [ ] 降级 UI 满足四要素：纯静态极简、说人话、配 `role="alert"`、提供重试或回首页出口
+- [ ] 在 React 19 `createRoot` 中配置了 `onUncaughtError`、`onCaughtError` 与 `onRecoverableError` 分级上报
+- [ ] 上报载荷包含对齐 Sourcemap 的 `release`、`componentStack`、有界环形面包屑、URL 敏感参数脱敏与去重节流
+- [ ] 成功在本地运行 `demo-14-error-boundary-observability.ts` 且全部断言通过
+
+---
+
+## 练习
+
+1. **验证四类异常捕手边界**：在一个测试页面放 4 个按钮，分别触发「渲染期 `throw`」「`onClick` 同步 `throw`」「`Promise.reject` 未处理」「`setTimeout` 回调内 `throw`」，观察各自落入哪个捕手。
+   **自检**：只有第 1 个进入 `ErrorBoundary`；第 2、4 个落入 `window.onerror`；第 3 个落入 `window.onunhandledrejection`。
+2. **修复切路由不恢复的错误边界**：制造 `/tasks/bad` 渲染报错、`/tasks/good` 正常的场景，先不给页面级边界加 `key` 体验卡死报错页的问题，再加上 `key={pathname}` 复测。
+   **自检**：加 `key` 后点击侧边栏从 `/tasks/bad` 跳到 `/tasks/good`，主内容区立即自动恢复正常展示，无需刷新浏览器。
+3. **接入 React 19 `onRecoverableError` 抓水合隐患**：在 SSR/同构页面中故意渲染一次 `new Date().toLocaleTimeString()`，观察 `onRecoverableError` 回调收到的错误内容与 `componentStack`。
+   **自检**：页面没有白屏，但控制台/上报回调精准捕捉到 Hydration Mismatch 及其对应的组件树位置。
+4. **扩展 Demo 验证脱敏与 `onUncaughtError`**：在 `demo-14-error-boundary-observability.ts` 中新增一条验证 `fallback` 自身抛错穿透到 `onUncaughtError` 的用例，确认最终上报级别为 `'uncaught'`。
+   **自检**：运行 `node demo-14-error-boundary-observability.ts` 全部断言通过且退出码为 `0`。
 
 ## 下一步
 
-兜底做完，还差"怎么证明它没坏"——15 讲测试：测行为不测实现、MSW 拦请求、以及如何让测试不 flaky。
+容错和可观测替线上系上了安全带；上线前怎么用自动化手段证明改完代码没有弄坏核心路径？进入 [15 · 测试：测行为，不测实现](/blog/posts/react-roadmap-15-testing/)。

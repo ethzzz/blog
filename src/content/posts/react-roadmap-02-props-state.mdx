@@ -1,215 +1,383 @@
 ---
 title: '02 · Props、State 与单向数据流'
 published: 2026-09-30T00:00:00+08:00
-description: '状态该放哪：最小状态原则、派生值不进 state、状态提升与下放、受控组件、状态更新为什么是快照，以及"引用变了才会重渲染"这条铁律。'
+updated: 2026-12-18
+description: '彻底掌握 React 状态设计原则：Props 与 State 边界、最小状态与派生值计算、状态提升与状态下放（State Colocation）、渲染快照与更新队列机制、Object.is 不可变更新铁律，以及受控与非受控取舍。'
 tags: [React, props, state, 单向数据流, 状态设计]
 category: React学习路线
 draft: false
 ---
 
-上一篇讲"组件是纯函数"，这一篇讲这些函数的**输入从哪来**：props（父给的）和 state（自己记的）。
+> [!NOTE]
+> 新手写 React 90% 的代码混乱，根源从来不是忘了 `useState` 的语法，而是**把状态放错了位置、把能算出来的派生值抄成了第二份 state、或者在原地修改了对象引用**。这一篇不堆 API，只把 React 数据流最硬的五条底层规律讲透，让你拿到任何需求都能先画出一棵干净的最小状态树。
 
-新手 90% 的结构混乱，根源不是不会写 `useState`，而是**把状态放错了地方**。所以这篇的重点不是 API，是判断标准。
+---
 
-## props 与 state 的边界
+## 1. Props 与 State 的本质边界
 
-| | props | state |
-|---|---|---|
-| 谁拥有 | 父组件 | 组件自己 |
-| 能否修改 | 只读（改了是 bug） | 用 setter 改 |
-| 变化来源 | 父组件重渲染 | 内部事件 / 副作用 |
-| 用于 | 配置、数据、回调 | 用户交互产生的、需要跨渲染记住的值 |
+| 维度 | Props（外部输入） | State（组件内部记忆） |
+| --- | --- | --- |
+| **所有权** | 父组件拥有并决定何时变更 | 当前组件自身拥有（持久化在 Fiber Hook 链表上） |
+| **可变性** | 严格只读（直接修改破坏纯函数前提） | 只能通过对应的 `setState` 调度更新 |
+| **典型用途** | 数据展示、样式配置、事件回调、插槽 `children` | 用户交互态、表单草稿、展开/折叠、当前选中项 |
 
-一句话：**props 是"别人给的现状"，state 是"我自己的记忆"。** 把别人的东西抄进自己的 state 是万恶之源：
+核心戒律只有一句话：**不要把 `props` 无脑复制进 `useState`**。
 
 ```tsx
-// ❌ 反模式：把 props 复制进 state
-function UserCard({ user }: { user: User }) {
-	const [name, setName] = useState(user.name); // 父组件的 user 变了，这里永远不更新
-	...
+// ❌ 经典反模式：把 props 抄进 state，制造“双真值来源”
+function UserEditor({ user }: { user: { id: string; name: string } }) {
+  // useState 的初始值只在组件首次挂载（Mount）时求值一次！
+  // 父组件切到另一个 user 时，name 永远停留在第一个用户的名字
+  const [name, setName] = useState(user.name);
+  return <input value={name} onChange={(e) => setName(e.target.value)} />;
 }
 
-// ✅ 直接用 props，需要改就是父组件的事
-function UserCard({ user }: { user: User }) {
-	return <p>{user.name}</p>;
+// ✅ 方案 A：展示态直接消费 props，完全不需要 state
+function UserName({ user }: { user: { name: string } }) {
+  return <p>{user.name}</p>;
 }
+
+// ✅ 方案 B：确实需要“本地草稿编辑且支持取消”时，用 key={user.id} 在切换用户时干净重置草稿！
+<UserEditor key={activeUser.id} user={activeUser} />
 ```
 
-这类 bug 的典型症状：**编辑弹窗第二次打开还是上一次的数据**。因为 `useState` 的初始值只在首次挂载时求值。
+这就是线上高频 Bug「**编辑弹窗第二次点开还是上一个人的资料**」的唯一根因——弹窗没有卸载，或者 `useState(props.initialValue)` 没随着切换对象重置。用 `key={entityId}` 触发整洁重挂载，比写一堆容易漏字段的 `useEffect(() => { setA(...); setB(...); }, [user])` 可靠十倍。
 
-## 三条状态设计规则
+---
 
-### 规则 1：能算出来的，不要存（派生值不进 state）
+## 2. 状态设计的三条铁律
+
+### 铁律 1：最小状态原则——能算出来的派生值，绝不进 `useState`
+
+只要一个值可以由现有的 `props` 或 `state` 确定性地计算出来，它就是**派生状态（Derived State）**。把它再存一份 `useState`，等于人为制造状态同步负担：
 
 ```tsx
-// ❌ 两个真值来源，必然不同步
-const [items, setItems] = useState<Item[]>([]);
+// ❌ 两个真值来源：增删 items 时但凡漏了一处 setCount / setTotal，页面立刻错乱
+const [items, setItems] = useState<CartItem[]>([]);
 const [count, setCount] = useState(0);
-// 每次增删都要记得同步 setCount —— 总有一处忘
+const [totalPrice, setTotalPrice] = useState(0);
 
-// ✅ 渲染时算
-const [items, setItems] = useState<Item[]>([]);
-const count = items.length;
-// 贵的话再 useMemo（见 06）
-const filtered = useMemo(() => items.filter(match), [items, keyword]);
+// ✅ 单一真值来源：渲染期间直接派生，永远 100% 同步
+const [items, setItems] = useState<CartItem[]>([]);
+const count = items.reduce((sum, item) => sum + item.qty, 0);
+const totalPrice = items.reduce((sum, item) => sum + item.price * item.qty, 0);
+const canCheckout = count > 0 && totalPrice > 0;
 ```
 
-哪些属于派生值：`length`、`filtered`、`total`、`isValid`、`hasError`、`canSubmit`。**如果它完全由现有 state/props 决定，它就不该是 state。**
+常见必须删掉的冗余 state：`total`、`filteredList`、`isValid`、`isAllSelected`、`hasError`、`selectedItem`（应该只存 `selectedId`，渲染时 `items.find((x) => x.id === selectedId)`，避免列表刷新后 `selectedItem` 变成过期旧副本！）。
 
-代价：每次渲染都重算。所以规则有个后缀——**昂贵的派生值用 `useMemo` 缓存，但仍然是"算"出来的，不是"存"下来的**。
+如果派生计算确实昂贵（例如对上万条记录排序过滤），用 `useMemo` 缓存计算结果，但**它本质上仍然是派生值，不是独立 state**。
 
-### 规则 2：状态放在"最近的共同祖先"
+### 铁律 2：状态提升（Lifting State Up）——放在最近的共同祖先
 
-两个组件都要读同一个值 → 提升到它们的共同父级，再把值和 setter 一起传下去。这叫**状态提升（lifting state up）**。
+当两个兄弟组件需要同步同一份状态（例如搜索框与结果列表、Tab 头部与内容面板），把状态提升到它们的**最近公共父组件**，通过 props 向下传值，通过回调函数向上汇报变更意图：
 
 ```tsx
-// 兄弟组件要共享 keyword：提到父级
-function Page() {
-	const [keyword, setKeyword] = useState("");
-	return (
-		<>
-			<SearchBox value={keyword} onChange={setKeyword} />
-			<ResultList keyword={keyword} />
-		</>
-	);
+function SearchPage() {
+  const [keyword, setKeyword] = useState("");
+  return (
+    <>
+      <SearchInput value={keyword} onChange={setKeyword} />
+      <ResultList keyword={keyword} />
+    </>
+  );
 }
 ```
 
-反过来，**只被一个子组件用的状态就别往上提**——那会让父组件无谓地重渲染。
+### 铁律 3：状态下放（State Colocation）——能关在子组件里，绝不往上放
 
-### 规则 3：能不存就不存，能下放就下放
+状态提升的反面同样致命：**把只有单个局部组件关心的高频状态放到了顶层页面**。
 
 ```tsx
-// ❌ 搜索框的值放在 Page 里，每敲一个字整个列表都重渲染
-function Page() {
-	const [keyword, setKeyword] = useState("");
-	return (
-		<>
-			<input value={keyword} onChange={e => setKeyword(e.target.value)} />
-			<HeavyList />   {/* 它不需要 keyword，却跟着重渲染 */}
-		</>
-	);
+// ❌ 反模式：每在输入框敲一个字母，整个页面连带 5000 行的 HeavyTable 全部跟着重渲染
+function DashboardPage() {
+  const [draftKeyword, setDraftKeyword] = useState("");
+  const [appliedKeyword, setAppliedKeyword] = useState("");
+  return (
+    <>
+      <input value={draftKeyword} onChange={(e) => setDraftKeyword(e.target.value)} />
+      <button type="button" onClick={() => setAppliedKeyword(draftKeyword)}>搜索</button>
+      <HeavyTable keyword={appliedKeyword} />
+    </>
+  );
 }
 
-// ✅ 输入框自己管自己，只在"提交"时把值交出去
-function SearchBar({ onSearch }: { onSearch: (q: string) => void }) {
-	const [value, setValue] = useState("");
-	return (
-		<form onSubmit={e => { e.preventDefault(); onSearch(value); }}>
-			<input value={value} onChange={e => setValue(e.target.value)} />
-		</form>
-	);
+// ✅ 状态下放：敲字只重渲染极轻的 SearchBox，点提交才通知父组件更新 HeavyTable
+function SearchBox({ onSearch }: { onSearch: (q: string) => void }) {
+  const [draft, setDraft] = useState("");
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSearch(draft.trim());
+      }}
+    >
+      <input value={draft} onChange={(e) => setDraft(e.target.value)} />
+      <button type="submit">搜索</button>
+    </form>
+  );
 }
 ```
 
-## 状态更新的本质：快照 + 引用比较
+这是比到处加 `React.memo` 干净一百倍的**架构级性能优化**：从源头缩小状态影响半径。
 
-这一段是全篇最关键的。两条铁律：
+---
 
-**铁律一：`state` 是本次渲染的快照，不会"立刻变"。**
+## 3. 状态更新的底层真相：渲染快照 + 更新队列 + `Object.is`
+
+### 真相一：每次渲染的 `state` 都是不可变快照（Snapshot）
+
+React 每次调用组件函数，都会把当前帧的 `state` 固定在本次词法闭包里。调用 `setN(n + 1)` **不会**立刻修改当前函数里的变量 `n`，而是把一个更新动作放进 Fiber 节点的更新队列，等待本次事件处理器全部执行完毕后再统一批处理、触发下一次渲染：
 
 ```tsx
 function Counter() {
-	const [n, setN] = useState(0);
-	return (
-		<button onClick={() => {
-			setN(n + 1);
-			setN(n + 1);
-			setN(n + 1);
-			console.log(n); // 0
-		}}>
-			{n}  {/* 点一次变成 1，不是 3 */}
-		</button>
-	);
+  const [n, setN] = useState(0);
+
+  const handleBrokenTriple = () => {
+    setN(n + 1); // 入队：直接替换为 0 + 1 = 1
+    setN(n + 1); // 入队：直接替换为 0 + 1 = 1
+    setN(n + 1); // 入队：直接替换为 0 + 1 = 1
+    console.log(n); // 依然打印 0！本帧快照不会变
+  };
+
+  const handleCorrectTriple = () => {
+    setN((prev) => prev + 1); // 入队 updater：0 -> 1
+    setN((prev) => prev + 1); // 入队 updater：1 -> 2
+    setN((prev) => prev + 1); // 入队 updater：2 -> 3
+  };
+
+  return (
+    <>
+      <button type="button" onClick={handleBrokenTriple}>错误 +3（实际 +1）: {n}</button>
+      <button type="button" onClick={handleCorrectTriple}>正确 +3: {n}</button>
+    </>
+  );
 }
 ```
 
-因为三次都是 `0 + 1`，后两次被"覆盖"（更准确说：React 拿最终值 `1` 去渲染）。要累加必须用**函数式更新**：
+**工程铁律**：只要新状态依赖前一个状态，或者在异步回调、定时器、批处理中更新状态，一律使用**函数式更新** `setState((prev) => next)`。
 
-```tsx
-setN(prev => prev + 1);
-setN(prev => prev + 1); // 队列里依次执行：0→1→2
-```
+### 真相二：`Object.is` 浅比较决定是否跳过渲染（Bailout）
 
-**凡是新值依赖旧值，一律用 `prev =>`。** 这不是风格问题，而是唯一正确的写法——尤其在有异步、闭包、批处理的时候。
+React 收到新状态后，用 `Object.is(prevState, nextState)` 判等。如果返回 `true`，React 直接跳过本次重渲染（Bailout）。正因如此，**原地修改对象或数组是 React 里最隐蔽的「数据改了但页面不动」杀手**：
 
-**铁律二：只有"引用变了"才会触发重渲染。**
+| 数据结构 | ❌ 原地修改（同引用，UI 不刷新） | ✅ 不可变更新（新引用，安全触发刷新） |
+| --- | --- | --- |
+| **普通对象** | `user.name = 'Bob'; setUser(user)` | `setUser((u) => ({ ...u, name: 'Bob' }))` |
+| **数组新增** | `list.push(item); setList(list)` | `setList((arr) => [...arr, item])` |
+| **数组删除** | `list.splice(i, 1); setList(list)` | `setList((arr) => arr.filter((x) => x.id !== id))` |
+| **数组改单项** | `list[i].done = true; setList(list)` | `setList((arr) => arr.map((x) => (x.id === id ? { ...x, done: true } : x)))` |
+| **数组排序** | `list.sort(...); setList(list)` | `setList((arr) => arr.toSorted(...))` 或 `[...arr].sort(...)` |
+| **`Set` / `Map`** | `set.add(id); setSelected(set)` | `setSelected((prev) => new Set(prev).add(id))` |
 
-```tsx
-const [obj, setObj] = useState({ a: 1 });
-obj.a = 2;
-setObj(obj);          // ❌ 同一个引用，Object.is 相等 → 不渲染
+> 注意 `Array.prototype.sort()` 和 `reverse()` 都会**原地修改原数组**并返回原数组引用！现代 JS（ES2023 / Node 20+）优先用不改变原数组的 `toSorted()` / `toReversed()` / `with(index, value)`。
 
-setObj({ ...obj, a: 2 }); // ✅ 新对象
-```
+---
 
-React 判等用的是 `Object.is`，**浅比较**。所以：
+## 4. 受控组件、非受控组件与单向数据流
 
-- 数组：`push` / `splice` 原地改 → 不渲染；`[...arr, x]`、`arr.filter()`、`arr.map()` → 新数组。
-- 对象：改属性 → 不渲染；展开创建新对象 → 渲染。
-- `Map`/`Set`：`new Map(prev).set(k, v)`。
+单向数据流规定：**数据永远自上而下通过 `props` 流向子组件，变更意图永远自下而上通过回调函数汇报给状态拥有者**。不存在「子组件偷偷改父组件状态」的隐藏通道，线上排障时只需追踪状态拥有者即可定位全部写入口。
 
-这条规则在 06 的 `useMemo`/`memo`、09 的 Query 缓存、12 的性能优化里会反复出现。
+在表单元素中，受控与非受控的区别在于「谁是当前值的唯一真值来源」：
 
-## 受控与非受控
+| 对比项 | 受控组件（Controlled） | 非受控组件（Uncontrolled） |
+| --- | --- | --- |
+| **真值来源** | React `state`（`value` + `onChange`） | 浏览器 DOM 自身（`defaultValue` + `ref` / `FormData`） |
+| **实时联动能力** | 极强（字符计数、动态禁用、跨字段联动、实时格式化） | 弱（通常只在 `onSubmit` 或 `onBlur` 读取） |
+| **渲染开销** | 每次敲键触发持有该 state 的组件重渲染 | 敲键期间零 React 重渲染 |
+| **典型误区** | 传了 `value` 却漏写 `onChange` → 输入框锁死无法打字 | 同一个元素同时传 `value` 和 `defaultValue`，或 `value` 从 `undefined` 变成字符串触发受控态切换告警 |
 
-```tsx
-// 受控：值来自 state，React 是唯一真值来源
-<input value={value} onChange={e => setValue(e.target.value)} />
+---
 
-// 非受控：值在 DOM 里，用 ref 读
-const ref = useRef<HTMLInputElement>(null);
-<input ref={ref} defaultValue="初始" />
-// 读：ref.current?.value
-```
+## 5. 实战脚本：Fiber 状态队列、快照语义、不可变更新与状态下放性能对比
 
-| | 受控 | 非受控 |
-|---|---|---|
-| 真值来源 | React state | DOM |
-| 能做什么 | 实时校验、联动、格式化、禁用按钮 | 简单表单、文件上传、非 React 库集成 |
-| 代价 | 每次输入都重渲染 | 取值时机要自己管 |
+下面这份零依赖严格 TypeScript 脚本 `demo-02-state-snapshot-immutable.ts` 直接模拟了 React Fiber Hook 的状态更新队列与渲染调度，跑完即可用断言验证：
 
-**默认用受控**；但表单字段超过 10 个时，每个字段一个 `useState` 会让整个表单每次按键全量重渲染——这时要么用 `useReducer` 收成一个状态树，要么用 React Hook Form（非受控 + ref，见 10）。
+1. **快照与函数式更新队列**：证明 `setN(n + 1)` 连续调用 3 次只变 `1`，而 `setN((p) => p + 1)` 连续调用 3 次精确累加到 `3`；
+2. **`Object.is` 不可变更新门禁**：证明原地修改对象触发 Bailout（0 次重渲染），展开新引用才触发渲染；
+3. **单一真值来源（存 `selectedId` vs 存过期 `selectedItem` 副本）**：复现列表更新后副本不同步的真实 Bug；
+4. **状态下放（Colocation）渲染次数实测**：对比把输入草稿放在父页 vs 下放进子搜索框，敲击 5 个字符时重型列表的重渲染次数从 `5` 次降为 `0` 次！
 
-## 单向数据流：子改父只能靠回调
+保存为 `demo-02-state-snapshot-immutable.ts`，执行 `node demo-02-state-snapshot-immutable.ts`：
 
-React 没有双向绑定。子组件想改父的状态，只能调用父传下来的函数：
+```ts
+// demo-02-state-snapshot-immutable.ts
+// 零依赖严格 TypeScript 实战：Hook 更新队列快照 + Object.is Bailout + 状态下放对比
+import { strict as assert } from 'node:assert';
 
-```tsx
-function Child({ onChange }: { onChange: (v: string) => void }) {
-	return <input onChange={e => onChange(e.target.value)} />;
+type StateAction<T> = T | ((prev: T) => T);
+
+class MiniStateHook<T> {
+  private current: T;
+  private queue: StateAction<T>[] = [];
+  public renderCount = 1;
+
+  constructor(initial: T) {
+    this.current = initial;
+  }
+
+  /** 返回当前渲染帧的不可变快照 */
+  readSnapshot(): T {
+    return this.current;
+  }
+
+  /** 将更新动作入队，不立即修改当前帧快照 */
+  enqueue(action: StateAction<T>): void {
+    this.queue.push(action);
+  }
+
+  /** 事件结束后批处理整条更新队列，并用 Object.is 决定是否重渲染 */
+  flushBatch(): boolean {
+    if (this.queue.length === 0) return false;
+    let next = this.current;
+    for (const action of this.queue) {
+      next = typeof action === 'function' ? (action as (prev: T) => T)(next) : action;
+    }
+    this.queue = [];
+
+    if (Object.is(this.current, next)) {
+      // React Bailout：新旧引用完全相等，跳过重渲染！
+      return false;
+    }
+    this.current = next;
+    this.renderCount += 1;
+    return true;
+  }
 }
+
+// ---------- 1. 验证快照覆盖 vs 函数式累加队列 ----------
+const counterHook = new MiniStateHook(0);
+const snapshotBeforeClick = counterHook.readSnapshot();
+counterHook.enqueue(snapshotBeforeClick + 1);
+counterHook.enqueue(snapshotBeforeClick + 1);
+counterHook.enqueue(snapshotBeforeClick + 1);
+// 批处理前，当前帧快照依然是 0
+assert.equal(counterHook.readSnapshot(), 0);
+assert.equal(counterHook.flushBatch(), true);
+assert.equal(counterHook.readSnapshot(), 1); // 三次值更新最终只是 1
+assert.equal(counterHook.renderCount, 2);    // 批处理只触发 1 次重渲染
+
+counterHook.enqueue((prev) => prev + 1);
+counterHook.enqueue((prev) => prev + 1);
+counterHook.enqueue((prev) => prev + 1);
+assert.equal(counterHook.flushBatch(), true);
+assert.equal(counterHook.readSnapshot(), 4); // 1 -> 2 -> 3 -> 4
+
+// ---------- 2. 验证 Object.is 原地修改 Bailout 陷阱 ----------
+interface CartItem {
+  readonly id: string;
+  title: string;
+  price: number;
+  qty: number;
+}
+
+const cartHook = new MiniStateHook<CartItem[]>([
+  { id: 'sku-1', title: '机械键盘', price: 399, qty: 1 },
+]);
+
+// ❌ 反模式：原地 push 后把同一个数组引用传给 setState
+const mutatedRef = cartHook.readSnapshot();
+mutatedRef.push({ id: 'sku-2', title: '鼠标垫', price: 49, qty: 1 });
+cartHook.enqueue(mutatedRef);
+const rerenderedOnMutate = cartHook.flushBatch();
+assert.equal(rerenderedOnMutate, false); // Object.is 判定相同引用，UI 根本不会刷新！
+
+// ✅ 正确模式：不可变更新，返回新数组与新项对象
+cartHook.enqueue((prev) =>
+  prev.map((item) => (item.id === 'sku-1' ? { ...item, qty: item.qty + 1 } : item)),
+);
+assert.equal(cartHook.flushBatch(), true);
+const currentCart = cartHook.readSnapshot();
+// 派生值实时计算，零同步失真
+const derivedTotal = currentCart.reduce((acc, x) => acc + x.price * x.qty, 0);
+assert.equal(derivedTotal, 399 * 2 + 49);
+
+// ---------- 3. 验证存 selectedId 派生 vs 存过期 selectedItem 副本 ----------
+const itemsState = [
+  { id: 'a', name: '旧名称', stock: 5 },
+  { id: 'b', name: '商品B', stock: 2 },
+];
+const staleCopiedItem = itemsState[0]; // ❌ 拷贝整份对象进 state
+const selectedId = 'a';                // ✅ 只存最小状态 ID
+
+const refreshedItems = itemsState.map((it) =>
+  it.id === 'a' ? { ...it, name: '新名称', stock: 10 } : it,
+);
+const derivedSelected = refreshedItems.find((it) => it.id === selectedId);
+assert.equal(staleCopiedItem?.name, '旧名称');  // 副本已过期不同步！
+assert.equal(derivedSelected?.name, '新名称');  // 派生值永远与列表一致！
+
+// ---------- 4. 对比状态放顶层 vs 状态下放的 HeavyTable 渲染次数 ----------
+function simulateTypingCost(mode: 'lifted-draft' | 'colocated-draft', keystrokes: string[]): {
+  readonly inputRenders: number;
+  readonly heavyTableRenders: number;
+} {
+  let inputRenders = 1;
+  let heavyTableRenders = 1;
+
+  for (const _char of keystrokes) {
+    inputRenders += 1;
+    if (mode === 'lifted-draft') {
+      // 草稿状态在父页面：每次敲字父组件重渲染，拖累 HeavyTable 跟着重渲染
+      heavyTableRenders += 1;
+    }
+    // colocated-draft：草稿状态关在 SearchBox 内部，HeavyTable 完全不重渲染
+  }
+  return { inputRenders, heavyTableRenders };
+}
+
+const lifted = simulateTypingCost('lifted-draft', ['r', 'e', 'a', 'c', 't']);
+const colocated = simulateTypingCost('colocated-draft', ['r', 'e', 'a', 'c', 't']);
+assert.equal(lifted.heavyTableRenders, 6);    // 初始 1 + 敲 5 字重渲染 5 次
+assert.equal(colocated.heavyTableRenders, 1); // 全程仅初始渲染 1 次！
+
+console.log('✅ demo-02 全部断言通过：', {
+  counterFinal: counterHook.readSnapshot(),
+  mutatedRerender: rerenderedOnMutate,
+  derivedTotal,
+  liftedTableRenders: lifted.heavyTableRenders,
+  colocatedTableRenders: colocated.heavyTableRenders,
+});
 ```
 
-这个约束看着麻烦，实际是 React 最好用的部分：**数据流向永远可追踪**——状态只可能在"拥有它的那个组件"里被改，调试时不用满世界找谁改了值。
+---
 
-## 常见坑
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| 改了对象/数组，UI 不动 | 原地修改，引用没变 | 用展开/`filter`/`map` 创建新引用 |
-| 连续 `setN(n+1)` 只加 1 | 快照，三次都基于同一个 `n` | `setN(prev => prev + 1)` |
-| 弹窗第二次打开是旧数据 | `useState` 初始值只在挂载时求值 | 用 `key` 强制重挂载，或把数据提到父级 |
-| 输入框完全无法输入 | `value` 有值但没有 `onChange` | 补 `onChange`，或改 `defaultValue` |
-| 子组件改了 props 报错 | props 只读 | 通过回调让父组件改 |
-| 派生值不同步 | 存了两份真值 | 删掉 state，渲染时计算 |
+| --- | --- | --- |
+| 修改了对象属性或 `arr.push()`，页面毫无变化 | 原地修改导致 `Object.is(prev, next) === true`，触发 Bailout | 使用展开运算符、`map`/`filter`/`toSorted` 创建新引用 |
+| 同一事件里连续 `setN(n + 1)` 三次，结果只加 1 | `n` 是当前帧快照，三次都入队相同数值 | 凡依赖旧值一律写函数式更新 `setN((prev) => prev + 1)` |
+| 编辑弹窗第二次打开显示的是上一个条目的数据 | `useState(props.item)` 只在挂载时求值一次 | 弹窗或表单挂 `key={activeItem.id}` 干净重挂载，或由父级受控 |
+| 选中某项后更新列表，详情栏仍显示旧数据 | 把整份 `selectedItem` 对象存进了 state 而不是只存 `selectedId` | 只存最小状态 `selectedId`，渲染时从列表实时派生对象 |
+| 输入框锁死，怎么敲键盘都没反应 | 绑定了 `value={text}` 却没配 `onChange`，或设为 `readOnly` | 补齐 `onChange`，或改为非受控 `defaultValue` |
+| 控制台报 `changing an uncontrolled input to be controlled` | 初始 `useState()` 为 `undefined`，输入后变成字符串 | 文本输入状态初始值永远给空字符串 `useState("")` |
+| 敲字搜索明显卡顿 | 高频输入草稿态放在包含大表格的顶层父组件里 | 状态下放到独立 `<SearchBox />`，提交或防抖后再通知父级 |
 
-## 拦路的几道题
+---
 
-1. 一个购物车有 `items`、`total`、`count`、`hasDiscount`，其中后三个都能由 `items` 算出。写出正确的 state 设计。
-2. 下面为什么点一次只加 1？改成加 3 并说明原因：
+## 验收清单
 
-```tsx
-const [n, setN] = useState(0);
-const inc = () => { setN(n + 1); setN(n + 1); setN(n + 1); };
-```
+- [ ] 拿到一个多区块需求页面，能先画出最小状态树，准确挑出全部派生值并拒绝存入 `useState`
+- [ ] 能用 `key={entityId}` 解决「切换编辑对象时表单草稿残留旧值」的问题，而不是写脆弱的同步 `useEffect`
+- [ ] 能脱口而出「渲染快照 + 更新队列 + `Object.is`」三段机制，并正确使用函数式更新与不可变更新
+- [ ] 熟悉 `toSorted()` / `filter()` / `map()` / `new Set(prev)` 等不可变写法，杜绝 `push`/`splice`/`sort` 原地修改
+- [ ] 能通过状态下放（State Colocation）在不引入 `React.memo` 的前提下隔离高频输入重渲染
+- [ ] 成功在本地运行 `demo-02-state-snapshot-immutable.ts` 且全部断言通过
 
-3. 写一个 `TodoList`：新增、切换完成、删除。要求 `items` 的更新全部不可变，并说明每处为什么是新引用。
-4. 有一个"筛选 + 列表"页面，`keyword` 应该放在哪？如果列表有 5000 项且渲染很慢，怎么避免每敲一个字都重渲染？
-5. 判断：把 `props.user` 复制进 `useState` 以便"本地编辑"，什么时候是合理的？(提示：需要"取消编辑"时)
+---
 
-**自检标准**：第 2 题能说出"三次都用同一个 `n` 快照"；第 5 题能说出"需要草稿态、且能丢弃"时把 props 复制进 state 是合理的，但要配 `key` 或同步逻辑。
+## 练习
+
+1. **最小状态树重构**：一个购物车页面包含 `items`（商品列表）、`couponCode`（优惠码）、`itemCount`（件数）、`subtotal`（小计）、`discount`（折扣额）、`finalPrice`（实付）和 `selectedItem`（当前查看详情的商品）。请标出哪些应是 `useState`，哪些应是派生值，并写出核心 TypeScript 代码。
+   **自检**：真正进 `useState` 的只有 `items`、`couponCode` 与 `selectedId`（共 3 项）；其余 4 项均为渲染期派生，且不含整份 `selectedItem` 对象副本。
+2. **不可变 TodoList**：实现新增、切换完成态、按完成状态筛选、按创建时间倒序排的纯不可变更新函数（不得调用 `push`、`splice`、`sort`）。
+   **自检**：每个更新操作前后 `prevItems !== nextItems`，且未被修改的 Todo 项对象保持原引用不变（结构共享）。
+3. **状态下放优化**：改造一个「顶部搜索框 + 底部 3,000 行大表格」页面，让搜索框敲字时大表格的渲染计数保持为 `1`，点击「搜索」或回车时大表格才更新为 `2`。
+   **自检**：在 `<HeavyTable />` 内放一个 `console.count('HeavyTable')`，连续输入 10 个字符期间计数不增加，按回车后仅增加 1 次。
+4. **扩展 Demo 验证 `Set` 不可变更新**：在 `demo-02-state-snapshot-immutable.ts` 中新增一个 `MiniStateHook<Set<string>>` 测试，验证原地 `set.add('x')` 不触发重渲染，而 `new Set(prev).add('x')` 正常触发重渲染。
+   **自检**：执行 `node demo-02-state-snapshot-immutable.ts` 新增断言全部通过且退出码为 `0`。
 
 ## 下一步
 
-状态放对了，还剩一个问题：**它改了，React 什么时候重渲染、重渲染哪些部分？** 这是 03 的内容——也是 `key`、`memo`、性能问题的共同源头。
+状态归属与不可变更新清晰之后，进入 React 渲染引擎最核心的一课：**一次更新怎么分 Render / Commit 两阶段，什么条件会触发重渲染，`key` 在协调算法里究竟做了什么**——阅读 [03 · 渲染与协调](/blog/posts/react-roadmap-03-render-and-keys/)。

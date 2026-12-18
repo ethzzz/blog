@@ -1,295 +1,508 @@
 ---
 title: '09 · 数据请求与缓存：TanStack Query 的正确用法'
 published: 2026-10-04T00:00:00+08:00
-description: '为什么 useEffect 拉数据是反模式、queryKey 怎么设计、staleTime 与 gcTime 的区别、加载态三态、变更与失效、乐观更新与回滚、取消请求、分页与无限滚动，以及错误分类处理。'
+updated: 2026-12-18
+description: '深入 TanStack Query 服务端状态缓存架构：为何告别 useEffect 拉数、统一 ApiError 请求层、层级 queryKey 工厂、staleTime 与 gcTime 双时钟机制、并发去重、五步乐观更新与回滚，以及分页无缝过渡。'
 tags: [React, 数据请求, TanStackQuery, 缓存, 乐观更新]
 category: React学习路线
 draft: false
 ---
 
-浏览器里最难的不是"发请求"，而是**请求之后的一堆状态**：加载中、失败、过期、重复、竞态、改完之后列表要不要刷新。这些代码手写过一遍就知道，它比业务本身还长。
+> [!NOTE]
+> 前端工程里最难的从来不是发出一条 `fetch()` 请求，而是管理请求背后的**异步生命周期状态机**：加载态、错误态、空态、跨组件并发去重、快速切换筛选的竞态取消、缓存过期后台静默刷新、以及修改一条数据后全站相关列表的自动一致性。如果全靠手写 `useEffect` + `useState`，基础设施代码很快会比业务逻辑本身更长、更容易出 Bug。**TanStack Query 不是请求库，而是专为「服务端异步状态」打造的声明式缓存引擎。**
 
-TanStack Query（下称 Query）把这些收进一个模型：**数据由 key 标识，什么时候该刷新由 stale 时间决定**。理解这两句，剩下的都是推论。
+---
 
-## 为什么不在 useEffect 里拉数据
+## 1. 为什么手写 `useEffect` 拉数必然演化成技术债
 
 ```tsx
-// ❌ 看起来能跑，实际上有 6 个问题
-function TaskList() {
-	const [data, setData] = useState<Task[]>([]);
-	const [loading, setLoading] = useState(true);
-	const [error, setError] = useState<Error | null>(null);
+// ❌ 看起来 15 行就能跑，但在生产环境同时埋下 6 颗雷
+function TaskList({ status }: { status: string }) {
+  const [data, setData] = useState<Task[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<Error | null>(null);
 
-	useEffect(() => {
-		setLoading(true);
-		fetch("/api/tasks")
-			.then(r => r.json())
-			.then(setData)
-			.catch(setError)
-			.finally(() => setLoading(false));
-	}, []);
-
-	return loading ? <Spinner /> : error ? <Err /> : <List data={data} />;
+  useEffect(() => {
+    setLoading(true);
+    fetch(`/api/tasks?status=${status}`)
+      .then((r) => r.json()) // 雷 1：没检查 res.ok，HTTP 500 也被当成功解析！
+      .then(setData)         // 雷 2：没有竞态取消，慢请求返回直接覆盖新筛选！
+      .catch(setError)
+      .finally(() => setLoading(false));
+  }, [status]);
+  // 雷 3：切路由回来重新白屏加载（无缓存）
+  // 雷 4：三个组件同时挂载发出三次相同请求（无并发去重）
+  // 雷 5：网络瞬断直接报错不重试
+  // 雷 6：弹窗里新增一条任务后，列表完全不知道要刷新
 }
 ```
 
-问题清单：
+TanStack Query 用一条极简模型一次根治全部六大痛点：**每一份服务端数据由唯一的 `queryKey` 寻址，由 `staleTime` 控制何时在后台静默重验，由 `invalidateQueries` 驱动全站关联缓存自动刷新。** 它和 `fetch`/`axios` 是上下层协作关系，而不是替代关系。
 
-1. **没有缓存**：每次挂载都重新请求，切页面回来白屏一次；
-2. **没有去重**：三个组件用同一份数据 → 三个请求；
-3. **有竞态**：快速切筛选，旧响应覆盖新数据（05 讲过）；
-4. **没有重试**：一次网络抖动就永久失败；
-5. **错误态粗糙**：拿不到 HTTP 状态码，无法区分"未登录"和"服务挂了"；
-6. **改完不刷新**：新增一条后要手动 `refetch`，还容易漏。
+---
 
-Query 把这六件事都做掉了。**它不是"请求库"，是"服务端状态缓存"**——这个定位很重要，它跟 `axios` 不是替代关系（Query 内部用 fetch 或 axios 都行）。
+## 2. 请求层底座：先把 `fetch` 的 HTTP 错误语义补齐
 
-## 先写好请求层
-
-缓存的语义依赖"错误是什么样"。所以先给请求套一层统一的错误类型：
+浏览器原生 `fetch` 有一个极易被遗忘的规范：**只有在网络断开或 DNS 失败时才 `reject`；服务端返回 `401`、`404`、`500` 时 `fetch` 依然会 `resolve`！** 因此必须先封装统一请求函数，把非 2xx 响应转成结构化的 `ApiError`，Query 的重试策略与页面错误分级才能正常工作：
 
 ```ts
 // src/api/client.ts
 export class ApiError extends Error {
-	constructor(
-		public status: number,          // HTTP 状态码；0 表示网络层失败
-		message: string,
-		public detail?: unknown,
-	) {
-		super(message);
-		this.name = "ApiError";
-	}
+  public readonly status: number; // 0 代表网络层异常，其余为 HTTP 状态码
+  public readonly detail?: unknown;
 
-	get isNetwork() { return this.status === 0; }
-	get isAuth() { return this.status === 401 || this.status === 403; }
-	get isNotFound() { return this.status === 404; }
-	get isServer() { return this.status >= 500; }
+  constructor(status: number, message: string, detail?: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+
+  get isClientError(): boolean {
+    return this.status >= 400 && this.status < 500;
+  }
+  get isAuthError(): boolean {
+    return this.status === 401 || this.status === 403;
+  }
+  get isServerError(): boolean {
+    return this.status >= 500;
+  }
 }
 
-export async function request<T>(path: string, init?: RequestInit): Promise<T> {
-	let res: Response;
-	try {
-		res = await fetch(`${import.meta.env.VITE_API_BASE}${path}`, {
-			headers: { "Content-Type": "application/json", ...init?.headers },
-			...init,
-		});
-	} catch {
-		throw new ApiError(0, "网络不可用，请检查连接");   // fetch 只有网络错误才 reject
-	}
+export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`${import.meta.env.VITE_API_BASE}${path}`, {
+      headers: { "Content-Type": "application/json", ...init?.headers },
+      ...init,
+    });
+  } catch (err) {
+    // 透传 AbortError，避免把 Query 主动取消误判成断网！
+    if (err instanceof Error && err.name === "AbortError") throw err;
+    throw new ApiError(0, "网络不可用，请检查连接后重试");
+  }
 
-	if (!res.ok) {
-		let detail: unknown;
-		try { detail = await res.json(); } catch { /* 可能是空 body */ }
-		throw new ApiError(res.status, `请求失败（${res.status}）`, detail);
-	}
+  if (!res.ok) {
+    let detail: unknown;
+    try {
+      detail = await res.json();
+    } catch {
+      // 响应体非 JSON 时保持 detail 为 undefined
+    }
+    throw new ApiError(res.status, `请求失败 (${res.status})`, detail);
+  }
 
-	return res.status === 204 ? (undefined as T) : ((await res.json()) as T);
+  return res.status === 204 ? (undefined as T) : ((await res.json()) as T);
 }
 ```
 
-**关键点：`fetch` 不会因为 404/500 而 reject**，只有网络中断才 reject。不检查 `res.ok` 的代码会把错误响应当成功数据用——这是最常见的"接口错了但页面不报错"。
+---
 
-## queryKey：缓存的地址
+## 3. `queryKey` 层级工厂与双时钟机制（`staleTime` vs `gcTime`）
 
-```tsx
-const { data, isPending, error } = useQuery({
-	queryKey: ["tasks", { page, status, q }],
-	queryFn: () => api.listTasks({ page, status, q }),
-});
-```
+### `queryKey` 工厂：按树形前缀管理缓存
 
-**key 的设计原则：把影响结果的每个参数都放进去，且结构要能被前缀匹配。**
+把所有影响接口返回的参数（页码、状态、关键词、排序）全部放进 `queryKey`，并且按「**领域 → 粒度 → 参数**」组织成键工厂，这样失效缓存时可以像操作文件夹一样按前缀精确打击：
 
 ```ts
-// 推荐的 key 工厂
+export type TaskListParams = { page: number; limit: number; status?: string; q?: string };
+
 export const taskKeys = {
-	all: ["tasks"] as const,
-	lists: () => [...taskKeys.all, "list"] as const,
-	list: (params: ListParams) => [...taskKeys.lists(), params] as const,
-	detail: (id: string) => [...taskKeys.all, "detail", id] as const,
+  all: ["tasks"] as const,
+  lists: () => [...taskKeys.all, "list"] as const,
+  list: (params: TaskListParams) => [...taskKeys.lists(), params] as const,
+  details: () => [...taskKeys.all, "detail"] as const,
+  detail: (id: string) => [...taskKeys.details(), id] as const,
 };
+
+// 精准失效策略：
+// 1. 新增任务 → 只让全部列表缓存失效，不影响已缓存的其它任务详情
+queryClient.invalidateQueries({ queryKey: taskKeys.lists() });
+// 2. 删除/彻底修改 → 让列表与该条详情同步失效
+queryClient.invalidateQueries({ queryKey: taskKeys.all });
 ```
 
-好处是失效时能按层级批量操作：
+Query 会对 key 中的对象键按字母顺序稳定序列化（`{ a: 1, b: 2 }` 与 `{ b: 2, a: 1 }` 命中同一份缓存），但**严禁把每次渲染新建的 `new Date()` 或非序列化函数塞进 `queryKey`**。
+
+### 双时钟：`staleTime` 与 `gcTime` 的精确分工
+
+| 时钟 | 含义 | 默认值 | 到达后发生什么 |
+| --- | --- | :---: | --- |
+| **`staleTime`**（保鲜期） | 数据拉回来后多久内算「新鲜（Fresh）」 | **`0ms`** | 变为「陈旧（Stale）」；下次组件挂载、窗口重新聚焦或网络重连时，**先立刻展示旧缓存，同时在后台静默发请求刷新（SWR）** |
+| **`gcTime`**（垃圾回收期，原 `cacheTime`） | 当**最后一个**使用该 key 的组件卸载后，这份缓存还能在内存保留多久 | **`5 分钟`** | 超时后从内存彻底清除；之后再访问会回到首次白屏骨架态（`isPending: true`） |
+
+全局推荐配置——把默认 `staleTime` 调到 30 秒，且**严禁重试 4xx 客户端错误**（401 未登录、403 无权限、404 资源不存在重试 3 次只会白打服务器）：
 
 ```ts
-queryClient.invalidateQueries({ queryKey: taskKeys.all });        // 全部任务相关
-queryClient.invalidateQueries({ queryKey: taskKeys.lists() });    // 只失效列表
-```
-
-**三个常见错误**：
-
-- 参数没进 key → 换页了还显示第一页的数据（缓存命中错的那条）；
-- 对象字面量顺序不稳定 → `{a,b}` 和 `{b,a}` 在 Query 里是一样的（它会对 key 做稳定序列化），但如果 key 里有函数或 `Map` 会出问题；
-- key 里放了每次新建的对象（如 `new Date()`）→ 永不命中缓存。
-
-## staleTime 与 gcTime：两个不同的钟
-
-| 概念 | 含义 | 默认 |
-|---|---|---|
-| `staleTime` | 数据多久算"新鲜"，新鲜期内不重新请求 | **0**（一挂载就重新请求） |
-| `gcTime` | 没有组件使用后，缓存保留多久（原 `cacheTime`） | 5 分钟 |
-
-```tsx
-useQuery({
-	queryKey: ["tasks", params],
-	queryFn: ...,
-	staleTime: 30_000,          // 30 秒内切换页面不重新请求
-	gcTime: 5 * 60_000,
-	refetchOnWindowFocus: true, // 默认开：用户切回来时后台刷新
+export const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 30_000,
+      gcTime: 5 * 60_000,
+      retry: (failureCount, error) => {
+        if (error instanceof ApiError && error.isClientError) return false;
+        return failureCount < 2;
+      },
+    },
+  },
 });
 ```
 
-**默认 `staleTime: 0` 的后果**：每次挂载都重新请求，即使数据刚拿到。所以第一步优化通常就是把全局默认设成 30 秒：
+---
+
+## 4. 四态视图与并发取消、分页无缝体验
+
+真实列表页至少有四个视觉状态：**首次无数据加载（`isPending`）**、**错误态（`isError`）**、**空数据态（`items.length === 0`）**、以及**已有数据时的后台静默刷新（`isFetching && !isPending`）**。
 
 ```tsx
-new QueryClient({
-	defaultOptions: {
-		queries: {
-			staleTime: 30_000,
-			retry: (count, err) => {
-				if (err instanceof ApiError && err.status >= 400 && err.status < 500) return false; // 4xx 重试没意义
-				return count < 2;
-			},
-		},
-	},
-});
-```
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 
-## 三种状态，别只写两种
+export function TaskListView({ params }: { params: TaskListParams }) {
+  const { data, isPending, isError, error, isFetching, isPlaceholderData } = useQuery({
+    queryKey: taskKeys.list(params),
+    // 把 Query 注入的 AbortSignal 传进底层 fetch，切换筛选时真正取消旧 HTTP 连接
+    queryFn: ({ signal }) => api.listTasks(params, { signal }),
+    placeholderData: keepPreviousData, // 翻页时保住上一页数据不闪白屏！
+  });
 
-```tsx
-function TaskList() {
-	const { data, isPending, isError, error, isFetching } = useQuery({ ... });
+  if (isPending) return <TaskSkeleton />;
+  if (isError) return <ErrorBanner message={error.message} />;
+  if (data.items.length === 0) return <EmptyState text="暂无匹配任务" />;
 
-	if (isPending) return <Skeleton />;              // 首次加载（没有缓存）
-	if (isError) return <ErrorBar error={error} />;  // 失败
-
-	if (data.items.length === 0) return <Empty />;   // ✅ 空态：第三个状态
-
-	return (
-		<>
-			{isFetching && <RefreshingBar />}         {/* 后台刷新，不要盖掉已有数据 */}
-			<List items={data.items} />
-		</>
-	);
+  return (
+    <div style={{ opacity: isPlaceholderData ? 0.65 : 1 }}>
+      {isFetching ? <TopProgressBar /> : null}
+      <TaskTable items={data.items} />
+    </div>
+  );
 }
 ```
 
-- **`isPending` 不是 `isLoading`**：`isPending` 表示"还没有数据"；`isLoading` 是 `isPending && isFetching`。后台刷新时 `isFetching` 为真但 `isPending` 为假。
-- **空态必须有**。列表页的三个状态（loading / error / empty）少一个，用户就会看到一片空白。
-- **别用 loading 遮住已有数据**，那是"翻页时闪白屏"的来源。
+---
 
-## 变更：mutation + 失效
+## 5. 五步乐观更新（Optimistic Update）与零丢失回滚
 
-```tsx
-const qc = useQueryClient();
-
-const createTask = useMutation({
-	mutationFn: (input: NewTask) => api.createTask(input),
-	onSuccess: () => {
-		qc.invalidateQueries({ queryKey: taskKeys.lists() });  // 列表自动重取
-		toast("已创建");
-	},
-	onError: (err) => {
-		toast(err instanceof ApiError ? err.message : "创建失败");
-	},
-});
-
-// 调用
-createTask.mutate({ title, status });
-```
-
-**"改完自动一致"的秘密就是失效**：不需要手动改任何本地数组，标记旧数据过期，Query 会重新请求并更新所有用到它的组件。这比"手动 push 进本地列表"稳得多（后者在分页、排序、筛选下必错）。
-
-## 乐观更新：快，但要能回滚
+对于「点赞、勾选完成、星标」这类几乎不会失败但极度追求即时手感的交互，可以通过 `useMutation` 提前改写本地缓存，让用户 0ms 看到反馈；一旦后端失败，严格回滚到操作前快照。**五步缺一不可**：
 
 ```tsx
-const toggle = useMutation({
-	mutationFn: (task: Task) => api.updateTask(task.id, { done: !task.done }),
+const toggleDone = useMutation({
+  mutationFn: (task: Task) => api.updateTask(task.id, { done: !task.done }),
 
-	onMutate: async (task) => {
-		await qc.cancelQueries({ queryKey: taskKeys.lists() });   // 1) 取消在途请求，防覆盖
-		const snapshot = qc.getQueriesData({ queryKey: taskKeys.lists() }); // 2) 存快照
+  onMutate: async (target) => {
+    // 第 1 步：取消所有同前缀在途 GET 请求，防止旧响应半路杀回来盖掉乐观值
+    await qc.cancelQueries({ queryKey: taskKeys.lists() });
+    // 第 2 步：保存全部受影响列表缓存的快照，供失败时原样回滚
+    const previousLists = qc.getQueriesData<TaskPage>({ queryKey: taskKeys.lists() });
+    // 第 3 步：乐观写入本地缓存，UI 立刻响应
+    qc.setQueriesData<TaskPage>({ queryKey: taskKeys.lists() }, (old) =>
+      old
+        ? { ...old, items: old.items.map((t) => (t.id === target.id ? { ...t, done: !t.done } : t)) }
+        : old,
+    );
+    return { previousLists };
+  },
 
-		qc.setQueriesData({ queryKey: taskKeys.lists() }, (old: TaskPage | undefined) =>
-			old ? { ...old, items: old.items.map(t => (t.id === task.id ? { ...t, done: !t.done } : t)) } : old,
-		);
+  onError: (_err, _target, context) => {
+    // 第 4 步：服务端报错时，把全部缓存精确回滚到操作前快照
+    for (const [key, snapshot] of context?.previousLists ?? []) {
+      qc.setQueryData(key, snapshot);
+    }
+  },
 
-		return { snapshot };   // 3) 交给 onError
-	},
-
-	onError: (_err, _task, ctx) => {
-		for (const [key, data] of ctx?.snapshot ?? []) qc.setQueryData(key, data);  // 4) 回滚
-	},
-
-	onSettled: () => {
-		qc.invalidateQueries({ queryKey: taskKeys.lists() });   // 5) 无论成败，最终以服务端为准
-	},
+  onSettled: () => {
+    // 第 5 步：无论成功还是失败，最终触发后台失效重验，保证与数据库 100% 对齐
+    void qc.invalidateQueries({ queryKey: taskKeys.lists() });
+  },
 });
 ```
 
-五步缺一不可。**少了第 1 步**，在途的旧请求回来会覆盖乐观值；**少了第 4 步**，失败后 UI 停留在"看起来成功了"的状态——这是最坏的用户体验；**少了第 5 步**，本地和服务端会长期漂移。
+> [!WARNING]
+> **乐观更新的克制边界**：只用于低风险、可逆的交互（勾选、收藏、排序）；涉及资金扣款、永久删除或复杂后端权限校验的操作，应展示明确的按钮 `isPending` 加载态并等待服务端确认。
 
-**乐观更新只用于"几乎不会失败"的操作**（勾选、点赞、排序）。删除、支付这类不可逆的，老老实实等响应。
+---
 
-## 取消与竞态
+## 6. 实战脚本：手写微型 TanStack Query 缓存引擎（去重 / 保鲜 / 前缀失效 / 五步乐观回滚）
 
-Query 会自动把 `AbortSignal` 传给你的 queryFn（如果它接受）：
+下面这份零依赖严格 TypeScript 脚本 `demo-09-query-cache-optimistic-engine.ts` 实现了一个可实际运行的 `MiniQueryClient`，逐条验证本篇最核心的 5 大引擎机制：
 
-```tsx
-useQuery({
-	queryKey: ["tasks", params],
-	queryFn: ({ signal }) => fetch(url, { signal }).then(r => r.json()),
+1. **同 Key 并发请求去重**：3 个组件同时调用 `fetchQuery(['tasks', 'list', { page: 1 }])`，底层 `networkCalls` 严格为 **`1`**，3 个调用方共享同一个 Promise 结果；
+2. **`staleTime` 保鲜命中**：在保鲜期内再次查询直接返回内存缓存（0 网络请求）；
+3. **层级前缀失效**：调用 `invalidateQueries(['tasks', 'list'])` 精准标记列表缓存过期，同时保留详情缓存 `['tasks', 'detail', 't1']` 依然新鲜；
+4. **4xx 禁重试 vs 5xx 自动重试**：验证 404 失败 1 次即停，503 自动重试成功；
+5. **五步乐观更新与失败精确回滚**：乐观勾选后 UI 缓存立刻变成 `done: true`；模拟后端 500 失败后自动回滚回 `done: false` 并触发 `onSettled` 失效重验！
+
+保存为 `demo-09-query-cache-optimistic-engine.ts`，直接执行 `node demo-09-query-cache-optimistic-engine.ts`：
+
+```ts
+// demo-09-query-cache-optimistic-engine.ts
+// 零依赖严格 TypeScript 实战：微型 TanStack Query 引擎（去重 + 保鲜 + 前缀失效 + 4xx/5xx重试 + 五步乐观回滚）
+import { strict as assert } from 'node:assert';
+
+type QueryKey = readonly unknown[];
+
+class ApiError extends Error {
+  public readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+function stableHashKey(key: QueryKey): string {
+  return JSON.stringify(key, (_k, value: unknown) => {
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      const sorted: Record<string, unknown> = {};
+      for (const prop of Object.keys(value as Record<string, unknown>).sort()) {
+        sorted[prop] = (value as Record<string, unknown>)[prop];
+      }
+      return sorted;
+    }
+    return value;
+  });
+}
+
+function matchesPrefix(fullKey: QueryKey, prefix: QueryKey): boolean {
+  if (prefix.length > fullKey.length) return false;
+  return prefix.every((part, idx) => stableHashKey([part]) === stableHashKey([fullKey[idx]]));
+}
+
+interface CacheEntry<T = unknown> {
+  readonly key: QueryKey;
+  data: T;
+  updatedAt: number;
+  invalidated: boolean;
+}
+
+class MiniQueryClient {
+  private readonly cache = new Map<string, CacheEntry>();
+  private readonly inflight = new Map<string, Promise<unknown>>();
+  private nowMs = 1_000;
+
+  advanceTime(ms: number): void {
+    this.nowMs += ms;
+  }
+
+  async fetchQuery<T>(options: {
+    readonly queryKey: QueryKey;
+    readonly queryFn: () => Promise<T>;
+    readonly staleTimeMs?: number;
+    readonly maxRetries?: number;
+  }): Promise<T> {
+    const hash = stableHashKey(options.queryKey);
+    const staleTime = options.staleTimeMs ?? 30_000;
+    const existing = this.cache.get(hash);
+
+    // 1. 保鲜期内且未失效：直接命中缓存，零网络请求
+    if (existing && !existing.invalidated && this.nowMs - existing.updatedAt < staleTime) {
+      return existing.data as T;
+    }
+
+    // 2. 同 Key 在途并发去重：共享同一个 Promise
+    const running = this.inflight.get(hash);
+    if (running) {
+      return running as Promise<T>;
+    }
+
+    const maxRetries = options.maxRetries ?? 2;
+    const task = (async () => {
+      let attempt = 0;
+      while (true) {
+        try {
+          const data = await options.queryFn();
+          this.cache.set(hash, {
+            key: options.queryKey,
+            data,
+            updatedAt: this.nowMs,
+            invalidated: false,
+          });
+          return data;
+        } catch (err) {
+          const is4xx = err instanceof ApiError && err.status >= 400 && err.status < 500;
+          if (is4xx || attempt >= maxRetries) {
+            throw err;
+          }
+          attempt += 1;
+        }
+      }
+    })();
+
+    this.inflight.set(hash, task);
+    try {
+      return await task;
+    } finally {
+      this.inflight.delete(hash);
+    }
+  }
+
+  getQueryData<T>(key: QueryKey): T | undefined {
+    return this.cache.get(stableHashKey(key))?.data as T | undefined;
+  }
+
+  setQueryData<T>(key: QueryKey, next: T): void {
+    const hash = stableHashKey(key);
+    this.cache.set(hash, { key, data: next, updatedAt: this.nowMs, invalidated: false });
+  }
+
+  invalidateQueries(prefix: QueryKey): number {
+    let count = 0;
+    for (const entry of this.cache.values()) {
+      if (matchesPrefix(entry.key, prefix)) {
+        entry.invalidated = true;
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  isFresh(key: QueryKey, staleTimeMs = 30_000): boolean {
+    const entry = this.cache.get(stableHashKey(key));
+    return Boolean(entry && !entry.invalidated && this.nowMs - entry.updatedAt < staleTimeMs);
+  }
+}
+
+// ---------- 1. 验证并发去重 + key 键序稳定性 + staleTime 保鲜 ----------
+const qc = new MiniQueryClient();
+let listCalls = 0;
+
+interface Task {
+  readonly id: string;
+  readonly title: string;
+  readonly done: boolean;
+}
+
+const fetchTasks = async (): Promise<Task[]> => {
+  listCalls += 1;
+  await new Promise((r) => setTimeout(r, 15));
+  return [{ id: 't1', title: '写 Query 缓存层', done: false }];
+};
+
+// 3 个组件同时请求（注意对象键顺序不同：{ page: 1, status: 'todo' } vs { status: 'todo', page: 1 }）
+const [r1, r2, r3] = await Promise.all([
+  qc.fetchQuery({ queryKey: ['tasks', 'list', { page: 1, status: 'todo' }], queryFn: fetchTasks }),
+  qc.fetchQuery({ queryKey: ['tasks', 'list', { status: 'todo', page: 1 }], queryFn: fetchTasks }),
+  qc.fetchQuery({ queryKey: ['tasks', 'list', { page: 1, status: 'todo' }], queryFn: fetchTasks }),
+]);
+assert.equal(listCalls, 1); // 3 次并发合并成 1 次网络请求！
+assert.deepEqual(r1, r2);
+assert.deepEqual(r2, r3);
+
+// 10 秒后仍在 30s 保鲜期内，再次查询 0 网络请求
+qc.advanceTime(10_000);
+await qc.fetchQuery({ queryKey: ['tasks', 'list', { page: 1, status: 'todo' }], queryFn: fetchTasks });
+assert.equal(listCalls, 1);
+
+// ---------- 2. 验证层级前缀精准失效 ----------
+qc.setQueryData(['tasks', 'detail', 't1'], { id: 't1', title: '详情', done: false });
+const invalidated = qc.invalidateQueries(['tasks', 'list']);
+assert.equal(invalidated, 1);
+assert.equal(qc.isFresh(['tasks', 'list', { page: 1, status: 'todo' }]), false);
+assert.equal(qc.isFresh(['tasks', 'detail', 't1']), true); // 详情缓存完好保留！
+
+// ---------- 3. 验证 4xx 绝不重试 vs 5xx 自动重试成功 ----------
+let notFoundAttempts = 0;
+await assert.rejects(
+  () =>
+    qc.fetchQuery({
+      queryKey: ['tasks', 'detail', 'missing'],
+      queryFn: async () => {
+        notFoundAttempts += 1;
+        throw new ApiError(404, 'Not Found');
+      },
+    }),
+  /Not Found/,
+);
+assert.equal(notFoundAttempts, 1); // 404 不重试！
+
+let flakyAttempts = 0;
+const recovered = await qc.fetchQuery({
+  queryKey: ['tasks', 'detail', 'flaky'],
+  queryFn: async () => {
+    flakyAttempts += 1;
+    if (flakyAttempts < 3) throw new ApiError(503, 'Service Unavailable');
+    return { ok: true };
+  },
 });
+assert.equal(flakyAttempts, 3); // 初始 1 次 + 2 次重试后成功
+assert.deepEqual(recovered, { ok: true });
+
+// ---------- 4. 验证五步乐观更新与失败自动回滚 ----------
+const listKey: QueryKey = ['tasks', 'list', { page: 1, status: 'todo' }];
+qc.setQueryData<Task[]>(listKey, [{ id: 't1', title: '写 Query 缓存层', done: false }]);
+
+async function runOptimisticToggle(shouldServerFail: boolean): Promise<{ readonly optimisticSeen: boolean; readonly finalDone: boolean }> {
+  // Step 2: 快照
+  const snapshot = qc.getQueryData<Task[]>(listKey);
+  assert.ok(snapshot);
+
+  // Step 3: 乐观写入
+  qc.setQueryData<Task[]>(
+    listKey,
+    snapshot.map((t) => (t.id === 't1' ? { ...t, done: !t.done } : t)),
+  );
+  const optimisticSeen = qc.getQueryData<Task[]>(listKey)![0]!.done;
+
+  try {
+    if (shouldServerFail) {
+      throw new ApiError(500, 'DB write failed');
+    }
+  } catch {
+    // Step 4: 精准回滚快照
+    qc.setQueryData<Task[]>(listKey, snapshot);
+  } finally {
+    // Step 5: 最终失效重验
+    qc.invalidateQueries(['tasks', 'list']);
+  }
+
+  return { optimisticSeen, finalDone: qc.getQueryData<Task[]>(listKey)![0]!.done };
+}
+
+const failedOptimistic = await runOptimisticToggle(true);
+assert.equal(failedOptimistic.optimisticSeen, true);  // 点击瞬间 UI 已变 true
+assert.equal(failedOptimistic.finalDone, false);      // 后端报错后精准回滚为 false！
+assert.equal(qc.isFresh(listKey), false);             // onSettled 触发了失效标记
+
+console.log('✅ demo-09 全部断言通过：并发去重、键序稳定、前缀失效、4xx/5xx 重试与五步乐观回滚均验证完成');
 ```
 
-key 变了之后旧请求会被 abort，**不需要自己写 `ignore` 标志**。但手写的 `fetch` 必须真的把 `signal` 传下去，否则 abort 只是"不管结果"，请求仍在发。
+---
 
-## 分页与无限滚动
-
-```tsx
-// 传统分页：page 进 key
-const { data } = useQuery({
-	queryKey: taskKeys.list({ page }),
-	queryFn: () => api.list({ page }),
-	placeholderData: keepPreviousData,   // 翻页时保留上一页数据，避免闪白
-});
-
-// 无限滚动
-const { data, fetchNextPage, hasNextPage, isFetchingNextPage } = useInfiniteQuery({
-	queryKey: ["tasks", "infinite", q],
-	queryFn: ({ pageParam }) => api.list({ page: pageParam, q }),
-	initialPageParam: 1,
-	getNextPageParam: (last) => (last.hasNext ? last.page + 1 : undefined),
-});
-// 渲染：data.pages.flatMap(p => p.items)
-```
-
-`keepPreviousData` 是很值钱的一行：不加它，每次翻页都是骨架屏；加了之后是"旧数据 + 顶部细进度条"，体验差距明显。
-
-## 常见坑
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| 换页后显示上一页数据 | 分页参数没进 `queryKey` | 参数全部进 key |
-| 每次切页面都白屏 | `staleTime` 为 0 | 设全局 `staleTime` |
-| 接口 500 但页面当成功 | 没检查 `res.ok` | 请求层统一抛 `ApiError` |
-| 改完列表不刷新 | 只做了 mutation 没失效 | `invalidateQueries` |
-| 乐观更新失败后 UI 仍是新值 | 没写 `onError` 回滚 | `onMutate` 存快照 + 回滚 |
-| 快速切筛选后数据错乱 | 在途请求覆盖 / key 相同 | 让 key 携带参数，或 `cancelQueries` |
-| 4xx 还在重试 3 次 | 默认 retry 不看状态码 | 自定义 `retry` 函数 |
+| --- | --- | --- |
+| 切换分页或筛选条件，列表依然显示上一页数据 | 参数漏放进 `queryKey`，Query 命中了旧缓存 | 所有影响接口结果的参数必须完整写入 `queryKey` |
+| 每次切回页面就重新请求并出现白屏闪烁 | `staleTime` 默认为 `0`，且用 `isFetching` 替换了整个列表 | 全局设合理 `staleTime`（如 30s），骨架屏只看 `isPending` |
+| 后端返回 HTTP 500 JSON，页面却渲染空白不进错误态 | 原生 `fetch` 不为 4xx/5xx 抛异常，漏判 `res.ok` | 在统一请求层检查 `!res.ok` 并抛结构化 `ApiError` |
+| 401/404 接口被连续打了 4 次触发限流 | Query 默认 `retry: 3` 不区分客户端与服务端错误 | 全局 `retry` 函数中遇到 `400 <= status < 500` 直接返回 `false` |
+| 翻页时表格整块瞬间闪成骨架屏 | 翻到新页码生成新 `queryKey`，新缓存尚未就绪 | 配置 `placeholderData: keepPreviousData` 保留上一页过渡 |
+| 乐观更新后点击很快，结果状态突然弹回旧值又弹回来 | 忘了在 `onMutate` 第一步调用 `cancelQueries`，被在途旧 GET 覆盖 | 严格落实五步：`cancelQueries → snapshot → setData → onError rollback → onSettled invalidate` |
+| 还在写 `useEffect(() => { refetch(); }, [filter])` | 残留了手写拉数的命令式思维 | 直接把 `filter` 写进 `queryKey`，Query 自动响应参数变化 |
 
-## 拦路的几道题
+---
 
-1. 写出 `GET /tasks?_page&_limit&status&q` 的 `queryKey` 设计与 key 工厂，说明为什么参数必须全进 key。
-2. `staleTime: 0` 和 `gcTime: 0` 分别会发生什么？各自适合什么场景？
-3. 实现"勾选完成"的乐观更新，要求失败回滚、成功后以服务端为准，写出五步。
-4. 一个页面同时展示"任务列表"和"任务详情"，删除任务后两者都要更新。写出失效策略（最小范围）。
-5. 判断：`useEffect(() => { refetch() }, [filter])` 用 Query 之后还需要吗？
+## 验收清单
 
-**自检标准**：第 3 题能说出五步各自的作用（取消、快照、写入、回滚、失效）；第 5 题能说出"filter 进 key 就够了，不需要手动 refetch"。
+- [ ] 能清楚说明为何 TanStack Query 是「服务端状态缓存引擎」而非 `axios` 替代品，并列举手写 `useEffect` 拉数的 6 个缺陷
+- [ ] 请求层统一检查 `res.ok`、透传 `AbortError` 并抛结构化 `ApiError`，且全局 `retry` 跳过 4xx 错误
+- [ ] 能用层级 `queryKey` 工厂组织列表与详情缓存，按前缀精准失效而不是全量清空
+- [ ] 能准确区分 `staleTime` 与 `gcTime`、`isPending` 与 `isFetching`，并使用 `keepPreviousData` 消除翻页白屏
+- [ ] 能不看资料默写五步乐观更新并解释每一步缺失的事故后果
+- [ ] 成功在本地运行 `demo-09-query-cache-optimistic-engine.ts` 且全部断言通过
+
+---
+
+## 练习
+
+1. **设计 `queryKey` 工厂**：为 `GET /tasks?_page&_limit&status&q` 与 `GET /tasks/:id` 编写完整的 `taskKeys` 工厂，并分别写出「新增任务」「更新单条任务标题」「删除任务」三条 mutation 的最小失效策略。
+   **自检**：新增仅失效 `taskKeys.lists()`；更新单条同时失效 `taskKeys.detail(id)` 与 `taskKeys.lists()`；删除额外调用 `removeQueries({ queryKey: taskKeys.detail(id) })` 防止访问已删详情缓存。
+2. **区分 `staleTime: 0` 与 `gcTime: 0`**：分别描述把 `staleTime` 设为 `0` 与把 `gcTime` 设为 `0` 时，用户离开页面 2 秒后立刻切回来的界面表现差异。
+   **自检**：`staleTime: 0`（`gcTime: 5m`）回来先秒出旧缓存再后台静默刷新；`gcTime: 0` 回来缓存已被销毁，直接显示首次加载骨架屏。
+3. **补全 `AbortSignal` 取消验证**：在一个真实搜索组件中把 `queryFn: ({ signal }) => apiRequest(url, { signal })` 接上，打开浏览器 Network 面板快速切换 5 次筛选观察请求状态。
+   **自检**：Network 面板中前 4 条在途请求状态明确显示为 `(canceled)`，只有第 5 条完成并渲染结果。
+4. **扩展 Demo 验证乐观更新成功链路**：在 `demo-09-query-cache-optimistic-engine.ts` 中新增 `runOptimisticToggle(false)` 断言，确认成功后缓存保持乐观修改值且最终进入 `onSettled` 失效重验。
+   **自检**：运行 `node demo-09-query-cache-optimistic-engine.ts` 全部断言通过且退出码为 `0`。
 
 ## 下一步
 
-数据层搞定，剩下的"输入"是表单——10 讲表单工程：受控与非受控的取舍、字段级校验、焦点管理，以及超过 10 个字段时怎么不让整个表单每次按键都重渲染。
+服务端异步读写的工程底座已经打牢，接下来把另一个高频复杂战场「**生产级表单工程**」彻底攻克：受控与非受控分界、React Hook Form + Zod 同源类型、无障碍字段错误三件套、自动聚焦第一个错误项与多步草稿恢复——进入 [10 · 表单工程](/blog/posts/react-roadmap-10-forms-engineering/)。

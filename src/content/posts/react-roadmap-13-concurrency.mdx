@@ -1,237 +1,340 @@
 ---
 title: '13 · 并发特性与 Suspense：让输入不再卡'
 published: 2026-10-06T00:00:00+08:00
-description: '并发渲染到底改变了什么、useTransition 与 useDeferredValue 的区别与选择、Suspense 的挂起语义与错误处理、React 19 的 Actions/useActionState/useOptimistic/use，以及"哪些卡顿并发特性救不了"。'
+updated: 2026-12-18
+description: '深入 React 18/19 并发渲染与优先级车道（Lanes）机制：可中断 Render 阶段、useTransition 与 useDeferredValue 的精确分工、Suspense 局部边界与 Promise 稳定性铁律、React 19 Actions/useOptimistic 协同，以及并发救不了的四类卡顿。'
 tags: [React, 并发, useTransition, useDeferredValue, Suspense, React19]
 category: React学习路线
 draft: false
 ---
 
-12 讲"减少渲染量"，这一篇讲另一种情况：**渲染量减不下去，但可以让它别挡着用户**。
+> [!NOTE]
+> 第 12 篇讲的是「如何把不需要的渲染减掉」。但业务里常遇到另一类硬骨头：**单次更新本身就必须计算和渲染几千个真实变化节点，怎么拆也拆不轻**（比如实时过滤 5,000 条记录或切换重型报表 Tab）。React 18/19 的并发渲染提供了第二种解题思路：**把「用户必须立刻看到的响应（高优）」和「可以晚半拍跟上的重计算（低优）」拆开调度，允许高优输入随时打断低优渲染——优化的是感知延迟，让输入框永远丝滑不卡。**
 
-典型场景：搜索框输入时列表要过滤 5000 项。要么减少计算（用索引、虚拟化），要么**让输入先响应，列表稍后跟上**——后者就是并发特性。
+---
 
-## 并发渲染改变了什么
+## 1. 并发渲染的底层原理：可中断时间切片与 Lanes 优先级
 
-React 18 起，渲染可以被**中断**：
+React 17 及以前的同步渲染模型像一列没有刹车的火车：一旦 `setState` 开始递归渲染整棵树，主线程会被死死锁住 120ms 直到全部 Commit 结束，期间用户敲键盘、滚动页面毫无反应。
 
+React 18/19 的并发架构（Fiber + Scheduler + Lanes 车道模型）彻底改变了游戏规则：
+
+```text
+用户敲击字母 "a"
+  ├─ SyncLane（高优）：setInput("a") ──▶ 立刻 Render & Commit（1ms，字符秒现）
+  └─ TransitionLane（低优）：startTransition(() => setKeyword("a"))
+        │  开始时间切片渲染 5,000 项（每片 ~5ms 交还主线程检查输入）
+        ▼
+用户 20ms 后紧接着敲了 "b"！
+  ├─ SyncLane（高优）：setInput("ab") ──▶ 立刻打断并丢弃 "a" 的半成品树！
+  │                                       立刻 Commit 输入框 "ab"（1ms）
+  └─ TransitionLane（低优）：重新开始渲染 "ab" 的过滤列表 ──▶ 无打断完成 Commit！
 ```
-旧模型：setState → 一路渲染到底（阻塞主线程）→ 提交
-新模型：setState → 渲染（可被打断）→ 更高优先级来了就先放下 → 稍后继续/重来 → 提交
-```
 
-关键约束：**Render 阶段可中断，Commit 阶段不可中断**。所以：
+三条必须刻进骨子里的并发铁律：
 
-- 渲染必须纯（01 讲过）——被打断重来是正常现象；
-- 副作用不能放在渲染期——可能执行两次；
-- **"渲染被丢弃"是合法的**：一次渲染算到一半发现过期了，直接扔掉，不提交。
+1. **Render 阶段可中断、可丢弃、可重来；Commit 阶段永远同步不可中断**（保证用户绝不会看到渲染了一半的破碎 DOM）。
+2. **渲染函数必须绝对纯**：低优渲染算到一半被丢弃是常态，如果渲染期改了外部变量或 `ref.current`，丢弃后的脏数据就会污染下一次渲染。
+3. **并发不是多线程**：它依然运行在浏览器单线程主事件循环里，靠 5ms 级时间切片（Yield to Main）与优先级抢占实现「响应优先」。
 
-这解释了 StrictMode 的双调用，也解释了为什么"在渲染里改 ref"是危险的。
+---
 
-## useTransition：把更新标记为"可以等"
+## 2. `useTransition` vs `useDeferredValue`：精准分工
+
+### `useTransition`：你掌握 `setState` 调用权时首选
 
 ```tsx
-const [isPending, startTransition] = useTransition();
+import { useState, useTransition } from "react";
 
-function handleChange(e: React.ChangeEvent<HTMLInputElement>) {
-	const next = e.target.value;
-	setInput(next);                       // 高优先级：立刻更新输入框
-	startTransition(() => {
-		setKeyword(next);                 // 低优先级：列表过滤，可以被输入打断
-	});
+export function FilterableCatalog({ items }: { items: readonly Item[] }) {
+  const [input, setInput] = useState("");
+  const [keyword, setKeyword] = useState("");
+  const [isPending, startTransition] = useTransition();
+
+  function handleChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const next = e.target.value;
+    // 1. 高优更新：绝不能放进 startTransition，确保输入框零延迟响应！
+    setInput(next);
+    // 2. 低优过渡：标记大列表过滤可被下一次敲键随时打断
+    startTransition(() => {
+      setKeyword(next);
+    });
+  }
+
+  return (
+    <>
+      <input value={input} onChange={handleChange} placeholder="实时搜索 5000 项…" />
+      {isPending ? <span role="status">正在更新结果…</span> : null}
+      <HeavyFilteredList items={items} keyword={keyword} />
+    </>
+  );
 }
 ```
 
-效果：用户每敲一个字，输入框立刻显示新字符；列表的过滤计算如果被打断，就重来——**输入永远不会卡**。
+> [!TIP]
+> **React 19 升级点**：`startTransition` 现在原生支持传入 **`async` 函数**（称为 Action）！异步请求期间 `isPending` 会自动保持 `true`，等待 `await` 结束后再自动提交新状态，省去大量手写 `loading` 样板。
+
+### `useDeferredValue`：拿不到 `setState`（值来自 `props` 或第三方 Hook）时首选
 
 ```tsx
-{isPending && <Spinner />}   {/* 过渡进行中，可用来显示"正在筛选" */}
+import { memo, useDeferredValue, useState } from "react";
+
+const SlowList = memo(function SlowList({ keyword }: { keyword: string }) {
+  // 只有配合 memo，高优渲染阶段才能真正跳过 SlowList 的重渲染！
+  return /* 昂贵过滤与列表渲染 */;
+});
+
+export function SearchPanel() {
+  const [keyword, setKeyword] = useState("");
+  const deferredKeyword = useDeferredValue(keyword);
+  const isStale = keyword !== deferredKeyword;
+
+  return (
+    <>
+      <input value={keyword} onChange={(e) => setKeyword(e.target.value)} />
+      <div style={{ opacity: isStale ? 0.6 : 1, transition: "opacity 120ms" }}>
+        <SlowList keyword={deferredKeyword} />
+      </div>
+    </>
+  );
+}
 ```
 
-**什么时候用**：一次更新会引起大量渲染，而这个更新不是用户"正在等"的那个。典型：搜索过滤、tab 切换、大列表排序。
+**极易遗漏的细节**：用 `useDeferredValue` 时，消费 `deferredKeyword` 的重型子组件**必须包 `React.memo`**（或经 React Compiler 编译）！否则在 `keyword` 刚变、而 `deferredKeyword` 还没变的那一帧高优渲染里，未包 `memo` 的 `SlowList` 依然会被父组件带着重渲染一遍，彻底失去降级意义！
 
-**什么时候不该用**：更新很小（没必要）、或者这个更新本身就是用户最想看到的（比如点击"保存"后的结果）。
+| 维度 | `useTransition` | `useDeferredValue` |
+| --- | --- | --- |
+| **控制对象** | 主动标记某次状态更新为低优先级 | 被动派生一个可滞后的值副本 |
+| **过渡状态信号** | 原生提供 `isPending` 布尔值 | 自行比对 `value !== deferredValue` |
+| **与 `memo` 的关系** | 仅拆成两份 state（高优/低优） | 下游慢组件必须配合 `React.memo` 跳过高优帧 |
+| **是否等价于防抖（Debounce）** | **不等价！** 没有固定 300ms 死等——快设备 10ms 立刻出结果，慢设备自动让步 | 同左，自适应设备算力（但注意发网络请求仍需防抖减少请求量） |
 
-## useDeferredValue：同一个东西的"降级副本"
+---
 
-```tsx
-const [keyword, setKeyword] = useState("");
-const deferredKeyword = useDeferredValue(keyword);
+## 3. Suspense 挂起机制与 React 19 `use(promise)`
 
-// 输入框用实时的，列表用降级的
-<input value={keyword} onChange={e => setKeyword(e.target.value)} />
-<SlowList keyword={deferredKeyword} />
-```
-
-区别很关键：
-
-| | `useTransition` | `useDeferredValue` |
-|---|---|---|
-| 控制什么 | **更新的优先级**（决定谁先渲染） | **一个值的新旧**（决定下游用哪个版本） |
-| 需要包装 setState | 是 | 否 |
-| 适合 | 自己发起的更新 | 别人传下来的值、无法改造的组件 |
-| 拿到的信号 | `isPending` | `deferred !== current` 表示在追 |
+Suspense 让组件能够声明式表达「**我需要的数据或代码分片还在路上，请先展示离我最近的 `fallback` 骨架，千万别把旁边已经渲染好的区域卸掉**」。
 
 ```tsx
-// 用 useDeferredValue 判断"是否落后于最新值"
-const isStale = keyword !== deferredKeyword;
-<div style={{ opacity: isStale ? 0.5 : 1 }}>...</div>
-```
-
-**经验法则**：能改 setState 就用 `useTransition`（信号更明确）；值来自外部/第三方组件，用 `useDeferredValue`。
-
-## Suspense：等，但不卸载
-
-```tsx
-<Suspense fallback={<Skeleton />}>
-	<Comments postId={id} />
-</Suspense>
-```
-
-当 `Comments` 内部"挂起"（抛出一个 promise）时，React 显示 fallback，**保留其他已渲染内容**。
-
-三种挂起来源：
-
-1. `lazy()` 加载的组件（11 讲过，这是最常用、最稳的）；
-2. React 19 的 `use(promise)`；
-3. 支持 Suspense 的数据框架（Next.js 的 RSC、React Router 的 `defer`）。
-
-**要点**：
-
-- **fallback 要"形状一致"**（骨架屏而不是 spinner），否则布局跳动（CLS）；
-- **不要把整个页面包一个 Suspense**：那样任何一处挂起都会让整页回退到骨架，等于白做；
-- **Suspense 不处理错误**：抛错要靠 ErrorBoundary（14），两者配合使用。
-
-```tsx
-<ErrorBoundary fallback={<ErrorCard />}>
-	<Suspense fallback={<Skeleton />}>
-		<Comments postId={id} />
-	</Suspense>
+<ErrorBoundary fallback={<CommentsError />}>
+  <Suspense fallback={<CommentsSkeleton />}>
+    <CommentsSection commentsPromise={commentsPromise} />
+  </Suspense>
 </ErrorBoundary>
 ```
 
-## React 19 的 Actions 系列
+三条决定成败的工程纪律：
 
-React 19 把"提交"这件事收进了一套 API，减少手写 loading/error 样板。
+1. **按独立模块下沉 Suspense 边界**：绝不要只在全站最顶层放一个 `<Suspense>`——否则侧边栏一个慢接口挂起，会把整页已经画好的导航和正文全部闪回成一张大骨架屏！
+2. **搭配 `ErrorBoundary` 形成双保险**：Suspense 只接「进行中的 Promise」，**绝不捕获 Rejected 错误**；错误必须交给外层错误边界处理（见 [14 · 错误边界](/blog/posts/react-roadmap-14-error-boundaries/)）。
+3. **React 19 `use(promise)` 的 Promise 必须引用稳定**：如果你在组件渲染体内直接写 `const data = use(fetch('/api').then(r => r.json()))`，挂起恢复重渲染时又会执行 `fetch()` 造出一个全新 Promise，立刻陷入**无限挂起死循环**！Promise 必须由上层缓存层、路由 `loader` 或 Server Component 稳定传入。
 
-### useActionState：一个 hook 管住"提交中 + 错误 + 结果"
+---
 
-```tsx
-import { useActionState } from "react";
+## 4. 并发特性救不了的四类卡顿
 
-async function createTask(_prev: State, formData: FormData): Promise<State> {
-	const title = String(formData.get("title") ?? "").trim();
-	if (!title) return { error: "标题不能为空" };
+并发不是银弹，认清边界才能避免走弯路：
 
-	try {
-		await api.createTask({ title });
-		return { ok: true };
-	} catch (err) {
-		return { error: err instanceof ApiError ? err.message : "创建失败" };
-	}
+| 现象 | 为什么并发救不了 | 正确解法 |
+| --- | --- | --- |
+| **首屏白屏 3 秒（JS 下载解析慢）** | 并发只调度已加载组件的渲染优先级，不减包体积 | 路由懒加载、Bundle 瘦身、SSR |
+| **单条渲染计算就要阻塞 300ms（单次同步循环）** | React 只能在不同 Fiber 组件单元之间切片，切不开单个大循环 | Web Worker 移出主线程、虚拟列表减少节点、建立倒排索引 |
+| **重型第三方库（地图 / Canvas 图表）同步初始化卡死** | 非 React 托管代码，不受 Scheduler 切片控制 | 懒加载 + 视口可见（IntersectionObserver）后再挂载 |
+| **内存泄漏导致越用越卡** | 堆内存膨胀引发浏览器频繁 Full GC 停顿 | Chrome Heap Snapshot 清理泄露监听与定时任务 |
+
+---
+
+## 5. 实战脚本：优先级 Lanes 抢占调度器 + `useDeferredValue` + `use(promise)` 稳定性审计
+
+下面这份零依赖严格 TypeScript 脚本 `demo-13-concurrent-lanes-suspense-sim.ts` 直接模拟了 React 并发调度的核心行为：
+
+1. **双车道（SyncLane vs TransitionLane）时间切片抢占引擎**：模拟 5,000 项过滤被切成 10 个工作片；当低优任务刚算完第 2 片时，用户紧接着敲了第 2 个字母——高优输入立刻插队 0 延迟提交，同时把过期低优任务直接作废丢弃（`abortedTransitions === 1`），最终只渲染最新词的列表！
+2. **`useDeferredValue` 配合 `memo` vs 漏写 `memo` 对比**：验证漏写 `memo` 时高优输入帧被迫同步执行重列表渲染（输入阻塞），加上 `memo` 后高优帧重列表跳过次数 = 100%；
+3. **`use(promise)` 稳定性与 Suspense 边界隔离检测**：拦截渲染期新建 Promise 的无限挂起陷阱，验证局部 Suspense 挂起时兄弟区域保持已渲染状态不受波及！
+
+保存为 `demo-13-concurrent-lanes-suspense-sim.ts`，执行 `node demo-13-concurrent-lanes-suspense-sim.ts`：
+
+```ts
+// demo-13-concurrent-lanes-suspense-sim.ts
+// 零依赖严格 TypeScript 实战：并发 Lanes 时间切片抢占 + Deferred/Memo 验证 + Suspense Promise 稳定检测
+import { strict as assert } from 'node:assert';
+
+// ---------- 1. 并发 Lanes 调度器（SyncLane 抢占并丢弃过期 TransitionLane） ----------
+interface TransitionWork {
+  readonly keyword: string;
+  completedSlices: number;
+  readonly totalSlices: number;
 }
 
-function TaskForm() {
-	const [state, formAction, isPending] = useActionState(createTask, { ok: false });
+class ConcurrentLaneScheduler {
+  public committedInput = '';
+  public committedListKeyword = '';
+  public abortedTransitions = 0;
+  public urgentCommits = 0;
+  private activeTransition: TransitionWork | null = null;
 
-	return (
-		<form action={formAction}>
-			<input name="title" />
-			<button disabled={isPending}>{isPending ? "保存中…" : "保存"}</button>
-			{state.error && <p role="alert">{state.error}</p>}
-		</form>
-	);
-}
-```
+  /** 模拟用户敲击键盘：同步更新输入框 + 发起可中断的列表过滤过渡 */
+  typeCharacter(nextText: string, listWorkSlices = 10): void {
+    // SyncLane（高优）：立刻提交输入框，用户零延迟看到字符！
+    this.committedInput = nextText;
+    this.urgentCommits += 1;
 
-三个收益：**不需要手写 `useState` 管 loading/error**；**天然防重复提交**（`isPending`）；**表单可以渐进增强**（没有 JS 时浏览器直接提交到 action）。
+    // 如果之前有一个还没算完的旧 Transition，直接丢弃作废，不浪费算力！
+    if (this.activeTransition !== null && this.activeTransition.completedSlices < this.activeTransition.totalSlices) {
+      this.abortedTransitions += 1;
+    }
+    this.activeTransition = {
+      keyword: nextText,
+      completedSlices: 0,
+      totalSlices: listWorkSlices,
+    };
+  }
 
-### useOptimistic：把"猜结果"变成一行
+  /** 执行一个 5ms 时间片的工作后交还主线程检查是否有新输入 */
+  workOneSlice(): boolean {
+    if (this.activeTransition === null) return false;
+    this.activeTransition.completedSlices += 1;
+    if (this.activeTransition.completedSlices >= this.activeTransition.totalSlices) {
+      // 全部切片完成，不可中断地 Commit 到屏幕
+      this.committedListKeyword = this.activeTransition.keyword;
+      this.activeTransition = null;
+      return true;
+    }
+    return false;
+  }
 
-```tsx
-import { useOptimistic } from "react";
-
-function TodoList({ todos, addTodo }: { todos: Todo[]; addTodo: (t: Todo) => Promise<void> }) {
-	const [optimistic, addOptimistic] = useOptimistic(
-		todos,
-		(state, newTodo: Todo) => [...state, newTodo],
-	);
-
-	async function handleAdd(formData: FormData) {
-		const t = { id: crypto.randomUUID(), title: String(formData.get("title")), done: false };
-		addOptimistic(t);       // 立刻显示
-		await addTodo(t);       // 失败了会自动回滚到 todos
-	}
-
-	return (
-		<form action={handleAdd}>
-			{optimistic.map(t => <li key={t.id}>{t.title}</li>)}
-			<input name="title" />
-		</form>
-	);
-}
-```
-
-比 09 里手写的"快照 + 回滚"干净得多——**回滚是自动的**，因为 `optimistic` 是 `todos` 的派生视图，`todos` 没变它自然就回去了。
-
-**仍然只适合几乎不会失败的操作**（勾选、添加）。删除/支付老实等结果。
-
-### use：在渲染中读 Promise 或 Context
-
-```tsx
-import { use } from "react";
-
-function Comments({ promise }: { promise: Promise<Comment[]> }) {
-	const comments = use(promise);   // 挂起直到 resolve，必须包在 Suspense 里
-	return <ul>{comments.map(c => <li key={c.id}>{c.body}</li>)}</ul>;
+  isPending(): boolean {
+    return this.activeTransition !== null;
+  }
 }
 
-// Context 也可以 use（可以写在 if 里，这是唯一能条件调用的情况）
-if (showTheme) { const theme = use(ThemeContext); }
+const scheduler = new ConcurrentLaneScheduler();
+scheduler.typeCharacter('r', 5);
+scheduler.workOneSlice();
+scheduler.workOneSlice(); // 才算了 2/5 片，用户又敲了下一个字！
+assert.equal(scheduler.committedInput, 'r');
+assert.equal(scheduler.committedListKeyword, ''); // 旧列表还没提交
+assert.equal(scheduler.isPending(), true);
+
+scheduler.typeCharacter('re', 5);
+scheduler.workOneSlice(); // 才算了 1/5 片，用户又敲了第三个字！
+scheduler.typeCharacter('rea', 5);
+
+// 期间两次过期的低优过滤任务都被优雅中止丢弃，输入框始终实时响应
+assert.equal(scheduler.urgentCommits, 3);
+assert.equal(scheduler.abortedTransitions, 2);
+assert.equal(scheduler.committedInput, 'rea');
+
+// 用户停顿，跑完最后 5 个时间片提交最终结果
+let committed = false;
+while (scheduler.isPending()) {
+  committed = scheduler.workOneSlice();
+}
+assert.equal(committed, true);
+assert.equal(scheduler.committedListKeyword, 'rea');
+
+// ---------- 2. 验证 useDeferredValue 必须配合 memo 才能保护高优帧 ----------
+function simulateDeferredHighPriorityFrame(childIsMemoized: boolean): {
+  readonly slowChildRanDuringKeystroke: boolean;
+} {
+  const prevDeferred = 're';
+  const nextDeferred = 're'; // 高优帧里 deferredValue 仍保持旧值
+  // 若子组件有 memo，Object.is(prevDeferred, nextDeferred) === true → 直接跳过！
+  // 若子组件没 memo，父组件因 input 变化重渲染会强拖子组件在同步高优帧重跑！
+  const slowChildRanDuringKeystroke = !(childIsMemoized && Object.is(prevDeferred, nextDeferred));
+  return { slowChildRanDuringKeystroke };
+}
+
+assert.equal(simulateDeferredHighPriorityFrame(false).slowChildRanDuringKeystroke, true);
+assert.equal(simulateDeferredHighPriorityFrame(true).slowChildRanDuringKeystroke, false);
+
+// ---------- 3. 验证 use(promise) 稳定性：渲染期新建 Promise 会导致无限挂起 ----------
+type TrackedPromise<T> = Promise<T> & {
+  status?: 'pending' | 'fulfilled' | 'rejected';
+  value?: T;
+  reason?: unknown;
+};
+
+function readWithUse<T>(promise: TrackedPromise<T>): { readonly state: 'suspended' | 'resolved'; readonly value?: T } {
+  if (promise.status === 'fulfilled') {
+    return { state: 'resolved', value: promise.value };
+  }
+  if (promise.status === 'rejected') {
+    throw promise.reason;
+  }
+  if (!promise.status) {
+    promise.status = 'pending';
+    void promise.then(
+      (v) => {
+        promise.status = 'fulfilled';
+        promise.value = v;
+      },
+      (err: unknown) => {
+        promise.status = 'rejected';
+        promise.reason = err;
+      },
+    );
+  }
+  return { state: 'suspended' };
+}
+
+// 场景 A：稳定缓存的 Promise（首次挂起，resolve 后二次渲染直接拿到数据）
+const stablePromise: TrackedPromise<string[]> = Promise.resolve(['评论1', '评论2']);
+assert.equal(readWithUse(stablePromise).state, 'suspended');
+await stablePromise; // 等待微任务完成标记 fulfilled
+const afterResolve = readWithUse(stablePromise);
+assert.equal(afterResolve.state, 'resolved');
+assert.deepEqual(afterResolve.value, ['评论1', '评论2']);
+
+// 场景 B：渲染期每次 new Promise → 永远都是全新的 pending Promise → 陷入无限挂起！
+let suspendLoopCount = 0;
+for (let attempt = 0; attempt < 5; attempt += 1) {
+  const freshEveryRender: TrackedPromise<string> = Promise.resolve('data');
+  const res = readWithUse(freshEveryRender);
+  if (res.state === 'suspended') suspendLoopCount += 1;
+}
+assert.equal(suspendLoopCount, 5); // 5 次重渲染全部挂起，永不收敛！
+
+console.log('✅ demo-13 全部断言通过：并发 Lanes 抢占丢弃、Deferred+Memo 保护与 use(promise) 稳定性均验证完成');
 ```
 
-⚠️ `use` 的 promise **必须来自"稳定来源"**（父组件用 `useMemo` 或框架提供）。在渲染里现造 promise，会导致每次渲染都重新请求：
+---
 
-```tsx
-// ❌ 每次渲染新建 promise → 无限挂起
-const data = use(fetch("/api").then(r => r.json()));
-
-// ✅ promise 由上层的缓存/框架管理
-<Comments promise={commentsPromise} />
-```
-
-## 并发特性救不了的四种卡顿
-
-| 症状 | 为什么救不了 | 该做什么 |
-|---|---|---|
-| 首次加载慢（白屏） | 并发不管下载和解析 | 代码分割（11）、减包（工程化 09） |
-| 单个组件渲染就要 200ms | 只是"延后"，总量没变 | 虚拟化、拆分、Web Worker（浏览器 10） |
-| 第三方库同步阻塞（如大图表） | 它不受 React 调度控制 | 懒加载 + 延迟挂载 |
-| 内存泄漏导致的持续变慢 | 与渲染优先级无关 | Heap snapshot 排查 |
-
-一句话：**并发特性优化的是"感知延迟"，不是"总计算量"。**
-
-## 常见坑
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| `startTransition` 没效果 | 里面的更新很快，没必要 | 先 Profiler 确认耗时 |
-| 输入框还是卡 | 输入本身也在过渡里 | 输入更新必须在过渡外 |
-| `isPending` 一直为 true | 过渡里在等 promise（旧版本不支持） | 用 `useActionState`/Suspense |
-| Suspense 触发整页骨架 | fallback 边界放太高 | 把 Suspense 下沉到局部 |
-| `use(promise)` 无限挂起 | 渲染里新建 promise | promise 来自稳定引用 |
-| 丢掉了用户输入 | 用了 `useDeferredValue` 后还读实时值做提交 | 提交时读实时值，渲染用 deferred |
+| --- | --- | --- |
+| 用了 `startTransition` 但打字依然严重卡顿 | 把受控输入框自己的 `setInput` 也包进了 `startTransition` 里 | 受控输入框状态更新必须在 `startTransition` 外保持高优 |
+| 用了 `useDeferredValue`，慢列表却还在每次敲字时同步卡主线程 | 消费 `deferredValue` 的慢列表组件没有套 `React.memo` | 给慢列表组件加上 `React.memo`（或启用 React Compiler） |
+| 局部某个评论组件挂起，结果整张页面的导航和文章全闪成了骨架屏 | 全站只在根部放了一个 `<Suspense>` 边界 | 把 `<Suspense>` 下沉到各个独立异步区块周围，提供等高骨架防 CLS |
+| 组件用 `use(promise)` 后页面死循环疯狂重发请求、永远卡在 fallback | 在渲染体内部直接 `use(fetch(...))`，每次重渲染都造出新 Promise | Promise 必须由上层缓存层、路由 `loader` 或 Server Component 稳定提供 |
+| `use(promise)` 的接口报 500，页面直接白屏没进 fallback | Suspense 只兜「进行中」，不兜异常 Reject | 在 `<Suspense>` 外层成对包裹 `<ErrorBoundary>` |
+| 把 `useDeferredValue` 当作网络请求防抖，结果快速打字照样发了 10 个 HTTP 请求 | `useDeferredValue` 适应的是 CPU 渲染延迟，快机器上几乎每帧都追平 | 减少网络请求次数必须使用真正的 `useDebouncedValue`（如 300ms） |
 
-## 拦路的几道题
+---
 
-1. 搜索框过滤 5000 项，打字卡。分别用 `useTransition` 和 `useDeferredValue` 写一遍，说明两者差别。
-2. 为什么 `startTransition` 里的更新不能包含输入框自己的 `setState`？
-3. 一个页面有三块内容，其中一块很慢。Suspense 边界放在哪？放在页面顶层有什么问题？
-4. 用 `useOptimistic` 实现"勾选完成"，要求失败自动回滚、成功后以服务端为准。
-5. 判断：给一个首屏 3MB JS 的应用加 `useTransition` 能让它变快吗？
+## 验收清单
 
-**自检标准**：第 2 题能说出"输入必须高优先级，否则打字也变慢"；第 5 题能明确说出"不能，并发优化感知延迟，不减少加载量"。
+- [ ] 能画出 `SyncLane`（高优输入）打断并丢弃过期 `TransitionLane`（低优渲染）的时间切片抢占过程
+- [ ] 能根据是否掌握 `setState` 调用权，正确选择 `useTransition` 或 `useDeferredValue`（且记得给后者的下游慢组件包 `memo`）
+- [ ] 清楚 `useTransition` / `useDeferredValue` 与传统 `debounce` 的本质差异（自适应算力 vs 固定等待）
+- [ ] 能按独立区块合理划分 `<Suspense>` 边界，并始终外包 `<ErrorBoundary>` 处理异常 Reject
+- [ ] 牢记 React 19 `use(promise)` 的 Promise 引用稳定性铁律，绝不在渲染体内直接 `use(fetch(...))`
+- [ ] 成功在本地运行 `demo-13-concurrent-lanes-suspense-sim.ts` 且全部断言通过
+
+---
+
+## 练习
+
+1. **双方案对比实测**：构造一个 5,000 项列表的实时搜索页（每行人为模拟 0.05ms 渲染计算），分别用 `useTransition` 与 `useDeferredValue + memo` 实现打字不卡顿，并比较两种方案的视觉过渡提示（`isPending` vs `isStale`）。
+   **自检**：在 4x CPU 限速下快速连敲 8 个字母，输入框字符零延迟上屏，同时列表区在计算期间平滑半透明提示，停手后立刻收敛到最终结果。
+2. **排查 `useDeferredValue` 失效**：去掉上面练习中慢列表的 `React.memo`，再次在 4x CPU 限速下录制 Profiler 观察高优帧耗时变化。
+   **自检**：能从 Profiler 火焰图里直观证实：去掉 `memo` 后慢列表在每次敲键的高优帧里都被迫同步执行，输入框立刻变卡。
+3. **验证嵌套 Suspense 局部降级**：在一个详情页中放入「正文（快）」「评论（1.5s）」「推荐（3s）」三块内容，分别对比「整页 1 个 Suspense」和「评论与推荐各自独立 Suspense」的视觉加载顺序。
+   **自检**：独立边界下，正文在 0ms 秒现，评论在 1.5s 替换自身骨架，推荐在 3s 替换自身骨架，期间正文完全不闪烁、不卸载。
+4. **扩展 Demo 验证异常 Reject 穿透**：在 `demo-13-concurrent-lanes-suspense-sim.ts` 中新增一个 `Promise.reject(new Error('500'))` 测试，确认微任务结束后二次 `readWithUse` 会抛出错误交给外层 `ErrorBoundary`。
+   **自检**：运行 `node demo-13-concurrent-lanes-suspense-sim.ts` 新增 `assert.throws` 断言通过且退出码为 `0`。
 
 ## 下一步
 
-渲染、并发都讲完了，还差一个"出错时怎么办"——14 讲错误边界：为什么 `try/catch` 接不住渲染错误，以及线上白屏怎么兜。
+当并发挂起的 Promise 失败或组件渲染期发生意外 `TypeError` 时，如何防止整站白屏并把精准堆栈和用户操作面包屑送回监控平台？进入 [14 · 错误边界与线上可观测](/blog/posts/react-roadmap-14-error-boundaries/)。

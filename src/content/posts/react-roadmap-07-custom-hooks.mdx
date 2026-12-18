@@ -1,272 +1,403 @@
 ---
 title: '07 · 自定义 Hook 与闭包陷阱'
 published: 2026-10-03T00:00:00+08:00
-description: '自定义 Hook 是逻辑复用而非状态共享、命名与返回值设计、闭包陷阱的四种现场与三种解法、依赖数组的正确收敛、事件与 effect 的取舍，以及 useEvent/useLatest 模式。'
+updated: 2026-12-18
+description: '掌握自定义 Hook 的状态隔离本质与接口设计规范，系统拆解闭包陷阱（Stale Closure）的四大高发现场与三种根治方案，掌握 useInterval / useDebouncedValue / useClickOutside / useLatest 的生产级写法。'
 tags: [React, hooks, 自定义Hook, 闭包, 依赖数组]
 category: React学习路线
 draft: false
 ---
 
-自定义 Hook 是 React 里最重要的复用手段——它替代了 HOC 和 render props，也替代了"继承"在逻辑层的位置。但它有一个反直觉的性质，很多人用了很久都没意识到：
+> [!NOTE]
+> 自定义 Hook 是 React 逻辑复用的绝对主力，它用极低的心智成本取代了历史上的 Mixins、HOC 嵌套地狱与繁琐的 Render Props。但越高频使用自定义 Hook，越容易栽在两个反直觉的坑里：第一，误以为两个组件调用同一个 `useCounter()` 会共享一份数据；第二，写出来的 `useInterval` / `useKeydown` / `useSearch` 总是读到 3 分钟前的旧 state（**Stale Closure 闭包陷阱**）。这一篇把这两个问题彻底打穿。
 
-**两个组件调用同一个自定义 Hook，它们的状态是独立的。**
+---
+
+## 1. 第一性原理：自定义 Hook 共享的是「逻辑」，绝不是「状态」
+
+很多人看到两个组件都写 `const { count, inc } = useCounter();`，下意识以为它们共用同一个 `count`。这是彻底的误解：
 
 ```tsx
-function useCounter() {
-	const [n, setN] = useState(0);
-	return { n, inc: () => setN(v => v + 1) };
+function useCounter(initial = 0) {
+  const [count, setCount] = useState(initial);
+  const inc = useCallback(() => setCount((c) => c + 1), []);
+  return { count, inc };
 }
 
-function A() { const c = useCounter(); ... }  // 自己的 n
-function B() { const c = useCounter(); ... }  // 另一个 n
+function PanelA() {
+  const { count, inc } = useCounter(0); // 存在 PanelA 自己的 Fiber Hook 槽位里
+  return <button type="button" onClick={inc}>A: {count}</button>;
+}
+
+function PanelB() {
+  const { count, inc } = useCounter(10); // 存在 PanelB 自己的 Fiber Hook 槽位里，与 A 毫无关系
+  return <button type="button" onClick={inc}>B: {count}</button>;
+}
 ```
 
-因为 Hook 只是"把一段用 Hook 的逻辑抽出来"，`useState` 仍然属于调用它的那个组件。**自定义 Hook 共享的是逻辑，不是状态。** 想共享状态要用 Context 或外部 store（08）。
+因为 Hook 在运行时直接挂载在**当前正在渲染的那个组件 Fiber 节点**上。调用 `useCounter()` 只是把两行内置 Hook 调用封装成了一个函数——`PanelA` 和 `PanelB` 各自拥有完全独立的 Fiber 链表。如果你真想让两个组件共享同一份实时数据，必须提升状态、走 Context，或引入外部 Store（见 [08 · Context 与状态管理](/blog/posts/react-roadmap-08-state-management/)）。
 
-## 一个标准写法
+---
+
+## 2. 自定义 Hook 的接口设计规范
+
+写好一个团队愿意复用的自定义 Hook，守住四条工程约定：
+
+1. **命名强制 `use` 开头**：不只是约定——`eslint-plugin-react-hooks` 全靠 `use[A-Z]` 前缀识别它是一个 Hook，从而自动帮你检查条件调用和依赖数组。**如果不调用任何内置 Hook，就别起 `use` 前缀**，老老实实写成普通工具函数！
+2. **返回值：≤ 2 个对称值用元组，3 个及以上用对象**：
+   - 元组 `[open, toggle]`（如 `useToggle`、`useLocalStorage`）：像 `useState` 一样方便调用方在同组件调用多次时自由重命名（记得加 `as const` 保留元组类型）。
+   - 对象 `{ data, loading, error, reload }`（如 `useTaskList`）：调用方可以按需解构，不怕字段顺序错位。
+3. **返回的函数引用必须稳定且永不过期**：Hook 内部返回的回调（如 `inc`、`reset`、`submit`）如果直接放进下游 `useEffect` 依赖数组，每次渲染变引用就会引发无限重跑；务必用 `useCallback` + 函数式更新或 Ref 桥接稳住它。
+4. **只做一件事，保持单向输入与清晰清理**：任何注册了定时器、全局监听或网络请求的自定义 Hook，必须在内部 Effect 的清理函数里把资源 100% 回收，做到调用方「卸载即干净，零内存泄露」。
+
+---
+
+## 3. 闭包陷阱（Stale Closure）的四大现场与三种根治法
+
+**什么是闭包陷阱？** 组件的每一次渲染都是一次全新的函数执行，产生一个独立的词法作用域快照。如果你把一个捕获了第 1 帧变量的回调函数交给了一个**长期存活的外部宿主**（`setInterval`、`window.addEventListener`、`WebSocket.onmessage`、第三方图表事件），那么哪怕组件已经重渲染到第 20 帧，那个旧回调里读到的依然是第 1 帧的过期变量！
+
+### 四大高发现场
+
+| 现场 | 典型错误代码 | 真实后果 |
+| --- | --- | --- |
+| **1. 定时器空依赖** | `useEffect(() => { const id = setInterval(() => console.log(n), 1000); ... }, [])` | `n` 已经涨到 50，控制台每秒依然死打印 `0` |
+| **2. 全局事件监听漏依赖** | `useEffect(() => { const onKey = (e) => e.key === 'Enter' && submit(form); window.addEventListener('keydown', onKey); ... }, [])` | 用户改完表单按回车，提交出去的却是初始空表单！ |
+| **3. 异步回调连用旧快照** | `setCount(count + 1); setTimeout(() => setCount(count + 1), 100);` | 两次都基于同一帧快照计算，最终只加了 1 |
+| **4. Hook 暴露的回调没刷新或依赖不稳** | `const submit = useCallback(() => post(values), [])` | 外部调用 `submit()` 永远发送挂载时的旧 `values` |
+
+### 三种根治方案（按优先级选用）
+
+1. **方案 A（最优先）：函数式更新消除读取依赖**
+   如果只是基于旧 state 算新 state，写成 `setN((prev) => prev + 1)`，彻底不捕获外部 `n`，既不会过期，也不用频繁重建 Effect。
+2. **方案 B（需要读最新非状态逻辑/复杂 props）：`useLatest` Ref 桥接模式**
+   把「高频变化的回调或最新值」同步进 `ref.current`，而把「长期存活的定时器或事件订阅」留在只依赖 `delay` / `eventName` 的稳定 Effect 里。这样**既永读最新值，又不会每次敲字就拆掉重装定时器！**
+   ```tsx
+   import { useEffect, useRef } from "react";
+
+   export function useInterval(callback: () => void, delay: number | null) {
+     const latestCallbackRef = useRef(callback);
+
+     // 每次 Commit 后把最新一帧的闭包同步到 ref 盒子
+     useEffect(() => {
+       latestCallbackRef.current = callback;
+     }, [callback]);
+
+     // 定时器只随 delay 变化重建，callback 变化完全不打断计时节奏！
+     useEffect(() => {
+       if (delay === null) return;
+       const id = setInterval(() => {
+         latestCallbackRef.current();
+       }, delay);
+       return () => clearInterval(id);
+     }, [delay]);
+   }
+   ```
+3. **方案 C（诚实补全依赖数组）**：对于搜索防抖 `useDebouncedValue(value, delay)` 这种本来就需要随着 `value` 变化重置计时器的场景，老老实实把 `[value, delay]` 写进依赖数组，由清理函数 `clearTimeout(id)` 取消上一轮定时器。
+
+> [!TIP]
+> React 19 生态正在推进 `useEffectEvent`（从 Effect 内部提取非响应式事件读取最新 props/state 而不触发 Effect 重跑），其本质与上述 `useLatest` Ref 桥接模式一脉相承。
+
+---
+
+## 4. 四个直接能进生产仓库的自定义 Hook 样板
 
 ```tsx
-// src/hooks/useDebouncedValue.ts
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-/**
- * 返回 value 的防抖副本：value 停止变化 delay 毫秒后才更新。
- * 用于"输入即搜索"：输入框显示实时值，请求用防抖后的值。
- */
+// 1. 防抖值：UI 输入实时响应，请求消费防抖副本
 export function useDebouncedValue<T>(value: T, delay = 300): T {
-	const [debounced, setDebounced] = useState(value);
-
-	useEffect(() => {
-		const id = setTimeout(() => setDebounced(value), delay);
-		return () => clearTimeout(id);   // 关键：value 变化时取消上一次
-	}, [value, delay]);
-
-	return debounced;
-}
-```
-
-为什么清理函数是关键：每次 `value` 变化都会重跑 effect，若不清掉上一个 timer，会有多个 timer 同时存在，最后一个触发时用的可能不是最新值——**防抖就退化成"随机延迟"**。
-
-用法：
-
-```tsx
-const [q, setQ] = useState("");
-const debouncedQ = useDebouncedValue(q, 300);
-const { data } = useQuery({ queryKey: ["tasks", debouncedQ], queryFn: ... });
-```
-
-## 返回值设计：对象还是元组
-
-```tsx
-// 元组：像内置 Hook，调用方可重命名，适合 2–3 个值
-function useToggle(init = false): [boolean, () => void] { ... }
-const [open, toggle] = useToggle();
-
-// 对象：字段多、可选字段多时更好，调用方按需取
-function useTaskList(): { items: Task[]; loading: boolean; error: Error | null; reload: () => void } { ... }
-const { items, loading } = useTaskList();
-```
-
-**经验规则**：返回值 ≤ 3 且语义对称（`[value, setter]`）用元组；否则用对象。对象返回时记得别每次新建（会破坏下游 memo），必要时 `useMemo`。
-
-## 闭包陷阱：四种现场
-
-"闭包陷阱（stale closure）"指的是：**函数捕获了某次渲染的变量，而那个变量后来变了，函数里读到的还是旧值。** React 里它不是 bug，是 JS 闭包 + 函数式组件的必然结果。
-
-### 现场 1：effect 里读 state，依赖写成 `[]`
-
-```tsx
-// ❌ 永远打印 0
-const [n, setN] = useState(0);
-useEffect(() => {
-	const id = setInterval(() => console.log(n), 1000);
-	return () => clearInterval(id);
-}, []);
-```
-
-修法 A：把 `n` 加进依赖（但 timer 会每次重建）。
-修法 B：**用函数式更新**，不需要读 `n`。
-修法 C：**用 ref 存最新值**。
-
-```tsx
-// 修法 C 的通用形态
-function useInterval(callback: () => void, delay: number) {
-	const savedCallback = useRef(callback);
-	useEffect(() => { savedCallback.current = callback; }, [callback]);
-
-	useEffect(() => {
-		const id = setInterval(() => savedCallback.current(), delay);
-		return () => clearInterval(id);
-	}, [delay]);   // 只依赖 delay，timer 不重建
-}
-```
-
-这是 Dan Abramov 的经典方案：**把"会变的函数"放进 ref，"不变的调度"留在 effect**。
-
-### 现场 2：事件处理函数里读 state
-
-```tsx
-// ❌ 每次渲染都新建函数，但闭包里是本次渲染的 count —— 这是对的！
-<button onClick={() => alert(count)}>
-
-// 真正的问题在这里：
-useEffect(() => {
-	const onKey = (e: KeyboardEvent) => {
-		if (e.key === "Enter") submit(form);   // form 可能是旧值
-	};
-	window.addEventListener("keydown", onKey);
-	return () => window.removeEventListener("keydown", onKey);
-}, []);   // ← 漏了 form
-```
-
-**事件处理函数里读 state 是安全的**——因为它跟着渲染重建。危险的是"被长期存活的回调捕获"的情况：`addEventListener`、`setTimeout`、WebSocket 回调、第三方库注册的回调。
-
-### 现场 3：`setTimeout` 里连读两次
-
-```tsx
-setCount(count + 1);
-setTimeout(() => setCount(count + 1), 0);  // ❌ 还是同一个 count
-```
-
-两次都基于同一个快照。要累加只能用 `prev => prev + 1`。
-
-### 现场 4：自定义 Hook 暴露了旧函数
-
-```tsx
-// ❌ 消费方拿到的是首次渲染的 inc，内部 n 永远是 0
-function useCounter() {
-	const [n, setN] = useState(0);
-	return { n, inc: () => setN(n + 1) };
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const id = setTimeout(() => setDebounced(value), delay);
+    return () => clearTimeout(id);
+  }, [value, delay]);
+  return debounced;
 }
 
-// ✅
-function useCounter() {
-	const [n, setN] = useState(0);
-	const inc = useCallback(() => setN(v => v + 1), []);
-	return { n, inc };
-}
-```
-
-**凡是从 Hook 里返回的函数，都要检查它读了哪些 state，并保证读的方式不会过期**（函数式更新 / ref / 正确依赖）。
-
-## effect 还是事件：一个判断标准
-
-```tsx
-// ❌ effect 里监听"用户点了什么"，再用 state 传递
-const [submitted, setSubmitted] = useState(false);
-useEffect(() => { if (submitted) { save(); setSubmitted(false); } }, [submitted]);
-
-// ✅ 直接在事件里做
-function handleSubmit() { save(); }
-```
-
-**effect 是"同步"，事件是"响应"。** 由用户动作引起的事，就在事件处理函数里做完；只有"必须跟着某个 state 变化而持续同步"的事才进 effect。
-
-## 三个实用的自定义 Hook
-
-```tsx
-// 1) 点击外部关闭
+// 2. 点击外部关闭（下拉菜单 / 弹窗）：用 latest ref 避免每次渲染反复拆装 document 监听
 export function useClickOutside<T extends HTMLElement>(onOutside: () => void) {
-	const ref = useRef<T>(null);
-	const cb = useRef(onOutside);
-	useEffect(() => { cb.current = onOutside; }, [onOutside]);
+  const targetRef = useRef<T>(null);
+  const latestHandler = useRef(onOutside);
 
-	useEffect(() => {
-		const handler = (e: MouseEvent) => {
-			if (ref.current && !ref.current.contains(e.target as Node)) cb.current();
-		};
-		document.addEventListener("mousedown", handler);
-		return () => document.removeEventListener("mousedown", handler);
-	}, []);
+  useEffect(() => {
+    latestHandler.current = onOutside;
+  }, [onOutside]);
 
-	return ref;
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      if (targetRef.current && !targetRef.current.contains(e.target as Node)) {
+        latestHandler.current();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, []);
+
+  return targetRef;
 }
 
-// 2) 本地存储（带 SSR 保护与跨标签同步）
+// 3. SSR 安全 + 跨标签同步的本地持久化
 export function useLocalStorage<T>(key: string, initial: T) {
-	const [value, setValue] = useState<T>(() => {
-		if (typeof window === "undefined") return initial;
-		try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : initial; }
-		catch { return initial; }
-	});
+  const [value, setValue] = useState<T>(() => {
+    if (typeof window === "undefined") return initial;
+    try {
+      const raw = window.localStorage.getItem(key);
+      return raw !== null ? (JSON.parse(raw) as T) : initial;
+    } catch {
+      return initial;
+    }
+  });
 
-	useEffect(() => {
-		localStorage.setItem(key, JSON.stringify(value));
-	}, [key, value]);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      // 隐私模式或存储配额满时优雅降级
+    }
+  }, [key, value]);
 
-	useEffect(() => {
-		const onStorage = (e: StorageEvent) => {
-			if (e.key === key && e.newValue) setValue(JSON.parse(e.newValue));
-		};
-		window.addEventListener("storage", onStorage);
-		return () => window.removeEventListener("storage", onStorage);
-	}, [key]);
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === key && e.newValue !== null) {
+        try {
+          setValue(JSON.parse(e.newValue) as T);
+        } catch {
+          // 忽略损坏 JSON
+        }
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [key]);
 
-	return [value, setValue] as const;
-}
-
-// 3) 异步请求状态（不想上 Query 时）
-type AsyncState<T> = { data: T | null; loading: boolean; error: Error | null };
-
-export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]): AsyncState<T> {
-	const [state, setState] = useState<AsyncState<T>>({ data: null, loading: true, error: null });
-
-	useEffect(() => {
-		let ignore = false;         // 防止竞态：旧结果回来时丢弃
-		setState(s => ({ ...s, loading: true, error: null }));
-
-		fn().then(
-			data => { if (!ignore) setState({ data, loading: false, error: null }); },
-			error => { if (!ignore) setState({ data: null, loading: false, error }); },
-		);
-
-		return () => { ignore = true; };
-		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, deps);
-
-	return state;
+  return [value, setValue] as const;
 }
 ```
 
-第三个有个诚实的问题：**手写请求 Hook 最终会变成 Query 的劣化版**（没有缓存、没有去重、没有重试、没有后台刷新）。所以它只适合"一个页面临时拉一次"的场景，正式项目用 09 的方案。
+---
 
-## 常见坑
+## 5. 实战脚本：Hook 实例隔离、闭包陷阱复现与 `useLatest` / `useDebouncedValue` 引擎实测
+
+下面这份零依赖严格 TypeScript 脚本 `demo-07-custom-hooks-stale-closure.ts` 构造了一个支持多组件实例的轻量 Hook 运行时，直接跑通四组核心断言：
+
+1. **状态隔离证明**：组件 A 和组件 B 同调 `useCounter()`，A 连续加 3 次变成 `3`，B 的计数纹丝不动仍为 `0`；
+2. **Stale Closure 复现 vs `useLatest` 根治**：注册一个长期存活的 `onEnter` 快捷键监听——普通空依赖闭包在表单已改为 `"新标题"` 后按回车，发出的竟仍是过期值 `"旧标题"`；而通过 `latestRef` 桥接后，**在不重新注册监听器的前提下**，按回车精准发出 `"新标题"`！
+3. **`useInterval` 节奏稳定验证**：即使回调闭包每帧更新，底层 `setInterval` 销毁重建次数严格为 `0`，仅在 `delay` 改变时重建；
+4. **`useDebouncedValue` 连续敲字防抖实测**：在 15ms 内快速敲入 `"r" -> "re" -> "react"`，前两次 timer 被精准清除，仅最终结果 `"react"` 生效 1 次！
+
+保存为 `demo-07-custom-hooks-stale-closure.ts`，执行 `node demo-07-custom-hooks-stale-closure.ts`：
+
+```ts
+// demo-07-custom-hooks-stale-closure.ts
+// 零依赖严格 TypeScript 实战：Hook 实例隔离 + Stale Closure 复现与 useLatest 根治 + 防抖验证
+import { strict as assert } from 'node:assert';
+
+// ---------- 1. 两个组件实例调用同一个自定义 Hook，状态完全隔离 ----------
+interface HookStore {
+  slots: unknown[];
+  cursor: number;
+}
+
+function createComponentRuntime() {
+  const store: HookStore = { slots: [], cursor: 0 };
+
+  function useState<T>(initial: T): [T, (next: T | ((prev: T) => T)) => void] {
+    const idx = store.cursor++;
+    if (idx >= store.slots.length) {
+      store.slots.push(initial);
+    }
+    const getter = store.slots[idx] as T;
+    const setter = (next: T | ((prev: T) => T)) => {
+      const prev = store.slots[idx] as T;
+      store.slots[idx] = typeof next === 'function' ? (next as (p: T) => T)(prev) : next;
+    };
+    return [getter, setter];
+  }
+
+  function render<R>(fn: () => R): R {
+    store.cursor = 0;
+    return fn();
+  }
+
+  return { useState, render };
+}
+
+function useCounterLogic(useState: ReturnType<typeof createComponentRuntime>['useState']) {
+  const [n, setN] = useState(0);
+  return { n, inc: () => setN((v) => v + 1) };
+}
+
+const compA = createComponentRuntime();
+const compB = createComponentRuntime();
+
+let a = compA.render(() => useCounterLogic(compA.useState));
+let b = compB.render(() => useCounterLogic(compB.useState));
+a.inc();
+a.inc();
+a.inc();
+
+a = compA.render(() => useCounterLogic(compA.useState));
+b = compB.render(() => useCounterLogic(compB.useState));
+assert.equal(a.n, 3);
+assert.equal(b.n, 0); // 共享的是逻辑，A 与 B 的状态完全独立！
+
+// ---------- 2. 复现 Stale Closure vs useLatest Ref 桥接 ----------
+class KeydownBus {
+  public registrations = 0;
+  private listener: (() => void) | null = null;
+  subscribe(fn: () => void): () => void {
+    this.registrations += 1;
+    this.listener = fn;
+    return () => { this.listener = null; };
+  }
+  pressEnter(): void {
+    this.listener?.();
+  }
+}
+
+// 场景 A：空依赖 Effect 锁死首帧闭包 → 读到过期旧值
+const staleBus = new KeydownBus();
+const staleSubmissions: string[] = [];
+{
+  const formFrame1 = '旧标题';
+  staleBus.subscribe(() => staleSubmissions.push(formFrame1));
+  // 组件重渲染，新帧变量变为 "新标题"，但空依赖未重跑，旧监听仍抓着 formFrame1
+  const _formFrame2 = '新标题';
+  void _formFrame2;
+  staleBus.pressEnter();
+}
+assert.deepEqual(staleSubmissions, ['旧标题']); // 闭包陷阱实锤！
+
+// 场景 B：useLatest Ref 桥接 → 零重新注册，却永远读到最新值！
+const latestBus = new KeydownBus();
+const freshSubmissions: string[] = [];
+{
+  let formTitle = '旧标题';
+  const latestSubmitRef = { current: () => freshSubmissions.push(formTitle) };
+  // 只注册 1 次全局监听
+  const unsubscribe = latestBus.subscribe(() => latestSubmitRef.current());
+
+  // 后续多次渲染仅更新 ref.current，完全不重新订阅！
+  formTitle = '草稿中';
+  latestSubmitRef.current = () => freshSubmissions.push(formTitle);
+  formTitle = '新标题';
+  latestSubmitRef.current = () => freshSubmissions.push(formTitle);
+
+  latestBus.pressEnter();
+  unsubscribe();
+}
+assert.equal(latestBus.registrations, 1);         // 监听器零重建！
+assert.deepEqual(freshSubmissions, ['新标题']);   // 精准读到最新状态！
+
+// ---------- 3. useInterval 节奏稳定性模拟（callback 变不重建，delay 变才重建） ----------
+class IntervalSimulator {
+  public timerRebuildCount = 0;
+  private activeDelay: number | null = null;
+  private latestCb: () => void = () => {};
+
+  sync(cb: () => void, delay: number | null): void {
+    this.latestCb = cb;
+    if (this.activeDelay !== delay) {
+      this.activeDelay = delay;
+      if (delay !== null) {
+        this.timerRebuildCount += 1;
+      }
+    }
+  }
+
+  tick(): void {
+    if (this.activeDelay !== null) {
+      this.latestCb();
+    }
+  }
+}
+
+const intervalSim = new IntervalSimulator();
+const ticks: number[] = [];
+for (let count = 1; count <= 3; count += 1) {
+  // 每次渲染都传入捕获最新 count 的新回调，delay 恒为 1000ms
+  intervalSim.sync(() => ticks.push(count), 1000);
+  intervalSim.tick();
+}
+assert.equal(intervalSim.timerRebuildCount, 1); // 3 次渲染期间 timer 只创建过 1 次！
+assert.deepEqual(ticks, [1, 2, 3]);             // 每次 tick 都读到了最新 count！
+
+intervalSim.sync(() => ticks.push(99), 500);    // 改变 delay 才会重建 timer
+assert.equal(intervalSim.timerRebuildCount, 2);
+
+// ---------- 4. useDebouncedValue 清理旧 timer 实测 ----------
+async function runDebounceSequence(inputs: readonly string[], delayMs: number): Promise<string[]> {
+  const emitted: string[] = [];
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  for (const val of inputs) {
+    // 模拟 Effect Cleanup：新值进来立刻清掉旧 timer
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => emitted.push(val), delayMs);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+
+  await new Promise((r) => setTimeout(r, delayMs + 25));
+  return emitted;
+}
+
+const debouncedEmissions = await runDebounceSequence(['r', 're', 'rea', 'react'], 30);
+assert.deepEqual(debouncedEmissions, ['react']); // 连续输入只触发最后一次！
+
+console.log('✅ demo-07 全部断言通过：Hook 实例隔离、闭包陷阱 vs useLatest、useInterval 零重建与防抖清理均验证完成');
+```
+
+---
+
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| 定时器里读到旧 state | 闭包捕获旧渲染 | 函数式更新 / ref |
-| 返回的函数总是操作旧数据 | 读 state 未收敛 | `useCallback` + 函数式更新 |
-| 两个组件"共用"Hook 但数据不同步 | Hook 不共享状态 | 用 Context / store |
-| 防抖失效、请求乱序 | 清理函数没清 timer / 没处理竞态 | `clearTimeout` + `ignore` 标志 |
-| 依赖数组加不完 | 依赖里有每次新建的对象/函数 | 依赖收敛到原始值，或用 ref |
-| `exhaustive-deps` 一直报警 | 结构有问题，不是 lint 的问题 | 重写 effect 结构，别关规则 |
+| --- | --- | --- |
+| 两个页面/组件都用了 `useCart()`，一个改了另一个没同步 | 自定义 Hook 只复用逻辑，各自挂载在独立 Fiber 节点上 | 需要跨组件共享的状态改用状态提升、Context 或 Zustand |
+| `setInterval` 或快捷键回调永远读到挂载时的初始值 | 长期存活的回调捕获了首帧词法闭包（Stale Closure） | 状态累加改函数式更新；读最新逻辑/值用 `useLatest` Ref 桥接 |
+| 防抖 Hook 在输入停止后接连吐出好几次旧值 | Effect 忘记返回 `() => clearTimeout(id)` 清理旧定时器 | 务必在 Cleanup 中清除上一个 timer |
+| 自定义 Hook 返回对象放进下游 Effect 依赖导致无限循环 | 每次渲染返回了新对象字面量或未稳定引用的函数 | 返回方法用 `useCallback` + 函数式更新，或按需解构单个稳定方法 |
+| ESLint `exhaustive-deps` 告警，随手加 `eslint-disable` 屏蔽 | 把症状盖住了，真实闭包过期 Bug 潜伏到线上 | 重新审视依赖结构：函数式更新、拆 Effect、或用 Ref 桥接 |
+| 用 `useEffect(() => { if (saved) toast('成功') }, [saved])` 发提示 | 把用户动作响应强行绕道 state 再进 Effect，易重复弹窗 | 直接在提交成功的事件/回调里调用 `toast('成功')` |
 
-## 拦路的几道题
+---
 
-1. 写一个 `useInterval(cb, delay)`，要求 `delay` 变化时重建 timer，但 `cb` 变化不重建，且 `cb` 内部总能读到最新 state。
-2. 解释为什么"两个组件调用同一个 `useCounter` 得到的是两份状态"，以及怎么做到真的共享。
-3. 下面这段的 bug 在哪？给出两种修法：
+## 验收清单
 
-```tsx
-function useSearch() {
-	const [q, setQ] = useState("");
-	const [list, setList] = useState([]);
-	useEffect(() => {
-		const id = setTimeout(async () => {
-			const res = await fetch(`/api/search?q=${q}`);
-			setList(await res.json());
-		}, 300);
-		return () => clearTimeout(id);
-	}, []);   // ← 注意这里
-	return { q, setQ, list };
-}
-```
+- [ ] 能一眼指出「两个组件同调同一个自定义 Hook 状态完全独立」的 Fiber 原因
+- [ ] 能按「≤ 2 个对称值用元组、≥ 3 个用对象」「不调用内置 Hook 就不以 `use` 开头」规范设计 Hook API
+- [ ] 能识别 4 类闭包陷阱现场，并根据场景选用函数式更新、`useLatest` Ref 桥接或诚实补全依赖数组
+- [ ] 能手写无泄露、不重建监听器的 `useInterval`、`useClickOutside` 与带清理的 `useDebouncedValue`
+- [ ] 能划清「事件回调响应用户动作」与「Effect 同步外部系统」的边界，不再用布尔标志位触发副作用
+- [ ] 成功在本地运行 `demo-07-custom-hooks-stale-closure.ts` 且全部断言通过
 
-4. 一个 `useTaskForm` 需要暴露 `submit`，而 `submit` 要用到最新的 `values`。写出不会过期的实现。
-5. 判断：`useEffect(() => { if (saved) toast("已保存") }, [saved])` 该不该存在？
+---
 
-**自检标准**：第 1 题能同时处理"回调最新"和"timer 不重建"；第 5 题能说出"用户动作的结果应该在事件里提示，不该绕道 state 再 effect"。
+## 练习
+
+1. **手写 `useInterval` 并支持暂停**：完善第 3 节的 `useInterval(callback, delay)`，要求当 `delay === null` 时暂停计时、切回数字时继续计时，且 `callback` 改变不重置倒计时进度。
+   **自检**：用 React 页面测试每秒自增，同时在另一输入框打字触发父组件重渲染，计时器 1 秒节奏不被打断且读到的输入内容始终最新。
+2. **修复带闭包与竞态双 Bug 的 `useSearch`**：指出下面自定义 Hook 的两处致命 Bug 并给出完整修复：
+   ```tsx
+   function useSearch() {
+     const [q, setQ] = useState("");
+     const [list, setList] = useState<string[]>([]);
+     useEffect(() => {
+       const id = setTimeout(async () => {
+         const res = await fetch(`/api/search?q=${q}`);
+         setList(await res.json());
+       }, 300);
+       return () => clearTimeout(id);
+     }, []);
+     return { q, setQ, list };
+   }
+   ```
+   **自检**：指出 Bug 1（空依赖 `[]` 导致 `q` 永远是 `""` 且改 `q` 不重跑）与 Bug 2（定时器触发后发出的 `fetch` 未用 `AbortController`/`ignore` 取消，存在慢请求竞态覆盖）；修复后两者全部消除。
+3. **实现防过期的 `useFormSubmit`**：写一个 `useTaskDraft()` 返回 `{ draft, setDraft, submit }`，要求 `submit` 函数引用全程保持稳定（可直接传给 `memo` 按钮），同时点击 `submit()` 时发出的永远是最新 `draft`。
+   **自检**：`submit` 经 `useCallback(..., [])` 保持单一引用，内部通过 `latestDraftRef.current` 读取最新草稿，不会提交空值。
+4. **扩展 Demo 验证 `useAsync` 竞态清理**：在 `demo-07-custom-hooks-stale-closure.ts` 中新增一组模拟连续切换 `userId` (`1 -> 2 -> 3`) 的异步 Hook 清理验证，确认只有 `userId=3` 的结果落盘。
+   **自检**：运行 `node demo-07-custom-hooks-stale-closure.ts` 全部断言通过且退出码为 `0`。
 
 ## 下一步
 
-逻辑复用会了，接下来是**状态该放在哪一层**——08 讲 Context 的边界、服务端状态与客户端状态的分工，这是项目能维护三年的关键。
+逻辑复用的武器已经顺手，接下来进入中大型应用决定可维护性的分水岭：**先给状态按归属分四类（URL / 服务端 / 客户端全局 / 局部），再理性选型 Context、Zustand 与 TanStack Query**——进入 [08 · Context 与状态管理](/blog/posts/react-roadmap-08-state-management/)。

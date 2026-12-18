@@ -1,208 +1,381 @@
 ---
 title: '05 · Hooks 基础：useState 与 useEffect 的真相'
 published: 2026-10-02T00:00:00+08:00
-description: 'Hooks 为什么只能写在顶层、useState 的值存在哪、useEffect 是"同步外部系统"而不是生命周期、依赖数组的三种写法、清理函数的时机，以及 StrictMode 双调用的原因。'
+updated: 2026-12-18
+description: '深入 React Fiber Hook 链表槽位机制、useState 惰性初始化与函数式更新、useEffect 同步外部系统的真实语义、useLayoutEffect 执行时序、清理函数防竞态与 StrictMode 双调用原理。'
 tags: [React, hooks, useState, useEffect, 依赖数组]
 category: React学习路线
 draft: false
 ---
 
-Hooks 的规则（只能在顶层调用、只能在 React 函数里调用）不是风格约定，是**实现决定的**：React 用"调用顺序"来对应每个 Hook 的存储槽位。理解这一点，后面所有规则都变得合理。
+> [!NOTE]
+> Hooks 的两条铁律（「只能在顶层调用、不能写在 `if` 或循环里」「只能在 React 函数组件或自定义 Hook 中调用」）并不是官方定下来的代码洁癖，而是由**底层数据结构唯一决定**的。当你看清 Fiber 节点上按调用顺序串起来的 Hook 链表，再把 `useEffect` 从「生命周期钩子」重新理解成「**与外部系统同步的声明**」，90% 的依赖数组告警、定时器读旧值、以及 StrictMode 跑两次的困惑会一次性烟消云散。
 
-## Hooks 的值存在哪
+---
+
+## 1. Hook 的值究竟存在哪？为什么绝不能写在 `if` 里？
+
+每次组件重渲染，你的组件函数都会从头重新执行一遍，函数内部的局部变量全部销毁重建；但 `useState` 里的状态并没有丢失——它持久化在当前组件对应的 **Fiber 节点**的 `memoizedState` 单向链表里：
+
+```text
+Fiber.memoizedState
+  │
+  ▼
+[ Slot #0: useState(0) ] ──next──▶ [ Slot #1: useState("") ] ──next──▶ [ Slot #2: useEffect(...) ]
+```
+
+注意一个关键事实：**Hook 槽位没有任何字符串名字（key）！React 在重渲染时完全依靠「本次渲染中 Hook 的调用序号（第 0 个、第 1 个、第 2 个…）」来对号入座。**
+
+现在就能自己推演出写在 `if` 里会发生什么灾难：
 
 ```tsx
-function Counter() {
-	const [n, setN] = useState(0);
-	const [text, setText] = useState("");
-	...
+function BrokenProfile({ isVip }: { isVip: boolean }) {
+  // 首次渲染（isVip = true）：Slot #0 存 bonus=100，Slot #1 存 name="Alice"
+  if (isVip) {
+    const [bonus] = useState(100); // ❌ 违反 Hook 规则！
+  }
+  const [name, setName] = useState("Alice");
+  // 第二次渲染（isVip = false）：跳过 if 后，name 读到了 Slot #0 里的数字 100！
+  return <p>{name.toUpperCase()}</p>; // 💥 TypeError: name.toUpperCase is not a function
 }
 ```
 
-每次渲染，这个函数都会重新执行，`n` 和 `text` 是**新的局部变量**。但它们的**值**不是重新初始化的——它们存在组件对应的 fiber 节点上，按调用顺序排成一串：
+哪怕前面只是少调了一个 `useEffect`，后面所有 `useState`/`useRef` 的指针都会集体错位一格，直接引发崩溃或难以排查的串值。因此 `eslint-plugin-react-hooks` 的 `rules-of-hooks` 是绝对不可关闭的红线。
 
-```
-fiber.memoizedState = [ {state: 0}, {state: ""}, ... ]
-                        ↑ useState 第 1 次调用    ↑ 第 2 次
-```
+---
 
-所以：
+## 2. `useState` 的两个高阶细节：惰性初始化与闭包脱敏
 
-- **不能在 `if` 里调用 Hook**：一旦某次渲染跳过了一个 Hook，后面所有 Hook 的槽位全部错位——`text` 会读到 `n` 的值。这就是那条 ESLint 规则的真实原因。
-- **`useState(0)` 的 `0` 只在首次挂载时用到**，后续渲染直接读 fiber 上的值（所以 02 里"props 复制进 state 不更新"才成立）。
+### 细节 1：惰性初始化（Lazy Initializer）
 
-## useState 的两个细节
+`useState(initialValue)` 的参数在**每一次组件渲染**时都会被 JavaScript 引擎正常求值——React 只是在非首次渲染时把算出来的结果丢弃了！
 
 ```tsx
-const [n, setN] = useState(0);
+// ❌ 每次重渲染都要同步跑一遍 JSON.parse，哪怕后面根本不用它的返回值
+const [draft, setDraft] = useState(JSON.parse(localStorage.getItem("draft") ?? "{}"));
 
-// 1) 惰性初始化：初始值需要计算时传函数，避免每次渲染都算一遍
-const [data, setData] = useState(() => expensiveParse(raw));
-
-// 2) 函数式更新：新值依赖旧值时必须用
-setN(prev => prev + 1);
+// ✅ 传入初始化函数：React 只在首次挂载（Mount）时调用一次该函数
+const [draft, setDraft] = useState(() => {
+  try {
+    return JSON.parse(localStorage.getItem("draft") ?? "{}");
+  } catch {
+    return {};
+  }
+});
 ```
 
-第二个在 02 讲过原理，这里补一个更隐蔽的场景——**在 effect 里更新 state 时**：
+### 细节 2：Effect 与定时器里的函数式更新
 
-```tsx
-useEffect(() => {
-	const timer = setInterval(() => {
-		setN(n + 1);          // ❌ n 永远是首次渲染的 0
-		setN(prev => prev + 1); // ✅
-	}, 1000);
-	return () => clearInterval(timer);
-}, []);  // 依赖是空数组，所以闭包里的 n 永远不变
+在 `useEffect(..., [])` 内部创建 `setInterval` 时，回调闭包锁死的是**挂载那一帧的 `n`**。直接写 `setN(n + 1)` 会每秒反复把状态设为 `0 + 1 = 1`；改用函数式更新 `setN((prev) => prev + 1)` 则彻底摆脱对外部 `n` 的依赖，既不触发闭包过期，也不必把 `n` 塞进依赖数组导致定时器每秒销毁重建。
+
+---
+
+## 3. `useEffect` 的本质：与外部系统同步，而非生命周期
+
+旧类组件思维常把 `useEffect(..., [])` 等同于 `componentDidMount`，把 `return () => ...` 等同于 `componentWillUnmount`——这是导致依赖数组越写越乱的根源。
+
+React 官方推崇的唯一正确心智模型是：**每一个 `useEffect` 描述一次「让外部系统与当前 React 状态保持同步」的完整闭环（Setup 建立同步 + Cleanup 撤销上一次同步）**。
+
+```text
+Render 阶段（纯计算新树）
+   │
+   ▼
+Commit 阶段（更新真实 DOM + 赋值 ref.current）
+   │
+   ▼
+useLayoutEffect 清理上一轮 → useLayoutEffect 同步执行（阻塞浏览器绘制！）
+   │
+   ▼
+浏览器布局（Layout）与绘制（Paint）到屏幕
+   │
+   ▼
+useEffect 清理上一轮 → useEffect 异步执行（不阻塞首帧渲染）
 ```
 
-这就是**闭包陷阱**（07 详述）：effect 里的函数捕获的是"创建它那次渲染"的变量。
+这条时序链决定了 `useEffect` 与 `useLayoutEffect` 的唯一分工：
 
-## useEffect 到底在做什么
+- **`useEffect`（99% 场景默认用它）**：订阅事件、请求数据、操作 `document.title`、日志埋点、连接 WebSocket。因为它在绘制之后异步运行，绝不会拖慢用户看到首屏的速度。
+- **`useLayoutEffect`（仅限防视觉闪烁的 DOM 测量）**：例如弹窗/Tooltip 挂载后立刻读取 `getBoundingClientRect()` 判断是否超出屏幕边缘并同步修正坐标。如果在 `useEffect` 里做，用户会看到 Tooltip 先在错误位置闪一帧再跳过去；放 `useLayoutEffect` 则在绘制前同步修完。注意：SSR 服务端没有 DOM，直接运行 `useLayoutEffect` 会触发告警。
 
-先把心法换掉：**`useEffect` 不是"组件挂载后执行"，而是"让某个外部系统和当前 state 保持同步"。**
+---
 
-```tsx
-useEffect(() => {
-	// 同步：把 state 推给外部系统
-	document.title = `${count} 条未读`;
+## 4. 依赖数组与清理函数：彻底根除异步竞态
 
-	// 清理：把这次同步撤销
-	return () => {
-		// 这里通常不需要恢复 title，因为下次 effect 会重设
-	};
-}, [count]);
-```
+### 依赖数组是「诚实的响应式依赖声明」
 
-执行时机：
+依赖数组不是用来控制「我想什么时候跑」的开关，而是**告诉 React：这个 Effect 内部读取了组件作用域里的哪些响应式值（props、state、及由它们派生出的变量/函数）**。
 
-```
-Render 阶段（算新树）
-  ↓
-Commit 阶段（写 DOM）
-  ↓
-useLayoutEffect（同步，绘制前）
-  ↓
-浏览器绘制
-  ↓
-useEffect（异步，绘制后）
-```
+| 依赖写法 | 触发时机 | 工程评价 |
+| --- | --- | --- |
+| 省略依赖数组 | 首次挂载 + **每一次重渲染之后** | 99% 属于漏写，极易引发性能退化或无限循环 |
+| `[]`（空数组） | 仅首次挂载（清理在卸载时） | 仅当 Effect 体内**完全不读取**任何响应式 state/props 时合法 |
+| `[a, b]` | 首次挂载 + 任一项 `Object.is` 变化时（**先跑上一轮 Cleanup，再跑新一轮 Setup**） | 标准写法；配合 `react-hooks/exhaustive-deps` 零遗漏 |
 
-所以：**需要读 DOM 尺寸、要防止闪烁** → `useLayoutEffect`；**其余一律 `useEffect`**（服务端渲染时 `useLayoutEffect` 会警告）。
+### 清理函数防异步竞态（Race Condition）
 
-### 依赖数组的三种写法
-
-| 写法 | 何时执行 |
-|---|---|
-| 不写 | 每次渲染后都执行（几乎总是错的） |
-| `[]` | 只在挂载后执行一次（清理在卸载时） |
-| `[a, b]` | 挂载后 + `a` 或 `b` 变化时（`Object.is` 比较） |
-
-**依赖数组不是"我想什么时候跑"，而是"这个 effect 用到了哪些响应式值"**。它应该由 effect 内部用到的变量决定，而不是由你的意图决定。
-
-```tsx
-// ❌ 想"只在 userId 变化时请求"，但漏了 page
-useEffect(() => { fetchUser(userId, page); }, [userId]);
-// page 变了不重新请求，且闭包里是旧 page
-
-// ✅ 用到的都写上
-useEffect(() => { fetchUser(userId, page); }, [userId, page]);
-```
-
-### 清理函数的三个作用
+当用户在搜索框快速连续输入 `"a"` → `"ab"` → `"abc"` 时，三个网络请求同时飞在路上。网络延迟是不确定的——很可能先发的 `"a"` 请求耗时 600ms，后发的 `"abc"` 请求耗时 120ms 先回来！**如果不写清理逻辑，600ms 后返回的 `"a"` 结果会直接把屏幕上正确的 `"abc"` 列表覆盖成错误数据！**
 
 ```tsx
 useEffect(() => {
-	const controller = new AbortController();
-	fetch(`/api/tasks?q=${q}`, { signal: controller.signal })
-		.then(r => r.json())
-		.then(setData)
-		.catch(err => { if (err.name !== "AbortError") setError(err); });
+  const controller = new AbortController();
+  let ignore = false; // 双保险：兼容不吃 AbortSignal 的自定义 Promise
 
-	return () => controller.abort();  // 1) 取消上一次请求，避免"后发先至"覆盖新结果
-}, [q]);
+  async function load() {
+    setLoading(true);
+    try {
+      const res = await fetch(`/api/tasks?q=${encodeURIComponent(query)}`, {
+        signal: controller.signal,
+      });
+      const json = await res.json();
+      if (!ignore) {
+        setTasks(json.items);
+        setError(null);
+      }
+    } catch (err) {
+      if (!ignore && (err as Error).name !== "AbortError") {
+        setError(err as Error);
+      }
+    } finally {
+      if (!ignore) setLoading(false);
+    }
+  }
+
+  void load();
+
+  return () => {
+    ignore = true;
+    controller.abort(); // 真正取消底层 HTTP 请求，节省带宽并阻断过期结果写入！
+  };
+}, [query]);
 ```
 
-1. **取消/中断**：请求、定时器、订阅、WebSocket；
-2. **移除监听**：`removeEventListener`、`unsubscribe`；
-3. **防止竞态**：旧 effect 的异步结果回来时，用标志位或 Abort 丢掉。
+---
 
-竞态是真实 bug：快速切换筛选条件，先发的请求可能后返回，把新数据覆盖成旧的。**不处理就会变成"偶尔显示错数据"这种最难查的 bug。**
+## 5. StrictMode 为什么双调用？以及哪些 Effect 必须删掉
 
-## StrictMode 为什么跑两次
+### 开发态 StrictMode：`Mount → Cleanup → Remount` 压力测试
 
-开发环境下 React 会：**挂载 → 卸载 → 再挂载**，effect 执行两次。目的不是折腾你，而是**逼出"清理函数没写对"的 bug**——如果两次挂载之间状态/监听没清干净，说明这段代码在真实场景（路由切换、条件渲染）里也会漏。
+在开发环境中，`<StrictMode>` 会对每个组件故意执行一次 **挂载 → 立刻执行清理函数 → 再次挂载**。它的真实目的是在上线前就把「**忘记写 Cleanup 或 Cleanup 没清理干净**」的隐患逼出来：
 
-```tsx
-// ❌ 清理没写全：两次挂载后有两个监听器，一次点击触发两次
-useEffect(() => {
-	window.addEventListener("resize", onResize);
-}, []);
+- 如果你监听了 `window.addEventListener('resize', fn)` 却没在 Cleanup 里 `removeEventListener`，StrictMode 会让你立刻看到双倍触发；
+- 如果你建了 WebSocket 连接却没在 Cleanup 里 `socket.close()`，开发工具网络面板立刻暴露泄露连接；
+- **生产环境打包（`NODE_ENV=production`）不会执行双调用**；如果你有一笔「绝不能发两次」的操作（如创建订单、扣款提交），它从一开始就不该写在 `useEffect` 里，而必须由用户点击事件触发！
 
-// ✅
-useEffect(() => {
-	window.addEventListener("resize", onResize);
-	return () => window.removeEventListener("resize", onResize);
-}, []);
+### 你其实不需要 `useEffect`（高频滥用清单）
+
+| 常见错误写法 | 为什么错 | 正确替代方案 |
+| --- | --- | --- |
+| `useEffect(() => setFullName(first + last), [first, last])` | 多余的第二次渲染，且中间有一帧旧值闪动 | 渲染期间直接计算 `const fullName = first + last` |
+| `useEffect(() => setDraft(props.initial), [props.id])` | 先拿旧草稿渲染一帧再重绘，易漏字段 | 在调用处挂 `key={props.id}` 重置组件 |
+| `useEffect(() => { if (submitted) onSuccess(); }, [submitted])` | 用 state 中转用户事件，追踪链路断裂 | 直接在 `handleSubmit` 事件处理器里调用 `onSuccess()` |
+| `useEffect(() => fetchList(), [page])`（复杂业务） | 手写无缓存、无去重、无后台刷新 | 交给 TanStack Query（见 [09 · 数据请求与缓存](/blog/posts/react-roadmap-09-data-fetching/)） |
+
+---
+
+## 6. 实战脚本：Fiber Hook 槽位错位、StrictMode 泄露检测与异步竞态取消模拟
+
+下面这份零依赖严格 TypeScript 脚本 `demo-05-hook-slots-and-effect-race.ts` 把本篇最硬的三个机制搬进本地可执行测试：
+
+1. **Fiber Hook 槽位模拟器**：精确复现把 `useState` 写进 `if (isVip)` 分支后，切到 `isVip = false` 时 `name` 槽位错读了 `bonus` 数字 `100`；
+2. **StrictMode `Mount → Cleanup → Remount` 监听器审计器**：证明漏写清理函数会在 StrictMode 后残留 `2` 个监听器，而规范写 Cleanup 后严格维持 `1` 个；
+3. **异步搜索竞态模拟器**：制造「先发的慢请求 `"a"`（40ms 返回）晚于后发的快请求 `"abc"`（10ms 返回）」的真实乱序现场，证明无清理逻辑时页面被旧数据 `"a"` 污染，而加上清理 `ignore` + `AbortController` 后屏幕精准锁定最新结果 `"abc"`！
+
+保存为 `demo-05-hook-slots-and-effect-race.ts`，直接执行 `node demo-05-hook-slots-and-effect-race.ts`：
+
+```ts
+// demo-05-hook-slots-and-effect-race.ts
+// 零依赖严格 TypeScript 实战：Fiber Hook 槽位错位 + StrictMode 清理检验 + Effect 竞态取消
+import { strict as assert } from 'node:assert';
+
+// ---------- 1. Fiber Hook 链表槽位模拟器：复现条件 Hook 错位事故 ----------
+class MiniFiberHooks {
+  private slots: unknown[] = [];
+  private cursor = 0;
+
+  beginRender(): void {
+    this.cursor = 0;
+  }
+
+  useState<T>(initial: T | (() => T)): [T, (next: T) => void] {
+    const slotIndex = this.cursor++;
+    if (slotIndex >= this.slots.length) {
+      const value = typeof initial === 'function' ? (initial as () => T)() : initial;
+      this.slots.push(value);
+    }
+    const current = this.slots[slotIndex] as T;
+    const setter = (next: T) => {
+      this.slots[slotIndex] = next;
+    };
+    return [current, setter];
+  }
+}
+
+const fiber = new MiniFiberHooks();
+
+function renderBrokenProfile(isVip: boolean): unknown {
+  fiber.beginRender();
+  if (isVip) {
+    // ❌ 条件 Hook：只在 isVip=true 时占用 Slot #0
+    fiber.useState<number>(100);
+  }
+  // 期望读到 string "Alice"，但当 isVip 变为 false 时，游标 0 读到了上面的数字 100！
+  const [name] = fiber.useState<string>('Alice');
+  return name;
+}
+
+assert.equal(renderBrokenProfile(true), 'Alice');
+const corruptedName = renderBrokenProfile(false);
+// 槽位错位实锤：本应是字符串 'Alice' 的状态变成了数字 100！
+assert.equal(corruptedName, 100);
+
+// ---------- 2. StrictMode Mount -> Cleanup -> Remount 泄露检测 ----------
+class EventHub {
+  private listeners = new Set<() => void>();
+  add(fn: () => void): void { this.listeners.add(fn); }
+  remove(fn: () => void): void { this.listeners.delete(fn); }
+  count(): number { return this.listeners.size; }
+}
+
+function runStrictModeEffectCycle(effectFactory: () => (() => void) | void): () => void {
+  // 首次挂载
+  const cleanup1 = effectFactory();
+  // StrictMode 故意卸载清理
+  cleanup1?.();
+  // StrictMode 二次挂载
+  const cleanup2 = effectFactory();
+  return () => { cleanup2?.(); };
+}
+
+const leakyHub = new EventHub();
+runStrictModeEffectCycle(() => {
+  // ❌ 漏写清理函数：两次挂载后残留 2 个监听器！
+  leakyHub.add(() => {});
+});
+assert.equal(leakyHub.count(), 2);
+
+const cleanHub = new EventHub();
+const finalUnmount = runStrictModeEffectCycle(() => {
+  const onResize = () => {};
+  cleanHub.add(onResize);
+  return () => cleanHub.remove(onResize);
+});
+assert.equal(cleanHub.count(), 1); // 严格保持 1 个活跃监听
+finalUnmount();
+assert.equal(cleanHub.count(), 0); // 卸载后彻底清零
+
+// ---------- 3. 模拟搜索竞态（先发慢请求 vs 后发快请求） ----------
+function mockSearchApi(query: string, delayMs: number, signal?: AbortSignal): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(`results-for:${query}`), delayMs);
+    signal?.addEventListener('abort', () => {
+      clearTimeout(timer);
+      reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    });
+  });
+}
+
+async function simulateRace(withCleanup: boolean): Promise<{
+  readonly finalScreenData: string;
+  readonly abortedCount: number;
+}> {
+  let screenData = '';
+  let abortedCount = 0;
+  let activeCleanup: (() => void) | undefined;
+
+  const triggerEffect = (query: string, delayMs: number): Promise<void> => {
+    // React 规则：新 Effect 运行前先执行上一轮清理函数！
+    activeCleanup?.();
+
+    let ignore = false;
+    const controller = new AbortController();
+
+    if (withCleanup) {
+      activeCleanup = () => {
+        ignore = true;
+        controller.abort();
+      };
+    } else {
+      activeCleanup = undefined;
+    }
+
+    return mockSearchApi(query, delayMs, withCleanup ? controller.signal : undefined)
+      .then((res) => {
+        if (!ignore) {
+          screenData = res;
+        }
+      })
+      .catch((err: unknown) => {
+        if (err instanceof Error && err.name === 'AbortError') {
+          abortedCount += 1;
+        } else {
+          throw err;
+        }
+      });
+  };
+
+  // 先搜 "a"（网络慢，40ms 返回），紧接着用户继续打字搜 "abc"（网络快，10ms 返回）
+  const p1 = triggerEffect('a', 40);
+  const p2 = triggerEffect('abc', 10);
+  await Promise.all([p1, p2]);
+  return { finalScreenData: screenData, abortedCount };
+}
+
+const unsafeRace = await simulateRace(false);
+// 无清理保护：后返回的慢请求 "a" 把屏幕覆盖成了旧结果！
+assert.equal(unsafeRace.finalScreenData, 'results-for:a');
+assert.equal(unsafeRace.abortedCount, 0);
+
+const safeRace = await simulateRace(true);
+// 有清理保护：旧请求被中止丢弃，屏幕稳稳停在最新搜索结果 "abc"！
+assert.equal(safeRace.finalScreenData, 'results-for:abc');
+assert.equal(safeRace.abortedCount, 1);
+
+console.log('✅ demo-05 全部断言通过：Hook 槽位错位、StrictMode 监听泄露检测与异步竞态取消均验证完成');
 ```
 
-**生产环境不会双调用**（`StrictMode` 的双调用只在 `NODE_ENV=development` 生效），所以"线上只请求一次"和"开发请求两次"并不矛盾。
+---
 
-如果一段请求确实不该发两次（比如支付），说明它不该放在 effect 里——应该由用户事件触发。
-
-## 什么时候不该用 useEffect
-
-这是 React 官方近年反复强调的：**大部分 effect 可以删掉**。
-
-| 你想做的事 | 不要用 effect，用这个 |
-|---|---|
-| props/state 变化时算出新值 | 直接渲染期算，或 `useMemo` |
-| 用户点了按钮才请求 | 事件处理函数里请求 |
-| props 变了要重置 state | 给组件加 `key` |
-| 提交表单后通知父组件 | 在事件处理函数里调用回调 |
-| 初始化时加载数据（纯客户端） | 可以 effect，但更好的方案是 Query（09） |
-
-真正需要 effect 的只有：**和 React 之外的系统同步**——DOM 操作、订阅、定时器、第三方库实例、日志上报、非 React 的数据源。
-
-一句话自检：**"如果这段代码删掉，UI 会不会算错？"** 会算错 → 说明是派生值，不该用 effect。
-
-## 常见坑
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| effect 无限循环 | effect 里 set 了依赖数组里的 state，且每次都新建对象/数组 | 依赖换成原始值；或用函数式更新；或干脆别用 effect |
-| 定时器里的 state 永远是初始值 | 闭包捕获了旧渲染的值 | 函数式更新，或把值放进 `useRef` |
-| 开发环境请求两次 | StrictMode | 正常；确认清理函数正确 |
-| 切换筛选后显示旧数据 | 竞态 | AbortController 或 `ignore` 标志 |
-| `useEffect` 里拿到 `null` 的 ref | effect 在 ref 赋值前？不对——`ref.current` 在 Commit 前已赋值 | 若仍为 null，检查节点是否条件渲染 |
-| 滚动位置跳动 | 在 `useEffect` 里读布局 | 改用 `useLayoutEffect` |
-| `useState` 初始化很慢 | 每次渲染都执行了初始化表达式 | `useState(() => ...)` |
+| --- | --- | --- |
+| 报 `Rendered fewer/more hooks than expected` 或状态突然串类型 | 把 Hook 写进了 `if`、早退 `return` 之后或循环内 | 保持所有 Hook 无条件位于组件顶层，开启 `rules-of-hooks` |
+| `useEffect` 陷入无限循环、浏览器卡死 | Effect 内部更新了自身依赖的 state，或依赖了每次渲染新建的对象/函数 | 去掉不必要的 Effect；依赖收敛到原始值，或用函数式更新 |
+| `setInterval` 里读到的 state 永远是初始值 `0` | 空依赖 `[]` 的 Effect 闭包锁死了首次渲染的快照 | 用 `setN((prev) => prev + 1)` 或通过 `useRef` 桥接最新回调 |
+| 开发环境请求发出两次，担心线上也发两次 | `<StrictMode>` 开发态故意执行 Mount→Cleanup→Remount 检验清理逻辑 | 生产构建不双调用；确认 Effect 写好 `AbortController` 清理；提交类操作改放事件 |
+| 快速切筛选 Tab 时页面偶尔闪回旧 Tab 的列表 | 异步请求「先发后至」竞态覆盖 | Effect 清理函数里 `controller.abort()` + `ignore = true` 双保险，或改用 TanStack Query |
+| 弹窗打开瞬间先闪到左上角再跳回正确位置 | 在绘制后的 `useEffect` 里读取 DOM 尺寸并二次定位 | 改用同步阻塞绘制的 `useLayoutEffect` 完成测量与定位 |
+| `useState(heavyParse())` 每次输入都很卡 | 直接传表达式导致每帧都重算初始值 | 改传惰性初始化函数 `useState(() => heavyParse())` |
 
-## 拦路的几道题
+---
 
-1. 写出下面代码点击后的输出，并解释：
+## 验收清单
 
-```tsx
-const [n, setN] = useState(0);
-useEffect(() => {
-	const id = setInterval(() => console.log(n), 1000);
-	return () => clearInterval(id);
-}, []);
-```
+- [ ] 能用 Fiber Hook 槽位序号模型，解释为什么不能在 `if` 或早退 `return` 之后调用 Hook
+- [ ] 能区分 `useState(fn())` 与惰性初始化 `useState(() => fn())` 的性能差异
+- [ ] 能画出 `Render → Commit → useLayoutEffect → Paint → useEffect` 的精确执行时序
+- [ ] 写出的异步请求 `useEffect` 自带 `AbortController` 与 `ignore` 清理，能彻底防止慢请求覆盖新结果
+- [ ] 能识别并删掉 3 类滥用 `useEffect`（派生计算、按 props 重置状态、响应用户点击事件）
+- [ ] 成功在本地运行 `demo-05-hook-slots-and-effect-race.ts` 且全部断言通过
 
-2. 为什么 Hook 不能写在 `if` 里？用"槽位"解释，并举一个会读到错值的例子。
-3. 一个搜索框 `q` 变化就请求，要求：连续输入只发最后一个请求的结果、切换时不显示旧数据。写出 effect 与清理函数。
-4. 判断下面哪些 effect 应该删掉，换成什么：
+---
 
-```tsx
-useEffect(() => { setTotal(items.reduce((s, i) => s + i.price, 0)); }, [items]);
-useEffect(() => { document.title = title; }, [title]);
-useEffect(() => { if (isOpen) setDraft(initial); }, [isOpen, initial]);
-```
+## 练习
 
-5. 解释"StrictMode 双调用"和"生产只跑一次"为什么不矛盾，以及它到底帮你发现了什么。
-
-**自检标准**：第 1 题能说出"永远打印 0"；第 4 题能说出第 1、3 个该删（派生值 + 用 key 重置）。
+1. **Hook 槽位排错**：手写一个有早退 `if (!user) return null;` 且在早退之后调用 `useState` 的组件，说明当 `user` 从 `null` 变为真实对象时 React 为什么立即抛出运行时异常。
+   **自检**：能明确指出首次渲染调用了 0 个 Hook、第二次调用了 1 个 Hook，槽位数量不一致导致 Fiber Hook 链表指针校验失败。
+2. **清理滥用的 Effect**：审查下面三段 Effect，指出哪两段必须删除并给出正确重构：
+   ```tsx
+   useEffect(() => { setTotal(items.reduce((s, i) => s + i.price, 0)); }, [items]);
+   useEffect(() => { document.title = `${unread} 条未读`; }, [unread]);
+   useEffect(() => { if (open) setForm(defaultValues); }, [open, defaultValues]);
+   ```
+   **自检**：第 1 段删掉改为渲染期派生 `const total = ...`；第 3 段删掉改为调用处 `key` 重挂载或打开弹窗的事件中初始化；仅第 2 段（同步外部浏览器 `document.title`）合法保留。
+3. **竞态复现实验**：把 `demo-05-hook-slots-and-effect-race.ts` 扩展成 3 个连续搜索请求 `"r"`（60ms）、`"re"`（30ms）、`"react"`（10ms），验证无清理时最终落盘的是 `"r"`，有清理时中止次数为 `2` 且最终落盘 `"react"`。
+   **自检**：运行 `node demo-05-hook-slots-and-effect-race.ts` 断言全部通过，`abortedCount === 2`。
+4. **防闪烁 Tooltip 测量**：说明为什么获取 DOM 高度后调整浮层位置需要 `useLayoutEffect` 而不是 `useEffect`，以及在 Next.js SSR 场景下如何避免 `useLayoutEffect` 服务端告警。
+   **自检**：能说出 `useLayoutEffect` 在 Commit 后、Browser Paint 前同步执行，避免一帧闪烁；SSR 场景用 `useEffect` 或仅在客户端交互后测量，必要时做 `typeof window !== 'undefined' ? useLayoutEffect : useEffect` 封装。
 
 ## 下一步
 
-基础 Hook 会用了，06 讲其余六个常用 Hook——重点是 `useRef`（不是只能拿 DOM）、`useMemo`/`useCallback`（什么时候真有用），以及 `useReducer` 什么时候比 `useState` 好。
+打通 `useState` 与 `useEffect` 的真相后，接下来系统掌握其余六个高频内置 Hook 的设计边界——`useRef`、`useMemo`、`useCallback`、`useReducer`、`useContext` 以及 SSR/并发安全的 `useId` 与 `useSyncExternalStore`——进入 [06 · 常用 Hooks](/blog/posts/react-roadmap-06-common-hooks/)。

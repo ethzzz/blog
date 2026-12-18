@@ -1,207 +1,494 @@
 ---
 title: '04 · 事件系统与表单基础'
 published: 2026-10-01T20:00:00+08:00
-description: '合成事件与 delegate 到根节点、事件对象不能异步读取的历史与现状、批处理规则、受控输入的光标跳动、表单提交与 preventDefault，以及"输入法合成中"为什么要单独处理。'
+updated: 2026-12-18
+description: '吃透 React 合成事件委托（Root 容器注册与 Portal 跨树冒泡）、事件池化历史、React 18/19 全场景自动批处理与 flushSync、受控输入光标跳动根因、中文输入法 IME 合成防误触，以及 FormData 零样板提交。'
 tags: [React, 事件, 表单, 合成事件, 批处理]
 category: React学习路线
 draft: false
 ---
 
-事件是 React 里"JS 世界与浏览器世界"的交界。它有几个和原生 DOM 不一样的地方，不了解就会遇到一些很诡异的现象：`e.target` 在 `setTimeout` 里是 `null`（老版本）、`onChange` 在中文输入时乱跳、点一下按钮表单就提交了。
+> [!NOTE]
+> 事件与表单是 JavaScript 世界和浏览器原生 DOM 世界的交界带。只要把两者当成一回事，很快就会撞上四类经典怪现象：Portal 弹窗里点按钮竟触发了外层卡片的 `onClick`、受控输入格式化后光标总跳到末尾、中文拼音还在选词阶段就发出去 8 个搜索请求、以及同一函数里连续调 3 次 `setState` 究竟渲染几次。这一篇把底层事件模型与表单机制彻底讲清。
 
-## 合成事件：一层包装
+---
 
-React 不把 `onClick` 直接挂到每个 DOM 节点上，而是**在根容器上挂一次**，靠事件冒泡统一分发（React 17 起挂到 root 容器，之前挂在 `document`）。
+## 1. 合成事件（SyntheticEvent）与根节点事件委托
 
-```jsx
-<button onClick={handle}>点</button>
-```
+写下 `<button onClick={handleClick}>点我</button>` 时，React **并不会**给这个 `<button>` 节点调用 `button.addEventListener('click', handleClick)`。相反，React 在 `createRoot(container)` 的**根容器节点**上统一注册原生监听（React 16 及之前挂在 `document` 上，React 17 起改为挂在 root 容器上，解决了多版本 React 共存时 `stopPropagation` 互相干扰的历史问题）。
 
-实际发生的事：
+一次点击的完整链路如下：
 
-1. React 在 root 容器注册 `click` 监听；
-2. 点击冒泡到 root，React 找到事件源，沿 React 树构造一条"捕获 → 冒泡"路径；
-3. 依次调用你写在 JSX 上的处理函数，参数是一个 `SyntheticEvent`。
+1. 用户点击 `<button>`，浏览器原生事件从 `window` → `document` → `root` → `<button>`（捕获阶段），再从 `<button>` 冒泡回到 `root`。
+2. `root` 容器上的 React 统一监听器截获原生事件，根据 `event.target` 反向找到对应的 Fiber 节点。
+3. React **沿着 Fiber 组件树**（而不是真实 DOM 树！）向上收集所有 `onClickCapture`（捕获）和 `onClick`（冒泡）回调。
+4. React 把原生事件封装成跨浏览器一致的 `SyntheticEvent`，依次执行捕获与冒泡队列。
 
-好处：跨浏览器一致、事件对象有统一 API、内存占用低（不需要为每个节点绑定）。
+### 这套机制带来的三条关键工程后果
 
-代价（都是真会遇到的）：
+| 现象 | 底层原因 | 正确处理方式 |
+| --- | --- | --- |
+| **Portal 弹窗里的点击冒泡到了外层卡片** | `createPortal(modal, document.body)` 改变了真实 DOM 挂载位置，但没有改变 **Fiber 父子关系**；React 事件沿 Fiber 树冒泡 | 在 Portal 根容器加 `onClick={(e) => e.stopPropagation()}`，或在弹窗回调里精准拦截 |
+| **`e.stopPropagation()` 拦不住原生 `document` 监听** | 你的 `onClick` 是在事件已经冒泡到 `root` 后才执行的；如果你在 `button` 上绑了原生 `addEventListener`，它早已先跑完了；而挂在 `document` 上的原生监听比 `root` 更靠外层 | 混用原生与 React 监听时搞清顺序：原生捕获 → 目标原生 → React 捕获/冒泡（在 root）→ `document` 原生冒泡 |
+| **需要 `passive: false` 拦截滚轮或监听自定义原生事件** | JSX 合成事件默认对 `wheel`/`touchmove` 启用 passive 且不识别第三方 Web Component 自定义事件 | 通过 `ref` 在 `useEffect` 中手动调用原生 `el.addEventListener(...)` 并返回清理函数 |
 
-- **`e.stopPropagation()` 只拦 React 树**，拦不住同层的原生监听器；
-- **Portal 里的组件，事件仍然会冒泡到 React 树的父级**（不是 DOM 父级）——这是 Portal 弹窗里点内部会触发外层 `onClick` 的原因；
-- **想用原生事件**（如 `passive`、自定义事件）必须 `ref` 加 `addEventListener`。
+### 历史包袱：`e.persist()` 已经彻底退休
 
-### `e.persist()` 已经不需要了
+React 16 时代为了降低 GC 压力引入了「事件对象池（Event Pooling）」，事件回调一结束就把 `SyntheticEvent` 字段清空复用，导致 `setTimeout` 里读 `e.target` 变成 `null`。**React 17 起已经彻底移除事件池化**，`e.persist()` 变成了空函数。不过在异步逻辑中仍然建议先解构出需要的值（如 `const val = e.currentTarget.value;`），因为如果组件在 `await` 期间卸载了，再去访问已分离的 DOM 节点依然是不安全的。
 
-React 16 及以前为了复用事件对象，事件回调结束后会把对象"池化回收"，所以在 `setTimeout` 里读 `e.target` 会拿到 `null`，必须 `e.persist()`。**React 17 起取消了池化，`e.persist()` 是空操作**。看到老代码里的 `persist` 可以删掉。
+---
 
-但**合成事件对象在异步里不一定还有效**这个直觉要留着——React 19 里 `e.target` 是真实 DOM 引用，节点被卸载后它就是 `null`（因为 DOM 没了），跟池化无关。
+## 2. 自动批处理（Automatic Batching）与 `flushSync`
 
-## 批处理：一次点击只渲染一次
+批处理意味着：把同一执行回合内的多次 `setState` 合并成**单次重渲染**，既省去中间态闪烁，也减少重复 Diff。
 
-```jsx
-function handle() {
-	setA(1);
-	setB(2);
-	setC(3);
-	// React 18+ 只渲染一次（自动批处理）
+| 触发场景 | React 17 及以前 | React 18 / 19（`createRoot`） |
+| --- | --- | --- |
+| React 合成事件（`onClick`、`onChange`） | ✅ 自动批处理（1 次渲染） | ✅ 自动批处理（1 次渲染） |
+| `Promise.then` / `async-await` 之后 | ❌ 每次 `set` 渲染 1 次 | ✅ 自动批处理（1 次渲染） |
+| `setTimeout` / `setInterval` 回调 | ❌ 每次 `set` 渲染 1 次 | ✅ 自动批处理（1 次渲染） |
+| 原生 DOM `addEventListener` 回调 | ❌ 每次 `set` 渲染 1 次 | ✅ 自动批处理（1 次渲染） |
+
+```tsx
+async function handleLoad() {
+  const res = await fetch("/api/profile");
+  const data = await res.json();
+  // React 18+ 在 await 之后依然自动合并为 1 次重渲染，不会出现“loading=false 但 data 还是 null”的撕裂帧！
+  setLoading(false);
+  setProfile(data);
+  setError(null);
 }
 ```
 
-- React 18 之前：只在 React 事件里批处理，`setTimeout`、`Promise.then`、原生事件里**不批处理**（渲染 3 次）。
-- React 18 起：**所有场景自动批处理**（`createRoot` 下）。
+极少数场景（例如追加一条聊天消息后，必须立刻同步把 DOM 写上去，紧接着读取 `scrollHeight` 滚到底部），才使用 `react-dom` 的 `flushSync` 强制打破批处理：
 
-想强制"立刻渲染"（几乎不需要），用 `flushSync`——但会破坏并发特性，除非在做测量（如获取 DOM 尺寸后同步更新），否则别用。
+```tsx
+import { flushSync } from "react-dom";
 
-**批处理是 02 那条"快照"规则的物理原因**：一次事件里所有 `set` 都在同一个批次里，因此都基于同一份 state 快照。
-
-## 表单：受控输入的两个坑
-
-### 坑 1：光标跳到末尾
-
-```jsx
-// ❌ 每次输入都格式化，光标跳到末尾
-<input
-	value={phone.replace(/\D/g, "")}
-	onChange={e => setPhone(e.target.value)}
-/>
-```
-
-原因：`value` 被"修正"成和输入不一致，React 重置了 DOM 的值 → 光标位置回到末尾。
-
-正确做法：**在 `onChange` 里格式化 state 本身**，让 `value` 与 DOM 始终一致：
-
-```jsx
-<input
-	value={phone}
-	onChange={e => setPhone(e.target.value.replace(/\D/g, "").slice(0, 11))}
-/>
-```
-
-### 坑 2：中文输入法
-
-拼音输入过程中，`onChange` 会拿到拼音字母（如 `nihao`），此时做过滤/校验会打断输入。
-
-```jsx
-const [composing, setComposing] = useState(false);
-
-<input
-	value={text}
-	onCompositionStart={() => setComposing(true)}
-	onCompositionEnd={e => {
-		setComposing(false);
-		setText(e.currentTarget.value);
-	}}
-	onChange={e => { if (!composing) setText(e.target.value); }}
-/>
-```
-
-**搜索框（输入即请求）必须处理这个**，否则中文用户每次打字都会发出一串无意义的拼音请求。这个坑在英文教程里几乎不提，但在中文产品里是必现的。
-
-### 非受控：`defaultValue` + `ref`
-
-```jsx
-const inputRef = useRef<HTMLInputElement>(null);
-
-<form onSubmit={e => {
-	e.preventDefault();
-	console.log(inputRef.current?.value);
-}}>
-	<input ref={inputRef} defaultValue="初始值" name="title" />
-	<button type="submit">保存</button>
-</form>
-```
-
-适用：文件上传（`<input type="file">` 天生非受控）、字段极多的表单（见 10）、集成非 React 库。
-
-## 表单提交
-
-```jsx
-function LoginForm() {
-	const [error, setError] = useState<string | null>(null);
-
-	async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
-		e.preventDefault();             // 必须：否则整页刷新（SPA 里等于全部状态丢失）
-		const fd = new FormData(e.currentTarget);
-		const email = String(fd.get("email") ?? "");
-		if (!email.includes("@")) {
-			setError("邮箱格式不对");
-			return;
-		}
-		await login({ email });
-	}
-
-	return (
-		<form onSubmit={handleSubmit} noValidate>
-			<input name="email" type="email" />
-			<button type="submit">登录</button>
-			{error && <p role="alert">{error}</p>}
-		</form>
-	);
+function appendMessage(msg: Message) {
+  flushSync(() => {
+    setMessages((prev) => [...prev, msg]);
+  });
+  // 此刻 DOM 已同步更新完成，可以安全滚动到最新一条
+  listRef.current?.lastElementChild?.scrollIntoView({ behavior: "smooth" });
 }
 ```
 
-三个细节：
+> [!WARNING]
+> `flushSync` 会强制同步刷新整条渲染管线并破坏并发调度优势，**禁止在渲染期间或 `useEffect` 内滥用**；绝大多数列表滚动用 `useEffect` 或 `useLayoutEffect` 响应 `messages.length` 变化就足够了。
 
-- **`e.preventDefault()` 不能忘**。SPA 里表单默认提交会导致页面刷新，所有 state 清空。这是"点了保存然后什么都没了"的第一嫌疑。
-- **`name` 属性 + `FormData`** 是拿到整个表单值的零样板方式，比给每个字段写 `useState` 省事得多。
-- **`role="alert"`** 让屏幕阅读器立即播报错误；`noValidate` 关掉浏览器原生校验气泡，改用你自己的提示（原生气泡不可样式化、且文案随浏览器变）。
+---
 
-## 事件处理函数的三个写法
+## 3. 受控表单的两个中文高频深坑
 
-```jsx
-// 1) 内联箭头：需要传参时最直接，但每次渲染都是新函数（影响 memo，见 12）
-<button onClick={() => remove(id)}>删</button>
+### 深坑 1：在 `value` 属性里做格式化，导致光标每次都跳回末尾
 
-// 2) 具名函数：不依赖 props，最省
-function handleClick() { ... }
-<button onClick={handleClick}>
+```tsx
+// ❌ 反模式：用户输入了 "138a"，setPhone 存的是 "138a"，
+// 渲染时 value 被强行算成 "138"，与 DOM 实际值不一致 → React 重置 input.value → 光标弹到末尾！
+<input
+  value={phone.replace(/\D/g, "")}
+  onChange={(e) => setPhone(e.target.value)}
+/>
 
-// 3) 柯里化：列表里传参又不想每次新建
-const remove = (id: string) => () => setItems(p => p.filter(x => x.id !== id));
-<button onClick={remove(id)}>删</button>   // 注意：这仍然是每次渲染新建
+// ✅ 正解：在 onChange 里就归一化 state，保证 state 与 DOM value 始终一致
+<input
+  value={phone}
+  onChange={(e) => {
+    const cleaned = e.target.value.replace(/\D/g, "").slice(0, 11);
+    setPhone(cleaned);
+  }}
+/>
 ```
 
-想在列表里避免函数重建，正确姿势是**把 id 从 DOM 上读**：
+如果你还需要在手机号中间插空格（如 `138 0013 8000`）并允许用户在中间删除修改，光靠替换字符串仍会导致光标偏移，此时必须在修改前记录 `selectionStart` 之前的数字个数，再在 `useLayoutEffect` 里把光标精准恢复到对应数字之后。
 
-```jsx
-<button data-id={item.id} onClick={handleRemove}>删</button>
-// handleRemove 里：const id = (e.currentTarget as HTMLElement).dataset.id
+### 深坑 2：中文 / 日文输入法（IME）合成期乱发请求
+
+中文用户打“北京”二字，输入法会依次触发多次 `onChange`：`"b"` → `"be"` → `"bei"` → `"beij"` → `"beijing"` → `"北京"`。如果搜索框监听 `onChange` 立刻过滤或发接口请求，不仅浪费 5 次请求，还会因为过滤重置导致拼音被打断！
+
+正确姿势是用 `useRef`（不触发额外重渲染）记录 IME 合成状态，并把「输入框即时展示值」和「真正对外触发搜索的提交值」分开：
+
+```tsx
+import { useRef, useState } from "react";
+
+export function ChineseSearchInput({ onQuery }: { onQuery: (q: string) => void }) {
+  const [text, setText] = useState("");
+  const isComposingRef = useRef(false);
+
+  return (
+    <input
+      type="search"
+      value={text}
+      placeholder="输入中文关键词…"
+      onCompositionStart={() => {
+        isComposingRef.current = true;
+      }}
+      onCompositionEnd={(e) => {
+        isComposingRef.current = false;
+        // 注意：Chrome 中 compositionEnd 晚于最后一次 onChange，必须在这里补触发一次！
+        const finalVal = e.currentTarget.value;
+        setText(finalVal);
+        onQuery(finalVal);
+      }}
+      onChange={(e) => {
+        const next = e.target.value;
+        setText(next); // 保持受控输入框正常显示拼音草稿，不打断输入法！
+        if (!isComposingRef.current) {
+          onQuery(next);
+        }
+      }}
+    />
+  );
+}
 ```
 
-或者用**事件委托**：
+注意一个跨浏览器细节：**千万别在 `isComposingRef.current === true` 时阻止 `setText(next)`**——如果你在合成期不更新受控 `value`，部分浏览器/输入法会直接把正在输入的拼音清掉！正确做法是：**展示值照常更新，只门控业务回调（`onQuery` / 校验 / 格式化）**，并在 `onCompositionEnd` 补发最终结果。
 
-```jsx
-<ul onClick={e => {
-	const id = (e.target as HTMLElement).closest("[data-id]")?.getAttribute("data-id");
-	if (id) remove(id);
-}}>
-	{items.map(i => <li key={i.id} data-id={i.id}>{i.name}</li>)}
-</ul>
+---
+
+## 4. `FormData` 零样板提交与列表事件委托
+
+对于无需实时字段联动的常规表单（登录、注册、提交反馈），不需要给 8 个字段写 8 个 `useState`；原生 `<form>` + `name` 属性 + `new FormData(e.currentTarget)` 零重渲染、零样板代码，还能完美兼容浏览器自动填充与回车提交：
+
+```tsx
+import { useState, type FormEvent } from "react";
+
+type FormErrors = Partial<Record<"email" | "password", string>>;
+
+export function LoginForm({ onLogin }: { onLogin: (p: { email: string; password: string }) => Promise<void> }) {
+  const [errors, setErrors] = useState<FormErrors>({});
+  const [submitting, setSubmitting] = useState(false);
+
+  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault(); // 必须！否则浏览器执行传统整页 POST/GET 刷新，SPA 状态全丢
+    const fd = new FormData(e.currentTarget);
+    const email = String(fd.get("email") ?? "").trim();
+    const password = String(fd.get("password") ?? "");
+
+    const nextErrors: FormErrors = {};
+    if (!email.includes("@")) nextErrors.email = "请输入合法邮箱地址";
+    if (password.length < 8) nextErrors.password = "密码长度至少 8 位";
+
+    if (Object.keys(nextErrors).length > 0) {
+      setErrors(nextErrors);
+      return;
+    }
+
+    setErrors({});
+    setSubmitting(true);
+    try {
+      await onLogin({ email, password });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <form onSubmit={handleSubmit} noValidate>
+      <div>
+        <label htmlFor="login-email">邮箱</label>
+        <input id="login-email" name="email" type="email" aria-invalid={Boolean(errors.email)} />
+        {errors.email ? <p role="alert">{errors.email}</p> : null}
+      </div>
+      <div>
+        <label htmlFor="login-pwd">密码</label>
+        <input id="login-pwd" name="password" type="password" aria-invalid={Boolean(errors.password)} />
+        {errors.password ? <p role="alert">{errors.password}</p> : null}
+      </div>
+      <button type="submit" disabled={submitting}>
+        {submitting ? "登录中…" : "登录"}
+      </button>
+    </form>
+  );
+}
 ```
 
-## 常见坑
+在长列表（例如 1,000 行表格）中，如果每行都写 `onClick={() => remove(item.id)}`，每次渲染都会新创建 1,000 个闭包函数（并击穿 `React.memo`）。用 **`data-*` 属性 + 统一稳定处理器** 即可把 1,000 个闭包降成 1 个：
+
+```tsx
+const handleListClick = (e: React.MouseEvent<HTMLUListElement>) => {
+  const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-remove-id]");
+  const id = btn?.dataset.removeId;
+  if (id) remove(id);
+};
+```
+
+---
+
+## 5. 实战脚本：合成事件 Portal 冒泡、全场景自动批处理与 IME 合成状态机
+
+下面这份零依赖严格 TypeScript 脚本 `demo-04-synthetic-event-batch-ime.ts` 把本篇四个最容易踩坑的机制做成可实跑的自动化验证：
+
+1. **Fiber 树事件分发器**：模拟 Root 委托下的捕获 → 冒泡路径，证明 Portal 节点虽然在 DOM 上挂在 `document.body`，但其 React 事件依然冒泡到 Fiber 父卡片，以及 `stopPropagation()` 如何精确截断；
+2. **React 18+ 自动批处理调度器**：对比普通 `await` 后的多次更新自动合并为 1 次微任务渲染 vs `flushSync` 同步立即渲染；
+3. **IME 中文输入法合成状态机**：模拟输入 `"bei" -> "beijing" -> "北京"` 全过程，验证合成期间 `displayValue` 流畅更新不打断输入，但搜索请求 `queries` 仅在选词上屏后精确触发 1 次（对比未处理 IME 时发出的 4 次垃圾请求）；
+4. **光标跳动检测器**：复现 `value` 与 DOM 脱节导致光标跳到末尾，以及归一化入 state 后光标位置保持稳定的行为。
+
+保存为 `demo-04-synthetic-event-batch-ime.ts`，直接执行 `node demo-04-synthetic-event-batch-ime.ts`：
+
+```ts
+// demo-04-synthetic-event-batch-ime.ts
+// 零依赖严格 TypeScript 实战：Portal Fiber 冒泡 + 自动批处理 + IME 合成状态机 + 光标防跳
+import { strict as assert } from 'node:assert';
+
+// ---------- 1. Fiber 树事件委托与 Portal 冒泡模拟 ----------
+interface EventFiberNode {
+  readonly name: string;
+  readonly domParent: string;       // 真实 DOM 挂载位置（Portal 时为 'document.body'）
+  readonly fiberParent: EventFiberNode | null; // React 组件树父级
+  readonly onClickCapture?: (e: MiniSyntheticEvent) => void;
+  readonly onClick?: (e: MiniSyntheticEvent) => void;
+}
+
+class MiniSyntheticEvent {
+  public propagationStopped = false;
+  public readonly targetName: string;
+  constructor(targetName: string) {
+    this.targetName = targetName;
+  }
+  stopPropagation(): void {
+    this.propagationStopped = true;
+  }
+}
+
+function dispatchReactClick(target: EventFiberNode): void {
+  // React 沿 Fiber 父链（而非 domParent）构建路径
+  const path: EventFiberNode[] = [];
+  let cursor: EventFiberNode | null = target;
+  while (cursor !== null) {
+    path.push(cursor);
+    cursor = cursor.fiberParent;
+  }
+
+  const event = new MiniSyntheticEvent(target.name);
+  // 捕获阶段：从根向下
+  for (let i = path.length - 1; i >= 0; i -= 1) {
+    path[i]!.onClickCapture?.(event);
+    if (event.propagationStopped) return;
+  }
+  // 冒泡阶段：从目标向上
+  for (let i = 0; i < path.length; i += 1) {
+    path[i]!.onClick?.(event);
+    if (event.propagationStopped) return;
+  }
+}
+
+const trace: string[] = [];
+const cardFiber: EventFiberNode = {
+  name: 'OrderCard',
+  domParent: 'root',
+  fiberParent: null,
+  onClickCapture: () => trace.push('capture:OrderCard'),
+  onClick: () => trace.push('bubble:OrderCard'),
+};
+const portalModalFiber: EventFiberNode = {
+  name: 'PortalDeleteModal',
+  domParent: 'document.body', // DOM 已经脱离 OrderCard，但 Fiber 父级仍是 OrderCard！
+  fiberParent: cardFiber,
+  onClick: () => trace.push('bubble:PortalDeleteModal'),
+};
+const confirmBtnFiber: EventFiberNode = {
+  name: 'ConfirmDeleteBtn',
+  domParent: 'PortalDeleteModal',
+  fiberParent: portalModalFiber,
+  onClick: () => trace.push('bubble:ConfirmDeleteBtn'),
+};
+
+dispatchReactClick(confirmBtnFiber);
+// 证明：即使 Portal 挂在 document.body，点击确认按钮依然冒泡到了外层 OrderCard！
+assert.deepEqual(trace, [
+  'capture:OrderCard',
+  'bubble:ConfirmDeleteBtn',
+  'bubble:PortalDeleteModal',
+  'bubble:OrderCard',
+]);
+
+// 在 Portal 根层阻止冒泡即可保护外层卡片
+const stoppedTrace: string[] = [];
+const guardedPortal: EventFiberNode = {
+  name: 'PortalDeleteModal',
+  domParent: 'document.body',
+  fiberParent: {
+    name: 'OrderCard',
+    domParent: 'root',
+    fiberParent: null,
+    onClick: () => stoppedTrace.push('bubble:OrderCard'),
+  },
+  onClick: (e) => {
+    stoppedTrace.push('bubble:PortalDeleteModal');
+    e.stopPropagation();
+  },
+};
+dispatchReactClick({
+  name: 'ConfirmDeleteBtn',
+  domParent: 'PortalDeleteModal',
+  fiberParent: guardedPortal,
+  onClick: () => stoppedTrace.push('bubble:ConfirmDeleteBtn'),
+});
+assert.deepEqual(stoppedTrace, ['bubble:ConfirmDeleteBtn', 'bubble:PortalDeleteModal']);
+
+// ---------- 2. React 18+ 全场景自动批处理 vs flushSync ----------
+class AutoBatchScheduler {
+  private pendingUpdates: (() => void)[] = [];
+  private microtaskScheduled = false;
+  public commitCount = 0;
+  public state = { loading: true, data: null as string | null, error: null as string | null };
+
+  schedule(updater: () => void): void {
+    this.pendingUpdates.push(updater);
+    if (!this.microtaskScheduled) {
+      this.microtaskScheduled = true;
+      queueMicrotask(() => this.flush());
+    }
+  }
+
+  flushSync(updater: () => void): void {
+    this.pendingUpdates.push(updater);
+    this.flush();
+  }
+
+  private flush(): void {
+    if (this.pendingUpdates.length === 0) {
+      this.microtaskScheduled = false;
+      return;
+    }
+    const batch = this.pendingUpdates;
+    this.pendingUpdates = [];
+    this.microtaskScheduled = false;
+    for (const fn of batch) fn();
+    this.commitCount += 1;
+  }
+}
+
+const scheduler = new AutoBatchScheduler();
+// 模拟 async/await 回调中连续触发 3 次 setState
+await Promise.resolve();
+scheduler.schedule(() => { scheduler.state.loading = false; });
+scheduler.schedule(() => { scheduler.state.data = 'Alice'; });
+scheduler.schedule(() => { scheduler.state.error = null; });
+assert.equal(scheduler.commitCount, 0); // 微任务批处理尚未提交
+await Promise.resolve();
+assert.equal(scheduler.commitCount, 1); // 3 次更新合并成 1 次提交！
+assert.deepEqual(scheduler.state, { loading: false, data: 'Alice', error: null });
+
+// flushSync 同步立即提交
+scheduler.flushSync(() => { scheduler.state.data = 'Bob'; });
+assert.equal(scheduler.commitCount, 2);
+assert.equal(scheduler.state.data, 'Bob');
+
+// ---------- 3. 中文输入法 IME 合成防误触状态机 ----------
+type InputEventStep =
+  | { readonly type: 'compositionstart' }
+  | { readonly type: 'change'; readonly value: string }
+  | { readonly type: 'compositionend'; readonly value: string };
+
+function runChineseInput(steps: readonly InputEventStep[], handleIme: boolean): {
+  readonly displayHistory: string[];
+  readonly emittedQueries: string[];
+} {
+  let composing = false;
+  const displayHistory: string[] = [];
+  const emittedQueries: string[] = [];
+
+  for (const step of steps) {
+    if (step.type === 'compositionstart') {
+      composing = true;
+    } else if (step.type === 'change') {
+      displayHistory.push(step.value);
+      if (!handleIme || !composing) {
+        emittedQueries.push(step.value);
+      }
+    } else if (step.type === 'compositionend') {
+      composing = false;
+      displayHistory.push(step.value);
+      if (handleIme) {
+        emittedQueries.push(step.value);
+      }
+    }
+  }
+  return { displayHistory, emittedQueries };
+}
+
+const imeSequence: InputEventStep[] = [
+  { type: 'compositionstart' },
+  { type: 'change', value: 'b' },
+  { type: 'change', value: 'bei' },
+  { type: 'change', value: 'beijing' },
+  { type: 'change', value: '北京' },
+  { type: 'compositionend', value: '北京' },
+];
+
+const naiveRun = runChineseInput(imeSequence, false);
+const imeSafeRun = runChineseInput(imeSequence, true);
+assert.equal(naiveRun.emittedQueries.length, 4);    // 发出 b / bei / beijing / 北京 4 次请求！
+assert.deepEqual(imeSafeRun.emittedQueries, ['北京']); // 仅选词上屏后精准请求 1 次！
+assert.equal(imeSafeRun.displayHistory.at(-1), '北京');
+
+// ---------- 4. 受控输入光标防跳校验 ----------
+function simulateControlledInput(
+  domRawValue: string,
+  cursorPosAfterEdit: number,
+  renderValue: string,
+): { readonly finalValue: string; readonly finalCursor: number; readonly cursorJumpedToEnd: boolean } {
+  if (renderValue !== domRawValue) {
+    // React 发现 prop value !== DOM.value，重写 DOM.value 导致浏览器将光标重置到末尾
+    return { finalValue: renderValue, finalCursor: renderValue.length, cursorJumpedToEnd: true };
+  }
+  return { finalValue: domRawValue, finalCursor: cursorPosAfterEdit, cursorJumpedToEnd: false };
+}
+
+// 用户在 "1380013" 中间第 3 位后输入合法数字 "9" 变成 "13890013"
+const okCursor = simulateControlledInput('13890013', 4, '13890013');
+assert.equal(okCursor.cursorJumpedToEnd, false);
+assert.equal(okCursor.finalCursor, 4);
+
+// 反模式：用户输入了 "138a0013"，渲染期强改 value="1380013" 导致 DOM 重写、光标弹到末尾 7
+const jumpedCursor = simulateControlledInput('138a0013', 4, '1380013');
+assert.equal(jumpedCursor.cursorJumpedToEnd, true);
+assert.equal(jumpedCursor.finalCursor, 7);
+
+console.log('✅ demo-04 全部断言通过：Portal Fiber 冒泡、自动批处理、IME 合成门控与受控光标校验均验证完成');
+```
+
+---
+
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| 点按钮页面刷新 | `<button>` 默认 `type="submit"` | 显式 `type="button"` |
-| 输入中文时请求乱发 | 合成输入未处理 | `compositionstart/end` |
-| 输入时光标跳末尾 | `value` 与 onChange 不同步 | 在 onChange 里格式化 state |
-| Portal 里点击触发外层回调 | React 事件按组件树冒泡 | 内层 `e.stopPropagation()` |
-| `stopPropagation` 拦不住第三方监听 | 它只作用于 React 树 | 用原生 `addEventListener` + 捕获阶段 |
-| `onChange` 不触发（第三方输入） | 原生 value setter 绕过了 React | 用 `ref` + 手动派发 `input` 事件 |
-| `setTimeout` 里渲染了多次 | React 17 及以前不批处理 | 升级到 18+，或用 `flushSync` 前先想清楚 |
+| --- | --- | --- |
+| Portal 弹窗内点击按钮，外层卡片也被触发点击跳转 | React 合成事件沿 Fiber 树冒泡，不按真实 DOM 树冒泡 | 在 Portal 根容器拦截 `onClick={(e) => e.stopPropagation()}` |
+| 中文拼音输入法每敲一个字母就触发一次接口搜索 | 未处理 `compositionstart` / `compositionend` 合成态 | 用 `useRef` 标记合成态，合成期只更新展示 `value`，`onCompositionEnd` 再发请求 |
+| 输入框中间插入字符时，光标突然弹回字符串末尾 | 渲染期强行格式化 `value`，导致 prop 与 DOM 值不一致被 React 重写 | 在 `onChange` 中格式化 state；复杂掩码在 `useLayoutEffect` 恢复 `selectionStart` |
+| 点表单里的“取消”按钮导致整页刷新、状态清空 | `<button>` 没写 `type`，默认 `type="submit"`，或 `onSubmit` 漏了 `e.preventDefault()` | 非提交按钮写 `type="button"`，表单提交处理器首行写 `e.preventDefault()` |
+| `e.stopPropagation()` 拦不住第三方库在 `document` 上挂的关闭监听 | React 17+ 事件挂在 `root`，原生 `document` 冒泡在其之后或捕获在其之前 | 改用 `e.nativeEvent.stopImmediatePropagation()` 或统一在原生层处理 |
+| React 16 迁移到 18/19 后代码里满屏 `e.persist()` | 沿用了旧版事件池化时代的冗余代码 | React 17+ 已移除事件池，直接删掉 `e.persist()`；异步前先解构所需字段值 |
+| 1,000 行列表每行 `onClick={() => del(id)}` 导致 `memo` 全部失效 | 每次渲染为每行生成全新函数引用 | 在父列表用事件委托 + `data-id`，或子项稳定传 `id` 与统一回调 |
 
-## 拦路的几道题
+---
 
-1. 写一个手机号输入框：只能输数字、最多 11 位、不允许光标跳末尾。说明为什么不能在 `value` 上做格式化。
-2. 为什么中文输入法下"输入即搜索"会发出无意义的请求？给出 `compositionstart/end` 的完整实现。
-3. 一个 Portal 弹窗里点了"删除"，外层卡片的 `onClick`（跳转详情）也被触发了。解释原因并给两种修法。
-4. 用 `FormData` 实现一个 5 字段的注册表单，要求提交时校验并把错误显示在对应字段下方。
-5. 判断：`onClick={() => remove(id)}` 在 1000 项列表里，会带来什么性能影响？（提示：和 `memo` 有关）
+## 验收清单
 
-**自检标准**：第 1 题能说出"value 被改写成和 DOM 不一致时，React 会重置 DOM 值、光标回末尾"；第 5 题能说出"每次渲染新建函数 → 子组件 memo 失效"。
+- [ ] 能讲清 React 17+ 根节点事件委托的工作流，并解释为何 Portal 事件依然会沿 Fiber 树冒泡到逻辑父组件
+- [ ] 能对比 React 17 与 React 18/19 在 `Promise`/`setTimeout`/原生监听中的批处理差异，并清楚 `flushSync` 的边界与代价
+- [ ] 能独立写出兼容中文输入法的 `ChineseSearchInput`，不打断拼音显示且只在选词上屏后触发业务回调
+- [ ] 能解释受控输入光标跳回末尾的底层原因，并规范地在 `onChange` 中同步归一化状态
+- [ ] 能用原生 `<form noValidate>` + `FormData` + `role="alert"` 写出零样板、无障碍友好的提交流程
+- [ ] 成功在本地运行 `demo-04-synthetic-event-batch-ime.ts` 且全部断言通过
+
+---
+
+## 练习
+
+1. **手机号格式化与光标测试**：实现一个最多 11 位的纯数字手机号输入框，要求在字符串中间删除或插入合法数字时光标不跳回末尾；再测试把格式化错误地写在 `value={...}` 上时的行为差异。
+   **自检**：在 `"13800138000"` 第 3 位后删掉 `8` 再输入 `9`，光标始终停留在修改位置，不跳到第 11 位末尾。
+2. **中文搜索框实测**：把第 3 节的 `ChineseSearchInput` 接到一个带 `console.count('search')` 的页面里，使用中文拼音输入法连续打入「北京天安门」。
+   **自检**：打拼音字母期间输入框能正常显示拼音预览，且 `search` 计数只在候选词上屏后增加 1 次，而不是增加 10+ 次。
+3. **Portal 冒泡隔离演练**：在一个可点击跳转的 `<Card onClick={openDetail}>` 内部，用 `createPortal` 渲染一个挂载在 `document.body` 的确认弹窗，复现点击弹窗触发 `openDetail` 的现象并用两种方式修复。
+   **自检**：修复前点击弹窗按钮会触发 `openDetail`；在 Portal 根容器加 `e.stopPropagation()` 或将弹窗移出 `Card` 组件树后，点击弹窗不再触发卡片回调。
+4. **FormData 5 字段注册表单**：用原生 `<form noValidate>` + `new FormData(e.currentTarget)` 实现包含邮箱、昵称、密码、确认密码、勾选协议的注册表单，不给每个输入框写单独 `useState`，校验失败时把错误提示挂 `role="alert"` 显示在对应字段下方。
+   **自检**：在 5 个输入框连续敲字期间表单组件渲染次数为 0；点提交触发字段级错误提示，修正后控制台打印出完整的 5 字段提交对象且页面未刷新。
 
 ## 下一步
 
-事件和表单是"输入"，接下来是"记忆"——05 讲 Hooks 的基础，重点是 `useEffect` 到底在同步什么，以及为什么依赖数组是新手重灾区。
+输入与交互链路已经走通，接下来正式进入现代 React 的核心引擎：**Hooks 在 Fiber 链表上的存储原理、`useEffect` 的真实同步语义、清理函数时机与竞态取消**——阅读 [05 · Hooks 基础：useState 与 useEffect 的真相](/blog/posts/react-roadmap-05-hooks-basic/)。

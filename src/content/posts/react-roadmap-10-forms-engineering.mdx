@@ -1,240 +1,451 @@
 ---
 title: '10 · 表单工程：校验、焦点与性能'
 published: 2026-10-04T20:00:00+08:00
-description: '受控与非受控在真实表单里的取舍、React Hook Form + zod 的完整写法、字段级错误与服务端错误映射、焦点落到第一个错误、提交状态机、多步表单与草稿恢复，以及大表单不卡的做法。'
+updated: 2026-12-18
+description: '生产级 React 表单架构全解：受控与非受控工程分界、React Hook Form + Zod 单一真相 Schema、服务端字段错误映射、无障碍三件套（label/aria-invalid/aria-describedby）、自动聚焦首错、四态提交状态机与多步草稿防丢。'
 tags: [React, 表单, 校验, ReactHookForm, zod, 可访问性]
 category: React学习路线
 draft: false
 ---
 
-04 讲了表单的语法（`value`/`onChange`/`preventDefault`），这一篇讲**工程**：字段一多、校验一复杂，怎么写才不会变成一坨。
+> [!NOTE]
+> 第 04 篇讲清了表单的基础事件机制，这一篇直面真实生产项目里的**表单工程复杂度**。衡量一个 15 字段中后台表单写得好不好，老手从来不看样式花哨，只看四条硬指标：**用户输入时整个表单会不会跟着卡顿、校验错误（含后端 422 返回）能不能精准标在字段下方并让屏幕阅读器读出、提交失败光标能不能自动跳到第一个出错字段、网络慢时用户狂点保存会不会发出两笔重复单**。
 
-判断一个表单写得好不好，看四个东西：**错误在哪显示、错误怎么聚焦、提交中能不能重复点、刷新后数据丢没丢。**
+---
 
-## 受控 vs 非受控：不是二选一，是分场景
+## 1. 受控 vs 非受控：按字段规模与联动密度理性分流
 
-| 场景 | 推荐 | 理由 |
-|---|---|---|
-| 3–5 个字段、需要实时联动 | 受控 `useState` | 简单直接，逻辑一眼看清 |
-| 10+ 个字段 | 非受控（RHF） | 受控时每次按键全表单重渲染 |
-| 有文件上传 | 非受控 | `<input type="file">` 天生非受控 |
-| 值要驱动别的 UI（如价格计算） | 受控或 `watch` 单字段 | |
-| 从服务端回填大量数据 | 非受控 + `reset(data)` | 避免几十个 `setState` |
+「受控比非受控更高级」是广泛误解。用户输入一个字母时，真正需要改变的只有那一个原生 `<input>` 的文字；如果把 25 个字段全做成顶层受控 `useState`，每敲一个键就会触发整棵表单树和全部下拉选择器的重渲染，在中低端设备上立刻掉帧。
 
-"受控 = 更好"是错的。**用户输入时只有那一个 input 需要更新，让整个表单重渲染是浪费。** 大表单的正解是"DOM 持有值，校验在提交/失焦时做"。
+| 表单形态 | 推荐架构 | 核心原因 |
+| --- | --- | --- |
+| **1–5 个字段，且需强实时联动**（如搜索筛选、短信验证码） | 受控 `useState` | 直观零依赖，渲染成本微不足道 |
+| **10+ 个字段 / 中后台编辑表单 / 动态字段数组** | **非受控订阅（React Hook Form）** | 输入留在 DOM 内部，敲字期间表单组件 **0 次重渲染**，仅校验或按需 `useWatch` 单字段更新 |
+| **文件上传（`<input type="file">`）** | 原生非受控 | 浏览器安全策略禁止 JS 给 file input 赋 `value` |
+| **需要从异步接口回填整表数据** | RHF + `values` / `reset(data)` | 一次性回填并自动重置 `isDirty` 脏标记，避免手写 20 个 `setState` |
 
-## 一套能上生产的写法
+---
 
-用 **React Hook Form（RHF）+ zod**。RHF 的模型是"非受控 + 订阅"，zod 负责"一份 schema，类型和校验同源"。
+## 2. 工业级标配：React Hook Form + Zod 同源校验
+
+将 **Zod Schema** 作为「运行时校验规则 + 编译期 TypeScript 类型」的唯一真相源，彻底消灭手写两份类型导致的漂移：
 
 ```tsx
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
+import { ApiError } from "../api/client";
 
-const schema = z.object({
-	title: z.string().trim().min(1, "标题不能为空").max(80, "标题最长 80 字"),
-	status: z.enum(["todo", "doing", "done"]),
-	dueDate: z.string().optional(),
-	priority: z.coerce.number().int().min(1).max(5),   // 表单值是字符串，coerce 转数字
+const taskFormSchema = z.object({
+  title: z.string().trim().min(1, "标题不能为空").max(80, "标题不能超过 80 字"),
+  status: z.enum(["todo", "doing", "done"]),
+  // 关键：HTML 表单输入框提交的永远是字符串，用 z.coerce.number() 自动安全转换再校验范围！
+  priority: z.coerce.number().int("优先级须为整数").min(1, "最低为 1").max(5, "最高为 5"),
+  dueDate: z
+    .string()
+    .optional()
+    .refine((v) => !v || !Number.isNaN(Date.parse(v)), "请输入合法日期"),
 });
 
-type FormValues = z.infer<typeof schema>;   // 类型从 schema 推导，不手写第二份
+// 从 Schema 推导类型，绝不手写第二份 interface
+export type TaskFormValues = z.infer<typeof taskFormSchema>;
 
-export function TaskForm({ defaultValues, onSubmit }: {
-	defaultValues?: Partial<FormValues>;
-	onSubmit: (v: FormValues) => Promise<void>;
+export function TaskForm({
+  defaultValues,
+  onSave,
+}: {
+  defaultValues?: Partial<TaskFormValues>;
+  onSave: (values: TaskFormValues) => Promise<void>;
 }) {
-	const {
-		register,
-		handleSubmit,
-		formState: { errors, isSubmitting },
-		setError,
-		reset,
-	} = useForm<FormValues>({
-		resolver: zodResolver(schema),
-		defaultValues: { status: "todo", priority: 3, ...defaultValues },
-		mode: "onBlur",        // 失焦校验，不打扰输入；提交时全量校验
-	});
+  const {
+    register,
+    handleSubmit,
+    setError,
+    reset,
+    formState: { errors, isSubmitting, isDirty },
+  } = useForm<TaskFormValues>({
+    resolver: zodResolver(taskFormSchema),
+    defaultValues: { title: "", status: "todo", priority: 3, ...defaultValues },
+    mode: "onBlur",          // 首次失焦才提示错误，不打断用户正在输入；出错后自动切 onChange 实时清除红字
+    reValidateMode: "onChange",
+    shouldFocusError: true,  // 提交校验失败时自动聚焦到第一个出错控件
+  });
 
-	async function submit(values: FormValues) {
-		try {
-			await onSubmit(values);
-			reset();               // 成功后清空
-		} catch (err) {
-			// 服务端字段级错误映射回表单
-			if (err instanceof ApiError && err.detail?.errors) {
-				for (const [field, msgs] of Object.entries(err.detail.errors)) {
-					setError(field as keyof FormValues, { message: (msgs as string[])[0] });
-				}
-			} else {
-				setError("root", { message: "提交失败，请重试" });
-			}
-		}
-	}
+  async function onValidSubmit(values: TaskFormValues) {
+    try {
+      await onSave(values);
+      reset(values); // 仅在成功分支重置脏标记或清空；失败时必须保留用户输入！
+    } catch (err) {
+      // 将后端 422 字段级校验错误精准映射回对应表单字段
+      if (err instanceof ApiError && err.status === 422 && isFieldErrorPayload(err.detail)) {
+        for (const [field, messages] of Object.entries(err.detail.errors)) {
+          const firstMsg = messages[0];
+          if (firstMsg) {
+            setError(field as keyof TaskFormValues, { type: "server", message: firstMsg }, { shouldFocus: true });
+          }
+        }
+      } else {
+        // 非字段级异常（断网 / 500）挂到 root，与字段错清晰隔离
+        setError("root", { type: "server", message: err instanceof Error ? err.message : "提交失败，请稍后重试" });
+      }
+    }
+  }
 
-	return (
-		<form onSubmit={handleSubmit(submit)} noValidate>
-			<Field label="标题" error={errors.title?.message}>
-				<input {...register("title")} aria-invalid={!!errors.title} />
-			</Field>
-			{/* ... */}
-			{errors.root && <p role="alert">{errors.root.message}</p>}
-			<button type="submit" disabled={isSubmitting}>
-				{isSubmitting ? "保存中…" : "保存"}
-			</button>
-		</form>
-	);
+  return (
+    <form onSubmit={handleSubmit(onValidSubmit)} noValidate>
+      {/* 提交期间直接禁用整块 fieldset，不仅防重复点按钮，也防止请求在途时修改字段导致状态错乱 */}
+      <fieldset disabled={isSubmitting}>
+        <FormField label="任务标题" error={errors.title?.message} hint="最多 80 个字符">
+          {(a11yProps) => <input {...a11yProps} {...register("title")} />}
+        </FormField>
+
+        <FormField label="优先级 (1-5)" error={errors.priority?.message}>
+          {(a11yProps) => <input type="number" {...a11yProps} {...register("priority")} />}
+        </FormField>
+      </fieldset>
+
+      {errors.root?.message ? <p role="alert" className="form-root-error">{errors.root.message}</p> : null}
+
+      <button type="submit" disabled={isSubmitting || !isDirty}>
+        {isSubmitting ? "保存中…" : "保存任务"}
+      </button>
+    </form>
+  );
 }
 ```
 
-几个关键点：
+---
 
-- **`z.infer` 让类型只有一份**。写两遍（schema 一份、interface 一份）必然漂移。
-- **`mode: "onBlur"`**：边输入边报错体验很差（用户还没打完就说"格式不对"）。
-- **`isSubmitting` 禁用按钮**：防重复提交。这是必备，不是可选。
-- **`setError("root", ...)`** 放表单级错误（网络失败），和字段级错误分开。
+## 3. 无障碍错误三件套与焦点管理（拒绝 `cloneElement` 脆弱写法）
 
-## 字段级错误：三件套
+很多教程用 `React.cloneElement(children, ...)` 给输入框注入 `id` 和 `aria-describedby`，但只要调用方在 `<Field>` 里多包了一层 `<div>` 或图标前缀，`cloneElement` 就会把属性错注到 `<div>` 上。更稳健的做法是 **Render Prop 显式透传 `a11yProps`**，强制配齐无障碍三件套：
 
-错误提示不是"在下面打一段红字"就完事，要同时满足三件事：
+1. **`<label htmlFor={id}>` ↔ `<input id={id}>`**（用 `useId()` 生成 SSR 安全 ID，点击标签文字也能直接聚焦输入框）；
+2. **`aria-invalid={Boolean(error)}`**（告知辅助技术当前输入无效）；
+3. **`aria-describedby`** 拼接提示文案 ID 与错误文案 ID，错误容器配 **`role="alert"`** 让屏幕阅读器立刻朗读出错原因。
 
 ```tsx
-function Field({ label, error, children, hint }: {
-	label: string; error?: string; hint?: string; children: React.ReactNode;
+import { useId, type ReactNode } from "react";
+
+type A11yFieldProps = {
+  readonly id: string;
+  readonly "aria-invalid": boolean;
+  readonly "aria-describedby"?: string;
+};
+
+export function FormField({
+  label,
+  hint,
+  error,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  error?: string;
+  children: (props: A11yFieldProps) => ReactNode;
 }) {
-	const id = useId();
-	const errId = `${id}-err`;
-	const hintId = `${id}-hint`;
+  const id = useId();
+  const hintId = `${id}-hint`;
+  const errorId = `${id}-error`;
+  const describedBy = [hint ? hintId : null, error ? errorId : null].filter(Boolean).join(" ") || undefined;
 
-	return (
-		<div className="field">
-			<label htmlFor={id}>{label}</label>
-			{/* 克隆 children 注入 id 与 aria-describedby */}
-			{cloneElement(children as React.ReactElement, {
-				id,
-				"aria-invalid": !!error,
-				"aria-describedby": [hint && hintId, error && errId].filter(Boolean).join(" ") || undefined,
-			})}
-			{hint && <p id={hintId} className="hint">{hint}</p>}
-			{error && <p id={errId} className="error" role="alert">{error}</p>}
-		</div>
-	);
+  return (
+    <div className="form-field">
+      <label htmlFor={id}>{label}</label>
+      {children({ id, "aria-invalid": Boolean(error), "aria-describedby": describedBy })}
+      {hint ? <p id={hintId} className="hint">{hint}</p> : null}
+      {error ? <p id={errorId} className="error" role="alert">{error}</p> : null}
+    </div>
+  );
 }
 ```
 
-三件套：**`label` 关联（`htmlFor`/`id`）+ `aria-invalid` + `aria-describedby` 指向错误文本**。缺了 `aria-describedby`，屏幕阅读器只读"标题，输入框，无效"，不读原因。
+### 焦点管理铁律
 
-## 焦点管理：把光标送到错误处
+当长表单存在多个错误时，**按视觉 DOM 顺序找到第一个出错字段**，调用 `el.focus()` 并配合 `el.scrollIntoView({ block: 'center', behavior: 'smooth' })`。绝不要把焦点留给底部的提交按钮，让用户自己往上翻三屏找哪里红了。
 
-用户点了"提交"，屏幕上有 5 个红字，但他看不到第一个在哪——**把焦点移过去**：
+---
 
-```tsx
-import { flushSync } from "react-dom";
+## 4. 四态提交状态机、多步表单与草稿防丢
 
-async function submit(values: FormValues) {
-	// ...请求
+### 别只用 `loading` 布尔值，明确四态转换
+
+```text
+idle ──(submit)──▶ validating ──(校验不通过)──▶ idle (聚焦首错，保留输入)
+                       │
+                  (校验通过)
+                       ▼
+                   submitting (禁用 fieldset，拦截并发双击)
+                    ╱      ╲
+             (成功)          (失败：映射 422 字段错或 root 错)
+               ▼               ▼
+            success           idle (严禁清空已填草稿！)
+```
+
+### 多步表单与防误关草稿策略
+
+- **每步独立 Schema，草稿统一汇聚**：用一份顶层 `draft` 对象承接全部步骤数据，点击「下一步」只用 `stepSchemas[step].safeParse(draft)` 校验当前步；点击「上一步」无需丢弃已填内容。
+- **节流落盘 `sessionStorage`**：每 500ms 防抖同步草稿，提交成功后立刻 `sessionStorage.removeItem(draftKey)`；注意**敏感字段（密码、银行卡号、令牌）严禁写入本地存储**！
+
+---
+
+## 5. 实战脚本：非受控表单引擎、Coerce 校验、422 字段映射、首错聚焦与防重提状态机
+
+下面这份零依赖严格 TypeScript 脚本 `demo-10-form-validation-focus-machine.ts` 完整实现了一套微型表单工程引擎，并跑通 5 组核心生产断言：
+
+1. **输入零重渲染验证**：连续向 3 个非受控字段输入值，表单组件重渲染次数为 **`0`**；
+2. **字符串强制转数字（Coerce）与按视觉顺序自动聚焦首错**：表单传入 `"9"`（超范围）和空标题，校验精准拦截并按声明顺序聚焦 `title`（而不是按错误对象插入顺序）；
+3. **后端 422 字段错误精准映射 + 保留草稿不丢失**：模拟后端返回 `{ errors: { title: ['该任务标题已存在'] } }`，自动挂到 `title` 字段错误、聚焦 `title`，同时保留用户填好的 `priority` 和 `dueDate`；
+4. **提交状态机防并发双击**：在 `submitting` 状态下二次点击提交直接被拦截，真实后端调用次数严格为 `1`；
+5. **脱敏草稿持久化检查**：自动剔除 `password` 字段，不让敏感凭据落盘！
+
+保存为 `demo-10-form-validation-focus-machine.ts`，执行 `node demo-10-form-validation-focus-machine.ts`：
+
+```ts
+// demo-10-form-validation-focus-machine.ts
+// 零依赖严格 TypeScript 实战：非受控表单引擎 + Coerce 校验 + 422 字段映射 + 视觉序首错聚焦 + 防重提状态机
+import { strict as assert } from 'node:assert';
+
+type FormStatus = 'idle' | 'validating' | 'submitting' | 'success';
+
+interface RawFormValues {
+  title: string;
+  priority: string; // HTML input 原生值总是字符串
+  dueDate: string;
+  password?: string;
 }
 
-// 校验失败后（RHF 的 onInvalid 或手动处理）
-const onInvalid = (errs: FieldErrors<FormValues>) => {
-	const first = Object.keys(errs)[0];
-	if (!first) return;
-	// 先渲染错误，再聚焦（否则元素可能还不存在）
-	flushSync(() => { /* 触发一次渲染 */ });
-	const el = document.querySelector<HTMLElement>(`[name="${first}"]`);
-	el?.focus();
-	el?.scrollIntoView({ block: "center", behavior: "smooth" });
+interface ParsedTaskPayload {
+  readonly title: string;
+  readonly priority: number;
+  readonly dueDate?: string;
+}
+
+interface ValidationResult {
+  readonly ok: boolean;
+  readonly data?: ParsedTaskPayload;
+  readonly errors: Partial<Record<keyof RawFormValues, string>>;
+}
+
+function validateTaskForm(raw: RawFormValues): ValidationResult {
+  const errors: Partial<Record<keyof RawFormValues, string>> = {};
+  const trimmedTitle = raw.title.trim();
+  if (trimmedTitle.length === 0) {
+    errors.title = '标题不能为空';
+  } else if (trimmedTitle.length > 80) {
+    errors.title = '标题不能超过 80 字';
+  }
+
+  // 模拟 z.coerce.number().int().min(1).max(5)
+  const priorityNum = Number(raw.priority);
+  if (raw.priority.trim() === '' || !Number.isInteger(priorityNum) || priorityNum < 1 || priorityNum > 5) {
+    errors.priority = '优先级必须为 1 到 5 的整数';
+  }
+
+  const trimmedDate = raw.dueDate.trim();
+  if (trimmedDate.length > 0 && Number.isNaN(Date.parse(trimmedDate))) {
+    errors.dueDate = '日期格式无效';
+  }
+
+  if (Object.keys(errors).length > 0) {
+    return { ok: false, errors };
+  }
+  return {
+    ok: true,
+    data: {
+      title: trimmedTitle,
+      priority: priorityNum,
+      dueDate: trimmedDate.length > 0 ? trimmedDate : undefined,
+    },
+    errors: {},
+  };
+}
+
+class ServerValidationError extends Error {
+  public readonly status = 422;
+  public readonly fieldErrors: Partial<Record<keyof RawFormValues, string[]>>;
+  constructor(fieldErrors: Partial<Record<keyof RawFormValues, string[]>>) {
+    super('Validation Failed');
+    this.fieldErrors = fieldErrors;
+  }
+}
+
+class UncontrolledFormEngine {
+  // 视觉 DOM 顺序，决定多个错误时优先聚焦哪一个
+  private readonly fieldOrder: readonly (keyof RawFormValues)[] = ['title', 'priority', 'dueDate'];
+  private domValues: RawFormValues;
+  public errors: Partial<Record<keyof RawFormValues | 'root', string>> = {};
+  public status: FormStatus = 'idle';
+  public focusedField: keyof RawFormValues | null = null;
+  public formRenderCount = 1; // 初始挂载 1 次
+
+  constructor(initial: RawFormValues) {
+    this.domValues = { ...initial };
+  }
+
+  /** 非受控输入：只改 DOM 值，不触发 React 表单重渲染！ */
+  typeIntoDom(field: keyof RawFormValues, value: string): void {
+    this.domValues[field] = value;
+  }
+
+  getDomSnapshot(): Readonly<RawFormValues> {
+    return { ...this.domValues };
+  }
+
+  /** 序列化草稿时强制剔除敏感字段 */
+  serializeSafeDraft(): string {
+    const { password: _omitted, ...safe } = this.domValues;
+    void _omitted;
+    return JSON.stringify(safe);
+  }
+
+  private focusFirstInvalidField(): void {
+    for (const field of this.fieldOrder) {
+      if (this.errors[field]) {
+        this.focusedField = field;
+        return;
+      }
+    }
+    this.focusedField = null;
+  }
+
+  async submit(onValid: (payload: ParsedTaskPayload) => Promise<void>): Promise<boolean> {
+    // 防并发双击提交锁
+    if (this.status === 'submitting') {
+      return false;
+    }
+
+    this.status = 'validating';
+    const check = validateTaskForm(this.domValues);
+    if (!check.ok || !check.data) {
+      this.errors = check.errors;
+      this.status = 'idle';
+      this.formRenderCount += 1;
+      this.focusFirstInvalidField();
+      return false;
+    }
+
+    this.errors = {};
+    this.status = 'submitting';
+    this.formRenderCount += 1;
+
+    try {
+      await onValid(check.data);
+      this.status = 'success';
+      this.focusedField = null;
+      this.formRenderCount += 1;
+      return true;
+    } catch (err) {
+      // 失败时严禁清空 domValues，保留用户已填内容！
+      if (err instanceof ServerValidationError) {
+        const mapped: Partial<Record<keyof RawFormValues | 'root', string>> = {};
+        for (const [k, list] of Object.entries(err.fieldErrors)) {
+          if (list && list[0]) {
+            mapped[k as keyof RawFormValues] = list[0];
+          }
+        }
+        this.errors = mapped;
+        this.focusFirstInvalidField();
+      } else {
+        this.errors = { root: err instanceof Error ? err.message : '提交失败，请重试' };
+      }
+      this.status = 'idle';
+      this.formRenderCount += 1;
+      return false;
+    }
+  }
+}
+
+// ---------- 1. 验证非受控输入期间零表单重渲染 ----------
+const form = new UncontrolledFormEngine({ title: '', priority: '3', dueDate: '', password: 'secret-value' });
+form.typeIntoDom('priority', '9');       // 超范围
+form.typeIntoDom('dueDate', 'not-date'); // 非法日期
+form.typeIntoDom('title', '   ');        // 空白标题
+assert.equal(form.formRenderCount, 1);   // 连续输入 3 个字段，0 次额外重渲染！
+
+// ---------- 2. 验证多错按视觉序聚焦第一个错误（title） ----------
+const firstTry = await form.submit(async () => {});
+assert.equal(firstTry, false);
+assert.equal(form.errors.title, '标题不能为空');
+assert.equal(form.errors.priority, '优先级必须为 1 到 5 的整数');
+assert.equal(form.errors.dueDate, '日期格式无效');
+assert.equal(form.focusedField, 'title');
+
+// ---------- 3. 验证后端 422 映射回字段错误且不丢草稿 ----------
+form.typeIntoDom('title', '重复任务');
+form.typeIntoDom('priority', '4');
+form.typeIntoDom('dueDate', '2026-12-31');
+
+const server422Try = await form.submit(async () => {
+  throw new ServerValidationError({ title: ['该任务标题已存在'] });
+});
+assert.equal(server422Try, false);
+assert.equal(form.errors.title, '该任务标题已存在');
+assert.equal(form.focusedField, 'title');
+assert.equal(form.getDomSnapshot().priority, '4'); // 用户填的值完整保留！
+
+// ---------- 4. 验证提交期间并发双击拦截 ----------
+form.typeIntoDom('title', '重构表单工程');
+let apiCallCount = 0;
+const slowSave = async (payload: ParsedTaskPayload) => {
+  apiCallCount += 1;
+  assert.equal(payload.priority, 4); // Coerce 已转为 number
+  await new Promise((r) => setTimeout(r, 20));
 };
+
+const [submit1, submit2] = await Promise.all([form.submit(slowSave), form.submit(slowSave)]);
+assert.equal(submit1, true);
+assert.equal(submit2, false); // 第二次双击被状态机拦截！
+assert.equal(apiCallCount, 1);
+assert.equal(form.status, 'success');
+
+// ---------- 5. 验证草稿持久化自动脱敏 ----------
+const savedDraft = form.serializeSafeDraft();
+assert.equal(savedDraft.includes('secret-value'), false);
+assert.equal(savedDraft.includes('重构表单工程'), true);
+
+console.log('✅ demo-10 全部断言通过：非受控零重渲染、Coerce 校验、首错聚焦、422 映射、防重提锁与脱敏草稿均验证完成');
 ```
 
-更稳的做法是**用 ref 映射**：
+---
 
-```tsx
-const refs = useRef<Record<string, HTMLElement | null>>({});
-const registerWithRef = (name: keyof FormValues) => {
-	const r = register(name);
-	return { ...r, ref: (el: HTMLElement | null) => { r.ref(el); refs.current[name] = el; } };
-};
-```
-
-**焦点顺序要和视觉顺序一致**。如果错误列表在上方而字段在下方，聚焦字段的同时要滚动到可见区域，否则用户会"光标在下面、错误提示在上面"，来回找不到。
-
-## 提交状态机：四个状态不是两个
-
-```tsx
-// ❌ 只有"能点"和"不能点"
-<button disabled={loading}>
-
-// ✅ 区分：空闲 / 校验中 / 提交中 / 成功
-type FormStatus = "idle" | "validating" | "submitting" | "success";
-```
-
-差别在细节：
-
-- `submitting` 时按钮文案变"保存中…"，**并禁用整个 fieldset**（防止用户中途改字段）；
-- `success` 时不要立刻关弹窗——先给 300ms 的视觉反馈，再关，用户才知道"成功了"；
-- 失败时**保留用户填的内容**，只显示错误。清空是最让人恼火的行为之一。
-
-## 多步表单与草稿
-
-```tsx
-// 1) 每步独立校验，通过才允许下一步
-const stepSchemas = [step1Schema, step2Schema, step3Schema];
-
-// 2) 状态集中在一处，步骤切换不丢
-const [draft, setDraft] = useState<Partial<FullForm>>({});
-// 或 useReducer，一次交互改多个字段
-
-// 3) 草稿持久化（防误关页面）
-useEffect(() => {
-	const id = setTimeout(() => sessionStorage.setItem("draft", JSON.stringify(draft)), 500);
-	return () => clearTimeout(id);
-}, [draft]);
-```
-
-**多步表单的关键不是"分步"，是"每步都能独立校验、且能回退而不丢数据"。** 用一个 `useState` 存整个 draft，比每步一个 state 好维护得多。
-
-## 性能：大表单为什么不卡
-
-```tsx
-// ❌ 每个字段一个 state，每次按键整个表单重渲染
-const [title, setTitle] = useState("");
-const [desc, setDesc] = useState("");
-// ... 20 个
-
-// ✅ RHF 的 register 是非受控，输入不触发 React 重渲染
-<input {...register("title")} />
-```
-
-如果必须用自己的方案（不想引库），至少做到：
-
-- **拆分**：把表单拆成独立的小组件，每个组件管自己的 state，提交时汇总；
-- **`useReducer` + 只在需要时更新**：输入时只更新草稿 ref，失焦才 `setState`；
-- **别在渲染期做重计算**：`computed` 用 `useMemo`，依赖只放真正相关的字段。
-
-## 常见坑
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| 提交后页面刷新 | 没 `preventDefault` / button 默认 submit | `onSubmit` 里 `e.preventDefault()`，非提交按钮写 `type="button"` |
-| 双击提交了两次 | 没禁用按钮 | `isSubmitting` + `disabled` |
-| 服务端报"标题重复"，但字段下没提示 | 只 toast 了错误 | `setError('title', ...)` 映射到字段 |
-| 数字字段校验老是失败 | 表单值是字符串 | `z.coerce.number()` |
-| 错误提示屏幕阅读器不读 | 缺 `aria-describedby` / `role="alert"` | 补齐三件套 |
-| 提交失败后内容被清空 | `reset()` 放在 `finally` 里 | 只在成功分支 reset |
-| 输入卡顿（20+ 字段） | 受控 + 全表单重渲染 | RHF 非受控，或拆组件 |
+| --- | --- | --- |
+| 数字输入框填了 `"3"` 却报 `Expected number, received string` | 原生 DOM `input.value` 永远是字符串 | Zod 统一使用 `z.coerce.number()` 转换后再校验范围 |
+| 表单 20 个字段，每敲一个字母都明显卡顿 | 全部做成顶层 `useState` 受控，每次敲键整表重渲染 | 切到 React Hook Form 非受控订阅，或把大表单按区拆成独立子组件 |
+| 网络慢时用户连点两次保存，数据库多出一条重复记录 | 提交态未禁用按钮/表单，或没在提交函数入口加互斥锁 | 使用 `isSubmitting` 禁用 `<fieldset>`，后端同步做幂等键兜底 |
+| 提交接口失败后，用户辛苦填完的 10 个字段全被清空 | 把 `reset()` 错写进了 `finally` 块 | `reset()` 只放在 `try` 成功分支，失败分支只展示错误并保留草稿 |
+| 服务端返回 422 提示「邮箱已被注册」，表单却只弹一个模糊 Toast | 没把后端字段级错误结构映射到 `setError(field, ...)` | 统一 422 错误契约，映射到对应字段并 `shouldFocus: true` |
+| 屏幕阅读器聚焦报错输入框时只念「无效」不念具体原因 | 缺少 `aria-describedby` 关联错误元素 ID 与 `role="alert"` | 用 `<FormField>` 封装强制绑定 `htmlFor`/`id`、`aria-invalid` 与 `aria-describedby` |
+| 草稿存 `localStorage` 后把用户密码明文留在了浏览器里 | 整表直接 `JSON.stringify(values)` 持久化 | 持久化白名单挑选普通字段，或显式剔除密码/令牌字段 |
 
-## 拦路的几道题
+---
 
-1. 用 zod 写一个任务表单的 schema（标题必填、状态枚举、优先级 1–5、截止日期可选且不能早于今天），并推导出类型。
-2. 为什么 `mode: "onBlur"` 比 `onChange` 体验好？什么场景必须用 `onChange`？
-3. 服务端返回 `error.detail.errors.title = ["标题已存在"]`，怎么把它显示到标题字段下，并让焦点跳过去？
-4. 一个 15 字段的表单，用户反馈"打字卡"。列出三种可能原因和对应改法。
-5. 判断：提交成功后立刻 `reset()` 并关闭弹窗，有什么体验问题？
+## 验收清单
 
-**自检标准**：第 3 题能说出 `setError` + `aria-invalid` + 聚焦；第 5 题能说出"没有成功反馈，用户不确定是否保存成功"。
+- [ ] 能根据字段数量、联动密度与文件上传场景，合理选择受控 `useState` 或非受控 RHF
+- [ ] 使用 Zod Schema + `z.infer` 保证校验规则与 TypeScript 类型单一来源，数字字段正确使用 `z.coerce.number()`
+- [ ] `mode: "onBlur"` + `reValidateMode: "onChange"` 兼顾不打扰首次输入与及时消错
+- [ ] 表单字段完整配齐无障碍三件套（`label htmlFor`、`aria-invalid`、`aria-describedby` + `role="alert"`）
+- [ ] 提交校验或后端 422 失败时自动聚焦并滚动到视觉顺序第一个出错字段，且绝不清空用户输入
+- [ ] 提交态禁用整块 `<fieldset>` 阻断重复提交，且多步草稿持久化严格脱敏
+- [ ] 成功在本地运行 `demo-10-form-validation-focus-machine.ts` 且全部断言通过
+
+---
+
+## 练习
+
+1. **编写带跨字段校验的 Zod Schema**：写一个注册表单 Schema，包含 `email`、`password`（至少 8 位）、`confirmPassword`（必须与 `password` 一致，错误挂在 `confirmPassword` 字段上）以及 `age`（字符串转整数，18–120），并导出推导类型。
+   **自检**：使用 `.refine(..., { path: ['confirmPassword'], message: '两次密码不一致' })`，不一致时错误精准挂在 `confirmPassword` 而非表单根部。
+2. **改造脆弱的 `cloneElement` 字段封装**：用第 3 节的 Render Prop `FormField` 重写一个带前置货币符号 `¥` 图标的金额输入控件，检查渲染出的 DOM 属性。
+   **自检**：审查元素确认 `id`、`aria-invalid="true"` 与 `aria-describedby` 准确落在 `<input>` 标签上，而不是外层包裹图标的 `<div>` 上。
+3. **验证后端 422 字段映射与焦点跳转**：准备一个至少包含 8 个字段、超出首屏高度的长表单，点击底部保存按钮模拟后端对第 2 个字段返回 422 错误。
+   **自检**：页面平滑滚动回第 2 个字段，光标落入输入框内，红字提示出现在下方，且其余 7 个字段已填内容全部保留。
+4. **扩展 Demo 验证失焦清错流程**：在 `demo-10-form-validation-focus-machine.ts` 中新增 `blurField(field)` 方法，验证单字段失焦校验只校验该字段而不提前标红用户尚未触碰的其它字段。
+   **自检**：运行 `node demo-10-form-validation-focus-machine.ts` 全部断言通过，退出码为 `0`。
 
 ## 下一步
 
-表单和请求都搞定了，还差"页面之间怎么跳"——11 讲路由：URL 即状态、数据路由、代码分割，以及为什么"筛选条件不进 URL"是个长期债务。
+数据层与表单工程全部齐备，最后补齐 L2 应用架构的拼图——**路由表设计、URL 即状态、`loader` 预热缓存、按路由代码分割与权限边界**——进入 [11 · 路由与 URL 状态](/blog/posts/react-roadmap-11-routing/)。

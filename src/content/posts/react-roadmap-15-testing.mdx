@@ -1,251 +1,370 @@
 ---
 title: '15 · 测试：测行为，不测实现'
 published: 2026-10-08T00:00:00+08:00
-description: 'RTL 的查询优先级、user-event 与 fireEvent 的区别、三态测试、MSW 拦截请求、带 Provider 的自定义 render、renderHook 测自定义 Hook、覆盖率只卡改动、E2E 只写 3–5 条与 flaky 治理。'
+updated: 2026-12-18
+description: '建立低维护、高信噪比的 React 测试体系：Testing Library 无障碍优先查询顺序、user-event 真实交互序列、MSW 严格拦截与隔离 Provider、三态（加载/空/错误）必测、renderHook 假时钟测时序、增量覆盖率与零容忍 Flaky 治理。'
 tags: [React, 测试, Vitest, TestingLibrary, MSW]
 category: React学习路线
 draft: false
 ---
 
-React 项目里最没价值的测试是这样写的：
+> [!NOTE]
+> 许多前端团队放弃写测试，不是因为测试没用，而是因为最初写了一堆**测内部实现细节的脆皮测试**（断言组件内部 `state` 字段名、断言 CSS 类名、断言某个内部函数被调了 2 次）。只要一重构代码结构，功能明明 100% 正常，测试却红了一大片——最终所有人把测试一删了之。React Testing Library（RTL）的黄金法则只有一句话：**「你的测试越接近真实用户使用软件的方式，它给你的信心就越大。」**
+
+---
+
+## 1. 查询优先级：把测试顺手变成无障碍（a11y）门禁
+
+不要习惯性地给每个 `<div>` 和 `<button>` 贴满 `data-testid`。Testing Library 明确规定了从高到低的查询优先级，越靠前越逼近真实用户与屏幕阅读器的视角：
+
+| 优先级 | 查询方式 | 典型示例 | 附带工程价值 |
+| :---: | --- | --- | --- |
+| **1（首选）** | `getByRole` + 可访问名称 `name` | `screen.getByRole("button", { name: "保存" })` | **自动检验语义化 HTML 与无障碍**：用 `<div onClick>` 冒充按钮立刻查不到！ |
+| **2** | `getByLabelText` | `screen.getByLabelText("任务标题")` | **自动检验 `<label htmlFor>` 与 `<input id>` 正确关联** |
+| **3** | `getByPlaceholderText` / `getByText` | `screen.getByText("暂无任务")` | 适合非交互静态提示与空态文案 |
+| **4（保底）** | `getByTestId` | `screen.getByTestId("virtual-canvas")` | **仅在实在无语义的复杂画布/图表单元作为最后手段使用** |
+
+同时牢记三组查询前缀的精确语义，用错前缀是异步测试偶发失败（Flaky）的头号元凶：
+
+- **`getBy*`**：同步断言元素**此刻必须存在**，找不到直接抛错。
+- **`queryBy*`**：同步查找，找不到返回 `null`——**专门用于断言某个元素「不存在」**（`expect(screen.queryByText("旧项")).not.toBeInTheDocument()`）。
+- **`findBy*`**：返回 Promise，内部自动轮询等待（默认超时 1000ms）直到元素出现——**所有异步请求、弹窗动画、状态切换后出现的元素一律用 `await screen.findBy*`**！
+
+---
+
+## 2. 生产级组件集成测试：Vitest + RTL + `user-event` + MSW
+
+不要用 `vi.spyOn(global, 'fetch')` 手工拼接脆弱的 mock 返回值——一旦你把底层 `fetch` 换成 `axios` 或改了请求封装，几十个单测瞬间全废。**MSW（Mock Service Worker）在网络层拦截真实 HTTP 请求**，你的请求封装、JSON 解析、TanStack Query 缓存与组件渲染整条链路都会被真实测到：
 
 ```tsx
-// ❌ 测的是实现，不是行为
-expect(wrapper.state("count")).toBe(1);
-expect(component.find("Button").prop("onClick")).toBeDefined();
-```
-
-它会在重构时全部失败，却抓不到任何真实 bug。**测试应该描述"用户看到什么、做了什么、结果如何"**，这三件事不随实现变化。
-
-## 查询优先级：像用户一样找元素
-
-Testing Library 的查询顺序是有讲究的，越靠前越接近真实用户：
-
-```tsx
-// 1. 可访问角色 + 名称（最推荐）
-screen.getByRole("button", { name: "保存" });
-screen.getByRole("textbox", { name: "标题" });
-
-// 2. label 文本（表单）
-screen.getByLabelText("邮箱");
-
-// 3. 占位符 / 可见文本
-screen.getByPlaceholderText("请输入");
-screen.getByText("共 3 条");
-
-// 4. 最后手段：data-testid
-screen.getByTestId("task-row");
-```
-
-**为什么坚持用 `getByRole`**：它同时验证了"这个元素可访问"——如果按钮没有文本、input 没有 label，`getByRole` 会失败。**测试顺便成了 a11y 检查**。
-
-`data-testid` 只在实在没有语义时用（如 canvas、复杂表格单元）。**给每个 div 都加 testid，等于放弃了可访问性检查。**
-
-## 一个完整的组件测试
-
-```tsx
-// TaskList.test.tsx
+// src/features/tasks/__tests__/TaskList.test.tsx
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
-import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { TaskListPage } from "../pages/TaskListPage";
 
 const server = setupServer(
-	http.get("/api/tasks", ({ request }) => {
-		const url = new URL(request.url);
-		const status = url.searchParams.get("status");
-		const all = [
-			{ id: "1", title: "写文档", status: "todo" },
-			{ id: "2", title: "修 bug", status: "done" },
-		];
-		const items = status ? all.filter(t => t.status === status) : all;
-		return HttpResponse.json({ items, total: items.length, hasNext: false });
-	}),
+  http.get("/api/tasks", ({ request }) => {
+    const status = new URL(request.url).searchParams.get("status");
+    const all = [
+      { id: "1", title: "写架构文档", status: "todo" },
+      { id: "2", title: "修复内存泄漏", status: "done" },
+    ];
+    const items = status && status !== "all" ? all.filter((t) => t.status === status) : all;
+    return HttpResponse.json({ items, total: items.length, hasNext: false });
+  }),
 );
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));  // 未声明的请求直接失败
+// 铁律：任何未声明 mock 的真实网络外泄请求直接报错失败，杜绝测试依赖外网产生 Flaky！
+beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
 afterEach(() => server.resetHandlers());
 afterAll(() => server.close());
 
-it("加载中显示骨架，成功后显示列表", async () => {
-	render(<TaskList />, { wrapper: Providers });
-
-	expect(screen.getByRole("status")).toHaveTextContent("加载中");     // 三态之一
-	expect(await screen.findByText("写文档")).toBeInTheDocument();       // 自动等待
-	expect(screen.getAllByRole("listitem")).toHaveLength(2);
-});
-
-it("筛选 todo 后只剩未完成的", async () => {
-	const user = userEvent.setup();
-	render(<TaskList />, { wrapper: Providers });
-	await screen.findByText("写文档");
-
-	await user.selectOptions(screen.getByLabelText("状态"), "todo");
-
-	await waitFor(() => {
-		expect(screen.queryByText("修 bug")).not.toBeInTheDocument();
-	});
-});
-
-it("接口 500 时显示错误并能重试", async () => {
-	server.use(http.get("/api/tasks", () => HttpResponse.json({}, { status: 500 })));
-	render(<TaskList />, { wrapper: Providers });
-
-	expect(await screen.findByRole("alert")).toHaveTextContent("加载失败");
-	expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
-});
-```
-
-### 几个关键选择
-
-**`onUnhandledRequest: "error"`**：没有被 mock 的请求会让测试失败，而不是静默发到真实网络（那会让测试忽快忽慢、偶发失败）。**这一条能省掉大量 flaky。**
-
-**`user-event` 而不是 `fireEvent`**：`user.click()` 会模拟完整的交互序列（mousedown、focus、mouseup、click），而 `fireEvent.click` 只派发一个事件。很多 bug 只在真交互序列下暴露。
-
-```tsx
-const user = userEvent.setup();
-await user.type(input, "hello");      // 逐字符输入，触发 onChange 多次
-await user.keyboard("{Enter}");       // 键盘
-await user.tab();                     // 焦点移动（测焦点管理必用）
-```
-
-**`findBy*` vs `getBy*`**：`findBy` 会等待（默认 1s），用于异步出现的内容；`getBy` 立刻断言，用于已渲染的内容。**用错会导致"偶发失败"**——`getBy` 在数据还没回来时查，测试就挂了。
-
-## 三态必须都测
-
-列表页的三个状态（加载 / 空 / 错误）是 bug 高发区，每个都该有一条测试：
-
-```tsx
-it("空数据时显示空态", async () => {
-	server.use(http.get("/api/tasks", () => HttpResponse.json({ items: [], total: 0, hasNext: false })));
-	render(<TaskList />, { wrapper: Providers });
-	expect(await screen.findByText("还没有任务")).toBeInTheDocument();
-});
-```
-
-**空的三种情况要分开**：真的没数据、筛选后没结果、加载失败。三者文案完全不同，混在一起用户就懵了。
-
-## 带 Provider 的自定义 render
-
-```tsx
-// test/utils.tsx
-export function renderWithProviders(ui: React.ReactElement, { route = "/" } = {}) {
-	const queryClient = new QueryClient({
-		defaultOptions: { queries: { retry: false, gcTime: 0 } },   // 测试里别重试，别缓存
-	});
-
-	return render(
-		<QueryClientProvider client={queryClient}>
-			<MemoryRouter initialEntries={[route]}>
-				<AuthProvider>{ui}</AuthProvider>
-			</MemoryRouter>
-		</QueryClientProvider>,
-	);
+// 每个用例独立创建 QueryClient：关闭 retry（避免 500 测试等 3 次重试超时）并清零缓存防串味！
+function renderWithProviders(ui: React.ReactElement, { route = "/tasks" } = {}) {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, gcTime: 0 },
+      mutations: { retry: false },
+    },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={[route]}>{ui}</MemoryRouter>
+    </QueryClientProvider>,
+  );
 }
-```
 
-两个必设项：
+describe("TaskListPage 行为集成测试", () => {
+  it("完整走通加载态与列表渲染，并支持按状态筛选", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<TaskListPage />);
 
-- **`retry: false`**：否则失败场景要等三次重试才报错，测试慢且超时；
-- **`gcTime: 0`**：避免测试间缓存串味。
+    // 1. 首次加载态
+    expect(screen.getByRole("status")).toHaveTextContent("加载中");
+    // 2. 异步数据到达
+    expect(await screen.findByText("写架构文档")).toBeInTheDocument();
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
 
-`MemoryRouter` 的 `initialEntries` 让"URL 即状态"的页面可以直接测：
+    // 3. 真实用户交互（模拟完整 focus → change → blur 序列，而非单发一个合成事件）
+    await user.selectOptions(screen.getByLabelText("状态"), "todo");
+    await waitFor(() => {
+      expect(screen.queryByText("修复内存泄漏")).not.toBeInTheDocument();
+    });
+  });
 
-```tsx
-it("从 URL 恢复筛选条件", async () => {
-	renderWithProviders(<TaskList />, { route: "/tasks?status=todo&page=2" });
-	expect(await screen.findByDisplayValue("todo")).toBeInTheDocument();
+  it("空数据与 500 接口故障分别渲染明确提示与重试出口", async () => {
+    server.use(http.get("/api/tasks", () => HttpResponse.json({ items: [], total: 0, hasNext: false })));
+    const { unmount } = renderWithProviders(<TaskListPage />);
+    expect(await screen.findByText("暂无任务")).toBeInTheDocument();
+    unmount();
+
+    server.use(http.get("/api/tasks", () => HttpResponse.json({ message: "db down" }, { status: 500 })));
+    renderWithProviders(<TaskListPage />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("加载失败");
+    expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
+  });
+
+  it("从 URL 参数直接恢复筛选条件", async () => {
+    renderWithProviders(<TaskListPage />, { route: "/tasks?status=todo" });
+    expect(await screen.findByText("写架构文档")).toBeInTheDocument();
+    expect(screen.queryByText("修复内存泄漏")).not.toBeInTheDocument();
+  });
 });
 ```
 
-## 测自定义 Hook
+---
+
+## 3. 用 `renderHook` + Fake Timers 测时序敏感逻辑
+
+对于 `useDebouncedValue`、`useInterval` 这类强依赖时间流逝的自定义 Hook，用真实 `setTimeout(300)` 会让测试套件变慢且偶发抖动；用 `vi.useFakeTimers()` 精准推进虚拟时钟，0.5ms 内稳定验证：
 
 ```tsx
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
-it("useDebouncedValue 在 delay 后才更新", async () => {
-	vi.useFakeTimers();
-	const { result, rerender } = renderHook(({ v }) => useDebouncedValue(v, 300), {
-		initialProps: { v: "a" },
-	});
+it("在 300ms 防抖窗口内连续变更只发出最终值", () => {
+  vi.useFakeTimers();
+  try {
+    const { result, rerender } = renderHook(({ v }) => useDebouncedValue(v, 300), {
+      initialProps: { v: "a" },
+    });
 
-	rerender({ v: "b" });
-	expect(result.current).toBe("a");
+    rerender({ v: "ab" });
+    act(() => { vi.advanceTimersByTime(200); });
+    expect(result.current).toBe("a"); // 尚未到 300ms
 
-	await act(async () => { vi.advanceTimersByTime(300); });
-	expect(result.current).toBe("b");
-	vi.useRealTimers();
+    rerender({ v: "abc" });
+    act(() => { vi.advanceTimersByTime(200); });
+    expect(result.current).toBe("a"); // 上一个 timer 被清理，重新计时！
+
+    act(() => { vi.advanceTimersByTime(100); });
+    expect(result.current).toBe("abc");
+  } finally {
+    vi.useRealTimers(); // 务必放 finally，防止异常污染后续测试的真实时钟！
+  }
 });
 ```
 
-**测 Hook 的价值点**：像 `useDebouncedValue`、`useInterval` 这种"时序敏感"的逻辑，用组件测很别扭，`renderHook` 直击核心。
+---
 
-## 覆盖率：只卡改动
+## 4. 测试金字塔配比、增量覆盖率与 Flaky 零容忍治理
+
+| 测试层级 | 工具 | 投入比例 | 该测什么 | 绝不该干什么 |
+| --- | --- | :---: | --- | --- |
+| **纯函数单测** | Vitest | ~30% | `reducer`、校验 Schema、格式化/权限算法、虚拟列表计算 | 不测简单透传 getter |
+| **组件集成测试** | RTL + MSW | ~55% | 页面三态（加载/空/错）、表单提交与 422 映射、URL 恢复筛选 | 不测内部 `state` 名字与 CSS 类名 |
+| **端到端 E2E** | Playwright | ~15%（仅 3–5 条黄金路径） | 登录 → 新建 → 筛选刷新不丢 → 删除确认 → 关键事故回归 | 不把 200 条细碎分支全塞进 E2E（又慢又脆） |
+
+### 覆盖率与 Flaky 铁律
+
+1. **拒绝盲目追求 95% 全局覆盖率**：全局设合理底线（如 lines 70%、branches 60%），核心在 CI 卡**本次 PR 新增/改动代码的增量覆盖率（Diff Coverage）**。
+2. **单元测试禁止开 `retries: 3` 掩盖 Flaky**：单测偶发失败 100% 是代码或测试 Bug——常见四大根因：① 异步元素错用 `getBy` 没用 `findBy`；② 跨用例共享了全局 QueryClient/Store 缓存未清空；③ 漏了 `server.resetHandlers()` 或 `vi.useRealTimers()`；④ 依赖了本机时区/Locale 而未在测试启动时固定 `TZ=UTC`。
+
+---
+
+## 5. 实战脚本：无障碍角色查询器 + MSW 严格拦截器 + 跨用例缓存隔离与 Flaky 复现器
+
+下面这份零依赖严格 TypeScript 脚本 `demo-15-testing-a11y-msw-flaky-sim.ts` 把测试工程中最容易踩雷的四条防线变成可实跑的验证引擎：
+
+1. **无障碍角色查询引擎（`getByRole` vs 伪 `<div onClick>` 拦截）**：验证语义化 `<button>` 与带 `<label>` 的 `<input>` 可被 `getByRole` 精准命中，而用 `<div>` 假装按钮直接测试失败——把 a11y 焊进测试门禁；
+2. **MSW `onUnhandledRequest: "error"` 严格模式**：放行已注册的 `/api/tasks` handler，拦截任何漏配的意外请求（如 `/api/analytics`），并验证 `resetHandlers()` 在用例结束后干净还原；
+3. **跨用例 QueryClient 缓存污染复现与隔离**：复现共享单例缓存导致「用例 1 的数据污染用例 2 断言」，对比每例独立 `QueryClient(gcTime: 0)` 的 100% 隔离；
+4. **`getBy`（同步盲查导致 Flaky）vs `findBy`（轮询等待稳定通过）**：直观展示异步数据 15ms 后到达时，`getBy` 直接失败而 `findBy` 稳稳通过！
+
+保存为 `demo-15-testing-a11y-msw-flaky-sim.ts`，执行 `node demo-15-testing-a11y-msw-flaky-sim.ts`：
 
 ```ts
-// vitest.config.ts
-coverage: {
-	provider: "v8",
-	thresholds: { lines: 70, branches: 60 },   // 全局底线，别定太高
+// demo-15-testing-a11y-msw-flaky-sim.ts
+// 零依赖严格 TypeScript 实战：A11y Role 查询器 + MSW 严格拦截 + 测试缓存隔离 + getBy vs findBy 抗 Flaky
+import { strict as assert } from 'node:assert';
+
+// ---------- 1. 无障碍角色查询引擎（模拟 RTL getByRole 优先级） ----------
+interface MockDomNode {
+  readonly tag: 'button' | 'div' | 'input' | 'p';
+  readonly explicitRole?: string;
+  readonly accessibleName: string;
+  readonly textContent: string;
+  readonly testId?: string;
 }
+
+function implicitRole(node: MockDomNode): string | null {
+  if (node.explicitRole) return node.explicitRole;
+  if (node.tag === 'button') return 'button';
+  if (node.tag === 'input') return 'textbox';
+  return null;
+}
+
+class MiniScreen {
+  private nodes: MockDomNode[];
+  constructor(nodes: MockDomNode[]) {
+    this.nodes = nodes;
+  }
+
+  setNodes(next: MockDomNode[]): void {
+    this.nodes = next;
+  }
+
+  getByRole(role: string, options?: { readonly name?: string }): MockDomNode {
+    const matches = this.nodes.filter(
+      (n) => implicitRole(n) === role && (!options?.name || n.accessibleName === options.name),
+    );
+    if (matches.length === 0) {
+      throw new Error(`Unable to find an accessible element with role="${role}" name="${options?.name ?? '*'}"`);
+    }
+    if (matches.length > 1) {
+      throw new Error(`Found multiple elements with role="${role}"`);
+    }
+    return matches[0]!;
+  }
+
+  queryByText(text: string): MockDomNode | null {
+    return this.nodes.find((n) => n.textContent.includes(text)) ?? null;
+  }
+
+  getByText(text: string): MockDomNode {
+    const found = this.queryByText(text);
+    if (!found) throw new Error(`Unable to find element with text: ${text}`);
+    return found;
+  }
+
+  async findByText(text: string, timeoutMs = 150): Promise<MockDomNode> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const found = this.queryByText(text);
+      if (found) return found;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error(`Timed out waiting for text: ${text}`);
+  }
+}
+
+// 语义化按钮 vs 伪 <div onClick>（自动充当 a11y 门禁！）
+const a11yScreen = new MiniScreen([
+  { tag: 'button', accessibleName: '保存', textContent: '保存' },
+  { tag: 'div', accessibleName: '假按钮', textContent: '假按钮', testId: 'fake-btn' },
+]);
+assert.equal(a11yScreen.getByRole('button', { name: '保存' }).tag, 'button');
+// 用 <div> 冒充按钮，getByRole 立刻报错暴露无障碍缺陷！
+assert.throws(() => a11yScreen.getByRole('button', { name: '假按钮' }), /Unable to find an accessible element/);
+
+// ---------- 2. MSW onUnhandledRequest: "error" 与 resetHandlers ----------
+type MockHandler = { readonly path: string; readonly respond: () => { readonly status: number; readonly body: unknown } };
+
+class MiniMswServer {
+  private readonly baseHandlers: readonly MockHandler[];
+  private runtimeOverrides: MockHandler[] = [];
+
+  constructor(baseHandlers: readonly MockHandler[]) {
+    this.baseHandlers = baseHandlers;
+  }
+
+  use(override: MockHandler): void {
+    this.runtimeOverrides.unshift(override);
+  }
+
+  resetHandlers(): void {
+    this.runtimeOverrides = [];
+  }
+
+  request(path: string): { readonly status: number; readonly body: unknown } {
+    const handler =
+      this.runtimeOverrides.find((h) => h.path === path) ??
+      this.baseHandlers.find((h) => h.path === path);
+    if (!handler) {
+      throw new Error(`MSW_UNHANDLED_REQUEST: 未声明 mock 的请求 ${path}（禁止泄露到真实网络）`);
+    }
+    return handler.respond();
+  }
+}
+
+const msw = new MiniMswServer([
+  { path: '/api/tasks', respond: () => ({ status: 200, body: { items: ['写文档'] } }) },
+]);
+
+assert.equal(msw.request('/api/tasks').status, 200);
+// 临时覆盖为 500 测错误态
+msw.use({ path: '/api/tasks', respond: () => ({ status: 500, body: { error: 'db down' } }) });
+assert.equal(msw.request('/api/tasks').status, 500);
+// 用例结束 resetHandlers 后恢复默认 200
+msw.resetHandlers();
+assert.equal(msw.request('/api/tasks').status, 200);
+// 未 mock 的隐藏上报请求直接被拦截！
+assert.throws(() => msw.request('/api/unmocked-analytics'), /MSW_UNHANDLED_REQUEST/);
+
+// ---------- 3. 验证跨用例缓存污染 vs 每例独立 QueryClient ----------
+const sharedCache = new Map<string, string[]>();
+sharedCache.set('tasks', ['用例1残留数据']);
+// 用例 2 如果复用共享缓存，直接读到了用例 1 的脏数据！
+assert.deepEqual(sharedCache.get('tasks'), ['用例1残留数据']);
+
+// 每例新建独立缓存实例，零串味
+function createFreshTestCache(): Map<string, string[]> {
+  return new Map<string, string[]>();
+}
+const test1Cache = createFreshTestCache();
+test1Cache.set('tasks', ['用例1数据']);
+const test2Cache = createFreshTestCache();
+assert.equal(test2Cache.get('tasks'), undefined);
+
+// ---------- 4. 复现 getBy 同步盲查 Flaky vs findBy 异步稳态 ----------
+const asyncScreen = new MiniScreen([{ tag: 'p', explicitRole: 'status', accessibleName: '加载中', textContent: '加载中' }]);
+setTimeout(() => {
+  asyncScreen.setNodes([{ tag: 'p', accessibleName: '写架构文档', textContent: '写架构文档' }]);
+}, 15);
+
+// ❌ 同步 getBy 在数据回来前直接爆红！
+assert.throws(() => asyncScreen.getByText('写架构文档'), /Unable to find/);
+// ✅ 异步 findBy 自动轮询等待，稳定通过！
+const appeared = await asyncScreen.findByText('写架构文档');
+assert.equal(appeared.textContent, '写架构文档');
+
+console.log('✅ demo-15 全部断言通过：A11y Role 门禁、MSW 严格拦截、每例缓存隔离与 findBy 抗 Flaky 均验证完成');
 ```
 
-**别追 90%**。追高覆盖率的代价是写一堆断言实现细节的测试，重构时全废。
+---
 
-更有效的做法：**只对改动的文件要求覆盖**（CI 里用 diff-coverage 工具）。这样既保证新代码有测试，又不逼人补历史债。
-
-## E2E：只写 3–5 条
-
-Playwright 只测"整条链能不能走通"，不测细节：
-
-1. **登录 → 进列表 → 新建 → 列表出现新项**（核心路径）；
-2. **筛选 + 分页 + 刷新后状态保持**（URL 即状态）；
-3. **删除有二次确认，确认后消失**；
-4. **一个必现的线上事故回归用例**（每修一次加一条）。
-
-**E2E 越多越不稳定**。它跑在真实浏览器 + 真实网络里，任何环境抖动都会让它红。所以只保留"挂了就说明产品废了"的那几条。
-
-### flaky 治理：失败就重跑是掩盖，不是修复
-
-```ts
-// ❌ 靠 retries 掩盖
-retries: 3
-
-// ✅ 定位根因
-```
-
-四个常见根因：
-
-| 现象 | 根因 | 修法 |
-|---|---|---|
-| 偶发找不到元素 | 断言用了 `getBy` 而不是 `findBy` | 改 `findBy`，或 `waitFor` |
-| 偶发点了没反应 | 元素还没挂载/被遮挡 | `await user.click(await screen.findByRole(...))` |
-| 测试间互相影响 | 共享了模块级状态/缓存 | `resetHandlers` + `gcTime: 0` + 每例独立 render |
-| 只在本地失败 | 时区/语言/字体差异 | 固定 `TZ`、`locale` |
-
-**允许 `retries: 1` 只用于 E2E**（网络抖动客观存在），单元测试一次都不该重试。
-
-## 常见坑
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| 报 "not wrapped in act(...)" | 状态更新发生在测试之外 | 用 `findBy`/`waitFor`，或用 `await user.xxx` |
-| `toHaveBeenCalled` 断言事件 | 测了实现 | 改成断言 UI 变化 |
-| 测试跑得慢（10s+） | 真的发了网络请求 | 全部走 MSW，`onUnhandledRequest: "error"` |
-| 改了样式，测试全红 | 断言了 class 名 | 断言文本/角色，不断言 class |
-| `getByText` 命中多个 | 文本重复 | `getByRole(..., { name })` 精确匹配 |
+| --- | --- | --- |
+| 重构了组件内部 Hook 或 CSS 类名，功能正常但 30 个单测全红 | 测试耦合了内部实现（state、class、私有 spy）而非用户可见行为 | 改用 `getByRole`/`getByText` 断言界面与无障碍状态变化 |
+| 控制台报 `Warning: An update to X was not wrapped in act(...)` | 异步状态更新落在了测试断言结束之后，或未等待 `userEvent` | 用 `await user.click(...)` 和 `await screen.findBy*` 等所有异步状态收敛 |
+| 测试本地全绿，上 CI 偶尔失败（Flaky） | 异步 UI 错用 `getBy*`、用例间共享了全局 Store/QueryCache、或未固定时区 | 异步改 `findBy*`、每例重建 `QueryClient(gcTime: 0)`、`server.resetHandlers()`、CI 设 `TZ=UTC` |
+| 接口 500 的测试用例跑 5 秒直接超时失败 | 测试里的 `QueryClient` 没关 `retry`，Query 指数退避重试了 3 次 | 测试用 `renderWithProviders` 强制 `queries: { retry: false, gcTime: 0 }` |
+| `fireEvent.click` 测通过了，线上真实点击却因为焦点/禁用态出 Bug | `fireEvent` 只发单一合成事件，不模拟真实浏览器交互链 | 一律改用 `const user = userEvent.setup(); await user.click(...)` |
+| 用了 `vi.useFakeTimers()` 后，后面几十个异步测试全部卡死超时 | 某个测试抛错跳过了 `vi.useRealTimers()`，假时钟泄露给后续用例 | 把 `vi.useRealTimers()` 放进 `try/finally` 或 `afterEach` 全局恢复 |
 
-## 拦路的几道题
+---
 
-1. 一个按钮的文案在 loading 时变成"保存中…"，怎么写测试既验证了状态又不耦合实现？
-2. `fireEvent.click` 和 `userEvent.click` 有什么区别？什么场景必须用后者？
-3. 列表页的空态有"没数据"和"筛选无结果"两种，怎么各写一条测试？
-4. 一个组件用了 `useQuery`，测试里不加 `retry: false` 会怎样？
-5. 判断：把覆盖率从 70% 提到 95%，值得吗？
+## 验收清单
 
-**自检标准**：第 1 题能用 `getByRole("button", { name: "保存中…" })` 而非断言 state；第 5 题能说出"边际收益递减，且容易写出耦合实现的测试"。
+- [ ] 写组件测试严格遵循 `getByRole` → `getByLabelText` → `getByText` → `getByTestId`（保底）查询优先级
+- [ ] 使用 `userEvent.setup()` 替代 `fireEvent`，使用 `findBy*` 等待异步 UI、`queryBy*` 断言元素不存在
+- [ ] 使用 MSW 统一拦截网络层并开启 `onUnhandledRequest: "error"`，每例结束后 `server.resetHandlers()`
+- [ ] 封装了 `renderWithProviders`，每例创建独立 `QueryClient`（`retry: false, gcTime: 0`）并用 `MemoryRouter` 测 URL 恢复
+- [ ] 列表页核心组件同时覆盖加载态、空态（无数据 vs 筛选无结果）与 500 错误重试态
+- [ ] 时序敏感 Hook 使用 `renderHook` + `vi.useFakeTimers()`（且在 `finally` 还原真时钟）测试，单测 0 重试治理 Flaky
+- [ ] 成功在本地运行 `demo-15-testing-a11y-msw-flaky-sim.ts` 且全部断言通过
+
+---
+
+## 练习
+
+1. **行为导向断言改写**：一个保存按钮在提交期间文本变为「保存中…」且处于禁用状态。分别写出「错误的测实现版本」与「正确的 RTL 行为断言版本」。
+   **自检**：正确版本用 `expect(screen.getByRole("button", { name: "保存中…" })).toBeDisabled()`，不触碰任何内部 `isSubmitting` 变量名或样式类。
+2. **补齐三态 + 筛选无结果测试**：为任务列表页补齐 4 条 MSW 测试用例：加载中、初始空列表、筛选无命中空态、接口 500 后点「重试」恢复正常列表。
+   **自检**：4 条用例在 `onUnhandledRequest: "error"` 下全部 100% 通过，且总耗时低于 1 秒。
+3. **测试 `useDebouncedValue` 时序清理**：用 Vitest `renderHook` + `vi.useFakeTimers()` 复现「200ms 时输入第二词、再过 200ms 仍未更新、再过 100ms 更新为第二词」的断言，并在 `finally` 中恢复真实时钟。
+   **自检**：运行 `vitest run` 在 50ms 内稳定通过，连续执行 10 次零失败。
+4. **扩展 Demo 验证 `queryByText` 消失断言**：在 `demo-15-testing-a11y-msw-flaky-sim.ts` 中模拟筛选后 `"修复内存泄漏"` 从列表消失，验证 `queryByText` 返回 `null` 而 `getByText` 抛错的差异。
+   **自检**：运行 `node demo-15-testing-a11y-msw-flaky-sim.ts` 全部断言通过且退出码为 `0`。
 
 ## 下一步
 
-测试是"证明它没坏"，16 讲"怎么组织才不容易坏"——工程实战与坑：StrictMode、水合、目录结构、TypeScript 集成、以及那些只有真上过线才会知道的坑。
+测试证明了功能没坏，但如何从第一天起就把目录边界、StrictMode、SSR 水合、TypeScript 泛型与环境变量搭得不容易写坏？进入 L3 最后一篇 [16 · 工程实战：目录、StrictMode、水合与 TypeScript](/blog/posts/react-roadmap-16-engineering-pitfalls/)。

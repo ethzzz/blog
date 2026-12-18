@@ -1,188 +1,391 @@
 ---
 title: '03 · 渲染与协调：什么时候会重渲染，key 到底在做什么'
 published: 2026-10-01T00:00:00+08:00
-description: '渲染阶段与提交阶段的分工、重渲染的三个触发条件、协调算法与 key 的真实作用、index 作 key 会串值的机制、条件渲染的正确写法，以及"状态没变 UI 却变了"的排查法。'
+updated: 2026-12-18
+description: '拆解 React Fiber 双缓冲两阶段架构（Render 与 Commit）、重渲染的三大触发条件、O(n) 启发式协调算法与 key 映射表机制、index 作 key 导致输入框串值的完整推演，以及零依赖可跑列表协调器实战。'
 tags: [React, 渲染, 协调, key, diff]
 category: React学习路线
 draft: false
 ---
 
-React 的"玄学"里，八成来自这一篇的三个问题：**组件为什么重渲染了 / 为什么没重渲染 / 列表删了一项为什么输入框串了**。它们全是同一个机制的不同侧面。
+> [!NOTE]
+> React 日常排障里八成的「灵异事件」——组件莫名其妙重渲染了、明明改了状态 DOM 却没立刻变、列表删掉第一项后第二项的输入框内容串行了、切换 Tab 表单草稿全丢了——背后都指向同一套内核机制：**Fiber 两阶段渲染流水线与协调（Reconciliation）算法**。把这一篇吃透，你就不再靠猜写代码。
 
-## 一次更新分两个阶段
+---
 
+## 1. 一次更新的两阶段架构：Render vs Commit
+
+React 内部维护两棵 Fiber 树：**`current` 树**（当前屏幕上正在展示的界面状态）和 **`workInProgress` 树**（内存中正在计算的下一帧树）。一次状态更新严格分为两个阶段：
+
+```text
+触发更新 (setState / Context)
+       │
+       ▼
+┌─────────────────────────────────────────┐
+│  1. Render 阶段（纯计算，可中断、可重来） │
+│  - 调用组件函数产出新 React Element 树   │
+│  - 对比 current 与新树，打上增删改标记    │
+│  - 绝对不能碰真实 DOM 或发外部副作用      │
+└─────────────────────────────────────────┘
+       │  计算完毕，树指针切换（双缓冲 swap）
+       ▼
+┌─────────────────────────────────────────┐
+│  2. Commit 阶段（同步执行，不可中断）     │
+│  - BeforeMutation：读取 DOM 快照         │
+│  - Mutation：把增删改精确落盘到真实 DOM   │
+│  - Layout：同步执行 ref 赋值与 useLayoutEffect │
+└─────────────────────────────────────────┘
+       │
+       ▼
+  浏览器执行样式计算、布局与绘制（Paint）
+       │
+       ▼
+  异步调度执行 useEffect 回调（不阻塞首帧绘制）
 ```
-setState  →  [Render 阶段]  →  [Commit 阶段]  →  浏览器绘制
-             调用组件函数        把差异写进 DOM
-             产出虚拟树          执行 effect / ref
-             可被打断、可重来      不可打断
-```
 
-**Render 阶段**就是"执行你的组件函数，拿到新的元素树"。它可能：
+这个两阶段模型直接解答了三个经典困惑：
 
-- 被调用多次（StrictMode、并发渲染中断重来）
-- 被跳过（父组件重渲染但子组件 props 没变、被 `memo` 挡住）
-- 中途作废（有更高优先级更新插队，如用户输入打断一次大列表渲染）
+1. **为什么 `setState` 后紧接着读 DOM 拿到的还是旧文本？** 因为此时还在事件回调或 Render 阶段，真实 DOM 要到 Commit 阶段才更新。
+2. **为什么渲染函数里不能写副作用？** Render 阶段在并发模式下可能被更高优先级的用户输入打断并作废重跑，只有 Commit 阶段才保证「提交一次、生效一次」。
+3. **为什么「重渲染（Re-render）」不等于「重绘整棵 DOM」？** 重渲染只是在 JS 内存里重新调用组件函数并做虚拟树 Diff；如果 Diff 结果发现文本和属性完全没变，Commit 阶段对真实 DOM 的操作次数是 **0**！
 
-**Commit 阶段**才真正碰 DOM，并且是同步、不可打断的。顺序是：`useLayoutEffect` → 浏览器绘制 → `useEffect`（见 05）。
+---
 
-理解这个分工，才能理解两件事：
+## 2. 组件重渲染的唯三触发条件
 
-1. 为什么渲染期不能有副作用——Render 阶段可能跑两遍或作废；
-2. 为什么"状态改了但 DOM 还没变"——你读的是 Render 阶段的值，DOM 在 Commit 才更新。
+一个已经挂载的组件，**只会在以下三种情况之一发生时重渲染**：
 
-## 重渲染的三个触发条件
+1. **自身状态改变**：调用了自身的 `useState` / `useReducer` setter，且新旧值经过 `Object.is` 比较**不相等**。
+2. **父组件重渲染**：**只要父组件重渲染，它 JSX 返回的所有子组件默认全部递归重渲染——哪怕子组件一个 props 都没传、或者 props 的值完全没变！**（这是很多人最大的直觉误区；打破这一条需要 `React.memo` 或「把子组件作为 `children` prop 传入」）。
+3. **订阅的 Context 值改变**：调用了 `useContext(Ctx)`（或 React 19 的 `use(Ctx)`），且上层 Provider 的 `value` 经过 `Object.is` 比较发生了变化。
 
-组件重渲染，只有这三种原因：
+> [!IMPORTANT]
+> **纠正一条广为流传的谣言**：「props 变化会触发子组件重渲染」——这句话**不准确**。真正触发子组件重渲染的是「父组件重渲染」本身！因为 props 是父组件渲染时传下来的；父组件不重渲染，子组件的 props 根本不可能变化；而只要父组件重渲染了，即使没传任何 props，未包 `memo` 的子组件也照样会重渲染。
 
-1. **自己的 state 变了**（用 setter 且新值 `Object.is` 不等）
-2. **父组件重渲染了**（不管 props 有没有变，默认都会往下走）
-3. **自己订阅的 Context 值变了**（见 08）
-
-注意第二点：**父组件重渲染 → 所有子组件默认都重渲染**。`memo` 就是用来打破这一条的（见 12）。
+### 为什么「把组件放进 `children`」能天然跳过重渲染？
 
 ```tsx
-function Parent() {
-	const [n, setN] = useState(0);
-	return (
-		<>
-			<button onClick={() => setN(n + 1)}>{n}</button>
-			<Child />   {/* 没有 props，但 Parent 重渲染时它也会重渲染 */}
-		</>
-	);
+function ScrollShell({ children }: { children: React.ReactNode }) {
+  const [scrollY, setScrollY] = useState(0);
+  // scrollY 每次变化，ScrollShell 自身重渲染；
+  // 但传入的 props.children 元素对象引用与上一次完全相同（Object.is === true），
+  // React 协调器直接跳过整棵 children 子树的重渲染！
+  return (
+    <div onScroll={(e) => setScrollY(e.currentTarget.scrollTop)}>
+      <p>滚动距离：{scrollY}</p>
+      {children}
+    </div>
+  );
+}
+
+// 调用方：HeavyChart 的 JSX 元素在 App 中创建，App 未重渲染时引用恒定
+function App() {
+  return (
+    <ScrollShell>
+      <HeavyChart />
+    </ScrollShell>
+  );
 }
 ```
 
-反过来，**state 没变不会重渲染**：
+---
+
+## 3. O(n) 协调算法与 `key` 的真正身份
+
+经典通用树编辑距离算法（Tree Diff）的复杂度是 $O(n^3)$，对 1,000 个节点的页面就要做十亿次比较，浏览器根本扛不住。React 依靠两条符合 UI 规律的启发式假设，把 Diff 复杂度降到了 **$O(n)$**：
+
+1. **只做同层比较，跨层直接卸载重建**：React 不会去追踪一个组件是不是从 `<div>` 里挪到了 `<section>` 里。
+2. **不同 `type` 直接销毁整棵子树，相同 `type` 才复用 Fiber 与 DOM 实例**：
+   - 同位置 `<div className="a" />` → `<div className="b" />`：复用同一个 DOM 节点和 Fiber 节点，只改 `class` 属性，内部 `useState` 和 `<input>` 光标全部保留。
+   - 同位置 `<input defaultValue={name} />` → `<span>{name}</span>`：`type` 不同，直接卸载 `<input>`（内部状态和焦点全丢），新建 `<span>`。
+
+### 列表 Diff 中 `key` 的两轮匹配算法
+
+同一层级的数组子元素，React 靠 **`(key, type)` 二元组**识别「新列表里的这个元素，是不是旧列表里原来那个 Fiber 节点」。真实 Fiber 协调器会走两轮扫描：
+
+- **第一轮（头部公共前缀扫描）**：按索引 `i = 0, 1, 2...` 同步向后比对 `oldFiber[i].key === newEl[i].key`；只要匹配就立刻原地复用，遇到第一个 `key` 不一致立刻跳出第一轮。
+- **第二轮（剩余节点构建 Map 查表）**：把旧列表剩下的 Fiber 放进一个 `Map<key, Fiber>`；遍历剩余的新元素，按 `newEl.key` 去 Map 里 $O(1)$ 查找——找到且 `type` 相同就**复用并移动**它，同时从 Map 删掉；遍历完后，Map 里还剩下的旧 Fiber 全部标记为 **Deletion（卸载销毁）**！
+
+### 为什么用 `index` 作 `key` 会导致输入框串值？
+
+假设初始待办列表为 `[A(id=1), B(id=2), C(id=3)]`，每行都有一个非受控 `<input>`，用户在 B 那一行输入了备注 `"明天买牛奶"`。此时删除第一项 A，数据变成 `[B(id=2), C(id=3)]`：
+
+| 列表下标 | 旧数据 → 新数据 | 用 `key={index}` 时 React 的判定 | 用 `key={item.id}` 时 React 的判定 |
+| --- | --- | --- | --- |
+| 0 | A → B | `key=0` 依然存在！**复用原 A 的 DOM 和 Fiber**，只改标签文本为 B | `key="1"` 不在新列表 → **精准卸载销毁 A** |
+| 1 | B（含用户输入 `"明天买牛奶"`） → C | `key=1` 依然存在！**复用原 B 的 DOM，用户的 `"明天买牛奶"` 串到了 C 这一行！** | `key="2"` 匹配成功 → **完整复用 B 的 DOM 与 `"明天买牛奶"`** |
+| 2 | C → 无 | `key=2` 消失 → 误把 C 的 DOM 卸载了！ | `key="3"` 匹配成功 → **完整复用 C 的 DOM** |
+
+**结论**：只有同时满足「列表永不增删、永不排序、项内没有任何内部状态或非受控 DOM」时才勉强能用 `index`；真实业务几乎都不满足，因此**永远使用稳定唯一的业务主键（如 `item.id`）**，且**严禁使用 `key={Math.random()}`**（每次渲染都是全新 key，等于强迫整张列表每帧卸载重建，焦点丢失 + 性能崩盘）。
+
+### `key` 的高级妙用：合法重置整棵子树状态
+
+因为 `key` 变了 React 就会彻底卸载旧 Fiber 并挂载全新 Fiber，给表单或编辑器挂上 `key={recordId}` 是重置一切内部 `useState`、非受控输入与局部状态的官方最干净写法：
 
 ```tsx
-setN(0);      // n 已经是 0，Object.is(0, 0) → React 直接 bail out
-setObj(obj);  // 同一引用 → 不重渲染
+// 切换用户时，ProfileEditor 内部 15 个字段状态自动干净重置，无需手写清理 useEffect
+<ProfileEditor key={selectedUserId} user={selectedUser} />
 ```
 
-这是 02 那条铁律的另一面。排查"UI 没更新"第一步就是问：**新值和旧值是同一个引用吗？**
+---
 
-## 协调：React 怎么对比两棵树
+## 4. 条件渲染与位置对齐的隐蔽陷阱
 
-React 不跑通用树 diff（O(n³) 太贵），而是用两条启发式假设，把复杂度降到 O(n)：
+除了「不同 `type` 换位卸载」，还有一个极易踩中的位置陷阱：**同类型组件在不同条件分支里占据同一槽位，会意外复用旧状态！**
 
-1. **不同类型的元素 → 直接重建**：`<div>` 变 `<p>`，整个子树卸载重挂（state 全丢）。
-2. **同类型元素 → 保留 DOM 节点，只更新变化的属性**：`<div className="a">` 变 `<div className="b">`，只改 class。
+```tsx
+// ⚠️ 两个分支返回的都是 <Counter /> 且在同一位置（都没有 key）
+// 当 isPlayerA 从 true 切到 false 时，React 认为“同位置还是 Counter”，于是 Player B 继承了 Player A 的分数！
+{isPlayerA ? <Counter person="Alice" /> : <Counter person="Bob" />}
 
-同一层级的多个子元素，React 靠什么配对？——**顺序 + key**。
+// ✅ 修正方案 1：显式加上不同的 key，明确告诉 React 这是两个独立实例
+{isPlayerA ? <Counter key="alice" person="Alice" /> : <Counter key="bob" person="Bob" />}
 
-```jsx
-// 没有 key：React 按位置配对。第 1 个对第 1 个，第 2 个对第 2 个
-<ul>
-	<li>甲</li>
-	<li>乙</li>
-</ul>
+// ✅ 修正方案 2：放在不同的独立槽位（前一个为 null，后一个渲染）
+{isPlayerA && <Counter person="Alice" />}
+{!isPlayerA && <Counter person="Bob" />}
 ```
 
-## key 的真实作用：告诉 React "这个节点还是原来那个"
+同时，绝不要在组件函数**内部定义另一个子组件函数**：
 
-这是全篇最重要的一段。
-
-```jsx
-// ❌ 用 index 作 key
-{items.map((item, i) => (
-	<li key={i}>
-		<input defaultValue={item.name} />
-	</li>
-))}
+```tsx
+function Parent() {
+  const [n, setN] = useState(0);
+  // ❌ 致命错误：Parent 每次重渲染都会创建全新的 ChildInput 函数引用！
+  // React 看到旧 type !== 新 type，每敲一个字就卸载重建整个输入框，焦点瞬间丢失！
+  function ChildInput() {
+    return <input />;
+  }
+  return <ChildInput />;
+}
 ```
 
-初始数据 `[A, B, C]`，现在删掉 A，数据变成 `[B, C]`。用 index 作 key 时：
+---
 
-| 位置 | 之前 | 之后 | React 的判断 |
-|---|---|---|---|
-| key=0 | A（input 里可能有用户输入） | B | **同一个节点**，只改文本 → input 的 DOM 被保留，用户输的内容留在"B"那一行 |
-| key=1 | B | C | 同上 |
-| key=2 | C | — | 卸载 |
+## 5. 实战脚本：手写 Fiber 列表协调器（亲眼验证 `index` 串值 vs 业务 `id` 复用）
 
-结果：**内容错位、输入框串值、勾选状态错行、动画乱飞**。这就是"删除一项后整列表都变了"的根因。
+下面这份零依赖严格 TypeScript 脚本 `demo-03-reconciler-key-diff.ts` 直接实现了 React 的两轮列表协调器 `reconcileList()`，每个 Fiber 节点都挂着真实 DOM `<input>` 里的用户输入状态 `domInputValue`，你可以亲眼看到：
 
-换成 `key={item.id}`，React 会看到 key=0 消失了 → 卸载 A 的节点，key=1/2 保留原节点 → 一切正常。
+1. 删除第一项 A 时，`key={index}` 如何把 B 的输入 `"明天买牛奶"` 串到 C 的头上，还误删了 C 的实例；
+2. 换成 `key={item.id}` 后，A 被精准卸载，B 和 C 的 DOM 实例与输入状态 100% 精准跟随；
+3. 验证 `key={Math.random()}` 导致 100% 全量销毁重建的反模式；
+4. 验证同槽位 `<Counter person="Alice" />` → `<Counter person="Bob" />` 加 `key` 与不加 `key` 时状态继承与重置的精确差异。
 
-**什么时候 index 可以当 key？** 三者同时满足：列表不增删、不排序、项内没有内部状态（输入框、展开状态、动画）。生产里几乎不满足，所以**默认用业务 id**。
+保存为 `demo-03-reconciler-key-diff.ts`，执行 `node demo-03-reconciler-key-diff.ts`：
 
-### 其他 key 用法
+```ts
+// demo-03-reconciler-key-diff.ts
+// 零依赖严格 TypeScript 实战：模拟 React Fiber 两轮列表 Diff 与 key 身份复用机制
+import { strict as assert } from 'node:assert';
 
-```jsx
-// 1) 强制重挂载（清空内部所有状态）——比手动 reset 一堆 state 干净
-<ProfileForm key={userId} user={user} />
+interface ElementSpec {
+  readonly key: string;
+  readonly type: string;
+  readonly label: string;
+}
 
-// 2) Fragment 列表必须用显式 Fragment 才能加 key
-{list.map(item => (
-	<Fragment key={item.id}>
-		<dt>{item.k}</dt>
-		<dd>{item.v}</dd>
-	</Fragment>
-))}
+interface FiberInstance {
+  readonly instanceId: number; // 代表底层真实 DOM / Fiber 实例身份
+  readonly key: string;
+  readonly type: string;
+  label: string;
+  domInputValue: string;       // 模拟非受控 <input> 或组件内部未受控 state
+}
 
-// 3) key 只在兄弟之间唯一，不需要全局唯一
+interface ReconcileStats {
+  readonly nextFibers: FiberInstance[];
+  readonly reusedCount: number;
+  readonly mountedCount: number;
+  readonly unmountedKeys: string[];
+}
+
+let nextInstanceSeq = 1;
+
+function reconcileList(
+  oldFibers: readonly FiberInstance[],
+  newElements: readonly ElementSpec[],
+): ReconcileStats {
+  const nextFibers: FiberInstance[] = [];
+  let reusedCount = 0;
+  let mountedCount = 0;
+
+  // 第一轮：头部公共前缀按位置快速匹配
+  let idx = 0;
+  for (; idx < oldFibers.length && idx < newElements.length; idx += 1) {
+    const oldF = oldFibers[idx]!;
+    const newEl = newElements[idx]!;
+    if (oldF.key !== newEl.key) {
+      break; // 遇到第一个 key 不一致，跳出进入第二轮 Map 查表
+    }
+    if (oldF.type === newEl.type) {
+      // 同 key 同 type：原地复用 Fiber 与 DOM 实例！
+      oldF.label = newEl.label;
+      nextFibers.push(oldF);
+      reusedCount += 1;
+    } else {
+      // 同 key 不同 type：销毁旧实例，挂载新实例
+      nextFibers.push({
+        instanceId: nextInstanceSeq++,
+        key: newEl.key,
+        type: newEl.type,
+        label: newEl.label,
+        domInputValue: '',
+      });
+      mountedCount += 1;
+    }
+  }
+
+  // 构建剩余旧 Fiber 的 Map<key, FiberInstance>
+  const remainingOld = new Map<string, FiberInstance>();
+  for (let j = idx; j < oldFibers.length; j += 1) {
+    const oldF = oldFibers[j]!;
+    remainingOld.set(oldF.key, oldF);
+  }
+
+  // 第二轮：为剩余新元素 O(1) 查找可复用的旧 Fiber
+  for (; idx < newElements.length; idx += 1) {
+    const newEl = newElements[idx]!;
+    const matched = remainingOld.get(newEl.key);
+    if (matched && matched.type === newEl.type) {
+      remainingOld.delete(newEl.key);
+      matched.label = newEl.label;
+      nextFibers.push(matched);
+      reusedCount += 1;
+    } else {
+      nextFibers.push({
+        instanceId: nextInstanceSeq++,
+        key: newEl.key,
+        type: newEl.type,
+        label: newEl.label,
+        domInputValue: '',
+      });
+      mountedCount += 1;
+    }
+  }
+
+  // Map 里残余的旧 Fiber 全部标记卸载
+  const unmountedKeys = [...remainingOld.keys()];
+  return { nextFibers, reusedCount, mountedCount, unmountedKeys };
+}
+
+// ---------- 1. 复现 key={index} 删除首项导致输入框串值 ----------
+const initialIndexList = reconcileList([], [
+  { key: '0', type: 'TodoRow', label: 'A' },
+  { key: '1', type: 'TodoRow', label: 'B' },
+  { key: '2', type: 'TodoRow', label: 'C' },
+]).nextFibers;
+
+// 用户在 B 行输入了备注
+initialIndexList[1]!.domInputValue = '明天买牛奶';
+
+// 删除 A，数据变成 [B, C]，但因为用 index 作 key，新 key 仍是 '0' 和 '1'
+const afterDeleteWithIndex = reconcileList(initialIndexList, [
+  { key: '0', type: 'TodoRow', label: 'B' },
+  { key: '1', type: 'TodoRow', label: 'C' },
+]);
+
+// 灾难现场：B 行的输入没了（复用了原 A 的空 DOM），C 行却凭空继承了 B 的“明天买牛奶”！
+assert.equal(afterDeleteWithIndex.nextFibers[0]!.label, 'B');
+assert.equal(afterDeleteWithIndex.nextFibers[0]!.domInputValue, '');
+assert.equal(afterDeleteWithIndex.nextFibers[1]!.label, 'C');
+assert.equal(afterDeleteWithIndex.nextFibers[1]!.domInputValue, '明天买牛奶');
+assert.deepEqual(afterDeleteWithIndex.unmountedKeys, ['2']); // 误卸载了最后的 key='2'
+
+// ---------- 2. 使用稳定业务 key={item.id}，完美复用且零串值 ----------
+const initialIdList = reconcileList([], [
+  { key: 'todo-a', type: 'TodoRow', label: 'A' },
+  { key: 'todo-b', type: 'TodoRow', label: 'B' },
+  { key: 'todo-c', type: 'TodoRow', label: 'C' },
+]).nextFibers;
+
+const bInstanceId = initialIdList[1]!.instanceId;
+initialIdList[1]!.domInputValue = '明天买牛奶';
+
+const afterDeleteWithId = reconcileList(initialIdList, [
+  { key: 'todo-b', type: 'TodoRow', label: 'B' },
+  { key: 'todo-c', type: 'TodoRow', label: 'C' },
+]);
+
+assert.equal(afterDeleteWithId.reusedCount, 2);
+assert.equal(afterDeleteWithId.mountedCount, 0);
+assert.deepEqual(afterDeleteWithId.unmountedKeys, ['todo-a']); // 精准卸载 A
+assert.equal(afterDeleteWithId.nextFibers[0]!.instanceId, bInstanceId);
+assert.equal(afterDeleteWithId.nextFibers[0]!.domInputValue, '明天买牛奶'); // B 的输入完好无损！
+assert.equal(afterDeleteWithId.nextFibers[1]!.domInputValue, '');
+
+// ---------- 3. 验证反模式：随机 key 导致每次渲染 100% 销毁重建 ----------
+const randomKeyRun = reconcileList(afterDeleteWithId.nextFibers, [
+  { key: 'rand-9182', type: 'TodoRow', label: 'B' },
+  { key: 'rand-4421', type: 'TodoRow', label: 'C' },
+]);
+assert.equal(randomKeyRun.reusedCount, 0);
+assert.equal(randomKeyRun.mountedCount, 2);
+assert.equal(randomKeyRun.nextFibers[0]!.domInputValue, ''); // 用户输入全丢！
+
+// ---------- 4. 验证同槽位条件切换：不加 key 误复用 vs 加 key 干净重置 ----------
+const aliceSlot = reconcileList([], [
+  { key: 'slot-0', type: 'Counter', label: 'Alice' },
+]).nextFibers;
+aliceSlot[0]!.domInputValue = 'score=99';
+
+const bobNoKey = reconcileList(aliceSlot, [
+  { key: 'slot-0', type: 'Counter', label: 'Bob' },
+]);
+assert.equal(bobNoKey.nextFibers[0]!.domInputValue, 'score=99'); // Bob 意外继承了 Alice 的 99 分！
+
+const bobWithKey = reconcileList(aliceSlot, [
+  { key: 'bob', type: 'Counter', label: 'Bob' },
+]);
+assert.equal(bobWithKey.mountedCount, 1);
+assert.equal(bobWithKey.nextFibers[0]!.domInputValue, ''); // 全新实例，分数归零！
+
+console.log('✅ demo-03 全部断言通过：两轮列表 Diff、index 串值复现、业务 id 精准复用与同槽位 key 重置均验证完成');
 ```
 
-## 条件渲染：四种写法的取舍
+---
 
-```jsx
-// 1) 三元：二选一
-{isLoading ? <Spinner /> : <List data={data} />}
-
-// 2) &&：有或没有（注意 0 的坑）
-{error && <ErrorBar msg={error} />}
-
-// 3) 提前 return：整块 UI 不同
-if (!user) return <Login />;
-
-// 4) 变量：分支复杂时最好读
-let content;
-if (status === "loading") content = <Spinner />;
-else if (status === "error") content = <ErrorBar />;
-else content = <List />;
-```
-
-**别用 `&&` 做二选一**（`{ok && <A/>}{!ok && <B/>}`）——两个分支各自独立判断，改逻辑时极易漏。
-
-嵌套超过两层就用第 4 种，或者干脆拆组件。**深层嵌套的三元是代码评审里最常被打回的东西。**
-
-## 一个必须知道的细节：同位置换类型会丢状态
-
-```jsx
-// ❌ 用户点了"编辑"，输入框内容全丢
-{isEdit ? <input defaultValue={name} /> : <span>{name}</span>}
-```
-
-看着像"切换显示"，实际是 `<input>` 和 `<span>` 类型不同 → React 卸载重建 → 输入框内容清空。
-
-如果想要"切换但保留"，就保持同类型或让状态存在 React 里（受控），别指望 DOM 保留。
-
-## 常见坑
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| 删除列表项后内容串位 | index 作 key | 用业务 id |
-| 弹窗关闭再打开还是旧数据 | 组件没卸载，state 保留 | 加 `key`，或关闭时 `return null` 之外还要 reset |
-| 切换 tab 后表单内容丢了 | 条件渲染导致卸载 | 受控 state 提到父级，或用 CSS 隐藏 |
-| `memo` 加了没用 | 传了内联对象/函数，每次都是新引用 | `useMemo`/`useCallback`（见 06） |
-| 列表报 `Each child should have a unique key` | 忘了 key 或 key 重复 | 加 key，检查数据是否有重复 id |
-| 渲染两次、日志打两遍 | StrictMode 故意的 | 开发环境正常，生产不会；同时检查是否有真副作用 |
+| --- | --- | --- |
+| 删除列表第一项后，第二项的输入框/勾选态串到下一行 | 用数组下标 `index` 当 `key`，React 按位置复用了错位的 DOM | 一律用稳定唯一的业务主键 `key={item.id}` |
+| 在输入框里每敲一个字就失去焦点 | 在父组件函数体内声明了子组件，或用了 `key={Math.random()}` | 把子组件挪到模块顶层；杜绝非确定性 `key` |
+| 切换用户/Tab 时，新用户的表单保留了上一个用户的状态 | 同类型组件在条件渲染同一槽位没有 `key`，Fiber 被复用 | 给该组件加 `key={activeId}` 显式声明不同身份 |
+| 切换编辑态 `{isEdit ? <input /> : <span />}` 后草稿丢失 | `<input>` 与 `<span>` 的 `type` 不同，切换触发卸载重建 | 把编辑草稿受控存进 React state，不依赖非受控 DOM 保留 |
+| 父组件一个无关 state 改变，带动整页重型子组件卡顿 | 父组件重渲染默认向下递归所有子组件 | 把子组件作为 `children` prop 传入，或状态下放，或经 Profiler 验证后加 `memo` |
+| `setState` 后紧跟 `document.querySelector()` 读到旧内容 | Render 阶段尚未进入 Commit 阶段，真实 DOM 还没更新 | 依赖新 DOM 尺寸/焦点时放 `useLayoutEffect` 或回调 `ref` |
+| 列表渲染多元素用 `<>...</>` 没法写 `key` | 短语法 Fragment 不接受任何属性 | 显式导入 `Fragment` 写 `<Fragment key={item.id}>` |
 
-## 拦路的几道题
+---
 
-1. 一个可勾选的待办列表，用 index 作 key 时"删掉第一项后，第二项变成已勾选"，解释原因并给出修法。
-2. 下面这段为什么"点编辑后输入框内容会丢"？给出两种修法。
+## 验收清单
 
-```jsx
-{isEdit ? <input defaultValue={name} /> : <span>{name}</span>}
-```
+- [ ] 能完整画出 `Render 阶段 → Commit 阶段（BeforeMutation / Mutation / Layout）→ Paint → useEffect` 的执行时序
+- [ ] 能准确说出组件重渲染的三个唯一条件，并纠正「props 变了才重渲染」的常见误区
+- [ ] 能讲清 React 列表协调器的「头部前缀扫描 + 剩余节点 Map 查表」两轮算法，以及 `index` 作 `key` 串值的逐步过程
+- [ ] 知道为什么在组件内部声明子组件会导致每帧失焦与卸载重建
+- [ ] 能灵活使用 `key={recordId}` 干净重置同槽位组件状态，以及用 `children` 组合天然避免子树重渲染
+- [ ] 成功在本地运行 `demo-03-reconciler-key-diff.ts` 且全部断言通过
 
-3. 父组件重渲染，子组件没有 props，它会重渲染吗？如果不想让它重渲染，有几种办法？
-4. `<ProfileForm key={userId} />` 里的 key 改变了什么行为？和"在 effect 里手动 reset 表单"相比好在哪？
-5. 判断：`setState` 之后立刻读 `document.querySelector('.x').textContent`，拿到的是新值吗？为什么？
+---
 
-**自检标准**：第 1 题能说出"React 按位置配对，key=0 的 DOM 节点被复用给了新数据"；第 5 题能说出"DOM 在 Commit 阶段才更新，读到的是旧值"。
+## 练习
+
+1. **串值事故复盘**：一个支持勾选删除的列表初始为 `[A, B, C]`，用户勾选了 B 后删掉 A。假设代码写成了 `key={index}` 且勾选态存在行组件的内部 `useState(false)` 里，请写出删掉 A 后每一行的勾选状态与底层原因。
+   **自检**：能明确答出「B 变为未勾选、C 变为已勾选」，并指出 `key=1` 的行组件 Fiber 实例被复用给了原本在下标 2 的 C。
+2. **修复同槽位状态串台**：下面这段组件在切换对话好友时，输入框里打了一半的草稿会带给下一个好友，请给出两种正确改法并对比优劣：
+   ```tsx
+   function ChatPanel({ friendId }: { friendId: string }) {
+     const [draft, setDraft] = useState("");
+     return <textarea value={draft} onChange={(e) => setDraft(e.target.value)} />;
+   }
+   ```
+   **自检**：方案 A 为调用处 `<ChatPanel key={friendId} friendId={friendId} />`（切走清空草稿）；方案 B 为父级维护 `Record<friendId, string>` 草稿表（切回来还能保留各自草稿）。
+3. **验证 `children` 隔离重渲染**：写一个带计数按钮的外壳组件 `<CounterShell>{children}</CounterShell>`，里面包一个打印 `console.count('Expensive')` 的子组件，点击按钮 5 次观察控制台。
+   **自检**：`<CounterShell>` 渲染了 6 次，但作为 `children` 传入的 `<Expensive />` 全程只渲染了 1 次（完全未用 `React.memo`）。
+4. **扩展协调器模拟列表倒序**：在 `demo-03-reconciler-key-diff.ts` 中新增一组将 `[A, B, C]` 倒序为 `[C, B, A]` 的测试，对比 `key={index}` 与 `key={item.id}` 下三个实例的 `domInputValue` 去向。
+   **自检**：使用 `key={item.id}` 时 `reusedCount === 3`、`mountedCount === 0` 且三行输入内容精准跟随对应字母移动。
 
 ## 下一步
 
-知道了"何时重渲染"，接下来是"交互怎么进来"——04 讲事件系统与表单，里面有两个高频坑：合成事件的池化（旧版本）、以及受控输入的光标跳动。
+渲染与协调机制已经透明，接下来打通用户输入如何从浏览器进入 React 世界：**合成事件委托、Portal 跨 DOM 树冒泡、React 18/19 全场景自动批处理、光标跳动与中文输入法合成**——进入 [04 · 事件系统与表单基础](/blog/posts/react-roadmap-04-events-forms/)。

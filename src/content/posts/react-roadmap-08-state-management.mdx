@@ -1,192 +1,335 @@
 ---
 title: '08 · Context 与状态管理：先分类，再选型'
 published: 2026-10-03T20:00:00+08:00
-description: '状态按归属分四类：URL、服务端、客户端全局、局部。Context 的性能代价与拆分、Selector 模式的必要性、Zustand/Jotai/Redux 的取舍、为什么服务端状态不该进 store，以及"什么时候什么都不用装"。'
+updated: 2026-12-18
+description: '建立 React 状态架构的第一准则：按归属切分 URL、服务端、客户端全局与局部四类状态；量化 Context 全量广播的性能代价与拆分策略；理解外部 Store Selector 细粒度订阅原理，以及为何绝不能把服务端接口数据塞进全局 Store。'
 tags: [React, 状态管理, Context, Zustand, 服务端状态]
 category: React学习路线
 draft: false
 ---
 
-"该用什么状态管理"这个问题问错了。正确的问题是：**这个状态属于谁？**
+> [!NOTE]
+> 「React 项目到底该选 Redux、Zustand 还是 Context？」这个问题从一开始就问偏了。真正决定一个中大型前端项目三年后还能不能改动的，不是选了哪家状态库，而是你有没有在写第一行代码之前问清楚：**这份数据到底属于哪一层？** 把服务端接口数据抄进全局 Store、把筛选分页锁在 `useState` 里不进 URL、把高频更新塞进顶层 Context——踩中任何一条，后面所有的开发都在替架构债擦屁股。
 
-同一份数据放错层，后面所有的复杂度都是还债。所以这一篇先分类，再讲工具。
+---
 
-## 按归属分四类
+## 1. 先分类，再选型：React 状态的四象限决策树
 
-| 类型 | 例子 | 该放哪 | 工具 |
-|---|---|---|---|
-| **URL 状态** | 筛选、分页、排序、tab、搜索词 | URL query | `useSearchParams`（11） |
-| **服务端状态** | 列表、详情、用户信息 | 请求缓存层 | TanStack Query / SWR（09） |
-| **客户端全局状态** | 登录态、主题、购物车、侧栏展开 | 全局 store | Context / Zustand / Jotai |
-| **局部状态** | 输入框、弹窗开关、hover | 组件内 | `useState` / `useReducer` |
+拿到任何需求页面，先按**自上而下、命中即停**的四步决策树给每个状态定性：
 
-**四条判断顺序**（从上往下问，命中就停）：
+| 优先级 | 状态类型 | 判据问题 | 典型例子 | 唯一推荐落点 |
+| :---: | --- | --- | --- | --- |
+| **1** | **URL 状态** | 刷新页面后要保留吗？把链接发给同事要打开同一画面吗？ | 搜索词、筛选条件、排序、分页页码、当前 Tab、详情 ID | `useSearchParams` / 路由参数（见 [11 · 路由与 URL 状态](/blog/posts/react-roadmap-11-routing/)） |
+| **2** | **服务端状态** | 数据的真相源在后端数据库，前端只是它的异步缓存副本吗？ | 任务列表、商品详情、当前用户资料、未读数 | **TanStack Query / SWR**（见 [09 · 数据请求与缓存](/blog/posts/react-roadmap-09-data-fetching/)） |
+| **3** | **客户端全局状态** | 是纯前端交互态，且跨多个无直接父子关系的页面/布局区域读写吗？ | 主题模式、侧边栏折叠、全局 Toast 队列、跨页购物车草稿、画布选中态 | **Context（低频） / Zustand / Jotai** |
+| **4** | **局部 UI 状态** | 以上都不是，只服务当前组件或一对紧邻父子组件吗？ | 输入框草稿、弹窗开关、下拉菜单展开、Hover 态 | `useState` / `useReducer`（严禁提前上提！） |
 
-1. 刷新后应该还在吗？分享链接要带上吗？→ **URL**
-2. 数据是后端来的吗？→ **服务端状态**（不要拷贝进 store）
-3. 跨页面/跨层级多个组件要读写吗？→ **全局**
-4. 都不是 → **局部**
+### 为什么「服务端状态」绝不该塞进 Zustand / Redux？
 
-第 2 条是最容易被违反的：把接口返回的列表存进 Redux，然后自己写一套"加载中/失败/重新请求/缓存失效"——这是把 Query 的活儿重写一遍，而且必然写得更差。
+把接口返回的列表和 `loading` / `error` 手写进全局 Store，短期看似统一，三个月后你会亲手造出一个残缺版的 TanStack Query：
 
-## Context 的真实代价
+1. **缓存永不自动失效**：A 页面新增了一条任务，B 页面的 Store 数组依然是半小时前的旧快照，必须到处手写同步逻辑；
+2. **并发去重与竞态全靠手糊**：页面三个卡片同时挂起查用户信息，直接发出 3 次重复 HTTP 请求；
+3. **没有窗口聚焦重验、断网重试、分页预取与垃圾回收**：内存里堆满用户早已离开的页面数据永不释放。
 
-Context 解决"跨层传递"，但它有两个硬限制：
+当你把第 1 类交给 URL、第 2 类交给 TanStack Query 之后，绝大多数中后台应用真正剩下的「客户端全局状态」往往**不到整个应用状态的 10%**！
 
-**限制 1：value 变化 → 所有消费者重渲染（不管用到哪部分）**
+---
+
+## 2. Context 的底层传播机制与真实性能代价
+
+Context 是一条**跨层依赖注入管道**，但它在 React 协调器里有两条铁打的限制：
+
+1. **全量广播，没有内置 Selector**：当 Provider 的 `value` 通过 `Object.is(prev, next)` 判定变化时，React 会遍历整棵子树，把**每一个调用了 `useContext(Ctx)` 的消费者组件**全部标记为需要重渲染——哪怕那个组件只解构了 `value.user`，而变化的只是 `value.count`！
+2. **穿透 `React.memo`**：即使中间组件包了 `React.memo`，只要其内部订阅了变化的 Context，依然会正常触发重渲染（这正是 Context 能跨层通知的机制，但也意味着你无法靠外层 `memo` 拦住无意义的 Context 订阅）。
+
+### 把 Context 用对的四板斧
 
 ```tsx
-const AppCtx = createContext<{ user: User; theme: string } | null>(null);
+import { createContext, useContext, useMemo, useReducer, type Dispatch, type ReactNode } from "react";
 
-// 主题变了，只读 user 的组件也会重渲染
-<AppCtx.Provider value={{ user, theme }}>
+type UiState = { readonly sidebarOpen: boolean; readonly theme: "light" | "dark" };
+type UiAction = { readonly type: "toggleSidebar" } | { readonly type: "setTheme"; readonly theme: UiState["theme"] };
+
+// 1. State 与 Dispatch 彻底拆分：只触发动作的按钮订阅 DispatchCtx，永远不会因 state 变化重渲染！
+const UiStateCtx = createContext<UiState | null>(null);
+const UiDispatchCtx = createContext<Dispatch<UiAction> | null>(null);
+
+function uiReducer(state: UiState, action: UiAction): UiState {
+  switch (action.type) {
+    case "toggleSidebar":
+      return { ...state, sidebarOpen: !state.sidebarOpen };
+    case "setTheme":
+      return { ...state, theme: action.theme };
+  }
+}
+
+export function UiProvider({ children }: { children: ReactNode }) {
+  const [state, dispatch] = useReducer(uiReducer, { sidebarOpen: true, theme: "light" });
+  // 2. React 19 直接写 <Ctx value={...}>；dispatch 引用天生稳定
+  return (
+    <UiStateCtx value={state}>
+      <UiDispatchCtx value={dispatch}>{children}</UiDispatchCtx>
+    </UiStateCtx>
+  );
+}
+
+// 3. 封装带空值守卫的消费 Hook，杜绝消费方到处判空
+export function useUiDispatch(): Dispatch<UiAction> {
+  const ctx = useContext(UiDispatchCtx);
+  if (!ctx) throw new Error("useUiDispatch 必须在 UiProvider 内部调用");
+  return ctx;
+}
 ```
 
-**限制 2：没有 selector，无法只订阅一部分**
+再加上第 4 板斧：**把 Provider 下沉到真正需要它的最小子树**（例如表单步骤向导的 Context 只包住向导页，绝不挂在全站根 `App` 上）。
+
+---
+
+## 3. 外部 Store + Selector：精准到单个字段的订阅粒度
+
+当面临高频更新（拖拽坐标、富文本/画布选区、实时通知计数）或大对象多字段局部订阅时，Context 拆分会变得过于琐碎。这时就该引入基于 `useSyncExternalStore` 的外部 Store（以 Zustand 为例）：
 
 ```tsx
-// 想要"只有 count 变时才重渲染"，Context 做不到
-const { count } = useContext(StoreCtx);
-```
-
-### 拆分的三种手段
-
-```tsx
-// 1) 按"变化频率"拆多个 Context
-const UserContext = createContext<User | null>(null);
-const ThemeContext = createContext<Theme>("light");
-const ActionsContext = createContext<Actions | null>(null);  // 函数引用稳定，几乎不变
-
-// 2) value 用 useMemo 稳定
-const value = useMemo(() => ({ user, setUser }), [user]);
-
-// 3) 状态和 dispatch 分开：只读 dispatch 的组件不会因状态变化重渲染
-<StateCtx.Provider value={state}>
-	<DispatchCtx.Provider value={dispatch}>
-		{children}
-	</DispatchCtx.Provider>
-</StateCtx.Provider>
-```
-
-**还有一个结构上的解法**：把 Provider 放在尽可能低的位置。整个 app 一个 Provider，等于全站共享一次重渲染；只包住真正需要的子树，影响面就小。
-
-### 那 Context 什么时候够用
-
-- 值变化很少（主题、locale、当前用户）；
-- 消费方不多，或者本来就要一起重渲染；
-- 只往下传配置/依赖注入（如表单实例、i18n 函数）。
-
-**反例**：高频更新的值（鼠标位置、实时输入、计时器）放 Context = 全站卡顿。这类要么放进用得着的那个组件，要么用外部 store + selector。
-
-## 外部 store：为什么需要 selector
-
-```tsx
-// Zustand：订阅是"按 selector 取"，只有选出来的值变化才重渲染
 import { create } from "zustand";
 
-type TaskStore = {
-	tasks: Task[];
-	add: (t: Task) => void;
-	remove: (id: string) => void;
+type WorkspaceStore = {
+  sidebarOpen: boolean;
+  unreadCount: number;
+  activeTool: "select" | "pen" | "text";
+  toggleSidebar: () => void;
+  setActiveTool: (tool: WorkspaceStore["activeTool"]) => void;
+  incUnread: () => void;
 };
 
-export const useTaskStore = create<TaskStore>((set) => ({
-	tasks: [],
-	add: (t) => set((s) => ({ tasks: [...s.tasks, t] })),
-	remove: (id) => set((s) => ({ tasks: s.tasks.filter((x) => x.id !== id) })),
+export const useWorkspaceStore = create<WorkspaceStore>((set) => ({
+  sidebarOpen: true,
+  unreadCount: 0,
+  activeTool: "select",
+  toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
+  setActiveTool: (activeTool) => set({ activeTool }),
+  incUnread: () => set((s) => ({ unreadCount: s.unreadCount + 1 })),
 }));
 
-// 组件只订阅 count
-const count = useTaskStore((s) => s.tasks.length);   // tasks 变了但它算出来还是 3 → 不重渲染
-const add = useTaskStore((s) => s.add);              // 引用稳定
+// ✅ 精准 Selector：只订阅 unreadCount，切换画笔工具或折叠侧边栏时，徽章组件 0 次重渲染！
+function UnreadBadge() {
+  const count = useWorkspaceStore((s) => s.unreadCount);
+  return <span>{count}</span>;
+}
+
+// ❌ 致命误用：不传 selector（解构整个 store）等于退化成全量 Context，任何字段一改全重渲染！
+// const { unreadCount } = useWorkspaceStore();
 ```
 
-这就是 Context 做不到的：**订阅粒度到"选出来的值"**。
+### 主流方案理性选型对照表
 
-### 选型对照
+| 方案 | 核心心智模型 | 最佳适用场景 | 主要代价 |
+| --- | --- | --- | --- |
+| **`useState` + 状态提升** | 组件树局部状态 | 90% 的页面与局部交互 | 跨 3 层以上透传繁琐 |
+| **React Context** | 依赖注入广播 | 主题、多语言、当前登录态、局部组件复合状态 | 无 Selector，高频大对象易引发广播风暴 |
+| **Zustand** | 极简单一/多 Store + Selector | 中大型应用跨页客户端 UI 状态、复杂编辑器/画布 | 需团队自律，禁止往里塞后端接口数据 |
+| **Jotai** | 自底向上原子（Atom）依赖图 | 类似电子表格、表单/画布海量独立细粒度联动单元 | 原子过多时全局状态流转不如单 Store 直观 |
+| **Redux Toolkit (RTK)** | 严格单向 Action + 中间件 + DevTools | 超大团队强规范约束、需要完整 Action 审计与时间旅行回放 | 样板与概念密度最高，小项目属杀鸡用牛刀 |
 
-| 方案 | 适合 | 代价 |
-|---|---|---|
-| `useState` + 提升 | 一两个组件共享 | 层级深了 props 穿透 |
-| Context | 低频全局值、依赖注入 | 无 selector，全量重渲染 |
-| **Zustand** | 中大型应用的客户端状态 | 需要约定"什么进 store" |
-| Jotai / Recoil | 大量独立原子、细粒度订阅 | 原子多了难追踪全局 |
-| Redux Toolkit | 需要时间旅行调试、严格 action 审计、大团队规范 | 样板多，容易过度设计 |
-| TanStack Query | **服务端状态**（不是替代 store） | 需要理解缓存语义 |
+**黄金默认组合**：`URL (useSearchParams)` + `服务端 (TanStack Query)` + `低频注入 (Context)` + `复杂全局 UI (Zustand)`。
 
-**默认建议：Context（低频值）+ TanStack Query（服务端）+ Zustand（真的需要全局客户端状态时）。** 三者不冲突，各管一段。
+---
 
-## 一个必须讲清的边界：服务端状态不是全局状态
+## 4. 实战脚本：四象限状态分类器 + Monolithic Context vs Selector Store 渲染计数基准
 
-```tsx
-// ❌ 常见反模式：把服务端数据搬进 store
-const useStore = create((set) => ({
-	tasks: [],
-	loading: false,
-	error: null,
-	fetchTasks: async () => {
-		set({ loading: true });
-		try { set({ tasks: await api.list(), loading: false }); }
-		catch (e) { set({ error: e, loading: false }); }
-	},
-}));
-```
+下面这份零依赖严格 TypeScript 脚本 `demo-08-state-classifier-context-vs-store.ts` 直接实测本篇的两大核心结论：
 
-问题：
+1. **状态归属决策引擎**：输入任意业务状态特征（是否需可分享、是否来自后端、是否跨树共享、更新频率），自动输出它该放进 `url` / `server-query` / `context` / `zustand-store` / `local-state`；
+2. **手写微型 Zustand Selector Store 对比单一巨型 Context**：模拟 3 个组件（`UserHeader` 只看 `user`、`ThemeSwitch` 只看 `theme`、`Badge` 只看 `unread`）在 `unread` 连续更新 10 次期间的真实重渲染次数：
+   - 巨型 Context：`UserHeader` 和 `ThemeSwitch` 被迫陪跑重渲染 **10 次**（总浪费 20 次渲染）；
+   - Selector Store（基于 `Object.is(prevSlice, nextSlice)`）：`UserHeader` 和 `ThemeSwitch` 全程 **0 次**多余重渲染，只有 `Badge` 精准刷新 10 次！
 
-1. **缓存永不失效**：另一个页面改了数据，这里不知道；
-2. **重复请求**：三个组件同时挂载，发三次；
-3. **没有去重/重试/取消/后台刷新**：你要一个个补；
-4. **和 URL/分页耦合**：每个列表都要重写一套。
+保存为 `demo-08-state-classifier-context-vs-store.ts`，直接执行 `node demo-08-state-classifier-context-vs-store.ts`：
 
-而 Query 的模型是：**"这份数据由这个 key 标识，什么时候该刷新由 staleTime 决定"**：
+```ts
+// demo-08-state-classifier-context-vs-store.ts
+// 零依赖严格 TypeScript 实战：四类状态决策器 + Monolithic Context vs Selector Store 渲染计数实测
+import { strict as assert } from 'node:assert';
 
-```tsx
-const { data, isPending, error } = useQuery({
-	queryKey: ["tasks", { page, status }],
-	queryFn: () => api.list({ page, status }),
-	staleTime: 30_000,
+// ---------- 1. 四象限状态归属决策引擎 ----------
+interface StateDescriptor {
+  readonly name: string;
+  readonly mustSurviveRefreshOrShareUrl: boolean;
+  readonly sourceOfTruthIsBackend: boolean;
+  readonly sharedAcrossUnrelatedSubtrees: boolean;
+  readonly updateFrequency: 'low' | 'high';
+}
+
+type StateBucket = 'url-params' | 'server-query-cache' | 'react-context' | 'external-selector-store' | 'local-useState';
+
+function classifyState(desc: StateDescriptor): StateBucket {
+  if (desc.mustSurviveRefreshOrShareUrl) return 'url-params';
+  if (desc.sourceOfTruthIsBackend) return 'server-query-cache';
+  if (desc.sharedAcrossUnrelatedSubtrees) {
+    return desc.updateFrequency === 'high' ? 'external-selector-store' : 'react-context';
+  }
+  return 'local-useState';
+}
+
+assert.equal(
+  classifyState({ name: 'pageAndFilter', mustSurviveRefreshOrShareUrl: true, sourceOfTruthIsBackend: false, sharedAcrossUnrelatedSubtrees: true, updateFrequency: 'low' }),
+  'url-params',
+);
+assert.equal(
+  classifyState({ name: 'taskList', mustSurviveRefreshOrShareUrl: false, sourceOfTruthIsBackend: true, sharedAcrossUnrelatedSubtrees: true, updateFrequency: 'low' }),
+  'server-query-cache',
+);
+assert.equal(
+  classifyState({ name: 'theme', mustSurviveRefreshOrShareUrl: false, sourceOfTruthIsBackend: false, sharedAcrossUnrelatedSubtrees: true, updateFrequency: 'low' }),
+  'react-context',
+);
+assert.equal(
+  classifyState({ name: 'canvasCursorAndSelection', mustSurviveRefreshOrShareUrl: false, sourceOfTruthIsBackend: false, sharedAcrossUnrelatedSubtrees: true, updateFrequency: 'high' }),
+  'external-selector-store',
+);
+assert.equal(
+  classifyState({ name: 'deleteModalOpen', mustSurviveRefreshOrShareUrl: false, sourceOfTruthIsBackend: false, sharedAcrossUnrelatedSubtrees: false, updateFrequency: 'low' }),
+  'local-useState',
+);
+
+// ---------- 2. 对比：巨型 Context 全量广播 vs 手写微型 Zustand Selector Store ----------
+interface AppClientState {
+  readonly user: string;
+  readonly theme: 'light' | 'dark';
+  readonly unread: number;
+}
+
+class MonolithicContext<T> {
+  private value: T;
+  private consumers = new Set<() => void>();
+
+  constructor(initial: T) {
+    this.value = initial;
+  }
+
+  subscribe(onRender: () => void): void {
+    this.consumers.add(onRender);
+  }
+
+  setValue(next: T): void {
+    if (Object.is(this.value, next)) return;
+    this.value = next;
+    // Context 没有 selector：只要 value 引用变化，所有消费者全量重渲染！
+    for (const notify of this.consumers) notify();
+  }
+}
+
+class MiniSelectorStore<T> {
+  private state: T;
+  private subscribers = new Set<() => void>();
+
+  constructor(initial: T) {
+    this.state = initial;
+  }
+
+  getState(): T {
+    return this.state;
+  }
+
+  setState(updater: (prev: T) => T): void {
+    const next = updater(this.state);
+    if (Object.is(this.state, next)) return;
+    this.state = next;
+    for (const notify of this.subscribers) notify();
+  }
+
+  /** 按 selector 订阅：仅当选出的切片值经 Object.is 判定改变时才触发组件重渲染 */
+  subscribeSlice<S>(selector: (s: T) => S, onRender: (slice: S) => void): () => void {
+    let lastSlice = selector(this.state);
+    const check = () => {
+      const nextSlice = selector(this.state);
+      if (!Object.is(lastSlice, nextSlice)) {
+        lastSlice = nextSlice;
+        onRender(nextSlice);
+      }
+    };
+    this.subscribers.add(check);
+    return () => { this.subscribers.delete(check); };
+  }
+}
+
+const initialApp: AppClientState = { user: 'Alice', theme: 'light', unread: 0 };
+
+// 方案 A：全部塞进一个巨型 Context
+const bigCtx = new MonolithicContext(initialApp);
+const ctxRenders = { userHeader: 1, themeSwitch: 1, unreadBadge: 1 };
+bigCtx.subscribe(() => { ctxRenders.userHeader += 1; });
+bigCtx.subscribe(() => { ctxRenders.themeSwitch += 1; });
+bigCtx.subscribe(() => { ctxRenders.unreadBadge += 1; });
+
+// 方案 B：外部 Store + 精准 Selector
+const zustandLike = new MiniSelectorStore(initialApp);
+const storeRenders = { userHeader: 1, themeSwitch: 1, unreadBadge: 1 };
+zustandLike.subscribeSlice((s) => s.user, () => { storeRenders.userHeader += 1; });
+zustandLike.subscribeSlice((s) => s.theme, () => { storeRenders.themeSwitch += 1; });
+zustandLike.subscribeSlice((s) => s.unread, () => { storeRenders.unreadBadge += 1; });
+
+// 模拟连续收到 10 条未读消息（user 与 theme 完全没变！）
+let currentCtxVal = initialApp;
+for (let i = 1; i <= 10; i += 1) {
+  currentCtxVal = { ...currentCtxVal, unread: i };
+  bigCtx.setValue(currentCtxVal);
+  zustandLike.setState((s) => ({ ...s, unread: i }));
+}
+
+// 巨型 Context 导致不相关的 UserHeader 与 ThemeSwitch 各白白重渲染了 10 次！
+assert.deepEqual(ctxRenders, { userHeader: 11, themeSwitch: 11, unreadBadge: 11 });
+// Selector Store 零误伤：只有 UnreadBadge 精准刷新 10 次！
+assert.deepEqual(storeRenders, { userHeader: 1, themeSwitch: 1, unreadBadge: 11 });
+
+// 切换一次主题：仅 ThemeSwitch 精准重渲染 1 次
+zustandLike.setState((s) => ({ ...s, theme: 'dark' }));
+assert.deepEqual(storeRenders, { userHeader: 1, themeSwitch: 2, unreadBadge: 11 });
+
+console.log('✅ demo-08 全部断言通过：', {
+  ctxRenders,
+  storeRenders,
+  wastedRendersEliminated: (ctxRenders.userHeader - storeRenders.userHeader) + (ctxRenders.themeSwitch - storeRenders.themeSwitch),
 });
 ```
 
-改完之后 `invalidateQueries({ queryKey: ["tasks"] })`，所有相关列表自动刷新——**不需要手动同步任何 store**。这是 09 的主题。
+---
 
-## 状态设计的一个实操模板
-
-拿到需求先填这张表，填完再写代码：
-
-| 状态 | 类型 | 归属 | 备注 |
-|---|---|---|---|
-| `keyword` | URL | `useSearchParams` | 刷新/分享要保留 |
-| `page` | URL | 同上 | |
-| `taskList` | 服务端 | `useQuery(['tasks', {page, keyword}])` | |
-| `editingId` | 局部 | 列表页 `useState` | 只有本页用 |
-| `toast` | 全局 | Context（低频） | |
-| `sidebarOpen` | 全局 | Zustand 或 Context | 跨布局组件 |
-
-**这张表就是"状态树"**，也是 00 里第 1 条验收标准。"先画表再写组件"能省掉后面 80% 的返工。
-
-## 常见坑
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| 全站一起重渲染 | 单个 Context 装了大对象/高频值 | 拆分 Context，或换 selector 方案 |
-| store 里的数据和接口不一致 | 把服务端状态当客户端状态管 | 用 Query，别搬进 store |
-| 状态改了但列表不刷新 | 只更新了本地副本 | `invalidateQueries` |
-| Zustand 里写异步很乱 | 把请求逻辑塞进 store | 请求归 Query，store 只存 UI 状态 |
-| Context 里 value 每次新建 | 内联对象字面量 | `useMemo` |
-| 状态放太高层，父组件反复重渲染 | 状态提升过度 | 能下放就下放（02 规则 3） |
+| --- | --- | --- |
+| 修改一个角标计数，整个后台的表格和侧边栏都在闪动重渲染 | 把高频状态塞进了全站顶层大 Context | 按变化频率拆 Context，或迁移到 Zustand + 精准 Selector |
+| 用了 Zustand 却依然全页重渲染 | 写了 `const { count } = useStore()`（没传 selector，订阅了整个对象） | 改为 `const count = useStore((s) => s.count)`；多字段取切片用 `useShallow` |
+| Zustand selector 返回新对象 `(s) => ({ a: s.a, b: s.b })` 报死循环 | 每次返回新对象引用导致 `Object.is` 永不相等 | 拆成两次原始值 selector，或用 Zustand 内置 `useShallow` |
+| 详情页改了标题回到列表页还是旧标题 | 把后端接口数据拷进了全局 Store，失去了自动失效能力 | 后端数据迁出 Store 交由 TanStack Query，变更后 `invalidateQueries` |
+| 刷新浏览器页面后筛选条件、排序和页码全部丢失 | 把本该属于 URL 的状态错放进了 `useState` 或内存 Store | 列表筛选/分页/Tab 统一以 `useSearchParams` 为唯一真相源 |
+| Context 消费者报错 `Cannot destructure property of null` | 组件在对应 Provider 外被渲染（常见于单测或 Portal 错位） | 封装自定义消费 Hook，明确抛出带提示语的错误 |
 
-## 拦路的几道题
+---
 
-1. 一个后台有：登录用户、主题、当前页 tab、任务列表、筛选条件、弹窗开关。按四类归属填表，说明每个放哪。
-2. 为什么"把接口数据存进 Redux"通常是错的？列出至少三条你会因此多写的代码。
-3. 一个 Context 里同时放了 `user`（很少变）和 `draft`（每次输入都变），会有什么问题？给出两种改法。
-4. 用 Zustand 写一个 `useToastStore`，要求：任意组件能 `push`，只有一个组件渲染列表，且 `push` 引用稳定。
-5. 判断：小项目（10 个页面、3 人维护）需要 Redux 吗？说出你的判断依据。
+## 验收清单
 
-**自检标准**：第 1 题能明确把"任务列表"划给服务端状态、把"筛选条件"划给 URL；第 5 题能说出"看是否有跨页共享的客户端状态和审计需求，而不是看项目大小"。
+- [ ] 拿到新业务页时能先画出四象限状态表（URL / 服务端 / 客户端全局 / 局部），再动笔写组件
+- [ ] 能说出至少 3 条「不把后端接口数据塞进 Zustand/Redux」的工程原因
+- [ ] 清楚 Context 无 Selector 的广播代价，能熟练做「按频率拆分 Context」与「State / Dispatch 分离」
+- [ ] 写 Zustand 消费代码时始终传精准 Selector，绝不无参解构整个 Store，且知道 `useShallow` 防新对象死循环
+- [ ] 能根据团队规模、更新频率与审计需求在 Context / Zustand / Jotai / RTK 间做出克制选型
+- [ ] 成功在本地运行 `demo-08-state-classifier-context-vs-store.ts` 且全部断言通过
+
+---
+
+## 练习
+
+1. **真实页面状态四象限拆解**：一个 SaaS 任务看板包含：当前登录用户、浅/深色主题、搜索关键词、筛选状态、当前页码、任务列表数组、某行内联编辑草稿、删除确认弹窗开关、全局 Toast 队列。逐项归类到四象限并注明推荐工具。
+   **自检**：搜索词/筛选/页码归 URL；登录用户与任务列表归 TanStack Query；主题与全局 Toast 归 Context/Zustand；编辑草稿与删除弹窗归局部 `useState`。
+2. **拆分过载 Context**：一个 `AppContext` 同时包含 `user`、`theme` 和高频变化的 `activeTooltipPos`。说明为什么移动鼠标会拖垮全站，并给出拆解后的两套方案。
+   **自检**：方案 A 把 `activeTooltipPos` 下放回局部组件或迁进 Zustand；方案 B 把 `user` 与 `theme` 按变化频率拆成独立 Context 并对复合对象使用 `useMemo`。
+3. **实现 `useToastStore`**：用 Zustand 写出一个全局提示队列 Store（支持 `push`、`dismiss`、`clear`），要求任意触发按钮调用 `push` 时，按钮自身**绝不**因为 Toast 列表变化而重渲染。
+   **自检**：按钮组件通过 `const push = useToastStore((s) => s.push)` 订阅稳定 action，连续推 5 条 Toast 期间按钮组件的 `console.count` 保持为 `1`。
+4. **验证多字段切片浅比较**：在 `demo-08-state-classifier-context-vs-store.ts` 的 `MiniSelectorStore` 中新增一个 `subscribeShallow`（模拟 Zustand `useShallow`），验证选择 `{ user, theme }` 在 `unread` 变化 10 次时触发 `0` 次重渲染。
+   **自检**：运行 `node demo-08-state-classifier-context-vs-store.ts` 新增断言全部通过，退出码为 `0`。
 
 ## 下一步
 
-状态归好类，其中最大的一块是"服务端状态"。09 讲 TanStack Query：`queryKey` 怎么设计、乐观更新怎么回滚、取消与并发怎么处理。
+四类状态里分量最重、线上 Bug 最多的就是**服务端状态**。下一篇深入工业级标准方案 TanStack Query：**`queryKey` 层级缓存设计、SWR 后台刷新与 `staleTime`/`gcTime` 机制、并发去重、以及失败可回滚的乐观更新**——进入 [09 · 数据请求与缓存](/blog/posts/react-roadmap-09-data-fetching/)。

@@ -1,298 +1,395 @@
 ---
 title: '18 · React 19 与 Server Components：Actions、乐观更新与流式心智'
 published: 2026-11-05T16:00:00+08:00
-description: '毕业项目之后的进阶篇：讲清 React 19 的 Actions、useActionState、useOptimistic、use 与 ref 变化，再建立 Server Components 的心智模型——服务端/客户端边界、序列化、Server Actions、流式渲染与常见水合坑。'
+updated: 2026-12-18
+description: '深入 React 19 核心原语与 RSC 架构边界：Actions / useActionState / useFormStatus / useOptimistic 自动回滚机制、Server 与 Client 模块图边界及序列化契约、Server Actions 安全鉴权与 revalidate、Suspense 分块流式渲染，以及 React 18 到 19 升级清单。'
 tags: [React, React19, RSC, ServerComponents, 并发, Nextjs]
 category: React学习路线
 draft: false
 ---
 
 > [!NOTE]
-> 前 17 篇把 React 的组件、Hooks、状态、性能、测试与工程实战走完了，基线是 React 18 的心智。
-> 但 19 与 RSC 改变了「数据从哪来、表单怎么提交、代码跑在哪一端」这三件事——不理解边界，
-> 写出来的「服务端组件」只会变成「把 useEffect 搬到服务端」的伪优化。这一篇补上这块。
+> 前 17 篇已经带你走完了完整的 React 现代 SPA 工程闭环。但 **React 19 + React Server Components（RSC）** 彻底重塑了前端架构的三件事：**数据从哪一端取、表单变更怎么闭环、哪些代码永远不需要发给浏览器**。如果没把「服务端/客户端边界」与「跨边界序列化协议」想明白，写出来的 RSC 很容易退化成「给每个文件顶上都顺手贴 `"use client"`」的伪升级。这一篇把 React 19 新原语与 RSC 全栈心智一次打穿。
 
-## 1. React 19 带来的四个新原语
+---
 
-| 原语 | 解决什么 | 替代了什么 |
-| :-- | :-- | :-- |
-| Actions（`<form action={fn}>`） | 表单提交与 pending/错误状态 | 手写 `onSubmit + loading` |
-| `useActionState` | 把 action 结果与 pending 接进组件 | 一堆 `useState` |
-| `useOptimistic` | 提交未完成时先展示预期结果 | 手动回滚的本地副本 |
-| `use(promise)` | 在渲染中读取 Promise/Context | `useEffect + loading` 取数 |
+## 1. React 19 带来的核心原语全景
 
-另外还有：`ref` 可以直接作为 prop（不再需要 `forwardRef`）、ref 回调支持清理函数、`<title>/<meta>` 可写在组件里自动提升到 `<head>`、`useFormStatus` 读取父表单状态。
+| 新原语 / 变化 | 解决的核心痛点 | 取代了哪些旧样板 |
+| --- | --- | --- |
+| **Actions（`<form action={fn}>` + 异步 `startTransition`）** | 统一表单与异步提交的过渡调度、错误冒泡与渐进增强 | 手写 `e.preventDefault()` + 一堆 `isSubmitting` / `error` state |
+| **`useActionState(action, initialState)`** | 把「最新返回结果 + 包装后 action + 当前 `isPending`」收进单条 Hook | 分散的 `useState` 管理提交态与结果回显 |
+| **`useFormStatus()`**（`react-dom`） | 让深层提交按钮组件直接读取外层 `<form>` 的 `pending` 状态 | 层层透传 `isSubmitting` prop |
+| **`useOptimistic(source, reducer)`** | 提交期间先渲染乐观临时态，异步结束自动收敛到真实源（失败自动回滚！） | 手动备份快照、手写 `catch` 回滚 |
+| **`use(promise \| Context)`** | 在渲染体中读取稳定 Promise（联动 Suspense）或在 `if` 分支内条件读 Context | 繁琐的 `useEffect` 拉数与顶层限制 |
+| **`ref` 直接作为普通 prop + Ref 清理函数** | 消除组件封装层的 `forwardRef` 样板，支持 `ref={(el) => () => cleanup()}` | `React.forwardRef`、`defaultProps`（已移除） |
 
-## 2. Actions：表单提交的新写法
+---
 
-```tsx
-// React 19：action 可以是同步/异步函数
-async function createTask(formData: FormData) {
-  "use server";                     // 在 RSC 环境里：这是 Server Action
-  const title = String(formData.get("title") ?? "").trim();
-  if (!title) throw new Error("标题不能为空");
-  await db.task.create({ data: { title } });
-  revalidatePath("/tasks");
-}
-
-export function NewTaskForm() {
-  return (
-    <form action={createTask}>
-      <input name="title" placeholder="新任务" />
-      <button type="submit">添加</button>
-    </form>
-  );
-}
-```
-
-`<form action>` 的好处：
-
-- 浏览器原生提交路径，**没有 JS 时也能工作**（渐进增强）；
-- 提交期间可以用 `useFormStatus()` 读 pending；
-- 错误由最近的 `error.tsx`/错误边界接住，不用每个表单各写一套。
+## 2. Actions、`useActionState` 与 `useOptimistic` 协同实战
 
 ```tsx
 "use client";
+import { useActionState, useOptimistic } from "react";
 import { useFormStatus } from "react-dom";
+import { createTaskAction, type ActionResult } from "@/app/actions";
 
 function SubmitButton() {
-  const { pending } = useFormStatus();   // 必须在 <form> 的子组件里调用
-  return <button disabled={pending}>{pending ? "提交中…" : "添加"}</button>;
-}
-```
-
-## 3. `useActionState`：结果、错误与 pending 一次拿到
-
-```tsx
-"use client";
-import { useActionState } from "react";
-
-type State = { ok: boolean; message: string };
-
-async function saveAction(_prev: State, formData: FormData): Promise<State> {
-  "use server";
-  const title = String(formData.get("title") ?? "").trim();
-  if (!title) return { ok: false, message: "标题不能为空" };
-  await db.task.create({ data: { title } });
-  return { ok: true, message: "已创建" };
-}
-
-export function TaskForm() {
-  const [state, action, pending] = useActionState(saveAction, { ok: true, message: "" });
+  // 关键限制：useFormStatus 必须在 <form> 的子组件中调用，不能与 <form> 写在同一个组件函数里！
+  const { pending } = useFormStatus();
   return (
-    <form action={action}>
-      <input name="title" />
-      <button disabled={pending}>{pending ? "保存中…" : "保存"}</button>
-      {state.message && <p data-ok={state.ok}>{state.message}</p>}
-    </form>
+    <button type="submit" disabled={pending}>
+      {pending ? "保存中…" : "添加任务"}
+    </button>
   );
 }
-```
 
-要点：
-
-- action 的签名是 `(prevState, formData) => newState`；
-- 返回值会作为下一次渲染的 `state`，**不要用副作用改全局变量**；
-- `pending` 是本次提交的 loading，比手动 `useState` 更可靠（自动处理并发提交）。
-
-## 4. `useOptimistic`：先给用户看到结果
-
-```tsx
-"use client";
-import { useOptimistic } from "react";
-
-export function TodoList({ todos, addTodo }: {
-  todos: { id: string; title: string; done: boolean }[];
-  addTodo: (title: string) => Promise<void>;
-}) {
-  const [optimistic, addOptimistic] = useOptimistic(
-    todos,
-    (current, newTitle: string) => [...current, { id: `tmp-${newTitle}`, title: newTitle, done: false }],
+export function TaskActionPanel({ serverTasks }: { readonly serverTasks: readonly { id: string; title: string }[] }) {
+  const [optimisticTasks, addOptimistic] = useOptimistic(
+    serverTasks,
+    (current, newTitle: string) => [
+      { id: `optimistic-${newTitle}`, title: `${newTitle}（同步中…）` },
+      ...current,
+    ],
   );
 
-  async function action(formData: FormData) {
-    const title = String(formData.get("title") ?? "").trim();
-    if (!title) return;
-    addOptimistic(title);          // 立刻显示
-    await addTodo(title);          // 失败会抛错，React 自动回滚
-  }
+  const [state, formAction] = useActionState<ActionResult, FormData>(
+    async (prevState, formData) => {
+      const title = String(formData.get("title") ?? "").trim();
+      if (!title) return { ok: false, message: "标题不能为空" };
+      // 1. 乐观插入临时行，用户 0ms 看到反馈
+      addOptimistic(title);
+      // 2. 调用 Server Action；若失败返回错误或抛错，React 自动丢弃临时层回到 serverTasks！
+      return createTaskAction(prevState, formData);
+    },
+    { ok: true, message: "" },
+  );
 
   return (
-    <>
-      <ul>{optimistic.map((t) => <li key={t.id}>{t.title}</li>)}</ul>
-      <form action={action}>
-        <input name="title" />
-        <button>添加</button>
+    <section>
+      <form action={formAction}>
+        <input name="title" placeholder="输入新任务…" />
+        <SubmitButton />
+        {!state.ok ? <p role="alert">{state.message}</p> : null}
       </form>
-    </>
+      <ul>
+        {optimisticTasks.map((t) => (
+          <li key={t.id}>{t.title}</li>
+        ))}
+      </ul>
+    </section>
   );
 }
 ```
 
-`useOptimistic` 只负责「临时展示」：**服务端数据回来后，以真实 props 为准**。不要把它当本地状态源长期使用。
+为什么 `useOptimistic` 比手工回滚干净得多？因为 **`optimisticTasks` 本质上是 `serverTasks` 上面叠加的一层临时派生覆层**：只要异步 Action 结束，临时覆层自动撤销——成功时 `serverTasks` 已经通过 `revalidatePath` 刷新成含真实 ID 的新数组，用户无缝看到最终数据；失败时 `serverTasks` 没变，界面自动回弹到操作前状态，零残留！
 
-## 5. `use(promise)`：把 Suspense 用起来
+---
 
-```tsx
-import { use } from "react";
+## 3. Server Components（RSC）核心心智：模块边界与序列化契约
 
-// 注意：promise 必须来自「缓存/预取」，不能在每次渲染里新建
-function Comments({ commentsPromise }: { commentsPromise: Promise<Comment[]> }) {
-  const comments = use(commentsPromise);
-  return <ul>{comments.map((c) => <li key={c.id}>{c.body}</li>)}</ul>;
-}
+先把一个最常混淆的概念彻底拆开：**RSC ≠ 传统 SSR**。传统 SSR 只是把**客户端组件**在服务器先拼成首屏 HTML，随后依然要把整套组件 JS（连同依赖的 Markdown 解析器、日期库）全部发给浏览器水合；而 **Server Component 的代码和依赖永远只运行在服务端，0 字节进入浏览器 JS Bundle！**
 
-export default function Page() {
-  return (
-    <Suspense fallback={<p>加载评论…</p>}>
-      <Comments commentsPromise={getComments()} />
-    </Suspense>
-  );
-}
-```
+| 能力维度 | Server Component（默认） | Client Component（`"use client"`） |
+| --- | --- | --- |
+| **执行环境** | 仅服务端（产出 RSC Payload 流） | 服务端预渲染 HTML + 浏览器水合与交互 |
+| **进入客户端 JS 体积** | **0 KB**（大型解析器、ORM 零负担） | 计入浏览器 Bundle |
+| **直连数据库 / 读私密环境变量** | ✅ 原生支持，支持 `async function` 直接 `await` | ❌ 严禁 |
+| **使用 `useState` / `useEffect` / 浏览器事件** | ❌ 不可用 | ✅ 交互主场 |
 
-**最大的坑**：`use(fetch(...))` 直接写在组件体内，每次渲染都会发新请求并永久挂起。Promise 必须由缓存层（React `cache`、路由 loader、或 Server Component）提供稳定引用。
+### 三条铁打的跨边界架构规则
 
-`use` 也可以读 Context，且可以在条件语句里调用（与 Hooks 不同）：
+1. **`"use client"` 划定的是「模块图网络边界」，不是组件标签**：一旦你在 `layout.tsx` 顶上写了 `"use client"`，它 `import` 的所有子组件都会被一并拖进客户端 Bundle！正确姿势是**把 `"use client"` 尽量下推到最小交互叶子节点**（例如只把「点赞按钮」「搜索框」做成客户端组件，外层列表和正文全留给服务端组件）。
+2. **Client Component 不能直接 `import` Server Component，但可以接收它作为 `children` 插槽**：
+   ```tsx
+   // ✅ 正确组合（在 Server Component 页面里装配）：
+   // ModalShell 是 "use client"，而 HeavyMarkdownArticle 是 Server Component（0KB 进浏览器！）
+   <ModalShell>
+     <HeavyMarkdownArticle postId={id} />
+   </ModalShell>
+   ```
+3. **跨越 Server → Client 边界的 Props 必须满足 RSC 序列化协议**：
+   - ✅ 允许：原始值（`string` / `number` / `boolean` / `null` / `undefined`）、纯对象、数组、React Element（`children`）、Promise（配合客户端 `use()` 流式消费）、以及带 `"use server"` 标记的 Server Action 引用。
+   - ❌ 禁止：普通 JS 函数、类实例、`Symbol`、`WeakMap`、DOM 节点（`Date`/`Map`/`Set` 在不同框架边界常受限，生产推荐一律转为 ISO 字符串或纯数组传递）。
 
-```tsx
-function Status() {
-  const theme = use(ThemeContext);
-  return <span>{theme}</span>;
-}
-```
+---
 
-## 6. Server Components：先把边界想清楚
+## 4. Server Actions 安全铁律与 Suspense 分块流式渲染
 
-| | Server Component（默认） | Client Component（`"use client"`） |
-| :-- | :-- | :-- |
-| 运行位置 | 服务器 | 浏览器（也在服务端预渲染） |
-| 能否用 state/effect/事件 | ❌ | ✅ |
-| 能否直连数据库/读密钥 | ✅ | ❌ |
-| 是否打进 bundle | ❌ | ✅ |
-| 能否 `await` 数据 | ✅（组件可以是 async） | ❌（用 `use`/Effect/库） |
+### Server Action 安全四原则
 
-```tsx
-// app/tasks/page.tsx —— 默认就是 Server Component
-import { db } from "@/lib/db";
-import { TaskList } from "./task-list";     // Client Component
+`"use server"` 函数在编译后本质上就是一个**对外公开可被 `curl` 直接调用的 HTTP POST 端点**！千万别因为调用写法长得像本地函数就放松警惕：
 
-export default async function TasksPage() {
-  const tasks = await db.task.findMany({ orderBy: { id: "desc" } });
-  return (
-    <main>
-      <h1>任务</h1>
-      <TaskList initialTasks={tasks} />
-    </main>
-  );
-}
-```
-
-```tsx
-// task-list.tsx
-"use client";
-import { useState } from "react";
-
-export function TaskList({ initialTasks }: { initialTasks: Task[] }) {
-  const [tasks, setTasks] = useState(initialTasks);
-  // 交互、筛选、乐观更新都在这里
-  return <ul>{tasks.map((t) => <li key={t.id}>{t.title}</li>)}</ul>;
-}
-```
-
-**边界规则**：
-
-- `"use client"` 是**模块级**指令：该文件及其 import 的组件都会进入客户端图；
-- Client Component **可以**接收 Server Component 作为 `children`（React 允许「服务端渲染的树」作为客户端组件的插槽），但**不能**直接 import 一个 Server Component；
-- 从 Server 传给 Client 的 props 必须可序列化：`string/number/boolean/null/array/plain object`，**不能传函数、Date、Map、Set、类实例、Symbol**（Server Action 是例外：函数引用会被编译成可调用句柄）。
-
-## 7. Server Actions 与数据变更
-
-```tsx
+```ts
 // app/actions.ts
 "use server";
-
 import { revalidatePath } from "next/cache";
 
-export async function toggleTask(id: string, done: boolean) {
-  const user = await requireUser();          // 身份在服务端取，不信任客户端传
-  await db.task.update({ where: { id, userId: user.id }, data: { done } });
+export async function toggleTaskAction(taskId: string, nextDone: boolean) {
+  // 1. 服务端独立校验当前登录会话（绝不相信客户端传来的 userId！）
+  const sessionUser = await requireAuthenticatedUser();
+  // 2. 服务端严格校验入参类型与范围
+  if (typeof taskId !== "string" || taskId.length === 0 || typeof nextDone !== "boolean") {
+    throw new Error("非法参数");
+  }
+  // 3. 数据库更新必须带资源归属条件（防越权 IDOR）
+  const updated = await db.task.updateMany({
+    where: { id: taskId, ownerId: sessionUser.id },
+    data: { done: nextDone },
+  });
+  if (updated.count === 0) throw new Error("无权操作或任务不存在");
+  // 4. 必须失效对应缓存，否则 RSC 页面不会刷新！
   revalidatePath("/tasks");
 }
 ```
 
-```tsx
-"use client";
-import { toggleTask } from "@/app/actions";
+### 流式渲染（Streaming SSR）：Suspense 边界决定首字节到渐进呈现的节奏
 
-<button onClick={() => toggleTask(task.id, !task.done)}>
-  {task.done ? "取消" : "完成"}
-</button>
-```
+传统全量 SSR 必须等页面上最慢的那个 3 秒 SQL 查询全部结束，才吐出第一个字节 HTML（TTFB = 3s）。借助 RSC + 多个独立 `<Suspense>` 边界，服务器先在 20ms 内把导航壳、标题和骨架屏立刻流式冲刷给浏览器，随后慢区块（推荐流、统计卡片）各自查询完后通过同一 HTTP 连接分段追加 `<script>` 就地替换对应骨架——用户 20ms 就能开始阅读与交互！
 
-安全要点：
+---
 
-1. **Action 就是公开的 HTTP 端点**，必须自己做鉴权与参数校验；
-2. 不要相信客户端传来的 `userId/tenantId`，从会话里取；
-3. 变更后调用 `revalidatePath`/`revalidateTag`，否则页面还是旧数据；
-4. 长时间任务不要塞进 Action，转后台任务并返回任务 id。
+## 5. 实战脚本：React 19 乐观 Action 自动回滚 + RSC 序列化边界校验 + Server Action 安全门禁 + 流式分块模拟
 
-## 8. 流式渲染：Suspense 不是装饰
+下面这份零依赖严格 TypeScript 脚本 `demo-18-react19-actions-rsc-boundary.ts` 完整验证了 React 19 与 RSC 最核心的四条架构防线：
 
-```tsx
-export default function Dashboard() {
-  return (
-    <div>
-      <Header />
-      <Suspense fallback={<StatsSkeleton />}>
-        <SlowStats />          {/* 服务端 await 3s，不阻塞 Header 与下面的内容 */}
-      </Suspense>
-      <Suspense fallback={<FeedSkeleton />}>
-        <SlowFeed />
-      </Suspense>
-    </div>
-  );
+1. **`useOptimistic` + `useActionState` 自动回滚模拟器**：提交瞬间临时覆层立刻展示新任务；模拟 Server Action 抛错后临时覆层自动消失回到权威 `serverTasks`，成功并 `revalidatePath` 后无缝对齐真实数据；
+2. **RSC 跨边界 Props 序列化校验器**：放行原始值、纯对象、数组与标记为 `SERVER_ACTION` 的函数句柄，精准拦截普通回调闭包、`Symbol`、类实例以及未转化的 `Date`/`Map`；
+3. **Server Action 鉴权 + 防越权 IDOR + Revalidate 门禁**：验证未登录 401、越权改别人任务 403、合法修改后 `revalidatedPaths` 精准记录 `/tasks`；
+4. **多 Suspense 边界流式 HTML 时间线模拟器**：对比「全页阻塞 SSR（TTFB = 3,000ms）」与「双 Suspense 流式输出（TTFB = 20ms，快区块 200ms 到达，慢区块 1,500ms 到达）」。
+
+保存为 `demo-18-react19-actions-rsc-boundary.ts`，执行 `node demo-18-react19-actions-rsc-boundary.ts`：
+
+```ts
+// demo-18-react19-actions-rsc-boundary.ts
+// 零依赖严格 TypeScript 实战：useOptimistic 自动回滚 + RSC 序列化校验 + Server Action 安全门禁 + 流式分块
+import { strict as assert } from 'node:assert';
+
+// ---------- 1. useOptimistic + Server Action 自动回滚模拟 ----------
+interface TaskRecord {
+  readonly id: string;
+  readonly title: string;
+  readonly ownerId: string;
+  readonly done: boolean;
 }
+
+class OptimisticActionRunner {
+  private serverTasks: TaskRecord[];
+  private pendingOverlay: TaskRecord | null = null;
+
+  constructor(initial: TaskRecord[]) {
+    this.serverTasks = initial;
+  }
+
+  /** 对外渲染视图：有未完成 Action 时叠加乐观临时层，否则展示权威 serverTasks */
+  getVisibleTasks(): readonly TaskRecord[] {
+    return this.pendingOverlay ? [this.pendingOverlay, ...this.serverTasks] : this.serverTasks;
+  }
+
+  async runCreateAction(
+    title: string,
+    serverExecute: (title: string) => Promise<TaskRecord>,
+  ): Promise<{ readonly ok: boolean; readonly optimisticCountDuringFlight: number; readonly error?: string }> {
+    // 1. 立刻叠加乐观临时行
+    this.pendingOverlay = { id: 'tmp-optimistic', title, ownerId: 'u1', done: false };
+    const optimisticCountDuringFlight = this.getVisibleTasks().length;
+
+    try {
+      const created = await serverExecute(title);
+      // 2. 服务端成功 + revalidate：更新权威数据源
+      this.serverTasks = [created, ...this.serverTasks];
+      return { ok: true, optimisticCountDuringFlight };
+    } catch (err) {
+      // 失败时不碰 serverTasks，finally 撤掉 overlay 即自动回滚！
+      return {
+        ok: false,
+        optimisticCountDuringFlight,
+        error: err instanceof Error ? err.message : '提交失败',
+      };
+    } finally {
+      this.pendingOverlay = null;
+    }
+  }
+}
+
+const runner = new OptimisticActionRunner([{ id: 't1', title: '初始任务', ownerId: 'u1', done: false }]);
+
+// 场景 A：服务端失败 → 期间 UI 立刻变 2 条，失败后自动回滚回 1 条！
+const failedRes = await runner.runCreateAction('会失败的任务', async () => {
+  throw new Error('DB timeout');
+});
+assert.equal(failedRes.ok, false);
+assert.equal(failedRes.optimisticCountDuringFlight, 2);
+assert.equal(runner.getVisibleTasks().length, 1);
+assert.equal(runner.getVisibleTasks()[0]!.id, 't1');
+
+// 场景 B：服务端成功 → 临时 id 无缝替换为真实 DB id
+const okRes = await runner.runCreateAction('升级 React 19', async (t) => ({
+  id: 'db-202',
+  title: t,
+  ownerId: 'u1',
+  done: false,
+}));
+assert.equal(okRes.ok, true);
+assert.equal(runner.getVisibleTasks().length, 2);
+assert.equal(runner.getVisibleTasks()[0]!.id, 'db-202');
+
+// ---------- 2. RSC 跨边界 Props 序列化协议校验器 ----------
+const SERVER_ACTION_TAG = Symbol.for('react.server.reference');
+
+function markServerAction<F extends (...args: never[]) => unknown>(fn: F): F {
+  return Object.assign(fn, { $$typeof: SERVER_ACTION_TAG });
+}
+
+function validateRscProps(props: Record<string, unknown>, pathPrefix = 'props'): readonly string[] {
+  const errors: string[] = [];
+
+  function walk(val: unknown, path: string): void {
+    if (val === null || val === undefined) return;
+    const t = typeof val;
+    if (t === 'string' || t === 'number' || t === 'boolean') return;
+    if (t === 'symbol') {
+      errors.push(`${path}: Symbol 无法跨 RSC 边界序列化`);
+      return;
+    }
+    if (t === 'function') {
+      if ((val as { $$typeof?: unknown }).$$typeof === SERVER_ACTION_TAG) {
+        return; // Server Action 引用是唯一允许跨边界传递的函数句柄！
+      }
+      errors.push(`${path}: 普通函数无法从 Server Component 传给 Client Component，请改用 Server Action`);
+      return;
+    }
+    if (val instanceof Date || val instanceof Map || val instanceof Set) {
+      errors.push(`${path}: 请将 ${val.constructor.name} 转换为 ISO 字符串或纯数组后再跨边界传递`);
+      return;
+    }
+    if (Array.isArray(val)) {
+      val.forEach((item, idx) => walk(item, `${path}[${idx}]`));
+      return;
+    }
+    const proto = Object.getPrototypeOf(val);
+    if (proto !== Object.prototype && proto !== null) {
+      errors.push(`${path}: 自定义类实例 (${(val as object).constructor.name}) 不可直接跨 RSC 边界传递`);
+      return;
+    }
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      walk(v, `${path}.${k}`);
+    }
+  }
+
+  walk(props, pathPrefix);
+  return errors;
+}
+
+class UserModel {
+  public readonly name = 'Alice';
+}
+
+const badRscProps = {
+  onClick: () => {},            // ❌ 普通函数
+  createdAt: new Date(),        // ❌ Date 对象
+  model: new UserModel(),       // ❌ 类实例
+  tag: Symbol('internal'),      // ❌ Symbol
+};
+assert.equal(validateRscProps(badRscProps).length, 4);
+
+const goodRscProps = {
+  initialTasks: [{ id: 't1', title: '文档', createdAt: '2026-12-18T00:00:00Z' }],
+  onToggleAction: markServerAction(async () => {}),
+};
+assert.equal(validateRscProps(goodRscProps).length, 0);
+
+// ---------- 3. Server Action 鉴权 + 防 IDOR 越权 + Revalidate ----------
+class ServerActionGateway {
+  private readonly db = new Map<string, TaskRecord>([
+    ['t1', { id: 't1', title: 'Alice的任务', ownerId: 'alice', done: false }],
+    ['t2', { id: 't2', title: 'Bob的任务', ownerId: 'bob', done: false }],
+  ]);
+  public readonly revalidatedPaths: string[] = [];
+
+  toggleTask(sessionUserId: string | null, taskId: string, nextDone: boolean): { readonly status: number } {
+    if (!sessionUserId) return { status: 401 };
+    const existing = this.db.get(taskId);
+    if (!existing || existing.ownerId !== sessionUserId) {
+      return { status: 403 }; // 防越权：仅允许操作本人资源
+    }
+    this.db.set(taskId, { ...existing, done: nextDone });
+    this.revalidatedPaths.push('/tasks');
+    return { status: 200 };
+  }
+}
+
+const gateway = new ServerActionGateway();
+assert.equal(gateway.toggleTask(null, 't1', true).status, 401);     // 未登录拦截
+assert.equal(gateway.toggleTask('alice', 't2', true).status, 403);  // Alice 试图改 Bob 的任务 → 越权拦截！
+assert.equal(gateway.toggleTask('alice', 't1', true).status, 200);  // 合法本人操作放行
+assert.deepEqual(gateway.revalidatedPaths, ['/tasks']);
+
+// ---------- 4. 对比全页阻塞 SSR vs 多边界流式渲染 TTFB ----------
+function compareStreamingTimeline(shellMs: number, statsMs: number, feedMs: number): {
+  readonly blockingTtfbMs: number;
+  readonly streamingTtfbMs: number;
+  readonly chunkOrder: readonly { readonly chunk: string; readonly atMs: number }[];
+} {
+  const blockingTtfbMs = shellMs + Math.max(statsMs, feedMs);
+  const streamingTtfbMs = shellMs;
+  const chunkOrder = [
+    { chunk: 'shell+skeletons', atMs: shellMs },
+    { chunk: 'stats', atMs: shellMs + statsMs },
+    { chunk: 'feed', atMs: shellMs + feedMs },
+  ].sort((a, b) => a.atMs - b.atMs);
+  return { blockingTtfbMs, streamingTtfbMs, chunkOrder };
+}
+
+const timeline = compareStreamingTimeline(20, 1500, 200);
+assert.equal(timeline.blockingTtfbMs, 1520);
+assert.equal(timeline.streamingTtfbMs, 20); // 首字节提前 1.5 秒到达浏览器！
+assert.deepEqual(
+  timeline.chunkOrder.map((c) => c.chunk),
+  ['shell+skeletons', 'feed', 'stats'],
+);
+
+console.log('✅ demo-18 全部断言通过：useOptimistic 自动回滚、RSC 序列化门禁、Server Action 防越权与流式渲染时间线均验证完成');
 ```
 
-关键理解：**Suspense 边界决定「哪一块可以晚到」**。整页一个大 Suspense，等于没有流式；合理拆成多个，首屏框架先到，慢区块逐步替换 fallback。
+---
 
-## 9. 常见坑
+## 常见坑速查表
 
-| 坑 | 现象 | 处理 |
-| :-- | :-- | :-- |
-| Promise 每次渲染新建 | `use` 永久挂起 / 请求风暴 | 用 `cache()`、路由 loader 或服务端生成 |
-| 把函数传给 Client | 序列化报错 | 改用 Server Action，或把交互下沉到客户端 |
-| 传 `Date`/`Map` 给 Client | props 反序列化失败 | 序列化成 ISO 字符串/数组 |
-| 在 Server 组件里用 `useState` | 编译/运行报错 | 拆出 Client 组件 |
-| 在 Client 里读密钥 | 变量被打进 bundle | 只在 Server 代码/Server Action 里读 |
-| 忘了 revalidate | 提交成功但列表不变 | `revalidatePath` / `revalidateTag` |
-| Action 无鉴权 | 越权修改 | 服务端校验会话与资源归属 |
-| 一个 Suspense 包全页 | 首屏仍被最慢请求拖住 | 按区块拆边界 |
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 在 `<form>` 所在同一个组件里调用 `useFormStatus()`，结果 `pending` 永远是 `false` | `useFormStatus` 只读取**父级** `<form>` 的提交状态，不读取自身渲染出的 `<form>` | 把提交按钮拆成独立子组件 `<SubmitButton />` 放进 `<form>` 内部 |
+| 给 Server Component 传给 Client Component 的 props 里塞了 `onClick` 或 `Date` 报序列化错误 | 普通函数和类实例无法跨 RSC 边界序列化 | 回调改用 `"use server"` Server Action 或下沉进客户端组件；`Date` 转 ISO 字符串 |
+| 在顶层 `layout.tsx` 顶部写了 `"use client"` 导致首屏 JS 体积暴涨 | `"use client"` 是模块图入口指令，会把其导入的整棵子树全部打进浏览器包 | 下推 `"use client"` 到最小交互叶子，布局壳通过 `children` 插槽接收 Server Components |
+| 调用 Server Action 成功改库，但页面列表依然显示旧数据 | 忘了在 Action 末尾调用 `revalidatePath` 或 `revalidateTag` | 每次写操作成功后按路径或标签精准失效服务端路由缓存 |
+| Server Action 直接接收客户端传来的 `userId` 参数更新数据库 | 误把 Server Action 当内网私有函数，实际它是公开 HTTP POST 接口 | 服务端必须独立读取 Session 校验身份与资源归属，且严格校验全部入参 |
+| 全页只包了一个顶层 `<Suspense>`，开启流式渲染后 TTFB 依然卡 3 秒 | 慢查询没有被拆进独立的局部 Suspense 边界 | 将快区块（壳、正文）留在外层，为每个慢区块单独套 `<Suspense fallback={<Skeleton />}>` |
 
-## 10. 迁移检查清单（React 18 → 19）
+---
 
-- [ ] 移除 `forwardRef`：`ref` 现在可作为普通 prop；ref 回调支持返回清理函数。
-- [ ] 字符串 ref（`ref="node"`）与函数组件上的 `defaultProps` 已移除，改成 `ref` 回调与默认参数。
-- [ ] `propTypes` 被忽略，类型交给 TypeScript。
-- [ ] 检查错误边界：Actions 抛错会走最近的 error boundary，确认有兜底 UI。
-- [ ] 服务端与客户端边界梳理：哪些组件需要 `"use client"`，哪些只是被误标。
-- [ ] 所有 Action 加鉴权、参数校验与 revalidate。
-- [ ] 为慢区块补 Suspense 边界与骨架。
+## 验收清单
 
-## 小结
+- [ ] 熟悉 React 19 核心原语：`Actions`、`useActionState`、`useFormStatus`（须在子组件内调用）、`useOptimistic`、`use()` 与普通 `ref` prop
+- [ ] 能清楚分辨 RSC 与传统 SSR 的本质区别（0KB 浏览器 Bundle vs 全量水合）
+- [ ] 遵守「`"use client"` 下推到最小叶子 + `children` 插槽组合 Server Components」的模块边界规范
+- [ ] 掌握 RSC 跨边界序列化白名单，不传普通函数、类实例或 `Symbol`，日期转 ISO 字符串
+- [ ] 所有 Server Action 均在服务端独立完成会话鉴权、防越权校验、入参校验与 `revalidatePath`/`revalidateTag`
+- [ ] 能用多块 `<Suspense>` 边界设计流式渲染骨架，并对照完成 React 18 → 19 迁移清理（移 `forwardRef`/`defaultProps`）
+- [ ] 成功在本地运行 `demo-18-react19-actions-rsc-boundary.ts` 且全部断言通过
 
-- React 19 把「表单提交 + pending + 错误 + 乐观更新」收敛成 Actions 四件套；
-- `use(promise)` 让 Suspense 变成取数手段，但 Promise 必须稳定，否则会挂起；
-- RSC 的关键不是「服务端渲染」，而是**边界**：服务端拿数据与密钥，客户端管交互；
-- 跨边界 props 必须可序列化，函数只能以 Server Action 的形式过去；
-- 流式的粒度由 Suspense 边界决定，整页一个边界等于没做。
+---
 
 ## 练习
 
-1. 用 `useActionState` 实现一个带字段级错误（标题、优先级）的表单，提交失败时保留用户输入。
-2. 用 `useOptimistic` 实现任务勾选：先本地勾上，服务端失败后回滚，并给出错误提示。
-3. 把「列表页 + 详情页」改成 Server Components：列表直连数据库、详情用 `use(promise)` + Suspense，客户端只保留「收藏」按钮。
-4. 写一个 Server Action：修改任务并 `revalidatePath`，再故意去掉 revalidate，观察列表不更新的现象。
-5. 构造一个错误：把 `Date` 对象作为 props 传给 Client Component，记录报错信息，并改成 ISO 字符串。
-6. 给一个慢页面拆出两个 Suspense 边界，用 `curl` 或浏览器 Network 观察 HTML 分块到达的顺序。
+1. **`useActionState` + `useFormStatus` 表单闭环**：用 React 19 新原语实现一个新建任务表单，把 `<SubmitButton />` 拆为独立子组件读取 `pending`，标题为空时返回字段提示且保留输入框内容。
+   **自检**：提交期间按钮自动禁用并显示「保存中…」，失败时原输入不清空，且组件内没有任何手写的 `isSubmitting` `useState`。
+2. **`useOptimistic` 自动回滚实测**：实现任务勾选完成，故意让后端 Action 在 500ms 后 `throw new Error("模拟失败")`，观察页面勾选态的实时变化。
+   **自检**：点击瞬间勾选框立刻变勾；500ms 报错后勾选框自动弹回未勾状态，并弹出错误提示，无需任何手写快照恢复逻辑。
+3. **验证 Client 包裹 Server 的 `children` 组合**：在一个 `"use client"` 折叠面板 `<CollapsiblePanel>{children}</CollapsiblePanel>` 中，从服务端页面传入一个直接 `await` 数据库/文件的 Server Component 作为 `children`。
+   **自检**：折叠/展开交互流畅工作，且检查客户端构建产物确认服务端组件代码及数据库依赖 0 字节进入浏览器 Bundle。
+4. **扩展 Demo 验证流式分块顺序**：在 `demo-18-react19-actions-rsc-boundary.ts` 中调整 `statsMs=80`、`feedMs=900`，验证流式渲染分块顺序变为 `['shell+skeletons', 'stats', 'feed']` 而首字节 TTFB 依然稳定为 `20ms`。
+   **自检**：运行 `node demo-18-react19-actions-rsc-boundary.ts` 全部断言通过且退出码为 `0`。
+
+## 下一步
+
+恭喜完成整条 React 现代学习路线！如果希望把 RSC、路由缓存、Middleware/Proxy 与全栈部署再深入一层，可以继续衔接 [Next.js 全栈学习路线](/blog/posts/nextjs-roadmap-00-overview/)，或在 [17 · 毕业项目：任务中后台](/blog/posts/react-roadmap-17-project-task-board/) 中亲手跑完 25 条综合验收。

@@ -1,264 +1,424 @@
 ---
 title: '06 · 常用 Hooks：useRef / useMemo / useCallback / useReducer / useContext'
 published: 2026-10-02T20:00:00+08:00
-description: 'useRef 的三种用途（DOM、跨渲染存值、命令式 API）、useMemo 与 useCallback 的真实收益与误用、useReducer 什么时候比 useState 好、useContext 的订阅范围，以及 useId 与 useSyncExternalStore。'
+updated: 2026-12-18
+description: '逐一吃透六大常用内置 Hook 的机制与禁用边界：useRef 三大用途与 React 19 ref prop、useMemo/useCallback 真实收益公式、useReducer 纯状态机、useContext 广播代价，以及 useId 与 useSyncExternalStore 防并发撕裂。'
 tags: [React, hooks, useRef, useMemo, useCallback, useReducer, useContext]
 category: React学习路线
 draft: false
 ---
 
-05 讲了两个基础 Hook，这一篇讲其余常用的六个。每个都回答同一个问题：**它解决什么，什么情况下不该用它。**
+> [!NOTE]
+> 上一篇讲透了 `useState` 与 `useEffect`，这一篇集中拆解日常开发最常混用、最容易过度使用的六类内置 Hook。每一个 Hook 我们只追问两个核心问题：**它的底层机制在解决什么痛点？什么时候用了反而帮倒忙？**
 
-## useRef：三个完全不同的用途
+---
+
+## 1. `useRef`：跨渲染可变盒子，不只是拿 DOM
+
+`useRef(initialValue)` 的底层其实极其朴素——等价于 `useState({ current: initialValue })[0]`，即在 Fiber 槽位里保存一个**引用永远不变的可变对象 `{ current }`**。修改 `ref.current` **完全不会通知 React 调度重渲染**。
+
+| 维度 | `useState` | `useRef` |
+| --- | --- | --- |
+| **修改是否触发重渲染** | ✅ 会（新旧 `Object.is` 不等时） | ❌ 绝不触发 |
+| **渲染期可读性** | 稳定快照，安全参与 JSX 输出 | **渲染期禁止读写 `ref.current` 决定 UI**（破坏纯函数与并发一致性） |
+| **核心用途** | 驱动屏幕展示的一切状态 | 持有 DOM 节点、定时器 ID、上一次的值、最新回调指针、命令式句柄 |
+
+### 三大典型用法（含 React 19 新语法）
+
+1. **访问底层 DOM 节点（聚焦、滚动、测量、第三方图表挂载）**：`ref.current` 在 Commit 阶段才被赋值，渲染期是 `null`。React 19 还新增了 **Ref 清理函数（Ref Cleanup Function）**：回调 ref 返回的清理函数会在 DOM 卸载或 ref 变更时自动执行！
+   ```tsx
+   <div
+     ref={(node) => {
+       const chart = initChart(node);
+       return () => chart.destroy(); // React 19：卸载时自动清理，比 ref=null 判断干净得多
+     }}
+   />
+   ```
+2. **跨渲染保存非 UI 状态**：如 `timerIdRef`、`isComposingRef`、节流时间戳 `lastRunRef`，修改它们无需刷新视图。
+3. **命令式句柄（`useImperativeHandle`）**：React 19 起 `ref` 直接作为普通 prop 接收，不再需要包裹冗长的 `forwardRef`：
+   ```tsx
+   import { useImperativeHandle, useRef, type Ref } from "react";
+
+   export type VideoHandle = { play: () => void; pause: () => void };
+
+   export function VideoPlayer({ src, ref }: { src: string; ref?: Ref<VideoHandle> }) {
+     const videoRef = useRef<HTMLVideoElement>(null);
+
+     useImperativeHandle(ref, () => ({
+       play: () => { void videoRef.current?.play(); },
+       pause: () => { videoRef.current?.pause(); },
+     }), []);
+
+     return <video ref={videoRef} src={src} />;
+   }
+   ```
+
+---
+
+## 2. `useMemo` 与 `useCallback`：先算收益账，再决定加不加
+
+从实现上看，`useCallback(fn, deps)` 只是 `useMemo(() => fn, deps)` 的语法糖——两者都是把计算结果或函数引用连同 `deps` 数组一起存进 Fiber 槽位；下次渲染时逐项用 `Object.is` 比对 `deps`，全等就返回缓存引用，任一项不等就重新求值并替换缓存。
+
+### 真正有收益的唯二场景
+
+1. **稳定引用以配合 `React.memo` 或作为其他 Hook 的依赖**：
+   ```tsx
+   const ExpensiveGrid = memo(function ExpensiveGrid({
+     rows,
+     onSelect,
+   }: {
+     rows: readonly Row[];
+     onSelect: (id: string) => void;
+   }) {
+     return /* 渲染 500 行 */;
+   });
+
+   function Board({ items, filter }: { items: readonly Row[]; filter: string }) {
+     // 1. 稳定 rows 引用，避免无关 state 变化击穿 ExpensiveGrid 的 memo
+     const visibleRows = useMemo(
+       () => items.filter((r) => r.title.includes(filter)),
+       [items, filter],
+     );
+     // 2. 稳定回调引用
+     const handleSelect = useCallback((id: string) => {
+       console.log("selected", id);
+     }, []);
+
+     return <ExpensiveGrid rows={visibleRows} onSelect={handleSelect} />;
+   }
+   ```
+2. **跳过确实昂贵的同步计算**（实测耗时超过 1–2ms，例如上千条数据的过滤、排序、树结构构建或正则解析）。
+
+### 白费力气甚至帮倒忙的三大误用
+
+- **缓存廉价表达式**：`useMemo(() => a + b, [a, b])` 的依赖数组分配与 `Object.is` 比对开销反而比直接算 `a + b` 更大。
+- **下游根本没包 `memo` 且传了其他内联新引用**：给 `onSave` 费劲套了 `useCallback`，结果旁边紧跟着传了 `style={{ color: 'red' }}`——内联对象每帧都是新引用，子组件 `memo` 依然 100% 击穿！
+- **手写依赖遗漏**：漏写依赖不会报错，只会让界面静默展示过期的缓存结果。
+
+> [!TIP]
+> React 19 引入了可选的 **React Compiler**（构建期自动分析依赖并做细粒度记忆化），未来手工 `useMemo`/`useCallback` 会越来越少；但理解「引用稳定性决定是否跳过重渲染与 Effect 重跑」这一底层机制，永远不会过时。
+
+---
+
+## 3. `useReducer`：复杂状态跃迁的纯函数状态机
+
+当一个组件的状态满足以下任意两条时，果断从一堆零散的 `useState` 切到 `useReducer`：
+
+1. **一次用户动作要原子更新 3 个以上联动字段**（如「提交成功 → 列表插入新项 + 清空草稿 + 关弹窗 + 清错误」）；
+2. **下一个状态高度依赖前一个状态的多个字段**；
+3. **希望把状态流转抽成零 React 依赖的纯函数做单元测试**；
+4. **需要把更新能力传给深层子组件**：`useReducer` 返回的 `dispatch` 函数引用在组件全生命周期内**绝对稳定**（React 保证不变），放进 Context 或 props 永不触发消费者重渲染。
 
 ```tsx
-const ref = useRef<HTMLInputElement>(null);
-```
+type TaskState = {
+  readonly items: readonly { readonly id: string; readonly title: string; readonly done: boolean }[];
+  readonly filter: "all" | "active" | "done";
+  readonly draft: string;
+};
 
-**用途 1：拿 DOM 节点**
+type TaskAction =
+  | { readonly type: "setDraft"; readonly draft: string }
+  | { readonly type: "add"; readonly id: string }
+  | { readonly type: "toggle"; readonly id: string }
+  | { readonly type: "setFilter"; readonly filter: TaskState["filter"] };
 
-```tsx
-function SearchBox() {
-	const inputRef = useRef<HTMLInputElement>(null);
-
-	useEffect(() => {
-		inputRef.current?.focus();  // 挂载后聚焦
-	}, []);
-
-	return <input ref={inputRef} />;
+export function taskReducer(state: TaskState, action: TaskAction): TaskState {
+  switch (action.type) {
+    case "setDraft":
+      return { ...state, draft: action.draft };
+    case "add": {
+      const title = state.draft.trim();
+      if (!title) return state; // 关键：无变化返回原 state 引用，触发 React Bailout！
+      return {
+        ...state,
+        draft: "",
+        items: [...state.items, { id: action.id, title, done: false }],
+      };
+    }
+    case "toggle":
+      return {
+        ...state,
+        items: state.items.map((t) => (t.id === action.id ? { ...t, done: !t.done } : t)),
+      };
+    case "setFilter":
+      return { ...state, filter: action.filter };
+  }
 }
 ```
 
-注意 `ref.current` 在 Commit 阶段（DOM 已创建）才被赋值，**渲染期读它是 `null`**。
+---
 
-**用途 2：跨渲染存一个值，但改它不触发渲染**
+## 4. `useContext`：依赖注入通道，而非细粒度状态库
 
-这是 `useRef` 最容易低估的用法——它是"渲染之间共享的可变盒子"：
+`createContext` + `useContext` 解决的是「跨多层组件透传数据（避免 Props Drilling）」。在 React 19 中可以直接写 `<ThemeContext value={theme}>`，无需 `.Provider` 后缀，且新增的 `use(ThemeContext)` 甚至允许在 `if` 条件分支里读取 Context！
+
+但它有一个不可忽视的性能机制：**只要 Provider 的 `value` 通过 `Object.is` 判定发生了变化，子树里所有订阅该 Context 的组件都会被强制标记重渲染——即使某组件只用了 `value.user`，而变动的只是 `value.theme`！**
 
 ```tsx
-function Stopwatch() {
-	const startRef = useRef<number>(0);
-	const [elapsed, setElapsed] = useState(0);
+// ❌ 灾难写法：每次 App 重渲染都会生成新对象字面量，强迫全站消费者跟着重渲染
+<AppContext value={{ user, theme, setTheme }}>{children}</AppContext>
 
-	useEffect(() => {
-		const id = setInterval(() => {
-			setElapsed(Date.now() - startRef.current);
-		}, 100);
-		return () => clearInterval(id);
-	}, []);
+// ✅ 正确拆分：按变化频率拆成独立 Context，或用 useMemo 稳住复合对象引用
+const value = useMemo(() => ({ theme, setTheme }), [theme]);
+<ThemeContext value={value}>{children}</ThemeContext>
+```
 
-	return (
-		<button onClick={() => { startRef.current = Date.now(); }}>
-			{elapsed}ms
-		</button>
-	);
+---
+
+## 5. `useId` 与 `useSyncExternalStore`：现代工程必备的两把手术刀
+
+### `useId`：SSR 水合零冲突的确定性 ID
+
+表单无障碍要求 `<label htmlFor="...">` 与 `<input id="...">` 精确配对。若手写 `Math.random()` 或模块自增计数器，服务端 SSR 与客户端水合算出的 ID 必然不同，立刻触发 Hydration Mismatch 告警。`useId()` 基于组件在树中的结构路径生成确定性字符串，两端 100% 一致（注意：**严禁拿 `useId()` 去当列表的 `key`**，列表 `key` 必须来自业务数据主键）。
+
+### `useSyncExternalStore`：外部数据源防并发撕裂（Tearing）
+
+在 React 18/19 并发渲染下，渲染过程可能被切分成多个时间片暂停再恢复。如果你用 `useEffect` + `useState` 订阅一个外部全局 Store 或 `window.innerWidth`，可能前半棵树读到旧值 `1024`、渲染暂停期间窗口缩成 `800`、后半棵树读到新值 `800`，同一帧屏幕上左右两块 UI 数据打架——这就是**视觉撕裂（Tearing）**。
+
+`useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)` 会在每次并发分片渲染前后比对快照，一旦发现外部值中途变动，立刻降级为同步一致渲染，彻底根除撕裂；同时第三参数 `getServerSnapshot` 原生解决 SSR 服务端无 `window` 报错问题：
+
+```tsx
+import { useSyncExternalStore } from "react";
+
+function subscribeResize(onChange: () => void) {
+  window.addEventListener("resize", onChange);
+  return () => window.removeEventListener("resize", onChange);
+}
+
+export function useViewportWidth(): number {
+  return useSyncExternalStore(
+    subscribeResize,
+    () => window.innerWidth, // 客户端快照：必须返回缓存/原始值，禁止每次新建对象引发死循环！
+    () => 1280,              // 服务端 SSR 快照
+  );
 }
 ```
 
-对比 `useState`：
+---
 
-| | `useState` | `useRef` |
-|---|---|---|
-| 值变化 | 触发重渲染 | 不触发 |
-| 渲染期可见的是 | 本次渲染的快照 | 永远是最新值 |
-| 适合存 | UI 要显示的东西 | 定时器 id、上一次的值、DOM 节点、标志位 |
+## 6. 实战脚本：常用 Hooks 内部机制验证器（Ref / Memo / Reducer / ExternalStore）
 
-**经典组合**：把"最新值"放进 ref，解决闭包陷阱（07 展开）。
+下面这份零依赖严格 TypeScript 脚本 `demo-06-common-hooks-internals.ts` 把本篇四个最关键的机制写成可直接运行的断言验证：
 
-```tsx
-function useLatest<T>(value: T) {
-	const ref = useRef(value);
-	ref.current = value;   // 渲染期赋值（这里是安全的：不读它做渲染决策）
-	return ref;
-}
-```
+1. **`useMemo` / `useCallback` 缓存命中与内联对象击穿模拟**：证明只有全部传给 `memo` 子组件的 props 引用都稳定时才能跳过重渲染；只要多了一个内联 `config={{ theme }}`，`useCallback` 瞬间白做；
+2. **`taskReducer` 纯状态机与空操作 Bailout**：验证空草稿提交直接返回原引用（`Object.is === true`），合法提交原子更新 `items` 并清空 `draft`；
+3. **`useSyncExternalStore` 订阅与防快照新建死循环检测**：验证客户端监听更新、SSR 服务端快照回退，并检测出 `getSnapshot` 每次返回新对象导致的无限重渲染陷阱！
 
-**用途 3：暴露命令式 API**
+保存为 `demo-06-common-hooks-internals.ts`，直接执行 `node demo-06-common-hooks-internals.ts`：
 
-```tsx
-export type PlayerHandle = { play: () => void; pause: () => void };
+```ts
+// demo-06-common-hooks-internals.ts
+// 零依赖严格 TypeScript 实战：useMemo/useCallback 击穿验证 + Reducer 纯状态机 + ExternalStore 快照门禁
+import { strict as assert } from 'node:assert';
 
-// React 19：ref 就是普通 prop，不需要 forwardRef
-export function Player({ ref }: { ref?: React.Ref<PlayerHandle> }) {
-	useImperativeHandle(ref, () => ({
-		play: () => videoRef.current?.play(),
-		pause: () => videoRef.current?.pause(),
-	}), []);
-	return <video ref={videoRef} />;
-}
-```
-
-**什么时候不该用**：能用 props/state 表达的就别用 ref。ref 里的值不参与渲染，滥用会让"UI 为什么是这个样子"变得无法推导。
-
-## useMemo 与 useCallback：先度量，再优化
-
-```tsx
-const sorted = useMemo(() => items.sort(cmp), [items]);
-const handleClick = useCallback(() => remove(id), [id, remove]);
-```
-
-`useCallback(fn, deps)` 等价于 `useMemo(() => fn, deps)`——**它只做一件事：在依赖不变时返回同一个函数引用**。
-
-### 它有用，只在两种情况下
-
-**情况 1：引用要作为依赖或 props 传给"会因为引用变化而跳过更新"的东西**
-
-```tsx
-// 子组件是 memo 的：函数每次新建 → memo 失效
-const Child = memo(function Child({ onSave }: { onSave: () => void }) { ... });
-
-// ❌ 父组件每次渲染都新建 onSave，Child 白 memo
-<Child onSave={() => save(form)} />
-
-// ✅
-const onSave = useCallback(() => save(form), [form]);
-<Child onSave={onSave} />
-```
-
-**情况 2：这个值要进另一个 Hook 的依赖数组**
-
-```tsx
-const queryKey = useMemo(() => ["tasks", { status, q }], [status, q]);
-useEffect(() => { ... }, [queryKey]);   // 不加 useMemo 会每次都是新数组 → effect 每次跑
-```
-
-### 它没用，在这些情况下
-
-```tsx
-// ❌ 无意义：缓存一个便宜计算，开销比缓存本身还大
-const total = useMemo(() => a + b, [a, b]);
-
-// ❌ 无意义：结果用在 JSX 里，父组件重渲染照样传新 props
-const style = useMemo(() => ({ color: "red" }), []);   // 除非传给 memo 组件
-
-// ❌ 有害：依赖数组写错导致读到旧值
-const rows = useMemo(() => filter(items, keyword), [items]);  // 漏了 keyword
-```
-
-**判断标准**：`useMemo` 的收益 = 省下的计算时间 × 跳过次数，成本 = 每次依赖比较 + 内存。**列表排序 5000 项（几十 ms）值得；`a + b` 不值得。**
-
-真正的性能优化从 Profiler 开始（12），不是从加 `memo` 开始。
-
-## useReducer：状态逻辑复杂时
-
-```tsx
-type State = { items: Task[]; filter: string; draft: string };
-type Action =
-	| { type: "add"; task: Task }
-	| { type: "remove"; id: string }
-	| { type: "setFilter"; filter: string }
-	| { type: "setDraft"; draft: string };
-
-function reducer(state: State, action: Action): State {
-	switch (action.type) {
-		case "add":
-			return { ...state, items: [...state.items, action.task] };
-		case "remove":
-			return { ...state, items: state.items.filter(t => t.id !== action.id) };
-		case "setFilter":
-			return { ...state, filter: action.filter };
-		case "setDraft":
-			return { ...state, draft: action.draft };
-		default:
-			return state;
-	}
+// ---------- 1. useMemo / useCallback 依赖缓存与 React.memo 浅比较模拟器 ----------
+function shallowDepsEqual(prev: readonly unknown[], next: readonly unknown[]): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (!Object.is(prev[i], next[i])) return false;
+  }
+  return true;
 }
 
-function useTasks(initial: Task[]) {
-	const [state, dispatch] = useReducer(reducer, { items: initial, filter: "", draft: "" });
-	return { state, dispatch };
+class MemoSlot<T> {
+  private initialized = false;
+  private lastDeps: readonly unknown[] = [];
+  private lastVal!: T;
+  public computeCount = 0;
+
+  useMemo(factory: () => T, deps: readonly unknown[]): T {
+    if (!this.initialized || !shallowDepsEqual(this.lastDeps, deps)) {
+      this.lastVal = factory();
+      this.lastDeps = deps;
+      this.initialized = true;
+      this.computeCount += 1;
+    }
+    return this.lastVal;
+  }
 }
-```
 
-**什么时候用 `useReducer` 而不是 `useState`**：
+class MemoizedChildSimulator {
+  private lastProps: Record<string, unknown> | null = null;
+  public renderCount = 0;
 
-- 一次交互要改多个字段（"提交成功后清空草稿 + 插入新项 + 关闭弹窗"）；
-- 下一个状态依赖上一个状态的多个部分（`useState` 要写好几次函数式更新）；
-- 想让状态变更**集中、可测**——`reducer` 是纯函数，单测不用渲染组件，这是最大的收益；
-- 状态字段超过 4–5 个，散着放会失控。
-
-**代价**：样板代码多。字段少、逻辑直白时，`useState` 更好。
-
-> `useReducer` 的 `dispatch` 引用是稳定的，可以安心放进依赖数组——这是它相对"一堆 setter"的额外好处。
-
-## useContext：读值，不是状态管理
-
-```tsx
-const ThemeContext = createContext<"light" | "dark">("light");
-
-function Button() {
-	const theme = useContext(ThemeContext);   // 订阅：value 变了就重渲染
-	return <button className={theme} />;
+  render(props: Record<string, unknown>): boolean {
+    if (this.lastProps !== null) {
+      const keys = Object.keys(props);
+      const prevKeys = Object.keys(this.lastProps);
+      const same =
+        keys.length === prevKeys.length &&
+        keys.every((k) => Object.is(this.lastProps![k], props[k]));
+      if (same) {
+        return false; // React.memo 命中，跳过重渲染！
+      }
+    }
+    this.lastProps = props;
+    this.renderCount += 1;
+    return true;
+  }
 }
+
+const onSaveMemo = new MemoSlot<() => string>();
+const configMemo = new MemoSlot<{ readonly theme: string }>();
+const childWithInlineBug = new MemoizedChildSimulator();
+const childProperlyMemoized = new MemoizedChildSimulator();
+
+for (let frame = 0; frame < 3; frame += 1) {
+  const stableSave = onSaveMemo.useMemo(() => () => 'saved', ['id-1']);
+  const stableConfig = configMemo.useMemo(() => ({ theme: 'dark' }), ['dark']);
+
+  // ❌ 虽用了 useCallback，但旁边的 config 是每帧新建的内联对象 → memo 依然 100% 击穿！
+  childWithInlineBug.render({ onSave: stableSave, config: { theme: 'dark' } });
+  // ✅ 所有复合 props 均保持引用稳定 → 第 2、3 帧全部跳过重渲染！
+  childProperlyMemoized.render({ onSave: stableSave, config: stableConfig });
+}
+
+assert.equal(onSaveMemo.computeCount, 1);
+assert.equal(childWithInlineBug.renderCount, 3);    // 每次都重渲染，useCallback 白写了！
+assert.equal(childProperlyMemoized.renderCount, 1); // 只渲染了首帧！
+
+// ---------- 2. useReducer 纯函数状态机与无变化 Bailout ----------
+interface TaskItem {
+  readonly id: string;
+  readonly title: string;
+  readonly done: boolean;
+}
+interface TaskState {
+  readonly items: readonly TaskItem[];
+  readonly draft: string;
+  readonly filter: 'all' | 'active' | 'done';
+}
+type TaskAction =
+  | { readonly type: 'setDraft'; readonly draft: string }
+  | { readonly type: 'add'; readonly id: string }
+  | { readonly type: 'toggle'; readonly id: string };
+
+function taskReducer(state: TaskState, action: TaskAction): TaskState {
+  switch (action.type) {
+    case 'setDraft':
+      return state.draft === action.draft ? state : { ...state, draft: action.draft };
+    case 'add': {
+      const title = state.draft.trim();
+      if (!title) return state; // 返回原引用，触发 React Bailout
+      return {
+        ...state,
+        draft: '',
+        items: [...state.items, { id: action.id, title, done: false }],
+      };
+    }
+    case 'toggle':
+      return {
+        ...state,
+        items: state.items.map((t) => (t.id === action.id ? { ...t, done: !t.done } : t)),
+      };
+  }
+}
+
+const s0: TaskState = { items: [], draft: '   ', filter: 'all' };
+const s1 = taskReducer(s0, { type: 'add', id: 't1' });
+assert.equal(Object.is(s0, s1), true); // 空白草稿不产生新对象，零多余渲染
+
+const s2 = taskReducer(s1, { type: 'setDraft', draft: '掌握 useReducer' });
+const s3 = taskReducer(s2, { type: 'add', id: 't1' });
+assert.equal(s3.draft, '');
+assert.equal(s3.items.length, 1);
+assert.equal(s3.items[0]!.done, false);
+
+const s4 = taskReducer(s3, { type: 'toggle', id: 't1' });
+assert.equal(s4.items[0]!.done, true);
+
+// ---------- 3. useSyncExternalStore 订阅器与非缓存快照陷阱校验 ----------
+class ExternalViewportStore {
+  private width: number;
+  private listeners = new Set<() => void>();
+
+  constructor(initialWidth: number) {
+    this.width = initialWidth;
+  }
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  getSnapshot = (): number => this.width;
+
+  resize(nextWidth: number): void {
+    if (Object.is(this.width, nextWidth)) return;
+    this.width = nextWidth;
+    for (const listener of this.listeners) listener();
+  }
+}
+
+function checkSnapshotStability<T>(getSnapshot: () => T): boolean {
+  // React 规则：外部状态未变化时，连续两次调用 getSnapshot 必须返回 Object.is 相等的结果！
+  return Object.is(getSnapshot(), getSnapshot());
+}
+
+const viewport = new ExternalViewportStore(1440);
+assert.equal(checkSnapshotStability(viewport.getSnapshot), true);
+// 反例：每次 getSnapshot 都 new 一个新对象，React 会直接触发“Maximum update depth exceeded”死循环！
+assert.equal(checkSnapshotStability(() => ({ w: viewport.getSnapshot() })), false);
+
+const observedWidths: number[] = [];
+const unsub = viewport.subscribe(() => {
+  observedWidths.push(viewport.getSnapshot());
+});
+viewport.resize(1440); // 同值不广播
+viewport.resize(768);
+viewport.resize(390);
+unsub();
+viewport.resize(1200); // 已退订，不再接收
+
+assert.deepEqual(observedWidths, [768, 390]);
+
+console.log('✅ demo-06 全部断言通过：useMemo 击穿对比、useReducer 纯状态机与 ExternalStore 快照稳定性均验证完成');
 ```
 
-关键点：**Provider 的 `value` 变化时，所有读取该 Context 的组件都会重渲染**，不管它实际用到 value 的哪一部分。
+---
 
-```tsx
-// ❌ 每次 Provider 重渲染都新建对象 → 所有消费者重渲染
-<Ctx.Provider value={{ user, setUser }}>
-
-// ✅ 拆成两个 Context，或 memo 化 value
-const value = useMemo(() => ({ user, setUser }), [user]);
-```
-
-**Context 不是状态管理库**。它只解决"跨层传递"，不解决"更新粒度"和"派生状态"。状态管理的边界在 08 详述。React 19 可以直接写 `<Ctx value={...}>`，不用 `.Provider`。
-
-## 另外三个值得知道的
-
-**`useId`**：生成 SSR 安全的唯一 id，用于 `label`/`aria-describedby` 关联。
-
-```tsx
-const id = useId();
-<label htmlFor={id}>邮箱</label>
-<input id={id} aria-describedby={`${id}-err`} />
-```
-
-别用 `Math.random()` —— 服务端与客户端生成的不一致会导致水合警告。
-
-**`useSyncExternalStore`**：订阅 React 之外的数据源（全局 store、浏览器 API），保证并发渲染下不撕裂。
-
-```tsx
-const width = useSyncExternalStore(
-	(cb) => {
-		window.addEventListener("resize", cb);
-		return () => window.removeEventListener("resize", cb);
-	},
-	() => window.innerWidth,   // 客户端快照
-	() => 1024,                // 服务端快照
-);
-```
-
-**`useTransition` / `useDeferredValue`**：并发特性，13 专门讲。
-
-## 常见坑
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| `ref.current` 在渲染期是 `null` | ref 在 Commit 才赋值 | 放到 effect 里读，或渲染期别读 |
-| 改了 `ref.current` UI 没变 | ref 不触发渲染 | 该用 state 就用 state |
-| 加了 `useCallback` 还是重渲染 | 依赖里有每次都新建的值（如内联对象） | 依赖收敛到原始值 |
-| `useMemo` 里读到旧值 | 依赖漏了 | 打开 `exhaustive-deps` 检查 |
-| Context 一改全站重渲染 | 单个 Provider 装了大对象 | 拆分 Context，value 用 `useMemo` |
-| `useReducer` 越写越乱 | 该拆 reducer 或该回到 `useState` | 按"一次交互"合并 action |
-| SSR 报水合不一致 | 用了 `Date.now()`/`Math.random()`/`useId` 缺失 | 用 `useId`，或把随机值放到 effect |
+| --- | --- | --- |
+| 修改 `ref.current` 后界面文案毫无反应 | `useRef` 专为不触发重渲染的可变容器设计 | 影响屏幕输出的数据必须用 `useState` / `useReducer` |
+| 给回调加了 `useCallback`，子组件 `memo` 却依然每次重渲染 | 同一个子组件旁边还传了内联对象/数组（如 `style={{...}}`）或内联 JSX | 检查该 `memo` 组件的**全部** props 引用稳定性，缺一不可 |
+| `useSyncExternalStore` 报 `Maximum update depth exceeded` | `getSnapshot` 每次调用都返回了新创建的对象/数组字面量 | 返回原始值或缓存同一引用，只有底层数据真变了才替换快照 |
+| Context 某个小字段变化导致全站页面卡顿 | 把高频状态与低频状态塞进了同一个大 Context 对象 | 按变化频率拆开多个 Context，并把 `state` 与 `dispatch` 分离 |
+| SSR 服务端渲染报 `Hydration failed` 且指向 `id` 属性 | 手写了 `Math.random()` 或自增变量生成 `label`/`input` 的 `id` | 统一改用内置 `useId()` 生成 SSR 水合安全的确定性 ID |
+| 拿 `useId()` 当列表 `map` 的 `key` | 误解了 `useId` 用途——它标识组件实例位置而非数据记录 | 列表 `key` 永远来自数据业务主键 `item.id` |
+| 在渲染期读写 `ref.current` 导致并发或 StrictMode 下结果飘忽 | 违反渲染纯函数约束 | `ref.current` 只在事件处理器、Effect 或回调 ref 中读写 |
 
-## 拦路的几道题
+---
 
-1. 用 `useRef` 实现 `usePrevious(value)`，返回上一次渲染的值。说明为什么不能用 state。
-2. 下面这段 `useCallback` 为什么没起作用？给出修法：
+## 验收清单
 
-```tsx
-const onSave = useCallback(() => save({ id, name }), [id, name]);
-// 父组件：<Child onSave={onSave} config={{ theme }} />
-```
+- [ ] 能清楚说出 `useRef` 与 `useState` 的本质差异，并会使用 React 19 的 `ref` 普通 prop 与 Ref 清理函数
+- [ ] 能用收益公式判断何时不该加 `useMemo`/`useCallback`，并能一眼排查出击穿 `React.memo` 的内联对象 prop
+- [ ] 能把 4 个以上联动字段的交互收拢进零 React 依赖的 `useReducer` 纯函数状态机，并利用无变化返回原引用触发 Bailout
+- [ ] 知道 Context 的全量广播代价，会按变化频率拆分 Context 并用 `useMemo` 稳住复合 `value`
+- [ ] 能用 `useSyncExternalStore` 订阅浏览器或外部 Store，提供 `getServerSnapshot` 兼容 SSR 且保证快照引用稳定
+- [ ] 成功在本地运行 `demo-06-common-hooks-internals.ts` 且全部断言通过
 
-3. 一个表单有 6 个字段 + 提交状态 + 错误信息，判断该用 `useState` 还是 `useReducer`，并写出 action 设计。
-4. 为什么 Context 的 `value` 要 `useMemo`？如果不做，什么情况下后果最严重？
-5. 写一个 `useWindowWidth()`，要求 SSR 渲染时不报错、并发渲染下不撕裂。
+---
 
-**自检标准**：第 1 题能说出"ref 改值不触发渲染，且下一个渲染期读到的是最新值"；第 4 题能说出"Provider 在频繁更新的父组件里时，所有消费者跟着重渲染"。
+## 练习
+
+1. **手写 `usePrevious(value)` 及其边界分析**：用 `useRef` + `useEffect` 实现返回「上一次渲染时的值」的 `usePrevious<T>(value: T)`，并说明为何不能在渲染期直接写 `const prev = ref.current; ref.current = value;`（提示：考虑 React 18/19 并发渲染中断重跑）。
+   **自检**：能在 `useEffect` 中更新 `ref.current = value`，并解释渲染期直接改 `ref.current` 会在 StrictMode 或并发重试时让 `prev` 提前变成当前值。
+2. **排查失效的 `useCallback`**：下面组件中 `<Child>` 已包 `React.memo`，指出两处导致它依然每次重渲染的原因并修复：
+   ```tsx
+   function Parent({ theme, id, name }: Props) {
+     const onSave = useCallback(() => save({ id, name }), [id, name]);
+     return <Child onSave={onSave} config={{ theme }} tags={["a", "b"]} />;
+   }
+   ```
+   **自检**：指出内联对象 `config={{ theme }}` 与内联数组 `tags={["a", "b"]}` 每帧新建；将 `tags` 提升为模块顶层常量，`config` 用 `useMemo` 或直接传原始值 `theme={theme}`。
+3. **重构多字段表单为 `useReducer`**：把一个包含 `values`、`errors`、`touched`、`status`（`idle | submitting | error | success`）的表单状态改写成 `useReducer`，并写出 3 条针对纯 `reducer` 函数的断言测试（不依赖 DOM）。
+   **自检**：`reducer` 导出为纯函数，输入 `(state, action)` 返回全新不可变状态，空操作或非法跳转返回原引用。
+4. **实现并发与 SSR 安全的 `useOnlineStatus()`**：使用 `useSyncExternalStore` 订阅浏览器的 `online`/`offline` 事件，返回 `boolean`，服务端快照返回 `true`。
+   **自检**：`getSnapshot` 返回原始布尔值 `navigator.onLine`（无对象分配），`subscribe` 正确绑定并移除 `online` 与 `offline` 两个事件，断网切换时组件即时刷新。
 
 ## 下一步
 
-基础 Hook 都会用了，下一步是把它们**组装成可复用的逻辑**——07 讲自定义 Hook，同时解决那个反复出现的问题：闭包陷阱。
+内置 Hook 工具箱已经齐备，接下来把它们组装成可复用的业务抽象——同时彻底击碎 React 开发中最隐蔽的对手「**闭包陷阱（Stale Closure）**」——进入 [07 · 自定义 Hook 与闭包陷阱](/blog/posts/react-roadmap-07-custom-hooks/)。

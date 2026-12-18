@@ -1,233 +1,346 @@
 ---
 title: '12 · 性能优化：从 Profiler 的数字出发'
 published: 2026-10-05T20:00:00+08:00
-description: '重渲染不等于慢、Profiler 怎么读、memo 生效的四个前提与失效原因、useMemo 的收益判断、列表虚拟化、状态下放与拆分、以及"首屏 JS 太大"和"交互卡"两类问题的不同解法。'
+updated: 2026-12-18
+description: '建立数据驱动的 React 性能优化方法论：分清首屏加载慢与交互帧率卡、读懂 React Profiler 火焰图与“Why did this render”、memo 生效四前提与成本公式、状态下放与 children 组合零成本隔离，以及万行虚拟列表窗口计算实战。'
 tags: [React, 性能优化, Profiler, memo, 虚拟列表]
 category: React学习路线
 draft: false
 ---
 
-性能优化最常见的错误是**先加 `memo`**。这个顺序是反的：`memo` 本身有成本（比较 props），加错了只会更慢，而且会让代码难读。
+> [!NOTE]
+> 前端团队里最常见、最浪费工时的反模式就是**还没测量，先给满屏组件套上 `React.memo`、`useMemo` 和 `useCallback`**。结果代码变得晦涩难读，首屏加载速度一毫秒没降，列表交互照样掉帧——甚至因为浅比较全部 props 却每次被内联函数击穿，性能反而倒退！真正的性能优化永远遵循四步闭环：**生产构建测量 → Profiler 定位瓶颈 → 改一处 → 复测验证数字变化**。
 
-正确的顺序是：**测量 → 定位 → 改一处 → 再测量**。这一篇讲怎么测、怎么定位、改什么。
+---
 
-## 先分清两类"慢"
+## 1. 先诊断属于哪一类「慢」：药不对症全白忙
 
-| 症状 | 本质 | 主要手段 |
-|---|---|---|
-| **首屏慢**（白屏久） | 要下载/解析的 JS 太多 | 代码分割、按需加载、减少依赖（见 [工程化 09](/blog/posts/engineering-roadmap-09-bundle-analysis/)） |
-| **交互卡**（点了之后迟滞） | 主线程被长任务占住 | 减少渲染量、拆分更新、并发特性（13） |
+| 性能症状 | 核心指标 | 真正瓶颈 | 正确解法 |
+| --- | --- | --- | --- |
+| **首屏加载慢**（白屏久、点击无响应） | LCP、FCP、TTI、JS Bundle 体积 | 初始下载与解析执行的 JS 体积过大、请求串行瀑布 | 按路由代码分割、移除大体积依赖、并行预热、SSR/静态化（见 [工程化 09](/blog/posts/engineering-roadmap-09-bundle-analysis/)） |
+| **交互卡顿掉帧**（打字滞后、滚动发涩、切换弹窗卡一下） | INP、单次 Commit 耗时（60Hz 屏幕每帧预算仅 **16.6ms**） | 主线程被昂贵重计算、巨量 DOM 节点或大范围无效重渲染阻塞 | 状态下放、`children` 组合隔离、长列表虚拟化、按需 `memo`、并发降级（第 13 篇） |
 
-这两类问题的解法完全不同。**"我把每个组件都加了 memo，首屏还是 3 秒"**——因为 memo 对首屏加载没有任何影响。先判断是哪一类，再动手。
+> [!IMPORTANT]
+> **铁律：绝不拿 `NODE_ENV=development` 的数字做性能决策！** 开发模式下 `<StrictMode>` 双调用组件、DevTools 挂钩与未压缩开发校验逻辑会让渲染耗时虚高 3 到 5 倍。真实压测必须跑 `pnpm build && pnpm preview` 的生产产物（或在 Profiler 构建模式 `vite build --profile` 下录制）。
 
-## 怎么测
+---
 
-### 1. React DevTools Profiler
+## 2. 怎么科学测量：React Profiler + User Timing
 
-操作：打开 Profiler → 点录制 → 做一次你觉得卡的操作 → 停止。看三样东西：
+### 工具 1：React DevTools Profiler 必看三项
 
-- **火焰图里的灰色 vs 彩色**：灰色 = 本次没重渲染（好），彩色 = 重渲染了（看是为什么）；
-- **单次提交耗时**：超过 16ms 就掉帧；
-- **"Why did this render?"**：在设置里打开，它直接告诉你原因（props 变了 / state 变了 / 父组件渲染 / context 变了）。
+录制一次让你觉得卡顿的交互（例如在搜索框敲下 5 个字母），重点盯三项数据：
 
-这一栏是定位的关键。**它会把"父组件渲染"和"props 变化"分开**——前者说明需要 `memo`，后者说明 props 真的变了，`memo` 也救不了。
+1. **Commit 柱状图与 16.6ms 红线**：每一根柱子代表一次 React Commit，颜色越黄/红、柱子越高说明耗时越长；单次超过 16.6ms 就会肉眼掉帧，超过 100ms 用户就会明显感到「卡了一下」。
+2. **Flamegraph（火焰图）与 Ranked（耗时排行）**：灰色节点代表本次跳过渲染；切到 Ranked 视图一眼就能揪出占掉 80% 时间的那个罪魁祸首组件。
+3. **打开设置里的「Record why each component rendered while profiling」**：它直接把原因写在你脸上——
+   - 若显示 `The parent component rendered` 且 props 没变 → 结构隔离或 `memo` 能立竿见影；
+   - 若显示 `Props changed: (onSelect, style)` → 你传了每次新建的内联函数或对象，先稳住引用或拆分结构；
+   - 若显示 `Context changed` → 上层大 Context 广播风暴（回看 [08 · Context 与状态管理](/blog/posts/react-roadmap-08-state-management/)）。
 
-### 2. `performance.measure` 打点
+### 工具 2：`performance.measure` 测量端到端交互延迟
 
-Profiler 只能测 React，测不了"从点击到数据回来"。用 User Timing API 打通全链路：
+Profiler 只统计 React 自身渲染，不含浏览器样式重排（Layout/Paint）和网络等待。用浏览器原生 User Timing API 打通端到端耗时：
 
 ```ts
-performance.mark("submit-start");
-await save(data);
-performance.mark("submit-end");
-performance.measure("submit", "submit-start", "submit-end");
-// DevTools → Performance 面板里能看到这段标记
-```
-
-### 3. 一个便宜的渲染计数
-
-```tsx
-function useRenderCount(name: string) {
-	const n = useRef(0);
-	n.current++;
-	if (import.meta.env.DEV) console.log(`[render] ${name} #${n.current}`);
-}
-```
-
-比 Profiler 粗暴，但定位"谁在疯狂重渲染"特别快。**生产环境务必用 DEV 判断包住**。
-
-## 重渲染不等于慢
-
-一个组件重渲染了 100 次，如果每次只返回几个 `<div>`，总耗时可能只有 1ms——**优化它没有意义**。
-
-真正贵的是：
-
-- 渲染期做了重计算（排序 5000 项、正则匹配大文本）；
-- 渲染出大量 DOM（长列表、复杂表格）；
-- 挂载了昂贵的第三方组件（图表、编辑器、地图）。
-
-**判断标准**：Profiler 里这个组件的单次渲染耗时占了多少。占比小的别动。
-
-## memo：四个前提，缺一不可
-
-`memo` 只在**同时满足**以下条件时有效：
-
-1. **组件确实经常因父组件重渲染而重渲染**，且自己的 props 没变；
-2. **props 是浅比较可判等的**（对象/数组/函数每次新建就失效）；
-3. **组件渲染确实贵**（否则省下的不如比较成本）；
-4. **调用方传的 props 引用稳定**（否则第 2 条不成立）。
-
-```tsx
-const Row = memo(function Row({ item, onSelect }: {
-	item: Item;
-	onSelect: (id: string) => void;
-}) { ... });
-
-// ❌ 失效：每次渲染新建函数和对象
-<TaskTable
-	rows={data.filter(x => x.done)}     // 新数组
-	onSelect={(id) => setSelected(id)}  // 新函数
-	style={{ padding: 8 }}              // 新对象
-/>
-
-// ✅
-const rows = useMemo(() => data.filter(x => x.done), [data]);
-const onSelect = useCallback((id: string) => setSelected(id), []);
-const style = useMemo(() => ({ padding: 8 }), []);
-<TaskTable rows={rows} onSelect={onSelect} style={style} />
-```
-
-**这就是 `memo` 最常见的死法**：子组件 memo 了，但父组件每次给它新 props，等于白加。
-
-一个替代思路：**把"稳定"的部分提到组件外**。
-
-```tsx
-// 常量放在模块顶层，天然稳定
-const STYLE = { padding: 8 } as const;
-```
-
-## 比 memo 更有效的三招
-
-### 1. 状态下放（最有效，且零成本）
-
-```tsx
-// ❌ 输入框在父级 → 每敲一个字，整个大列表重渲染
-function Page() {
-	const [q, setQ] = useState("");
-	return (
-		<>
-			<input value={q} onChange={e => setQ(e.target.value)} />
-			<BigList />
-		</>
-	);
-}
-
-// ✅ 输入框自己管，只有需要 q 的部分跟着变
-function SearchBar({ onSearch }: { onSearch: (q: string) => void }) { ... }
-```
-
-**"把 state 移到真正需要它的地方"通常比任何 memo 都有效**，而且代码更简单。这也是 02 规则 3 的性能理由。
-
-### 2. 拆组件，让"变化"隔离
-
-```tsx
-// ❌ 一个组件里既有高频变化（鼠标位置）又有慢渲染（图表）
-function Chart() {
-	const [pos, setPos] = useState({ x: 0, y: 0 });
-	return (
-		<div onMouseMove={e => setPos({ x: e.clientX, y: e.clientY })}>
-			<HeavyChart />          {/* 跟着重渲染 */}
-			<div>{pos.x},{pos.y}</div>
-		</div>
-	);
-}
-
-// ✅ 把高频部分抽出去，HeavyChart 不受影响
-function Cursor() {
-	const [pos, setPos] = useState({ x: 0, y: 0 });
-	return <div onMouseMove={...}>{pos.x},{pos.y}</div>;
-}
-```
-
-### 3. 长列表虚拟化
-
-1000 个 DOM 节点滚动必然卡。用 `@tanstack/react-virtual` 只渲染视口内的十几行：
-
-```tsx
-const virtualizer = useVirtualizer({
-	count: items.length,
-	getScrollElement: () => parentRef.current,
-	estimateSize: () => 56,
-	overscan: 5,
+performance.mark("filter-click-start");
+applyComplexFilter(criteria);
+requestAnimationFrame(() => {
+  performance.mark("filter-paint-end");
+  performance.measure("filter-to-paint", "filter-click-start", "filter-paint-end");
 });
-
-return (
-	<div ref={parentRef} style={{ height: 600, overflow: "auto" }}>
-		<div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
-			{virtualizer.getVirtualItems().map(v => (
-				<div
-					key={items[v.index].id}
-					style={{ position: "absolute", top: 0, transform: `translateY(${v.start}px)` }}
-				>
-					{items[v.index].name}
-				</div>
-			))}
-		</div>
-	</div>
-);
 ```
 
-三个必须注意的点：
+---
 
-- **行高要确定**（或提供 `measureElement`），否则总高度算错、滚动条乱跳；
-- **`overscan` 别设太大**，5 左右够，多了等于没虚拟化；
-- **`key` 用业务 id**，不要用 index（03 讲过为什么）。
+## 3. 重渲染不等于慢：`React.memo` 的成本公式与四大前提
 
-## 什么时候该上并发特性
+一个返回 3 个 `<div>` 的轻量标签组件，哪怕一秒重渲染 30 次，总耗时也不到 `0.4ms`——给它套 `React.memo` 纯属负优化。
 
-如果 Profiler 显示"一次更新本身就必须渲染大量内容，无法拆"，那 memo 和虚拟化都救不了——这是 13 的领域（`useTransition` 让高优先级输入先响应）。
+`React.memo` 的真实收益公式是：
 
-简单判断：
+```text
+净收益 = (跳过次数 × 组件自身渲染耗时) - (总渲染次数 × props 浅比较开销)
+```
 
-- 卡在"打字时输入框延迟" → `useDeferredValue` 或 `useTransition`；
-- 卡在"一次渲染就要 200ms" → 先想办法减少渲染量（虚拟化/拆分），并发只是缓解；
-- 卡在"请求回来之前什么都不显示" → 这是加载体验，用骨架屏而不是并发。
+因此 `React.memo` 只有在**同时满足四条前提**时才值得写：
 
-## 一份可执行的优化清单
+1. **单次渲染确实昂贵**（Profiler 实测占比高，如含复杂图表、大表格行、密集 SVG）；
+2. **经常被父组件无关更新连带触发**；
+3. **传给它的全部 props 在绝大多数父渲染中引用保持稳定**（只要漏了一个内联 `onClick={() => ...}` 或 `style={{ margin: 8 }}`，浅比较 100% 失败，你既付出了比较成本，又没跳过渲染！）；
+4. **无法用更简单的「状态下放」或「`children` 提升」解决**。
 
-按 ROI 排序，前三条通常能解决大部分问题：
+---
 
-1. **状态下放 / 拆分高频组件**（零成本）
-2. **长列表虚拟化**（1000 项以上）
-3. **按路由代码分割**（首屏慢时）
-4. **重计算 `useMemo`**（Profiler 显示计算占大头时）
-5. **`memo` + 稳定 props**（上述都做过之后）
-6. 并发特性（13）
-7. 手写缓存 / `useRef` 跳过重复计算（最后的细活）
+## 4. 按 ROI 排序的五大高收益优化手段
 
-**每次只改一条，改完再测。** 一次改五处，出了问题不知道是哪条。
+把力气花在真正能把 120ms 砍到 6ms 的结构优化上：
 
-## 常见坑
+### 第 1 名（零成本、最高 ROI）：状态下放 + `children` 组合隔离
+
+- **状态下放（State Colocation）**：把输入框草稿、悬浮提示、弹窗开关关进最底层的独立小组件，绝不放在包含大表格的顶层页面里。
+- **`children` 组合隔离**：如果外层容器必须持有高频状态（如拖拽坐标、滚动偏移），把昂贵静态子树通过 `props.children` 从父级传进来——父级未重渲染时 `children` 元素引用不变，React 自动跳过整棵昂贵子树，**一行 `memo` 都不用写**。
+
+### 第 2 名（万行列表杀手锏）：虚拟滚动（Windowing / Virtualization）
+
+DOM 节点数是浏览器布局（Reflow）与内存的头号杀手。把 10,000 条日志直接 `.map()` 渲染成 10,000 个真实 `<div>`，光初次挂载和样式计算就能卡死主线程 1.5 秒。
+
+**虚拟列表原理**：容器固定高度 `viewportHeight`（如 600px），内部用一个总高 `totalCount * rowHeight`（如 `10000 * 56 = 560,000px`）的占位层撑出真实滚动条；根据当前 `scrollTop` 实时算出可见起止下标 `[startIndex, endIndex]`，再加上上下各 `overscan`（如 5 行）缓冲，**页面上永远只挂载约 20 个真实 DOM 节点**，用 `transform: translateY(index * rowHeight)` 精准定位（走 GPU 合成层，不触发重排！）。
+
+```tsx
+import { useRef } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+
+export function VirtualTaskList({ items }: { items: readonly { id: string; title: string }[] }) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const virtualizer = useVirtualizer({
+    count: items.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 56,
+    overscan: 5, // 上下各预渲染 5 行，快速滑动不闪白块
+  });
+
+  return (
+    <div ref={scrollRef} style={{ height: 600, overflow: "auto" }}>
+      <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
+        {virtualizer.getVirtualItems().map((vRow) => {
+          const item = items[vRow.index]!;
+          return (
+            <div
+              key={item.id}
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                width: "100%",
+                height: `${vRow.size}px`,
+                transform: `translateY(${vRow.start}px)`,
+              }}
+            >
+              {item.title}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+```
+
+### 第 3–5 名：按需出鞘
+
+3. **昂贵派生计算上 `useMemo`**（仅限 Profiler 证实计算占大头，例如万条记录过滤排序）；
+4. **高频独立状态拆出 Context 改用 Zustand Selector**（消除全站广播风暴）；
+5. **无法进一步缩减单次渲染量时，引入并发特性 `useTransition` / `useDeferredValue`**（见 [13 · 并发特性与 Suspense](/blog/posts/react-roadmap-13-concurrency/)）。
+
+---
+
+## 5. 实战脚本：Profiler 掉帧诊断器 + `memo` ROI 模型 + 万行虚拟列表窗口引擎
+
+下面这份零依赖严格 TypeScript 脚本 `demo-12-profiler-memo-virtualizer.ts` 直接量化本篇最关键的三个性能优化工程计算：
+
+1. **Profiler 火焰图诊断器**：扫描一组提交记录，自动标记超过 16.6ms 的掉帧 Commit，按组件自耗时排序找出头号瓶颈，并根据「Why did this render」给出针对性建议；
+2. **`memo` 净收益数学模型**：对比「高频触发 + 昂贵渲染 + 稳定 props（正收益，值得加）」与「廉价小组件或被内联函数击穿（负收益，加了更慢！）」；
+3. **手写万行虚拟列表窗口计算器（`computeVirtualWindow`）**：在 `10,000` 条记录、`600px` 视口、`56px` 行高、`overscan=5` 下验证滚到顶部、中部（`scrollTop=280_000`）和底部时，真实挂载的 DOM 节点数始终严格锁在 **16 到 21 个**，DOM 缩减率高达 **99.8%**！
+
+保存为 `demo-12-profiler-memo-virtualizer.ts`，直接执行 `node demo-12-profiler-memo-virtualizer.ts`：
+
+```ts
+// demo-12-profiler-memo-virtualizer.ts
+// 零依赖严格 TypeScript 实战：Profiler 掉帧分析 + memo ROI 计算 + 万行虚拟列表窗口引擎
+import { strict as assert } from 'node:assert';
+
+// ---------- 1. React Profiler 提交帧分析与诊断器 ----------
+interface ComponentRenderSample {
+  readonly name: string;
+  readonly selfDurationMs: number;
+  readonly reason: 'parent-rendered' | 'unstable-inline-prop' | 'state-changed' | 'context-changed';
+}
+
+interface ProfilerCommit {
+  readonly commitId: number;
+  readonly components: readonly ComponentRenderSample[];
+}
+
+function diagnoseCommit(commit: ProfilerCommit): {
+  readonly totalMs: number;
+  readonly droppedFrame: boolean;
+  readonly topBottleneck: ComponentRenderSample;
+  readonly recommendation: string;
+} {
+  const totalMs = commit.components.reduce((sum, c) => sum + c.selfDurationMs, 0);
+  const sorted = [...commit.components].sort((a, b) => b.selfDurationMs - a.selfDurationMs);
+  const topBottleneck = sorted[0]!;
+  const droppedFrame = totalMs > 16.6;
+
+  let recommendation: string;
+  if (topBottleneck.reason === 'parent-rendered') {
+    recommendation = `将高频状态从父级下放，或把 ${topBottleneck.name} 通过 children 传入 / 加 React.memo`;
+  } else if (topBottleneck.reason === 'unstable-inline-prop') {
+    recommendation = `稳定传给 ${topBottleneck.name} 的内联对象或回调函数引用（外提常量 / useCallback）`;
+  } else if (topBottleneck.reason === 'context-changed') {
+    recommendation = `拆分大 Context 或改用 Zustand Selector 隔离 ${topBottleneck.name} 的无关订阅`;
+  } else {
+    recommendation = `优化 ${topBottleneck.name} 自身渲染量（虚拟列表 / useMemo / useTransition）`;
+  }
+
+  return { totalMs, droppedFrame, topBottleneck, recommendation };
+}
+
+const slowCommitDiag = diagnoseCommit({
+  commitId: 4,
+  components: [
+    { name: 'SearchInput', selfDurationMs: 0.4, reason: 'state-changed' },
+    { name: 'Badge', selfDurationMs: 0.2, reason: 'parent-rendered' },
+    { name: 'HeavyTaskTable', selfDurationMs: 38.5, reason: 'parent-rendered' },
+  ],
+});
+assert.equal(slowCommitDiag.droppedFrame, true);
+assert.equal(slowCommitDiag.topBottleneck.name, 'HeavyTaskTable');
+assert.ok(slowCommitDiag.recommendation.includes('下放'));
+
+// ---------- 2. React.memo 净收益公式验证 ----------
+function evaluateMemoRoi(params: {
+  readonly totalParentRenders: number;
+  readonly skipRate: number;            // 0..1（内联 prop 击穿时为 0！）
+  readonly componentRenderMs: number;
+  readonly shallowCompareCostMs: number;
+}): { readonly netSavedMs: number; readonly worthwhile: boolean } {
+  const skipped = params.totalParentRenders * params.skipRate;
+  const saved = skipped * params.componentRenderMs;
+  const overhead = params.totalParentRenders * params.shallowCompareCostMs;
+  const netSavedMs = Number((saved - overhead).toFixed(2));
+  return { netSavedMs, worthwhile: netSavedMs > 0 };
+}
+
+// 场景 A：昂贵组件（12ms）+ 80% 命中跳过 → 巨大正收益
+const goodMemo = evaluateMemoRoi({
+  totalParentRenders: 50,
+  skipRate: 0.8,
+  componentRenderMs: 12,
+  shallowCompareCostMs: 0.15,
+});
+assert.equal(goodMemo.worthwhile, true);
+assert.ok(goodMemo.netSavedMs > 450);
+
+// 场景 B：内联函数击穿（skipRate=0）→ 纯负收益！
+const brokenMemo = evaluateMemoRoi({
+  totalParentRenders: 50,
+  skipRate: 0,
+  componentRenderMs: 12,
+  shallowCompareCostMs: 0.15,
+});
+assert.equal(brokenMemo.worthwhile, false);
+assert.ok(brokenMemo.netSavedMs < 0);
+
+// 场景 C：极轻组件（0.05ms）比浅比较成本（0.15ms）还便宜 → 负收益！
+const trivialMemo = evaluateMemoRoi({
+  totalParentRenders: 50,
+  skipRate: 0.9,
+  componentRenderMs: 0.05,
+  shallowCompareCostMs: 0.15,
+});
+assert.equal(trivialMemo.worthwhile, false);
+
+// ---------- 3. 万行虚拟列表核心窗口算法 ----------
+interface VirtualItem {
+  readonly index: number;
+  readonly offsetTopPx: number;
+  readonly sizePx: number;
+}
+
+function computeVirtualWindow(params: {
+  readonly totalCount: number;
+  readonly rowHeightPx: number;
+  readonly viewportHeightPx: number;
+  readonly scrollTopPx: number;
+  readonly overscan: number;
+}): {
+  readonly totalHeightPx: number;
+  readonly startIndex: number;
+  readonly endIndex: number;
+  readonly items: readonly VirtualItem[];
+} {
+  const { totalCount, rowHeightPx, viewportHeightPx, scrollTopPx, overscan } = params;
+  const totalHeightPx = totalCount * rowHeightPx;
+  if (totalCount === 0) {
+    return { totalHeightPx: 0, startIndex: 0, endIndex: -1, items: [] };
+  }
+
+  const clampedScroll = Math.max(0, Math.min(scrollTopPx, Math.max(0, totalHeightPx - viewportHeightPx)));
+  const visibleStart = Math.floor(clampedScroll / rowHeightPx);
+  const visibleEnd = Math.ceil((clampedScroll + viewportHeightPx) / rowHeightPx) - 1;
+
+  const startIndex = Math.max(0, visibleStart - overscan);
+  const endIndex = Math.min(totalCount - 1, visibleEnd + overscan);
+
+  const items: VirtualItem[] = [];
+  for (let i = startIndex; i <= endIndex; i += 1) {
+    items.push({ index: i, offsetTopPx: i * rowHeightPx, sizePx: rowHeightPx });
+  }
+  return { totalHeightPx, startIndex, endIndex, items };
+}
+
+// 10,000 条数据，行高 56px，视口 600px，上下缓冲各 5 行
+const topWin = computeVirtualWindow({ totalCount: 10_000, rowHeightPx: 56, viewportHeightPx: 600, scrollTopPx: 0, overscan: 5 });
+assert.equal(topWin.totalHeightPx, 560_000);
+assert.equal(topWin.startIndex, 0);
+assert.equal(topWin.items.length, 16); // 可见 11 行 + 下缓冲 5 行
+
+const midWin = computeVirtualWindow({ totalCount: 10_000, rowHeightPx: 56, viewportHeightPx: 600, scrollTopPx: 280_000, overscan: 5 });
+assert.equal(midWin.startIndex, 4_995); // 280000 / 56 = 5000，减 overscan 5
+assert.equal(midWin.items.length, 21);  // 上 5 + 可见 11 + 下 5 = 仅 21 个 DOM！
+assert.equal(midWin.items[5]!.offsetTopPx, 280_000);
+
+const bottomWin = computeVirtualWindow({ totalCount: 10_000, rowHeightPx: 56, viewportHeightPx: 600, scrollTopPx: 999_999, overscan: 5 });
+assert.equal(bottomWin.endIndex, 9_999);
+assert.ok(bottomWin.items.length <= 21);
+
+console.log('✅ demo-12 全部断言通过：', {
+  slowCommitMs: slowCommitDiag.totalMs,
+  goodMemoNetSavedMs: goodMemo.netSavedMs,
+  brokenMemoNetSavedMs: brokenMemo.netSavedMs,
+  virtualDomNodesOutOf10k: midWin.items.length,
+});
+```
+
+---
+
+## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
-|---|---|---|
-| 加了 memo 反而更慢 | 比较成本 > 渲染成本，或 props 不稳定 | 先测 Profiler，确认占比 |
-| memo 完全无效 | props 里有内联函数/对象 | `useCallback`/`useMemo`，或常量外提 |
-| 优化后没变化 | 优化错了对象（首屏慢却去优化交互） | 先分类：加载慢还是交互卡 |
-| 列表滚动仍卡 | 虚拟化但行高不定 / overscan 太大 | 固定行高，`overscan: 5` |
-| 内存持续上涨 | 定时器/监听/socket 没清 | Heap snapshot 查 detached 节点 |
-| 开发环境很卡、生产还好 | StrictMode 双调用 + DevTools 开销 | 以生产构建测性能 |
+| --- | --- | --- |
+| 全站加了一堆 `memo` 后首屏打开依然 4 秒 | 混淆了「加载慢」与「交互卡」，`memo` 不减少 JS 下载量 | 用 Bundle Analyzer 分析大包，做按路由懒加载与依赖瘦身 |
+| 开发环境测出来单次渲染 45ms，焦虑重构了一周 | 在开发态 `StrictMode` + DevTools 下测了假性能 | 一律基于生产构建产物测试和前后对比 |
+| 给列表行套了 `React.memo`，Profiler 里却依然全行变黄重渲染 | 传了 `onSelect={(id) => pick(id)}` 或内联对象 `style={{ padding: 8 }}` | 稳定引用（外提常量 / `useCallback` / 列表事件委托） |
+| 给几十个极简纯文本组件全套上 `React.memo` 反而略慢 | 浅比较 props 开销大于组件本身 `0.05ms` 的渲染成本 | 只在 Profiler 确认占大头的组件上使用 `memo` |
+| 虚拟列表快速上下拖拽时滚动条剧烈跳动 | 动态行高未提供准确测量回调，估算高度与实际偏差大 | 尽量定高，动态高配合 `measureElement` 并控制 `overscan` 在 5 左右 |
+| 页面切来切去内存持续上涨 | `setInterval` / `ResizeObserver` / 全局监听忘记在 Cleanup 移除 | 用 Chrome Memory 面板抓两次 Heap Snapshot 对比 Detached DOM |
 
-## 拦路的几道题
+---
 
-1. 一个页面"打开要 4 秒、打开后操作很流畅"，该优化什么？列出三条最可能的措施。
-2. 一个 3000 行的表格，输入框在表格上方，打字卡。指出根因和两种改法。
-3. `<Row item={item} onSelect={id => pick(id)} />` 里 `memo` 为什么无效？给出三种修法。
-4. Profiler 显示某组件单次渲染 0.3ms，但一秒钟渲染 50 次。要不要优化？怎么判断？
-5. 判断：把所有组件都加上 `memo` 是"防御性优化"吗？
+## 验收清单
 
-**自检标准**：第 2 题能说出"输入框 state 在父级，导致整个表格重渲染"，并给出"状态下放"或"虚拟化 + memo"两种改法；第 5 题能说出"不是，比较也有成本，且掩盖了真正的结构问题"。
+- [ ] 能第一时间区分「首屏加载慢」与「交互渲染卡」，并用生产构建产物做测量
+- [ ] 会看 React DevTools Profiler 的 Commit 耗时（16.6ms 帧预算）、Ranked 排行与「Why did this render」
+- [ ] 能用净收益公式解释为什么「全面防御性加 `memo`」是反模式，且能一眼揪出击穿 `memo` 的不稳定 prop
+- [ ] 优先运用「状态下放」与「`children` 组合」零成本隔离高频更新，而不是先上 `memo`
+- [ ] 理解虚拟列表窗口计算与 `translateY` 定位原理，能用 `@tanstack/react-virtual` 流畅渲染 10,000+ 条记录
+- [ ] 成功在本地运行 `demo-12-profiler-memo-virtualizer.ts` 且全部断言通过
+
+---
+
+## 练习
+
+1. **分类诊断练习**：一个中后台「打开首屏需要 3.8 秒，但打开后筛选、弹窗、滚动都丝滑 60fps」。写出 3 条真正对症的优化措施，并说明为什么加 `React.memo` 对这个问题零作用。
+   **自检**：措施全部聚焦加载链路（路由级 `lazy` 分包、拆离未按需加载的图表/富文本重库、预热/压缩静态资源与接口并行），并明确指出 `memo` 只减少后续重渲染，不影响首屏加载与首次渲染。
+2. **Profiler 前后对比实验**：构造一个包含 2,000 行表格与顶部输入框的测试页，先将输入框 state 放顶层在生产模式录制 Profiler 记录耗时；再用「状态下放」重构后复测对比。
+   **自检**：能给出重构前后的具体毫秒数（如 `35ms -> 1.2ms`），且重构后 Ranked 视图里 2,000 行表格彻底呈灰色跳过渲染。
+3. **修复失效 `memo` 的三种解法**：面对 `<Row item={item} onSelect={(id) => pick(id)} />`，分别写出三种让 `memo(Row)` 真正生效的改法并对比代码简洁度。
+   **自检**：解法 1 为父级 `useCallback` + Row 内部传 `item.id` 回调（`onSelect(item.id)`）；解法 2 为父容器 `data-id` 事件委托；解法 3 为 `useReducer` 传天生稳定的 `dispatch`。
+4. **扩展虚拟列表窗口测试**：在 `demo-12-profiler-memo-virtualizer.ts` 中测试当 `overscan` 错误设成 `500` 时挂载 DOM 暴涨到 1,011 个的现象，体会为何 `overscan` 应控制在 5–10 之间。
+   **自检**：运行 `node demo-12-profiler-memo-virtualizer.ts` 新增断言通过且退出码为 `0`。
 
 ## 下一步
 
-有些卡顿不是"渲染太多"，而是"一次渲染必须很久"。13 讲并发特性——让高优先级的输入先响应，把重活延后或降级。
+当单次更新本身就必须计算并渲染大量变化内容、无法再靠拆分和 `memo` 变轻时，React 18/19 准备了另一把底层利器：**把高优先级的用户输入与低优先级的重渲染拆开调度，让打字永不卡顿**——进入 [13 · 并发特性与 Suspense](/blog/posts/react-roadmap-13-concurrency/)。
