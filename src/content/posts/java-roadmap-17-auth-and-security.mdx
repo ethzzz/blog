@@ -1,20 +1,33 @@
 ---
-title: 'Java 阶段十六：认证、授权与接口安全'
+title: '第 17 章 · 认证、授权与接口安全：JWT、Spring Security 与 RBAC'
 published: 2026-11-12T12:00:00+08:00
-description: '从 Session 与 JWT 的取舍到 SecurityFilterChain、RBAC 与数据归属校验，讲清登录之后如何保证「只能看自己的」。'
+updated: 2026-12-22
+description: '从 Session 与 JWT 的取舍到 SecurityFilterChain、RBAC 四表与数据归属防越权，讲清登录之后如何守住 401/403 边界并保证「只能看自己的」。'
 tags: [Java, SpringSecurity, JWT, RBAC, 学习路线]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 比较三种身份的返回值**
->
-> 在本地任务服务准备两个普通账号，使用匿名、任务归属人和另一个账号查询同一任务。
->
-> **过关** · 三次结果分别为 401、200、403，列表也只返回调用者可见的任务。 [继续 17 把行为锁进测试](/blog/posts/java-roadmap-17-testing-junit-mockito/)
+> **教材学习卡 · 第四篇：Spring Boot 后端工程实战（5/8）**
+> - **先修要求**：完成 [第 15–16 章](/blog/posts/java-roadmap-16-mysql-index-transaction/)，已具备统一 `ErrorCode`、拦截器与数据库索引基础。
+> - **预计学时**：3 小时。
+> - **本章目标**：① 掌握 Session 与 JWT 选型边界及 `SecurityFilterChain` 过滤链执行顺序；② 设计 RBAC 四表并防范水平越权与垂直越权；③ 正确配置 BCrypt 密码散列、CORS/CSRF 与令牌续期注销策略。
+> - **本章实验与过关**：在 `task-api` 中用匿名、任务归属人和另一普通账号分别访问同一任务，依次返回 `401`、`200`、`403`，列表查询严格只返回本人可见任务。
 
 > [!NOTE]
-> [阶段十四](/blog/posts/java-roadmap-14-spring-mvc-contract/) 让接口做到「参数可信、错误可读」，但每个登录用户都能读写所有人的任务；[阶段十七](/blog/posts/java-roadmap-17-testing-junit-mockito/) 的测试已按本篇契约写好——40101、40301、`JwtService` 的 `issue` 与 `userId`、`Task.ownerId`。本篇把它们落地。环境 JDK 21、Spring Boot 3.5.x、Spring Security 6.5.x、JJWT 0.12，包名 `com.demo.taskcenter`。
+> [第 15 章](/blog/posts/java-roadmap-15-spring-mvc-contract/) 让接口做到了「参数可信、错误可读」，但尚未区分调用者身份；本章正式为 `task-api` 接上 `SecurityFilterChain`、`JwtService`、40101/40301 契约与 `Task.ownerId` 归属隔离（环境：JDK 21、Spring Boot 3.5.x、Spring Security 6.5.x、JJWT 0.12）。
+
+### 先抓住一次越权
+
+按 [上机指南](/blog/posts/java-roadmap-00-overview/#从任务到工单) 准备好环境，然后在根目录执行下面的命令。第 17–20 章共用 `task-api`，现在只看 `TaskApiIT` 的前半段。
+
+```bash
+SPRING_PROFILES_ACTIVE=dev mvn -f task-api/pom.xml verify
+```
+
+用 alice 创建一条任务，依次用匿名、alice 和 bob 请求同一个 ID，预期为 401、200 和 403。再用 bob 以标题搜索，`items` 为空，`total` 也应为 0。检查详情时从 `TaskService.requireOwned` 开始，检查列表时并排看 `TaskMapper.owned` 与 `count` 的查询条件。
+
+实验包用 `Account` 同时携带账号 ID 与角色，用 `user.id()` 取出下文的 `userId`。创建时从登录身份取归属，数据库对同一用户的标题做唯一约束。试着让 bob 也创建同名任务，再分别读回各自的记录。 [下载实验包](/blog/java-roadmap/labs.tar.gz)
 
 ## 一、先跑起来
 
@@ -24,13 +37,14 @@ draft: false
 
 在 POM 中加入 `spring-boot-starter-security` 与同版本的 JJWT 三个坐标 `jjwt-api`、`jjwt-impl`、`jjwt-jackson`，后两项设为运行时依赖。把下方新增列的语句和第五节的身份表放入 `V4__auth_and_owner.sql`。归属列先允许为空，应用创建任务时就写入当前用户 ID。
 
-```sql
+```sql title="owner.sql"
 ALTER TABLE task
   ADD COLUMN owner_id BIGINT UNSIGNED NULL COMMENT '归属用户' AFTER id,
-  ADD KEY idx_task_owner (owner_id, id);
+  ADD KEY idx_task_owner (owner_id, id),
+  ADD UNIQUE KEY uk_task_owner_title (owner_id, title);
 ```
 
-`idx_task_owner` 服务「我的列表」；阶段十五的 `idx_task_list` 留着，两个入口的查询形状不同。
+`idx_task_owner` 服务「我的列表」；第 16 章的 `idx_task_list` 留着，两个入口的查询形状不同。
 
 空开发库跑一遍创建接口，就能得到带归属的任务。要继续使用旧的练习数据，等 `dev` 初始化账号后，再把本地无主任务归给 alice。正式数据按真实所有者回填，核对无主记录数为 0 后，用后续独立迁移加 `NOT NULL`。
 
@@ -69,14 +83,18 @@ public class JwtService {
     private static final Duration TTL = Duration.ofMinutes(30);
 
     private final SecretKey key;
+    private final String issuer;
 
-    public JwtService(@Value("${app.jwt.secret}") String secret) {
+    public JwtService(@Value("${app.jwt.secret}") String secret,
+                      @Value("${spring.application.name:task-api}") String issuer) {
         this.key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+        this.issuer = issuer;
     }
 
     public String issue(long userId, String username) {
         Instant now = Instant.now();
         return Jwts.builder()
+                .issuer(issuer)
                 .subject(Long.toString(userId))
                 .claim("username", username)
                 .issuedAt(Date.from(now))
@@ -86,14 +104,14 @@ public class JwtService {
     }
 
     public long userId(String token) {
-        var claims = Jwts.parser().verifyWith(key).build()
+        var claims = Jwts.parser().verifyWith(key).requireIssuer(issuer).build()
                 .parseSignedClaims(token).getPayload();
         return Long.parseLong(claims.getSubject());
     }
 }
 ```
 
-`issue` 只放 id 与用户名：角色会变，令牌不会。HS256 要求密钥至少 32 字节，短了抛 `WeakKeyException`；密钥从环境变量注入，不写默认值。
+令牌记录用户 ID、用户名和签发服务。验签时核对签发服务，角色从数据库读取。实验包的 `task-api` 和 `workorder` 用不同的 `spring.application.name`，两边的账号即使编号相同也要各自登录。HS256 要求密钥至少 32 字节，密钥从环境变量注入。
 
 在 `application.yml` 增加以下映射，启动前在本地执行 `export JWT_SECRET=$(openssl rand -base64 48)`。需要跨重启保留登录时，由运行环境提供同一个密钥。
 
@@ -170,7 +188,7 @@ public SecurityFilterChain apiChain(HttpSecurity http) throws Exception {
 }
 ```
 
-类上还有 `@EnableMethodSecurity` 与返回 `BCryptPasswordEncoder(12)` 的 `@Bean`，`write` 写统一响应体。URL 规则第一条命中即止，`hasRole("ADMIN")` 自动加 `ROLE_`。准备部署探活时，只给阶段十九约定的健康检查路由单独放行。
+类上还有 `@EnableMethodSecurity` 与返回 `BCryptPasswordEncoder(12)` 的 `@Bean`，`write` 写统一响应体。URL 规则第一条命中即止，`hasRole("ADMIN")` 自动加 `ROLE_`。准备部署探活时，只给第 20 章约定的健康检查路由单独放行。
 
 ### 6. 登录
 
@@ -191,7 +209,7 @@ public TokenResp login(LoginReq req) {
 
 ### 7. 登录、建单与三种结果
 
-按第五节准备开发账号并启动应用。用实际创建的 ID 测试，空库和跑过多轮实验的库可以用相同命令。
+按第五节准备开发账号并启动应用。实验包用户可在根目录执行 `SPRING_PROFILES_ACTIVE=dev mvn -f task-api/pom.xml spring-boot:run`，然后另开终端运行下面的请求。每次生成新标题，避免重复运行时撞上唯一约束。
 
 ```bash
 BASE=http://127.0.0.1:8081
@@ -204,7 +222,8 @@ login() {
 ALICE=$(login alice)
 BOB=$(login bob)
 TASK_ID=$(curl -fsS -X POST "$BASE/api/tasks" -H 'Content-Type: application/json' \
-  -H "Authorization: Bearer $ALICE" -d '{"title":"核对任务归属","priority":2}' |
+  -H "Authorization: Bearer $ALICE" \
+  -d "$(jq -nc --arg title "核对任务归属-$RANDOM-$$" '{title:$title,priority:2,dueAt:"2099-01-01T10:00:00",meta:{}}')" |
   jq -er '.data.id')
 ```
 
@@ -255,7 +274,7 @@ curl -sS -w '\n%{http_code}\n' "$BASE/api/tasks/$TASK_ID" -H "Authorization: Bea
 
 ## 五、RBAC 四表、归属与两类越权
 
-```sql
+```sql title="identity.sql"
 CREATE TABLE app_user (
   id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   username      VARCHAR(64) NOT NULL,
@@ -425,7 +444,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8081/api/auth/
 | 数据 | 归属存哪、角色怎么挂 | `owner_id`、RBAC 四表、`refresh_token` |
 | 契约 | 失败长什么样 | 40101 与 40301，统一响应体 |
 | 实现 | 判断放在哪一层 | 过滤器还原身份，Service 判归属，注解管角色 |
-| 验证 | 三条 curl 加切片 | 阶段十七的单测、切片、集成 |
+| 验证 | 三条 curl 加切片 | 第 18 章的单测、切片、集成 |
 | 上线 | 密钥与观测 | 环境变量注入，401 与 403 进监控 |
 
 改动文件：
@@ -479,4 +498,4 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8081/api/auth/
 
 ---
 
-> **路线导航**：[← 上一篇：15 · MySQL 索引、事务与慢 SQL](/blog/posts/java-roadmap-15-mysql-index-transaction/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：17 · JUnit 5、Mockito 与切片测试 →](/blog/posts/java-roadmap-17-testing-junit-mockito/)
+> **教材导航**：[← 上一章：第 16 章 · 数据库进阶：MySQL 索引、事务隔离与慢 SQL 优化](/blog/posts/java-roadmap-16-mysql-index-transaction/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 18 章 · 自动化测试体系：JUnit 5、Mockito 与 Testcontainers →](/blog/posts/java-roadmap-18-testing-junit-mockito/)

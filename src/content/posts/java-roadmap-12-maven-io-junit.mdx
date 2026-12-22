@@ -1,0 +1,301 @@
+---
+title: '第 12 章 · 工程化基石：Maven、文件 I/O 与 JUnit 单元测试'
+published: 2026-11-24T09:00:00+08:00
+updated: 2026-12-22
+description: '第三篇收官（进入 Spring Boot 的关键桥梁）：系统掌握 Maven 工程约定、GAV 坐标、依赖作用域与构建生命周期，用现代 java.nio.file、java.time Clock 与 JUnit 5 完成 UTF-8 任务文件导入实验。'
+tags: [Java, Maven, JUnit, 文件IO, 学习路线]
+category: Java学习路线
+draft: false
+---
+
+> **教材学习卡 · 第三篇：并发与工程预备（2/2 · 迈向 Spring Boot 的桥梁）**
+> - **先修要求**：完成 [第 01–11 章](/blog/posts/java-roadmap-11-thread-basics/)，并按[卷首导读 · 第 2 批工具](/blog/posts/java-roadmap-00-overview/#第-2-批学到第-12-章时安装maven-39--国内镜像源)装好 Maven 3.9 与国内镜像源。
+> - **预计学时**：2–2.5 小时。
+> - **本章目标**：① 掌握 Maven 标准目录结构、坐标、依赖 `scope` 与构建生命周期；② 用 `java.nio.file` + `StandardCharsets.UTF_8` + `try-with-resources` 安全读取文件；③ 学会注入 `Clock` 写出不受日期波动影响的 JUnit 5 单元测试。
+> - **本章实验与过关**：在 `task-import` 目录执行 `mvn test` 全部绿灯，成功样例保留中文标题与内部 `|`，失败样例准确报告物理行号。
+
+前 11 章我们一直用纯 `javac` 和 `java` 直接运行单个或少量 `.java` 文件——这让你彻底看清了字节码和 `classpath` 的本质。但真实后端项目往往依赖几十个开源库（Spring Boot、MyBatis、MySQL 驱动、JUnit、日志框架），手工下载 JAR 再拼 `-cp` 根本不现实。
+
+在正式进入第四篇 Spring Boot 之前，本章先在**零数据库、零 Web 框架**的干净环境下，用一个小而美的「离线任务清单导入器」把 **Maven 工程管理 + 现代文件 I/O + 现代时间 API + JUnit 5 单元测试** 四块工程基石一次打牢。
+
+---
+
+## 一、建立独立的 Maven 工程
+
+接到一份待导入的任务清单文本，每行用 `|` 分隔三个字段：`优先级|截止日期|标题`，文件编码固定为 UTF-8。业务要求：
+1. 空行跳过但**仍占物理行号**，方便用户按行号回去修改原文件；
+2. 第一处格式或规则错误立即抛出带物理行号的异常，绝不悄悄吞掉坏数据；
+3. 标题自身允许包含 `|`（例如 `打印机 | 三楼`），不能被误切碎；
+4. 全部校验通过才返回不可变任务草稿列表。
+
+在自己的 `task-center/labs/` 下创建 `task-import` 目录（或直接解压 [全套实验源码包](/blog/java-roadmap/labs.tar.gz) 进入 `java-roadmap-labs/task-import`），遵循 Maven **约定优于配置**（Convention over Configuration）的标准目录结构：
+
+```text
+task-import/
+├── pom.xml                                                 # 工程对象模型：坐标、JDK版本、依赖、插件
+└── src/
+    ├── main/java/com/demo/taskimport/TaskFileImport.java   # 生产代码
+    └── test/java/com/demo/taskimport/TaskFileImportTest.java # 测试代码（不打进生产 JAR）
+```
+
+> 牢记这四个约定路径：生产代码在 `src/main/java`，配置文件在 `src/main/resources`，测试代码在 `src/test/java`，编译和测试报告全部输出到 `target/`（`target/` 永远不提交进 Git）。
+
+### 1.1 读懂每一行 `pom.xml`
+
+```xml title="pom.xml"
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.demo</groupId>
+  <artifactId>task-import</artifactId>
+  <version>0.1.0</version>
+
+  <properties>
+    <maven.compiler.release>21</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>5.11.4</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.13.0</version>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.5.3</version>
+      </plugin>
+    </plugins>
+  </build>
+</project>
+```
+
+### 1.2 Maven 必须掌握的三个核心概念
+
+1. **GAV 三坐标（全球唯一标识一个构件）**：
+   - `groupId`：组织或项目域名的倒写（如 `com.demo`、`org.junit.jupiter`）；
+   - `artifactId`：当前模块名（如 `task-import`）；
+   - `version`：版本号（如 `0.1.0`，开发中常用 `0.1.0-SNAPSHOT` 表示快照版）。
+2. **依赖作用域（`<scope>`）**：决定这个 JAR 什么时候出现在 `classpath` 里、会不会被打进最终上线包：
+
+| `scope` | 编译主代码 | 运行测试 | 打包进上线产物 | 典型依赖 |
+| --- | :---: | :---: | :---: | --- |
+| `compile`（默认） | ✅ | ✅ | ✅ | Spring Web、MyBatis、业务工具库 |
+| `runtime` | ❌ | ✅ | ✅ | MySQL JDBC 驱动（代码只面向 JDBC 接口编程，运行时才加载驱动） |
+| `test` | ❌ | ✅ | ❌ | JUnit 5、Mockito、Testcontainers（绝不带到线上） |
+| `provided` | ✅ | ✅ | ❌ | 编译期注解处理器、外部容器已提供的 Servlet API |
+
+3. **标准构建生命周期（按顺序串行执行）**：
+   `mvn test` 会自动先跑 `compile` → `test-compile` → Surefire 执行 `*Test.java`；`mvn package` 会经过完整 `test` 后再在 `target/` 生成 JAR；`mvn verify` 还会追加执行 Failsafe 集成测试（`*IT.java`，第 18 章详讲）；`mvn clean test` 会先清空旧 `target/` 防脏产物干扰。遇到 `release version 21 not supported` 时先跑 `mvn -v` 检查 Maven 实际绑定的 JDK 版本。
+
+---
+
+## 二、现代文件 I/O 与日期时间 API：逐行读取与精确校验
+
+在 Java 8+ / 21 中，请彻底告别容易出错的老旧 `java.io.File`、`FileReader`（依赖操作系统默认编码，Windows 中文环境常为 GBK 导致乱码！）和 `java.util.Date`（线程不安全且月份从 0 开始）。统一使用 **`java.nio.file` + `StandardCharsets.UTF_8` + `java.time`**。
+
+```java title="src/main/java/com/demo/taskimport/TaskFileImport.java"
+package com.demo.taskimport;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+
+public class TaskFileImport {
+    public record TaskDraft(String title, int priority, LocalDate dueDate) {}
+
+    public static List<TaskDraft> read(Path source, Clock clock) throws IOException {
+        LocalDate today = LocalDate.now(clock);
+        var drafts = new ArrayList<TaskDraft>();
+        try (var reader = Files.newBufferedReader(source, StandardCharsets.UTF_8)) {
+            String line;
+            int lineNumber = 0;
+            while ((line = reader.readLine()) != null) {
+                lineNumber++;
+                if (line.isBlank()) {
+                    continue;
+                }
+                try {
+                    drafts.add(parse(line, today));
+                } catch (IllegalArgumentException | java.time.format.DateTimeParseException e) {
+                    throw new IllegalArgumentException("第 " + lineNumber + " 行：" + e.getMessage(), e);
+                }
+            }
+        }
+        return List.copyOf(drafts);
+    }
+
+    private static TaskDraft parse(String line, LocalDate today) {
+        String[] fields = line.split("\\|", 3);
+        if (fields.length != 3) {
+            throw new IllegalArgumentException("需要优先级、截止日期和标题");
+        }
+        int priority = Integer.parseInt(fields[0].strip());
+        LocalDate dueDate = LocalDate.parse(fields[1].strip());
+        String title = fields[2].strip();
+        if (priority < 1 || priority > 5) {
+            throw new IllegalArgumentException("优先级应在 1 到 5 之间");
+        }
+        if (dueDate.isBefore(today)) {
+            throw new IllegalArgumentException("截止日期不能早于今天");
+        }
+        if (title.isEmpty() || title.length() > 120) {
+            throw new IllegalArgumentException("标题不能为空或超过 120 个 UTF-16 代码单元");
+        }
+        return new TaskDraft(title, priority, dueDate);
+    }
+}
+```
+
+### 拆解四处教科书级工程细节
+
+1. **`Files.newBufferedReader(source, StandardCharsets.UTF_8)` + `try-with-resources`**：
+   - `Path` 表达跨平台文件路径，`Files.newBufferedReader` 显式锁定 UTF-8 字符集，彻底杜绝「我电脑正常、同事 Windows 乱码」；
+   - `try (...)` 语法糖保证无论正常读完、字段校验抛异常还是磁盘 I/O 报错，底层文件句柄一定会被自动关闭（零文件描述符泄漏）；
+   - 逐行读取避免一次性把大文件原始文本全部载入堆内存。
+2. **用 `Clock` 解耦「当前时间」**：
+   - 业务日期（「截止日期是哪一天」）用 `LocalDate`，不带时分秒；全局精确发生时刻（创建时间、过期时间戳）用 `Instant`。
+   - 如果代码里写死 `LocalDate.now()`，那么今天写死的测试数据 `2026-11-24` 到了明天就会莫名其妙挂掉！把 `Clock` 作为参数注入进来——生产传 `Clock.system(ZoneId.of("Asia/Shanghai"))`，测试传固定时钟 `Clock.fixed(...)`，**时间敏感逻辑瞬间变得 100% 可复现**！
+3. **`line.split("\\|", 3)` 限次切分与正则转义**：
+   - 正则表达式里 `|` 代表「或」，必须转义为 `\\|` 才能匹配字面竖线；
+   - 第二个参数 `limit = 3` 告诉正则最多切 2 刀分成 3 段，于是第 3 段里的 `打印机 | 三楼` 完好保留，不会丢失。
+4. **分层异常语义与异常链**：
+   - 文件不存在或无权限读时，直接向上传播受检异常 `IOException`（系统级 I/O 问题）；
+   - 单行内容不合法时，包装为带物理行号的 `IllegalArgumentException("第 " + lineNumber + " 行：...", e)`，并把原始异常 `e` 作为 cause 保留在异常链里，排障绝不丢线索。
+
+---
+
+## 三、JUnit 5 自动化测试：让失败条件可随时一键重跑
+
+前面 11 章我们靠在 `main` 里手写 `if (...) throw new AssertionError()` 验证代码；从本章开始正式切换为工业标准 **JUnit 5（Jupiter）**。
+
+```java title="src/test/java/com/demo/taskimport/TaskFileImportTest.java"
+package com.demo.taskimport;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class TaskFileImportTest {
+    private static final Clock CLOCK = Clock.fixed(
+            Instant.parse("2026-11-23T16:00:00Z"), ZoneId.of("Asia/Shanghai"));
+
+    @TempDir
+    Path directory;
+
+    @Test
+    void importsUtf8AndAcceptsToday() throws Exception {
+        Path file = directory.resolve("tasks.txt");
+        Files.writeString(file, "2|2026-11-24|打印机 | 三楼\n", StandardCharsets.UTF_8);
+
+        assertEquals(List.of(new TaskFileImport.TaskDraft("打印机 | 三楼", 2,
+                LocalDate.of(2026, 11, 24))), TaskFileImport.read(file, CLOCK));
+    }
+
+    @Test
+    void reportsPhysicalLineNumberForPastDueDate() throws Exception {
+        Path file = directory.resolve("tasks.txt");
+        Files.writeString(file, "2|2026-11-24|打印机\n\n3|2026-11-23|网络\n", StandardCharsets.UTF_8);
+
+        var error = assertThrows(IllegalArgumentException.class, () -> TaskFileImport.read(file, CLOCK));
+        assertTrue(error.getMessage().startsWith("第 3 行"));
+    }
+
+    @Test
+    void reportsMissingFileSeparately() {
+        assertThrows(NoSuchFileException.class,
+                () -> TaskFileImport.read(directory.resolve("missing.txt"), CLOCK));
+    }
+}
+```
+
+### 运行与核验
+
+在 `task-import` 目录执行：
+
+```bash
+mvn test
+```
+
+观察终端输出 `Tests run: 3, Failures: 0, Errors: 0, Skipped: 0`，并在 `target/surefire-reports/` 下可以看到生成的详细测试报告。
+
+两个新手最值得养成的测试习惯：
+1. **用 `@TempDir` 隔离临时文件**：JUnit 5 会为每个测试自动在系统临时目录分配干净的文件夹并在测试结束后清理，绝不往项目源码目录里留垃圾测试文件。
+2. **先看它「红灯」，再看它「绿灯」**：把第二条测试里的 `"第 3 行"` 临时改成 `"第 2 行"` 跑一次 `mvn test`，亲眼确认测试确实会报红失败，再改回恢复绿灯——这样才能确定你的断言真正生效，而不是走过场。
+
+---
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| `mvn test` 报 `release version 21 not supported` | Maven 使用的 JDK 还是老版本（如 11/17） | 执行 `mvn -v` 查看实际 `Java home`，修正系统 `JAVA_HOME` 指向 JDK 21 |
+| 首次执行 `mvn test` 卡住不动或下载超时 | 直连海外 Maven Central 网络不稳定 | 按卷首导读配置 `~/.m2/settings.xml` 阿里云镜像源 |
+| 构建成功但提示 `Tests run: 0` | 测试类没放 `src/test/java`，或类名不符合 Surefire 默认匹配规则（`*Test.java`） | 核对目录、文件名以 `Test` 结尾，且方法注解为 `org.junit.jupiter.api.Test` |
+| Windows 下读中文文件变成乱码 | 使用了无编码参数的 `FileReader` 或编辑器按 GBK 保存 | 源码和输入文件统一 UTF-8，读取一律显式传 `StandardCharsets.UTF_8` |
+| 同一条日期测试今天通过、隔天变红 | 业务或测试里直接调用了 `LocalDate.now()` 耦合系统时钟 | 业务接收 `Clock` 参数，单测注入 `Clock.fixed(...)` |
+| `split("|", 3)` 把每个字符都切碎了 | `|` 在正则中是逻辑「或」，未转义匹配了空字符串 | 写成 `split("\\|", 3)` 或 `Pattern.quote("|")` |
+
+---
+
+## 本章小结
+
+- Maven 用 `pom.xml` + 标准目录结构 + GAV 坐标 + 依赖 `scope` + 生命周期，把 Java 从单文件练习带入团队级工程管理。
+- 现代文件读取标配：`Path` + `Files.newBufferedReader(..., StandardCharsets.UTF_8)` + `try-with-resources`。
+- 现代时间测试标配：日期用 `LocalDate`，时刻用 `Instant`，通过注入 `Clock` 消灭脆弱的时间相关测试。
+- JUnit 5 用 `@Test`、`@TempDir` 与 `assertThrows` 让正向路径与失败边界都可以一键重复验收。
+
+---
+
+## 验收清单
+
+- [ ] 终端执行 `mvn -v` 确认为 Maven 3.9+ 且绑定 JDK 21
+- [ ] 在 `task-import` 目录执行 `mvn test`，3 条用例全部运行通过并能在 `target/surefire-reports/` 找到报告
+- [ ] 能口头说出 `compile`、`runtime`、`test` 三种 Maven `scope` 的区别
+- [ ] 运行 `mvn package` 在 `target/` 找到 `task-import-0.1.0.jar`，理解它为何还不能直接 `java -jar`（缺少可执行入口，下一章 Spring Boot 插件会解决）
+- [ ] 理解为什么业务代码注入 `Clock` 而不是写死 `LocalDate.now()`
+
+---
+
+## 练习
+
+1. **新增非法日期格式测试**：在 `TaskFileImportTest` 中新增一条测试，写入一行 `2|2026-02-30|测试闰年`。
+   **自检**：执行 `mvn test` 显示 `Tests run: 4` 全绿，异常消息以 `第 1 行` 开头且原始 cause 为 `DateTimeParseException`。
+2. **新增空标题与含竖线标题边界测试**：分别验证 `2|2026-11-24|`（空白标题）被拒，而 `2|2026-11-24|修复 | 导出 | 乱码` 成功解析且完整保留两根竖线。
+   **自检**：两条测试均绿灯，解析后的 `title` 精确等于 `"修复 | 导出 | 乱码"`。
+3. **体验「红灯 → 绿灯」断言验证**：把 `TaskFileImport.read` 里的 `if (line.isBlank())` 注释掉，观察哪条测试立刻变红；修复后再恢复全绿。
+   **自检**：`reportsPhysicalLineNumberForPastDueDate` 立刻因空行解析报错变成 `第 2 行` 而失败，证明测试有效护航。
+
+---
+
+> **教材导航**：[← 上一章：第 11 章 · 并发编程入门：线程、锁与线程池](/blog/posts/java-roadmap-11-thread-basics/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 13 章 · 第一个 Web 服务：Spring Boot 与 MyBatis →](/blog/posts/java-roadmap-13-springboot-mybatis/)

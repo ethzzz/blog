@@ -1,19 +1,48 @@
 ---
-title: 'Java 阶段九：异常处理与泛型'
+title: '第 09 章 · 异常处理与泛型编程'
 published: 2026-09-04T20:00:00+08:00
-description: 'Java 的异常体系（受检/非受检）、try-with-resources、自定义异常，以及泛型类/方法/通配符与 PECS 原则。'
+updated: 2026-12-22
+description: '系统掌握 Java 异常体系（受检 vs 非受检）、try-with-resources 自动关资源、业务异常建模与异常链保留，以及泛型类/方法、类型擦除、上下界通配符与 PECS 原则。'
 tags: [Java, 异常, 泛型, try-with-resources, PECS]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 让调用者识别失败原因**
->
-> 沿用任务板，分别处理重复编号、查找失败和非法输入。给查找方法保留 Optional 返回值。
->
-> **过关** · 不存在时得到空结果，重复编号保留冲突原因，调用方能据此决定是否重试。 [继续 10 生成任务周报](/blog/posts/java-roadmap-10-lambda-stream/)
+> **教材学习卡 · 第二篇：面向对象与核心编程（5/6 · 任务板连贯实战 3/5）**
+> - **先修要求**：完成 [第 08 章](/blog/posts/java-roadmap-08-collections/)，已跑通 `TaskBoardLab.java`。
+> - **预计学时**：2.5 小时。
+> - **本章目标**：① 清晰区分「空结果（`Optional`）」「参数非法」「业务冲突」三类失败语义；② 规范使用 `try-with-resources` 与自定义异常链；③ 掌握泛型、类型擦除与 `extends`/`super`（PECS）通配符。
+> - **本章实验与过关**：改造 `TaskBoardLab.java` 区分重复编号异常与非法输入异常，查找保持 `Optional` 返回，重跑验证失败时保留冲突编号且内存数据完好无损。
 
-异常处理和泛型是 Java 里两个"看着有点吓人、其实规整得可爱"的主题。JS 的 `throw/catch` 简单直接，Java 多了一层**受检异常**的强制约束；TS 的泛型跟 Java 的泛型概念相通，但 Java 多了个**类型擦除**的坑。这一篇一次讲透。
+## 让调用者知道下一步怎么办
+
+打开第 08 篇的 `TaskBoardLab.java`，先读 `add` 和 `Task` 的构造器。两处都抛 `IllegalArgumentException`。假设前端想在编号冲突时打开已有任务，在标题为空时高亮输入框，能靠异常类型区分吗？ [下载包含第 08 篇起点的实验包](/blog/java-roadmap/labs.tar.gz)
+
+| 操作 | 希望调用者收到什么 | 验证什么 |
+| :-- | :-- | :-- |
+| 查找 99 号 | `Optional.empty()` | 页面可以显示空结果 |
+| 完成 99 号 | `NoSuchElementException` | 操作失败，任务总数不变 |
+| 用空白标题新建 | `IllegalArgumentException` | 调用者可以提示修正输入 |
+| 再登记 12 号 | `DuplicateTaskException` | 拿到冲突编号，原任务仍在 |
+
+**先改检查。** 在 `TaskBoardLab` 内、`TaskBoard` 外定义下面的异常。把 `main` 里处理重复编号的 `catch` 改成 `catch (DuplicateTaskException expected)`，保留原来的标题检查，并加上 `check(expected.id == 12, "冲突编号")`。
+
+```java
+static final class DuplicateTaskException extends RuntimeException {
+    final long id;
+
+    DuplicateTaskException(long id) {
+        super("重复任务编号 " + id);
+        this.id = id;
+    }
+}
+```
+
+执行 `java TaskBoardLab.java`。此刻程序应停在旧的 `IllegalArgumentException`，因为新的 `catch` 只接住编号冲突。现在把 `add` 中的抛错行换成 `throw new DuplicateTaskException(task.id());`，再次运行。检查通过后，独立补齐表格前三行。
+
+如果不确定怎样让错误路径也有测试，先看 [检查失败路径](#检查失败路径)。
+
+查找允许没有结果，完成动作要求目标存在。读到 [自定义异常](#自定义异常) 时，回头解释为什么重复登记要带编号，以及为什么只捕获预期类型。
 
 # Part 1：异常处理
 
@@ -238,6 +267,21 @@ public void process(String path) throws IOException {
         throw new IllegalArgumentException("path 不能为 null");   // 非受检，不需要声明
     }
     readFile(path);   // 受检，向上抛
+}
+```
+
+## 检查失败路径
+
+在 `main` 的两次成功登记之后插入这段代码。临时删掉 `board.complete(99)`，确认测试会主动报错。用同样的方法给空白标题加一条检查。
+
+```java
+check(board.find(99).isEmpty(), "未知任务应当查不到");
+List<Task> original = board.snapshot();
+try {
+    board.complete(99);
+    throw new AssertionError("完成未知任务应该失败");
+} catch (NoSuchElementException expected) {
+    check(board.snapshot().equals(original), "失败后快照应保持原样");
 }
 ```
 
@@ -733,7 +777,7 @@ String name = nameResult.orElse("Anonymous");
 
 ## 这条链路在真实项目里的位置
 
-在阶段十四的 Spring MVC 契约设计里，这套机制直接落地为 `@RestControllerAdvice` 统一异常处理：用继承 `RuntimeException` 的自定义业务异常携带错误码与 HTTP 状态，用泛型 `ApiResponse<T>` / `PageResult<T>` 统一包裹返回体，同时用 `try-with-resources` 保证文件流、HTTP 响应流与数据库连接绝不泄漏。
+在第 15 章的 Spring MVC 契约设计里，这套机制直接落地为 `@RestControllerAdvice` 统一异常处理：用继承 `RuntimeException` 的自定义业务异常携带错误码与 HTTP 状态，用泛型 `ApiResponse<T>` / `PageResult<T>` 统一包裹返回体，同时用 `try-with-resources` 保证文件流、HTTP 响应流与数据库连接绝不泄漏。
 
 ## 常见坑
 
@@ -743,6 +787,7 @@ String name = nameResult.orElse("Anonymous");
 
 ## 验收清单
 
+- [ ] 在任务板里分别验证了查询缺失、完成缺失、非法标题与编号冲突，只有编号冲突会进入 `DuplicateTaskException` 分支。
 - [ ] 能区分业务可预期异常（4xx）与系统不可预期异常（5xx），并在重新抛出时保留 `cause`。
 - [ ] 能用 `try-with-resources` 安全读取文件并解释多个资源时的关闭顺序与 suppressed 异常。
 - [ ] 能独立写出泛型 `Result<T>` 封装类，并解释类型擦除为什么禁止 `new T()`。
@@ -820,4 +865,4 @@ List<?> anything;                  // 只能读作 Object
 
 ---
 
-> **路线导航**：[← 上一篇：08 · 集合框架 List / Set / Map](/blog/posts/java-roadmap-08-collections/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：10 · Lambda 与 Stream API →](/blog/posts/java-roadmap-10-lambda-stream/)
+> **教材导航**：[← 上一章：第 08 章 · 集合框架：List、Set、Map 与底层原理](/blog/posts/java-roadmap-08-collections/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 10 章 · Lambda 表达式与 Stream API →](/blog/posts/java-roadmap-10-lambda-stream/)

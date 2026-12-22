@@ -1,19 +1,20 @@
 ---
-title: 'Java 阶段六：面向对象（二）——继承与多态'
+title: '第 06 章 · 面向对象（下）：继承、多态与组合'
 published: 2026-09-03T20:00:00+08:00
-description: 'extends 继承、super 调用父类、@Override 重写、Object 三兄弟（equals/hashCode/toString）、向上转型与多态、final 关键字。'
+updated: 2026-12-22
+description: '系统掌握 extends 单继承、super 构造链、@Override 重写、Object 三大核心方法（equals/hashCode/toString）、向上转型与运行时多态绑定、final 约束，以及组合优于继承原则。'
 tags: [Java, 面向对象, 继承, 多态, Object]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 让同一批任务换一种排序**
->
-> 写两个 Comparator，分别按优先级和标题排序，复用上一章的 Task。
->
-> **过关** · 同一批数据得到两种顺序，能指出调用时更换了哪个策略。 [继续 07 定义存储边界](/blog/posts/java-roadmap-07-interface-abstract/)
+> **教材学习卡 · 第二篇：面向对象与核心编程（2/6）**
+> - **先修要求**：完成 [第 05 章](/blog/posts/java-roadmap-05-oop-class-and-object/)，熟悉类定义、封装与构造器。
+> - **预计学时**：2 小时。
+> - **本章目标**：① 掌握单继承、`super` 与 `@Override` 编译期防错；② 理解 `equals`/`hashCode`/`toString` 契约与运行时动态绑定（多态）；③ 分清「什么时候用继承、什么时候优先用组合隔离变化」。
+> - **本章实验与过关**：复用第 05 章的 `Task`，编写两个 `Comparator` 策略分别按优先级和标题排序，同一批数据输出两种顺序并能说清策略切换点。
 
-继承和多态是 OOP 的两大核心机制。Java 的继承比 JS 的原型链更严格：**单继承、显式声明、编译期检查**。这一篇把继承相关的所有关键概念串起来。
+继承和多态是面向对象最核心的扩展机制。Java 采用**严格单继承、显式声明、编译期类型检查**的模型；同时在工程实践中，我们也会重点区分「继承复用实现」与「组合/策略隔离变化」的边界。
 
 ## 继承：extends
 
@@ -158,7 +159,7 @@ public class Cat extends Animal {
 1. 方法签名（名字 + 参数列表）必须完全一致
 2. 返回类型必须一致或是父类返回类型的子类（协变返回类型）
 3. 访问修饰符**不能更严格**（父类 `public`，子类不能改成 `private`）
-4. 不能抛出比父类更多的**受检异常**（异常在阶段九讲）
+4. 不能抛出比父类更多的**受检异常**（异常在第 09 章讲）
 5. `static`、`final`、`private` 方法**不能被重写**
 
 ### @Override 注解
@@ -449,7 +450,7 @@ Shape s = new Circle("red", 2.0);   // ✅ 通过子类
 s.describe();
 ```
 
-抽象类的完整讨论（跟接口的对比）放在**阶段七**。
+抽象类的完整讨论（跟接口的对比）放在**第 07 章**。
 
 ## 综合小例子：图形系统
 
@@ -673,4 +674,4 @@ public final class Immutable {}       // 类不能继承
 
 ---
 
-> **路线导航**：[← 上一篇：05 · 面向对象：类与对象](/blog/posts/java-roadmap-05-oop-class-and-object/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：07 · 接口、抽象类与静态成员 →](/blog/posts/java-roadmap-07-interface-abstract/)
+> **教材导航**：[← 上一章：第 05 章 · 面向对象（上）：类、对象、封装与 record](/blog/posts/java-roadmap-05-oop-class-and-object/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 07 章 · 接口、抽象类与面向接口设计 →](/blog/posts/java-roadmap-07-interface-abstract/)

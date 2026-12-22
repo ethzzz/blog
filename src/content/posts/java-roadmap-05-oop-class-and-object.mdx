@@ -1,19 +1,23 @@
 ---
-title: 'Java 阶段五：面向对象（一）——类与对象'
+title: '第 05 章 · 面向对象（上）：类、对象、封装与 record'
 published: 2026-09-03T14:00:00+08:00
-description: '类的定义、字段、方法、构造器、this、static、包与访问修饰符、方法重载、JavaBean、record，一篇讲完 Java OOP 的地基。'
+updated: 2026-12-22
+description: '第二篇开篇：系统掌握类的结构、字段与方法、构造器不变量校验、this 与 static 边界、包与访问修饰符、方法重载、JavaBean 规范与 JDK 16+ record 值对象。'
 tags: [Java, 面向对象, 类, 构造器, static]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 让对象守住任务规则**
->
-> 把上一章的标题与优先级放进 Task 的构造入口，再加入 complete()。
->
-> **过关** · 空白标题和越界优先级在创建时被拒，外部通过方法完成任务。 [继续 06 拆出规则策略](/blog/posts/java-roadmap-06-oop-inheritance-polymorphism/)
+> **教材学习卡 · 第二篇：面向对象与核心编程（1/6）**
+> - **先修要求**：完成第一篇（[第 01–04 章](/blog/posts/java-roadmap-04-arrays-and-strings/)），能处理基本类型、流程控制与字符串解析。
+> - **预计学时**：2 小时。
+> - **本章目标**：① 用类与构造器守住业务不变量（拒绝空白标题、越界优先级）；② 准确区分 `private`/`protected`/`public`、包访问与 `static` 成员；③ 熟练选用普通实体类与不可变 `record` 值对象。
+> - **本章实验与过关**：把上一章的标题与优先级封装进 `Task` 构造入口，并实现 `complete()` 方法；非法输入在创建瞬间被拒绝，状态变化全部收口在方法内部。
 
-先决定任务有哪些字段，以及哪些规则必须由任务对象自己维护。下面用 Java 与 JS 的用户类认识构造器和访问范围，再用图书示例练习把状态变化收进方法。
+从本章进入第二篇「面向对象与核心编程」。面向对象的本质不是多写几个 `class` 关键字，而是**把数据与维护这份数据合法性的规则关在同一个边界里**。我们先看一个经典用户类的完整结构，再在图书与任务示例里演练如何用封装守住业务规则。
+
+> [!TIP]
+> **有前端 JS/TS 背景？** 下面第一小节保留了 Java `class` 与 JS `class` 的并排对照，方便快速迁移心智；零基础读者直接聚焦右侧的 Java 写法即可。
 
 ## 从 JS 的 class 到 Java 的 class
 
@@ -565,7 +569,7 @@ public class LibraryDemo {
 
 ## 这条链路在真实项目里的位置
 
-从阶段十二开始，`task-center` 会明确分成 `Entity`（持久层）、`DTO / Request / Response`（接口契约）与 `Domain`（业务对象）。其中不可变 DTO 非常适合用 JDK 16+ 的 `record`，而有状态流转的领域对象则通过私有字段 + 业务方法守住不变量（例如禁止外部直接把 `status` 改成非法值）。
+从第 13 章开始，`task-center` 会明确分成 `Entity`（持久层）、`DTO / Request / Response`（接口契约）与 `Domain`（业务对象）。其中不可变 DTO 非常适合用 JDK 16+ 的 `record`，而有状态流转的领域对象则通过私有字段 + 业务方法守住不变量（例如禁止外部直接把 `status` 改成非法值）。
 
 ## 常见坑
 
@@ -647,4 +651,4 @@ p.x();
 
 ---
 
-> **路线导航**：[← 上一篇：04 · 数组与字符串](/blog/posts/java-roadmap-04-arrays-and-strings/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：06 · 继承与多态 →](/blog/posts/java-roadmap-06-oop-inheritance-polymorphism/)
+> **教材导航**：[← 上一章：第 04 章 · 数组与字符串处理](/blog/posts/java-roadmap-04-arrays-and-strings/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 06 章 · 面向对象（下）：继承、多态与组合 →](/blog/posts/java-roadmap-06-oop-inheritance-polymorphism/)

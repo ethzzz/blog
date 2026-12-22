@@ -1,0 +1,25 @@
+server:
+  address: 127.0.0.1
+  port: 8081
+spring:
+  datasource:
+    url: ${DB_URL:jdbc:mysql://127.0.0.1:13306/LAB_DATABASE?connectionTimeZone=Asia/Shanghai}
+    username: ${DB_USER:demo}
+    password: ${DB_PASSWORD}
+  sql:
+    init:
+      mode: never
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+  servlet:
+    multipart:
+      max-file-size: 5MB
+      max-request-size: 6MB
+mybatis:
+  configuration:
+    map-underscore-to-camel-case: true
+logging:
+  pattern:
+    console: "%d{HH:mm:ss.SSS} %-5level [%X{traceId}] %logger{36} - %msg%n"
+app.upload-dir: ./data/uploads

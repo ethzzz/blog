@@ -1,27 +1,39 @@
 ---
-title: 'Java 阶段十七：测试——JUnit 5、Mockito 与切片测试'
+title: '第 18 章 · 自动化测试体系：JUnit 5、Mockito 与 Testcontainers'
 published: 2026-11-12T13:00:00+08:00
-description: '从 JUnit 5 生命周期到 Mockito、@WebMvcTest 与 Testcontainers，讲清三层测试各证明什么，以及怎么证明改完没坏。'
+updated: 2026-12-22
+description: '从 JUnit 5 生命周期与参数化到 Mockito、@WebMvcTest 切片测试与 Testcontainers 真实 MySQL 集成测试，系统建立三层测试防护网。'
 tags: [Java, JUnit5, Mockito, Testcontainers, 学习路线]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 让一条需求先失败再通过**
->
-> 选择空标题或任务归属规则，先观察断言失败，再恢复正确实现。分别检查服务、接口与真实 SQL。
->
-> **过关** · 能指出红灯对应哪条规则，并记录真实执行或跳过的测试。 [继续 18 处理缓存与异步](/blog/posts/java-roadmap-18-redis-cache-async/)
+> **教材学习卡 · 第四篇：Spring Boot 后端工程实战（6/8）**
+> - **先修要求**：完成 [第 12 章 JUnit 入门](/blog/posts/java-roadmap-12-maven-io-junit/) 与 [第 17 章认证安全](/blog/posts/java-roadmap-17-auth-and-security/)。
+> - **预计学时**：3.5–4 小时（建议分两轮阅读）。
+> - **本章目标**：① 掌握单元测试（Mockito）、MVC 切片测试（`@WebMvcTest`）与真实容器集成测试（Testcontainers）三层分工；② 明确为什么绝不用 H2 替代 MySQL 验 SQL；③ 掌握事务回滚与多用例数据隔离规范。
+> - **本章实验与过关**：任选空标题或任务归属规则，先造出失败红灯再修复变绿，在 Surefire 与 Failsafe 报告中核对真实执行的测试条数。
 
 > [!NOTE]
-> [阶段十六](/blog/posts/java-roadmap-16-auth-and-security/) 给 task-center 接上了 `SecurityFilterChain`、JWT 过滤器、401/403 与 `owner_id`；[阶段十四](/blog/posts/java-roadmap-14-spring-mvc-contract/) 定下了 `ApiResponse`、`ErrorCode` 和校验分组。这一篇不新增业务，只回答一个问题：**怎么证明这些行为改完没坏**。顺序是先写一条会失败的 Service 单测，再补实现让它变绿；然后用 `@WebMvcTest` 一条一条断言 400、401、403；最后用 Testcontainers 起一个真的 MySQL 8.0，把「创建、读回、越权」跑在真实 SQL 上。
->
-> 使用 JDK 21、Spring Boot 3.5.x、JUnit 5、Maven 3.9，包名 `com.demo.taskcenter`。命令后的摘要用于说明预期断言。实际执行数、失败数和跳过数，在本机的 Surefire 或 Failsafe 报告核对。毕业项目的测试装配已在 Docker 上验证，可用来对照配置。 [工单三层测试](/blog/posts/java-roadmap-20-graduation-workorder/#八三层测试)
+> [第 17 章](/blog/posts/java-roadmap-17-auth-and-security/) 给 `task-api` 接上了 `SecurityFilterChain`、JWT 过滤器、401/403 与 `owner_id`；[第 15 章](/blog/posts/java-roadmap-15-spring-mvc-contract/) 定下了 `ApiResponse`、`ErrorCode` 和校验分组。本章不新增业务功能，只回答一个决定团队能否安心重构的核心问题：**如何用自动化测试证明改完代码没把旧功能弄坏？**（毕业项目测试装配见[第 21 章工单三层测试](/blog/posts/java-roadmap-21-graduation-workorder/#八三层测试)）。
 
 > [!TIP]
 > **长文分段导览（约 45 分钟 · 建议分 2 次读完）**
 > - **第一段（单测与 Mock，20 分钟）**：`一、先跑起来` → `五、Mockito` —— 掌握 JUnit 5 生命周期、断言与协作对象隔离。
 > - **第二段（切片与真库，25 分钟）**：`六、切片怎么裁剪上下文` → `验收清单` —— 用 Testcontainers 跑真实 MySQL 集成测试与回归底线。
+
+### 先让一个断言失败
+
+打开 [实验包](/blog/java-roadmap/labs.tar.gz) 的 `task-api/src/test/java/com/demo/taskcenter/task/TaskApiIT.java`。先把 bob 读 alice 任务时的预期状态从 `isForbidden()` 改为 `isOk()`，再在已按 [上机指南](/blog/posts/java-roadmap-00-overview/#从任务到工单) 准备好的终端运行下面两条命令。
+
+```bash
+mvn -f task-api/pom.xml test
+SPRING_PROFILES_ACTIVE=dev mvn -f task-api/pom.xml verify
+```
+
+第一条命令只跑 `*Test`，所以能通过。第二条还会跑 `*IT`，应报告预期 200、实际 403。恢复原断言，重跑 `verify`，打开 `target/failsafe-reports`，找到这个用例的执行结果。现在能解释为什么只看第一条命令会漏掉权限回归了。
+
+实验包直接连接 Compose 中的 MySQL 和 Redis。下面的 Testcontainers 章节演示如何让测试自己管理临时数据库，适合继续做隔离实验。
 
 ## 一、先跑起来
 
@@ -94,7 +106,7 @@ draft: false
 
 ### 2. 第一条测试：先让它红
 
-要测的行为来自阶段十六留下的一个重复：归属判断原本写在 Controller 的三个方法里，`get`、`update`、`delete` 各复制了一遍 `task.getOwnerId()` 比较。抽进 `TaskService.getForUser` 之前，先把期望写成测试。写的时候方法还不存在，编译不过——**这不是红，是没写完**。所以先把方法签名补上、只做「存在性检查」，再跑，此时得到的失败才是有效信号。
+要测的行为来自第 17 章留下的一个重复：归属判断原本写在 Controller 的三个方法里，`get`、`update`、`delete` 各复制了一遍 `task.getOwnerId()` 比较。抽进 `TaskService.getForUser` 之前，先把期望写成测试。写的时候方法还不存在，编译不过——**这不是红，是没写完**。所以先把方法签名补上、只做「存在性检查」，再跑，此时得到的失败才是有效信号。
 
 ```java title="task-center/src/test/java/com/demo/taskcenter/task/TaskServiceTest.java"
 package com.demo.taskcenter.task;
@@ -249,7 +261,7 @@ mvn -Dtest='TaskServiceTest*' test
 
 ### 3. 补实现，让它绿
 
-只补一个方法：把归属判断抽进 Service。`create` 里的唯一索引翻译是阶段十六留下的，本步用 `insertFailure` 把它锁住，防止以后重构时被顺手删掉。其余代码不动。
+只补一个方法：把归属判断抽进 Service。`create` 里的唯一索引翻译是第 17 章留下的，本步用 `insertFailure` 把它锁住，防止以后重构时被顺手删掉。其余代码不动。
 
 ```java title="task-center/src/main/java/com/demo/taskcenter/task/TaskService.java（节选：getForUser 为本步新增，create 为阶段十六已有）"
 @Transactional(readOnly = true)
@@ -290,7 +302,7 @@ public Task create(TaskSaveReq req, long ownerId) {
 节选只保留方法，import 与字段沿用现有文件。这几行里有三个细节值得说清楚：
 
 - **先判 404 再判 403**。任务不存在就返回 404，存在但不属于你才返回 403。顺序反了会把「这个 id 存不存在」泄露给任何登录用户。
-- **用 `Long.valueOf(userId).equals(...)` 而不是 `!=`**。前者在 `ownerId` 为 `null` 时安全地返回 false（走 403），后者会拆箱抛 NPE；阶段十六加列时历史行没有归属，这个分支真的会出现。
+- **用 `Long.valueOf(userId).equals(...)` 而不是 `!=`**。前者在 `ownerId` 为 `null` 时安全地返回 false（走 403），后者会拆箱抛 NPE；第 17 章加列时历史行没有归属，这个分支真的会出现。
 - **`countByTitle` 只是快路径**。两个请求同时提交都会看到 0，真正的兜底是 `(owner_id, title)` 唯一索引；捕获 `DuplicateKeyException` 再翻译成 40901，才能在并发下也给出同一个错误码。
 
 重跑同一个命令：
@@ -309,7 +321,7 @@ mvn -Dtest='TaskServiceTest*' test
 
 ### 4. 切片：400、401、403 一次说完
 
-单测证明了 Service 的分支，但证明不了三件事：请求体校验有没有生效、没带令牌是不是 401、业务异常有没有被 advice 翻译成 403。这三件都在 MVC 层，用 `@WebMvcTest` 只起 Web 那一层，不连数据库、不扫描 `@Service`。阶段十六在 `ErrorCode` 里补了 `UNAUTHENTICATED(40101, 401)` 与 `ACCESS_DENIED(40301, 403)`，entry point 和 accessDeniedHandler 都写统一响应体——切片要断言的就是这两个码。
+单测证明了 Service 的分支，但证明不了三件事：请求体校验有没有生效、没带令牌是不是 401、业务异常有没有被 advice 翻译成 403。这三件都在 MVC 层，用 `@WebMvcTest` 只起 Web 那一层，不连数据库、不扫描 `@Service`。第 17 章在 `ErrorCode` 里补了 `UNAUTHENTICATED(40101, 401)` 与 `ACCESS_DENIED(40301, 403)`，entry point 和 accessDeniedHandler 都写统一响应体——切片要断言的就是这两个码。
 
 ```java title="task-center/src/test/java/com/demo/taskcenter/task/TaskControllerTest.java"
 package com.demo.taskcenter.task;
@@ -891,7 +903,7 @@ H2 的 MySQL 兼容模式是个善意的谎言。它能让 `LIMIT`、`CONCAT` �
 - 一个 JVM 一个容器通常够用。`@Testcontainers` 默认每个测试类一个容器（静态字段随类生命周期），要跨类复用得打开 `testcontainers.reuse.enable=true`，并接受「复用的容器里残留着上一次的数据」这个前提。
 - Boot 3.1 起可以用 `@ServiceConnection` 代替三行 `registry.add`，它按容器类型自动映射 URL、用户名、密码；`@DynamicPropertySource` 仍然要会，因为 Oracle、多数据源、需要额外参数的场景它覆盖不到。
 
-Testcontainers 也不是生产。容器里的 MySQL 大部分参数是默认值，数据量是几行，网络是本地回环，隔离级别没人改过。它能证明「这条 SQL 在这个版本、这个 schema 下能跑、约束生效」，不能证明「十万行时还是这个执行计划」——那是[阶段十五](/blog/posts/java-roadmap-15-mysql-index-transaction/)用 `EXPLAIN` 干的事。
+Testcontainers 也不是生产。容器里的 MySQL 大部分参数是默认值，数据量是几行，网络是本地回环，隔离级别没人改过。它能证明「这条 SQL 在这个版本、这个 schema 下能跑、约束生效」，不能证明「十万行时还是这个执行计划」——那是[第 16 章](/blog/posts/java-roadmap-16-mysql-index-transaction/)用 `EXPLAIN` 干的事。
 
 ## 八、事务回滚与数据隔离
 
@@ -949,7 +961,7 @@ class TransactionTrapTest {
 
 **缺口三：容器线程不加入测试事务。** `@SpringBootTest(webEnvironment = RANDOM_PORT)` 时，HTTP 请求由 Tomcat 线程处理，测试线程的事务和它无关。此时 `@Transactional` 不但不回滚请求写入的数据，还会让你误以为隔离了。
 
-**缺口四：自调用让事务根本没开。** 阶段十三讲过，同类方法内部调用不走代理；测试里外层有事务，看起来一切正常，生产上没有，于是「测试通过、线上没回滚」。这类问题只能靠集成测试覆盖真实入口，或者用 `TransactionTemplate` 把边界写显式。
+**缺口四：自调用让事务根本没开。** 第 14 章讲过，同类方法内部调用不走代理；测试里外层有事务，看起来一切正常，生产上没有，于是「测试通过、线上没回滚」。这类问题只能靠集成测试覆盖真实入口，或者用 `TransactionTemplate` 把边界写显式。
 
 需要保留数据排查时，用 `@Commit`（等价于 `@Rollback(false)`）：
 
@@ -1011,7 +1023,7 @@ WHERE title LIKE '集成-%'
 | `src/test/java/com/demo/taskcenter/task/dto/TaskQueryTest.java` | 参数化单测 | 缺省值、offset 计算、白名单外的值透传 |
 | `src/test/resources/sql/clean-test-task.sql` | 测试资源 | 独立事务清理按前缀命中的残留 |
 
-**这一步不做什么也要写清楚。** 不追覆盖率数字，不引入 Selenium/Playwright 做浏览器 E2E，不为了测试改生产接口的形状，不把 `@Transactional` 当成数据隔离的万能药。下一步 [Redis 缓存、锁与异步任务](/blog/posts/java-roadmap-18-redis-cache-async/) 会给 `TaskService` 加缓存和异步导出，那时候「缓存没命中」「异步任务没跑完」都要靠今天这套夹具来断言；[阶段十九](/blog/posts/java-roadmap-19-deploy-and-troubleshoot/) 的探活与排查，也以 `mvn test` 全绿为发布前提。
+**这一步不做什么也要写清楚。** 不追覆盖率数字，不引入 Selenium/Playwright 做浏览器 E2E，不为了测试改生产接口的形状，不把 `@Transactional` 当成数据隔离的万能药。下一步 [Redis 缓存、锁与异步任务](/blog/posts/java-roadmap-19-redis-cache-async/) 会给 `TaskService` 加缓存和异步导出，那时候「缓存没命中」「异步任务没跑完」都要靠今天这套夹具来断言；[第 20 章](/blog/posts/java-roadmap-20-deploy-and-troubleshoot/) 的探活与排查，也以 `mvn test` 全绿为发布前提。
 
 ## 常见坑
 
@@ -1062,4 +1074,4 @@ WHERE title LIKE '集成-%'
 
 ---
 
-> **路线导航**：[← 上一篇：16 · 认证、授权与接口安全](/blog/posts/java-roadmap-16-auth-and-security/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：18 · Redis 缓存、分布式锁与异步任务 →](/blog/posts/java-roadmap-18-redis-cache-async/)
+> **教材导航**：[← 上一章：第 17 章 · 认证、授权与接口安全：JWT、Spring Security 与 RBAC](/blog/posts/java-roadmap-17-auth-and-security/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 19 章 · 缓存与异步架构：Redis、分布式锁与 Outbox →](/blog/posts/java-roadmap-19-redis-cache-async/)

@@ -1,24 +1,25 @@
 ---
-title: 'Java 阶段一：JDK、JRE、JVM 与第一个程序'
+title: '第 01 章 · 开发环境、JDK/JVM 原理与第一个程序'
 published: 2026-09-02T09:00:00+08:00
-description: '从前端视角用 JDK 21 跑通 Hello World、求和与断点调试，讲清字节码、类加载、classpath、jshell 和 Maven/Gradle 的职责。'
+updated: 2026-12-22
+description: '第一篇开篇：零基础用 JDK 21 跑通 Hello World、命令行求和与 IDE 断点调试，系统讲清源码到字节码与类加载机制、JDK/JRE/JVM 职责边界、classpath 规则、jshell 与 Maven/Gradle 分工。'
 tags: [Java, JDK, JVM, 入门, 学习路线]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 第一次运行任务台**
->
-> 编译参数求和示例，给累加处加断点。
->
-> **过关** · 输入 4 和 6 得到 10，传入 x 能定位到非法参数。 [继续 02 为任务挑类型](/blog/posts/java-roadmap-02-variables-and-types/)
+> **教材学习卡 · 第一篇：Java 语言基础（1/4）**
+> - **先修要求**：无需任何其他编程语言基础；先按[卷首导读 · 环境配置](/blog/posts/java-roadmap-00-overview/#二零基础一站式环境准备按需安装绝不一步到位劝退)装好 JDK 21 与终端（Windows 用 Git Bash）。
+> - **预计学时**：1.5–2 小时（含命令行实操与 IDE 断点演练）。
+> - **本章目标**：① 用 `javac` / `java` 跑通带包名的程序；② 说清 JDK、JRE、JVM 与字节码加载流程；③ 独立排查 `classpath` 与入口方法报错；④ 在 IDE 中打断点单步观察变量变化。
+> - **本章实验与过关**：编译参数求和示例并在累加处打断点；输入 `4 6` 输出 `10`，输入 `x` 能精准定位非法参数。
 
-> [!NOTE]
-> 本篇把「代码为什么能跑」变成可验证的命令链路：前置只需会使用终端和 JS/TS 变量，读完能用 JDK 21 编译、运行、定位类路径错误，并在 IDE 中逐步观察求和。所有示例只用标准库，位于 `task-center/labs/01-env`，独立于后续 Maven 应用源码，不需要付费软件或预览特性。
+> [!TIP]
+> **如果你有前端 JS/TS 背景**：可以把 `.java → javac → .class → JVM` 粗略类比为 `.ts → tsc → .js → Node/V8`，但请记住 Java 的 `.class` 字节码保留完整类型校验信息，且编译产物不会随保存文件自动刷新。没有前端基础直接跳过类比，按正文顺读即可。
 
 ## 一、先跑起来
 
-写前端时，我习惯先让页面出现一个按钮，再回头看打包过程。学 Java 也一样：先拿到确定的输出，再拆解 JDK、类和入口方法。本篇不让脚手架替我们完成所有步骤，因为以后遇到「IDE 能跑，终端不能跑」时，手工编译这条短链路就是排查基准。
+学一门静态编译语言，最稳的起手方式是**先不靠任何框架或脚手架，亲手走通「写源码 → 编译字节码 → 启动 JVM 运行」的最小闭环**。未来你在工作里遇到「IDE 点绿色三角能跑，发到服务器终端就报找不到类」时，今天敲过的这几条命令就是最可靠的排查基准。所有实验代码只用 Java 标准库，放在独立的 `task-center/labs/01-env` 目录中。
 
 ### 1. 确认环境与实验目录
 
@@ -367,7 +368,7 @@ EOF
 
 输出：在工具提示之外能看到 `sum=8`、`concat=35`、`3`、`3.5`；提示符和变量回显不要求逐字符相同。
 
-先连接字符串会使后续的 `+` 继续连接，整数除法则先按操作数类型计算。以后即使把结果赋给浮点变量，也不能找回已经丢掉的小数；[阶段三](/blog/posts/java-roadmap-03-operators-and-control-flow/)会继续实验这两条规则。
+先连接字符串会使后续的 `+` 继续连接，整数除法则先按操作数类型计算。以后即使把结果赋给浮点变量，也不能找回已经丢掉的小数；[第 03 章](/blog/posts/java-roadmap-03-operators-and-control-flow/)会继续实验这两条规则。
 
 jshell 也能使用已经编译的类，仍然依赖正确的 classpath：
 
@@ -484,4 +485,4 @@ Wrapper 不代表所有东西已经离线可用：首次执行可能获取构建
 
 ---
 
-> **路线导航**：[Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：02 · 变量、数据类型与类型系统 →](/blog/posts/java-roadmap-02-variables-and-types/)
+> **教材导航**：[全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 02 章 · 变量、数据类型与类型系统 →](/blog/posts/java-roadmap-02-variables-and-types/)

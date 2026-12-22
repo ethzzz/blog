@@ -1,22 +1,34 @@
 ---
-title: 'Java 阶段十九：部署、日志与线上排查'
+title: '第 20 章 · 生产交付与线上排查：容器化、日志与回滚'
 published: 2026-11-12T15:00:00+08:00
-description: '从 Maven 生命周期到多阶段 Dockerfile、compose 与 Nginx，讲清一个 jar 如何变成能探活、能排障、能回滚的线上服务。'
+updated: 2026-12-22
+description: '第四篇收官：从多阶段 Dockerfile、Compose 与 Nginx 反代，讲清一个 Spring Boot JAR 如何变成可探活、可按 traceId 排查、能用 jstack/jmap/Arthas 诊断并可安全回滚的生产服务。'
 tags: [Java, Docker, 部署, 日志, 排查, 学习路线]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 验证一次发布和回退**
->
-> 记录一个已验证的镜像与迁移版本，再发布另一版并实际切回。
->
-> **过关** · 回退后 readiness 和业务查询都恢复，日志能按请求 ID 串联。 [继续 20 交付工单项目](/blog/posts/java-roadmap-20-graduation-workorder/)
+> **教材学习卡 · 第四篇：Spring Boot 后端工程实战（8/8 · 第四篇收官）**
+> - **先修要求**：完成 [第 13–19 章](/blog/posts/java-roadmap-19-redis-cache-async/)，熟悉 `task-api` 完整工程。
+> - **预计学时**：2.5–3 小时。
+> - **本章目标**：① 写出安全精简的多阶段 Java 21 Dockerfile 与就绪探针；② 掌握生产密钥隔离、Nginx 转发头/SSE 防缓冲与结构化脱敏日志；③ 会用 `jstack`/`jmap`/Arthas 排查死锁与内存异常，并完成一次真实的版本发布与回滚演练。
+> - **本章实验与过关**：用 Docker Compose 拉起 `task-api` 并跑通 `node check.mjs tasks`；执行一次 `v2 → v1` 镜像回退，确认就绪探针与历史数据读写全部正常。
 
 > [!NOTE]
-> 阶段十八让缓存和异步导出跑起来了，但它们只活在一个 `mvn spring-boot:run` 的终端里。这一篇把同一个 jar 推进容器：本机打包、多阶段 Dockerfile 做镜像、compose 拉起 MySQL/Redis/应用/Nginx，再回答三个上线才会问的问题——**怎么知道它活着、出事看什么、发坏了怎么退**。
->
-> 本机没有 Docker 和 JDK 21，必须起容器才能得到的输出标成「预期输出」并写清判据；容器限额与 JVM 参数是示例值，不是实测结论。
+> [第 19 章](/blog/posts/java-roadmap-19-redis-cache-async/) 让缓存和异步导出跑起来了，但它们还只停留在开发机终端里。本章把同一个 JAR 推进生产容器体系，正面回答上线必须过关的三个问题：**怎么确认服务真就绪了、出事故先看哪里、发坏了怎么在 1 分钟内无损退回？**
+
+### 用两次发布验证一次回退
+
+第 18 篇建好的 `java-roadmap-task:v1` 是回退起点。先用 alice 手工创建一条任务，记下 ID。修改 `task-api` 中一条成功响应的提示语，保留业务码和结构。重新执行 `SPRING_PROFILES_ACTIVE=dev mvn -f task-api/pom.xml verify`，在 [实验包](/blog/java-roadmap/labs.tar.gz) 根目录运行下面的命令。
+
+```bash
+LAB_TAG=v2 docker compose up -d --build --wait task-api
+node check.mjs tasks
+LAB_TAG=v1 docker compose up -d --no-build --wait task-api
+node check.mjs tasks
+```
+
+每次启动后都用原账号请求同一条任务，对比提示语、ID 和标题。提示语随版本切换，原任务还能查到，才说明应用和数据都通过了检查。`--no-build` 让回退使用之前保留的镜像。遇到健康检查失败，先看 `docker compose logs --tail 80 task-api`，再查连接配置。实验包直连应用时使用 `X-Trace-Id`。下文单独接入 Nginx 时再按示例配置 `X-Request-Id`。
 
 ## 一、先跑起来
 
@@ -134,7 +146,7 @@ curl -fsS http://127.0.0.1:8081/actuator/health
 curl -fsS http://127.0.0.1:8081/api/tasks -H "Authorization: Bearer $TOKEN"
 ```
 
-预期 mysql、redis、app 都为 `healthy`，随后能读取健康状态和任务数据。先在本地执行身份表迁移并按阶段十六创建练习账号，使用该账号登录取得令牌。反代在第五节加入。
+预期 mysql、redis、app 都为 `healthy`，随后能读取健康状态和任务数据。先在本地执行身份表迁移并按第 17 章创建练习账号，使用该账号登录取得令牌。反代在第五节加入。
 
 ## 二、机制
 
@@ -427,7 +439,7 @@ docker compose logs --since 5m app | grep -c ' ERROR '
 | `TraceIdFilter.java` | 新增 | 复用入站头、MDC、响应头、长度上限 |
 | `AsyncConfig.java` | 改 | 加 `TaskDecorator`，把 MDC 传进导出线程 |
 
-下一步是 [毕业项目：任务工单系统](/blog/posts/java-roadmap-20-graduation-workorder/)：六张表、一个状态机和 25 条验收，每条都要在容器里跑过一次。
+下一步是 [毕业项目：任务工单系统](/blog/posts/java-roadmap-21-graduation-workorder/)：六张表、一个状态机和 25 条验收，每条都要在容器里跑过一次。
 
 ## 常见坑
 
@@ -472,4 +484,4 @@ docker compose logs --since 5m app | grep -c ' ERROR '
 
 ---
 
-> **路线导航**：[← 上一篇：18 · Redis 缓存、分布式锁与异步任务](/blog/posts/java-roadmap-18-redis-cache-async/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：20 · 毕业项目：任务工单系统 →](/blog/posts/java-roadmap-20-graduation-workorder/)
+> **教材导航**：[← 上一章：第 19 章 · 缓存与异步架构：Redis、分布式锁与 Outbox](/blog/posts/java-roadmap-19-redis-cache-async/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 21 章 · 毕业项目：任务工单系统 →](/blog/posts/java-roadmap-21-graduation-workorder/)

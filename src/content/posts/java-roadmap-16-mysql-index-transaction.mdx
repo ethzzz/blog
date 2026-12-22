@@ -1,26 +1,37 @@
 ---
-title: 'Java 阶段十五：MySQL 索引、事务与慢 SQL'
+title: '第 16 章 · 数据库进阶：MySQL 索引、事务隔离与慢 SQL 优化'
 published: 2026-11-12T11:00:00+08:00
-description: '从 B+ 树、回表与最左前缀讲到 MVCC、间隙锁和深分页，用十万行数据的两条 EXPLAIN 解释「加了索引为什么还是慢」。'
+updated: 2026-12-22
+description: '从 B+ 树、回表与最左前缀讲到 MVCC、间隙锁和深分页，在十万行数据上用 EXPLAIN 量化验证「为什么加了索引还是慢」。'
 tags: [Java, MySQL, 索引, 事务, 慢SQL, 学习路线]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 用执行计划追一条慢查询**
->
-> 启动独立实验库，用同一批数据比较两条列表 SQL 的扫描量、排序与索引。
->
-> **过关** · 能解释哪个代价发生变化，并用第二个会话观察一次锁等待。 [继续 16 确认谁能看任务](/blog/posts/java-roadmap-16-auth-and-security/)
+> **教材学习卡 · 第四篇：Spring Boot 后端工程实战（4/8）**
+> - **先修要求**：完成 [第 13–15 章](/blog/posts/java-roadmap-15-spring-mvc-contract/)，熟悉 `task` 表结构与分页查询。
+> - **预计学时**：3 小时。
+> - **本章目标**：① 读懂 `EXPLAIN` 关键列（`type`/`key`/`rows`/`Extra`），量化判断是否回表、是否触发 `Using filesort`；② 设计高命中率的联合索引与覆盖索引，用游标分页消除深分页抖动；③ 用两个并发数据库会话亲手复现行锁、间隙锁与死锁。
+> - **本章实验与过关**：在实验包根目录执行 `plan.sql` 灌入十万行样本数据，对比加索引前后四组 `EXPLAIN` 差异，并用双会话复现一次锁等待。
 
 > [!NOTE]
-> 阶段十二的列表接口是 `LIMIT ? OFFSET ?`，那时候表里只有几十行，怎么写都快。这一篇把同一张 `task` 表灌到十万行，用两条 SQL 的 EXPLAIN 回答一个具体问题：**为什么加了索引还是慢**。
->
-> 全程只用一个 Docker 起的 MySQL 容器，不碰 `task-center` 的业务库。读完要能做到两件事：看 EXPLAIN 说清「扫了多少、回表几次、排没排序」；用两个会话复现锁等待和死锁，而不是背隔离级别名词。所有 EXPLAIN 结果都是某一次执行的样子，`type`、`key`、`rows` 会随数据分布、统计信息和版本变化，本文只承诺**趋势**与**判断方法**。
+> 第 13 章的列表接口用的是 `LIMIT ? OFFSET ?`，表里只有几十行时怎么写都很快。本章把同一张 `task` 表灌到十万行，用实测 `EXPLAIN` 回答一个线上高频难题：**为什么明明建了索引，查询依然很慢？** 所有 `EXPLAIN` 数字会随数据分布和统计信息略有波动，重点掌握**扫描趋势**与**判断方法**。
+
+### 先比较四行结果
+
+先用 [实验包](/blog/java-roadmap/labs.tar.gz) 跑完第 14 篇的 `mvn -f task-mvc/pom.xml verify`。在包根目录执行下面一行。脚本从 `task_mvc.task` 复制表结构，往当前连接的临时表写入十万行，断开即清理。
+
+```bash
+docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -udemo' < plan.sql
+```
+
+前两行还没建索引，后两行加了 `idx_task_list` 和 `idx_task_due`。先比较第 1 和第 3 行的 `key` 与 `Using filesort`，再对比第 3 和第 4 行。最后一条多查了 `title`，为什么仍然命中同一索引，`Using index` 却消失了？`rows` 是优化器的估计值，记录你自己的结果。
+
+做锁等待与死锁实验时再启用下文的独立容器。临时表只对创建它的连接可见，两个会话需要共享一张普通表。
 
 ## 一、先跑起来
 
-先解决环境。学索引必须能自由 `ALTER TABLE`、能随手灌十万行、能开两个会话互相阻塞。直接改阶段十二的业务库有三个问题：造数污染本地数据、加错索引忘了回收、锁实验可能卡住正在跑的服务。所以单独起一个容器，映射到 3307，和本机 3306 隔开。
+先解决环境。学索引必须能自由 `ALTER TABLE`、能随手灌十万行、能开两个会话互相阻塞。直接改第 13 章的业务库有三个问题：造数污染本地数据、加错索引忘了回收、锁实验可能卡住正在跑的服务。所以单独起一个容器，映射到 3307，和本机 3306 隔开。
 
 ```yaml
 # docker-compose.mysql.yml
@@ -66,7 +77,7 @@ docker compose -f docker-compose.mysql.yml exec mysql-lab \
 
 输出：提示符变成 `mysql>`，`taskcenter` 库已由 `MYSQL_DATABASE` 建好。开第二个会话再执行同一条命令即可，锁实验需要两个终端。
 
-建表。列和阶段十二保持一致，只把类型写严谨（`BIGINT UNSIGNED`、显式字符集），并**故意先不建任何二级索引**：
+建表。列和第 13 章保持一致，只把类型写严谨（`BIGINT UNSIGNED`、显式字符集），并**故意先不建任何二级索引**：
 
 ```sql
 DROP TABLE IF EXISTS task;
@@ -91,7 +102,7 @@ SHOW INDEX FROM task;
 
 造十万行。用递归 CTE 一条 `INSERT ... SELECT` 搞定，比循环 10 万次 `INSERT` 快得多（后者是 10 万次独立事务、10 万次日志落盘）：
 
-```sql
+```sql title="seed-100k.sql"
 SET SESSION cte_max_recursion_depth = 100001;
 
 INSERT INTO task (id, title, done, priority, created_at)
@@ -291,7 +302,7 @@ WHERE done = 0 AND priority = 3;
 
 输出示例：两条的 `type`、`key`、`key_len` 完全一样（都是 `ref` / `idx_task_list` / 5），差别只在 `Extra`：第一条有 `Using index`，第二条没有。因为第一条要的三列都在索引里（`id` 是追加的主键），第二条要 `title`，必须回表。
 
-推论很实用：`SELECT *` 会把覆盖索引变成回表，哪怕你只用到其中三列。列表接口应该写明确需要的列，而不是 `SELECT *` 图省事——阶段十二的 Mapper 就是 `SELECT *`，阶段十四改契约时也没动它，这一篇要顺手改掉。
+推论很实用：`SELECT *` 会把覆盖索引变成回表，哪怕你只用到其中三列。列表接口应该写明确需要的列，而不是 `SELECT *` 图省事——第 13 章的 Mapper 就是 `SELECT *`，第 15 章改契约时也没动它，这一篇要顺手改掉。
 
 ### 3. 联合索引：最左前缀与六类失效写法
 
@@ -681,11 +692,11 @@ ALTER TABLE task
 
 `(done, priority)` 而不是 `(priority, done)`：`done` 是等值条件且总会出现，`priority` 要参与范围或排序，把等值列放最左才符合最左前缀。`created_at` 单独一个索引，服务「按时间筛」的新需求——不要试图用 `(done, priority, created_at)` 一个索引包打天下，`priority` 一旦是范围，`created_at` 就用不上了。
 
-这里必须对着阶段十四的 Mapper 说清楚一个现实：`page` 的 `ORDER BY` 是动态拼列名，后面跟 `DESC, id DESC`。**索引只能服务固定列序**，所以不可能给每个可选排序都配一个索引——这一篇只给最常用的两个（`priority`、`created_at`）建。「按截止时间排」「按预计工时排」这类低频排序照样会 filesort，要么接受（数据量不大时无感），要么把可排序字段收敛到两三个，让 Service 的白名单和索引一一对应。
+这里必须对着第 15 章的 Mapper 说清楚一个现实：`page` 的 `ORDER BY` 是动态拼列名，后面跟 `DESC, id DESC`。**索引只能服务固定列序**，所以不可能给每个可选排序都配一个索引——这一篇只给最常用的两个（`priority`、`created_at`）建。「按截止时间排」「按预计工时排」这类低频排序照样会 filesort，要么接受（数据量不大时无感），要么把可排序字段收敛到两三个，让 Service 的白名单和索引一一对应。
 
 同理，`keyword LIKE CONCAT('%', ?, '%')` 这条条件索引救不了，它会强制全表扫描。所以带关键词的列表请求必然是慢查询高发区：要么限制「关键词 + 深页」的组合，要么把搜索挪到全文索引或 ES。索引不是万能的，它只解决「有明确列序」的那部分问题。
 
-Mapper 换成游标，`TaskMapper.xml` 里用动态 SQL 拼游标条件（阶段十二的注解写法放不下 `if` 标签，复杂 SQL 本来就该上 XML）：
+Mapper 换成游标，`TaskMapper.xml` 里用动态 SQL 拼游标条件（第 13 章的注解写法放不下 `if` 标签，复杂 SQL 本来就该上 XML）：
 
 ```xml
 <!-- task-center/src/main/resources/mapper/TaskMapper.xml -->
@@ -702,7 +713,7 @@ Mapper 换成游标，`TaskMapper.xml` 里用动态 SQL 拼游标条件（阶段
 </select>
 ```
 
-`TaskController` 接受 `afterPriority` / `afterId` / `size`，`size` 仍然要夹紧（阶段十二写的 `Math.min(Math.max(size, 1), 100)` 继续保留），响应体从「数组」变成「带游标的对象」：
+`TaskController` 接受 `afterPriority` / `afterId` / `size`，`size` 仍然要夹紧（第 13 章写的 `Math.min(Math.max(size, 1), 100)` 继续保留），响应体从「数组」变成「带游标的对象」：
 
 ```json
 {
@@ -766,8 +777,8 @@ Mapper 换成游标，`TaskMapper.xml` 里用动态 SQL 拼游标条件（阶段
 - 深分页慢在 offset 的「读出来再丢掉」和逐行回表，改法是延迟关联或游标。
 - RR 靠 undo log 版本链 + 一次 ReadView 实现可重复读；快照读与当前读看到不同版本是设计使然。
 - InnoDB 按实际访问路径加锁。范围、不匹配行的锁定行为还受隔离级别影响，排查时记录索引、会话隔离级别和实际锁等待。使用固定加锁顺序并为可重试冲突设计重试边界。
-- 本步在 `task-center` 留下的是：`V3__task_page_index.sql` 里的联合索引、`TaskMapper.xml` 的游标查询、`TaskController` 的游标契约。下一步 [认证、授权与接口安全](/blog/posts/java-roadmap-16-auth-and-security/) 会给 `task` 加归属列，届时索引要跟着变成「归属在前」的联合索引——列序会随查询形状变，这点要有心理准备。
+- 本步在 `task-center` 留下的是：`V3__task_page_index.sql` 里的联合索引、`TaskMapper.xml` 的游标查询、`TaskController` 的游标契约。下一步 [认证、授权与接口安全](/blog/posts/java-roadmap-17-auth-and-security/) 会给 `task` 加归属列，届时索引要跟着变成「归属在前」的联合索引——列序会随查询形状变，这点要有心理准备。
 
 ---
 
-> **路线导航**：[← 上一篇：14 · Spring MVC 与接口契约](/blog/posts/java-roadmap-14-spring-mvc-contract/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：16 · 认证、授权与接口安全 →](/blog/posts/java-roadmap-16-auth-and-security/)
+> **教材导航**：[← 上一章：第 15 章 · Web 接口契约：Spring MVC、参数校验与 OpenAPI / RestClient](/blog/posts/java-roadmap-15-spring-mvc-contract/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 17 章 · 认证、授权与接口安全：JWT、Spring Security 与 RBAC →](/blog/posts/java-roadmap-17-auth-and-security/)

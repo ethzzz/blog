@@ -1,23 +1,32 @@
 ---
-title: 'Java 阶段八：集合框架 List / Set / Map'
+title: '第 08 章 · 集合框架：List、Set、Map 与底层原理'
 published: 2026-09-04T14:00:00+08:00
-description: 'Java 集合框架全景：ArrayList/LinkedList、HashSet/TreeSet、HashMap/TreeMap 的用法与选型，附 HashMap 原理简介和迭代陷阱。'
+updated: 2026-12-22
+description: '系统掌握 Java 集合框架：ArrayList/LinkedList、HashSet/TreeSet、HashMap/TreeMap/Deque 选型与复杂度、HashMap 底层哈希桶与扩容原理、不可变快照防外部篡改与并发修改陷阱。'
 tags: [Java, 集合, List, Map, HashMap]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 运行内存任务板**
->
-> 保存本章的 TaskBoardLab.java，运行创建、完成、查找和重复编号检查。再用自己定义的存储接口重写。
->
-> **过关** · 内置检查通过，尝试修改返回的列表失败，列表里的历史快照保持一致。 [继续 09 区分失败原因](/blog/posts/java-roadmap-09-exception-generics/)
+> **教材学习卡 · 第二篇：面向对象与核心编程（4/6 · 任务板连贯实战 2/5）**
+> - **先修要求**：完成 [第 07 章](/blog/posts/java-roadmap-07-interface-abstract/)，已跑通 `TaskStoreLab.java`。
+> - **预计学时**：2.5 小时。
+> - **本章目标**：① 按查找、去重、顺序需求准确选型 `List`/`Set`/`Map`/`Deque`；② 理解 `HashMap` 哈希桶、`equals`/`hashCode` 协同与迭代器 `ConcurrentModificationException`；③ 掌握不可变集合与防御性拷贝。
+> - **本章实验与过关**：给 `TaskStoreLab.java` 补齐 `MapStore` 实现（突破数组容量上限且不覆盖旧标题），再运行 `java TaskBoardLab.java` 验证返回列表不可修改且历史快照不被后续状态修改污染。
 
-## 先运行一块内存任务板
+## 换掉数组再跑一次
+
+打开 [第 07 篇](/blog/posts/java-roadmap-07-interface-abstract/) 的 `TaskStoreLab.java`。在 `main` 上方补一个实现，要求能保存第 5 个任务，重复登记仍然保留原来的标题。先自己试一次，卡住再看下面的代码。 [下载路线实验包](/blog/java-roadmap/labs.tar.gz)
+
+可以先只看 [Map 的查找与插入](#map键值对)，写完再 [对照实现](#换存储参考实现)。
+
+在 `main` 里保留一次 `verify(new ArrayStore());`，再加一行 `verify(new MapStore());`。执行 `java TaskStoreLab.java`，两种实现都应通过。把 `putIfAbsent` 换成 `put`，第二次登记仍会提示重复，最后一项检查却会发现原任务被覆盖。恢复后，单独用新的 `MapStore` 连续登记 5 个不同编号，查回第 5 个标题。
+
+## 完成任务会改变旧快照吗
 
 用 `LinkedHashMap` 同时获得唯一编号、按编号查找和插入顺序。重复 ID 的判断交给一次 `putIfAbsent`。任务值由 `record` 保存，每次完成都替换一条记录，旧列表仍代表之前的状态。
 
-保存为 `task-center/labs/08-board/TaskBoardLab.java`。
+把 `TaskBoardLab.java` 放在同一个 `task-board` 目录里。这个文件可以独立运行。这里把查找不到的情况写成 `Optional.empty()`，并为任务补上完成状态和 1–5 的优先级。先猜一下，完成 12 号任务后，`before.get(0).done()` 会是什么值？
 
 ```java title="TaskBoardLab.java"
 import java.util.LinkedHashMap;
@@ -27,16 +36,19 @@ import java.util.NoSuchElementException;
 import java.util.Optional;
 
 public class TaskBoardLab {
-    record Task(long id, String title, boolean done) {
+    record Task(long id, String title, boolean done, int priority) {
         Task {
             if (id <= 0 || title == null || title.isBlank()) {
                 throw new IllegalArgumentException("任务需要正编号和非空标题");
+            }
+            if (priority < 1 || priority > 5) {
+                throw new IllegalArgumentException("优先级范围为 1–5");
             }
             title = title.strip();
         }
 
         Task completed() {
-            return done ? this : new Task(id, title, true);
+            return done ? this : new Task(id, title, true, priority);
         }
     }
 
@@ -65,13 +77,13 @@ public class TaskBoardLab {
 
     public static void main(String[] args) {
         TaskBoard board = new TaskBoard();
-        board.add(new Task(12, "整理工单", false));
-        board.add(new Task(3, "写回归测试", false));
+        board.add(new Task(12, "整理工单", false, 5));
+        board.add(new Task(3, "写回归测试", false, 3));
         List<Task> before = board.snapshot();
         check(before.get(0).id() == 12 && before.get(1).id() == 3, "列表按插入顺序");
 
         try {
-            board.add(new Task(12, "覆盖旧标题", false));
+            board.add(new Task(12, "覆盖旧标题", false, 1));
             throw new AssertionError("允许了重复编号");
         } catch (IllegalArgumentException expected) {
             check(board.find(12).orElseThrow().title().equals("整理工单"), "原任务仍在");
@@ -79,6 +91,7 @@ public class TaskBoardLab {
 
         board.complete(12);
         check(board.find(12).orElseThrow().done() && !before.get(0).done(), "快照保留原状态");
+        check(board.find(12).orElseThrow().priority() == 5, "完成任务保留优先级");
         try {
             before.clear();
             throw new AssertionError("快照可以被修改");
@@ -98,7 +111,9 @@ public class TaskBoardLab {
 java TaskBoardLab.java
 ```
 
-把 `putIfAbsent` 临时改成 `put` 再跑，重复编号的检查会因为原任务被覆盖而失败。恢复后把 `snapshot()` 临时改成 `new java.util.ArrayList<>(tasks.values())`，能观察到结构可修改与原集合保留数据是两条不同的性质。阶段九会细分这里的输入错误与编号冲突，阶段十一会把完成任务扩成并发实验。这个示例的 `LinkedHashMap` 只供单线程使用。
+旧快照里的 `done` 仍是 `false`。`List.copyOf` 复制了元素引用，`completed()` 又用新记录替换旧记录，两者一起保住了历史状态。把 `snapshot()` 临时改成 `new java.util.ArrayList<>(tasks.values())`，再执行一次，看看哪条检查失败。恢复后保留这个文件，第 09、10 篇会用到它。这块任务板仅供单线程使用。
+
+第一次学，先读 [Map](#map键值对) 和 [迭代器](#迭代器与-concurrentmodificationexception)，再做练习 3 和 6。需要选型时回来看下面的全景和各类集合。
 
 ## 集合框架全景
 
@@ -152,7 +167,7 @@ import java.util.List;
 // 创建
 List<String> list = new ArrayList<>();          // 空列表
 List<String> withInit = new ArrayList<>(List.of("a", "b", "c"));
-List<String> immutable = List.of("a", "b", "c"); // JDK 9+，不可变
+List<String> immutable = List.of("a", "b", "c"); // JDK 9+，不可修改列表
 
 // 添加
 list.add("apple");                  // 尾部添加
@@ -182,7 +197,7 @@ for (int i = 0; i < list.size(); i++) {
 ```
 
 > [!WARNING]
-> `List.of()` 创建的列表是**不可变**的，调用 `add`/`remove` 会抛 `UnsupportedOperationException`：
+> `List.of()` 创建的列表禁止增删和替换元素。如果元素是可变对象，仍然可以修改对象内部的状态。 [JDK 21 的 List 约定](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/List.html#unmodifiable)
 > ```java
 > List<String> fixed = List.of("a", "b");
 > fixed.add("c");   // ❌ 抛异常
@@ -421,6 +436,26 @@ for (String word : words) {
 }
 ```
 
+### 换存储参考实现
+
+`putIfAbsent` 返回原来的值。这里存入的任务都非空，返回 `null` 就意味着本次新增成功。
+
+```java
+static final class MapStore implements TaskStore {
+    private final java.util.Map<Long, Task> tasks = new java.util.HashMap<>();
+
+    @Override
+    public boolean addIfAbsent(Task task) {
+        return tasks.putIfAbsent(task.id(), task) == null;
+    }
+
+    @Override
+    public Task find(long id) {
+        return tasks.get(id);
+    }
+}
+```
+
 ### LinkedHashMap
 
 **保持插入顺序**（默认）或**访问顺序**（LRU 缓存的基础）：
@@ -485,7 +520,7 @@ HashMap 内部是一个 Node<K,V>[] table 数组（叫"桶"）
 每个 Node 有 hash、key、value、next 四个字段
 
 put(k, v) 流程：
-1. 算 hash：h = k.hashCode() ^ (h >>> 16)   ← 扰动函数，减少冲突
+1. 非空键先取 h = k.hashCode()，再算 hash = h ^ (h >>> 16)；空键的 hash 为 0
 2. 定位桶：index = (n - 1) & hash          ← n 是数组长度（2 的幂）
 3. 桶为空 → 直接放
 4. 桶非空 → 遍历链表/红黑树找同 key（equals）→ 覆盖或追加
@@ -496,18 +531,18 @@ put(k, v) 流程：
 
 | 参数 | 默认值 | 含义 |
 | :-- | :--: | :-- |
-| 初始容量 | 16 | 桶数组长度，永远是 2 的幂 |
-| 负载因子 | 0.75 | 装到 75% 就扩容 |
-| 树化阈值 | 8 | 单桶链表长度 ≥ 8 且数组 ≥ 64 时转红黑树 |
-| 退化阈值 | 6 | 红黑树节点 ≤ 6 时退回链表 |
+| 初始容量 | 16 | 无参构造时，首次插入才分配桶数组 |
+| 负载因子 | 0.75 | 常规 `put` 路径下，容量 16 时超过 12 个映射触发扩容 |
+| 树化阈值 | 8 | `put` 向已有至少 8 个节点的链表追加新键时尝试树化，容量小于 64 时优先扩容 |
+| 退化阈值 | 6 | 扩容拆分树桶时，拆出的某一侧节点数不超过 6 就转回链表。普通删除还会看树形 |
 
 ### 为什么容量必须是 2 的幂
 
-`(n - 1) & hash` 比 `hash % n` 快得多，且能保证均匀分布。这也是为什么 `HashMap` 的性能高度依赖 `hashCode` 的质量——如果所有对象都返回同一个 hashCode，`HashMap` 就退化成 O(n) 的链表（JDK 8 后是 O(log n) 的红黑树）。
+容量 16 时，掩码 15 取哈希值的低 4 位。扩到 32 后只多看一位，元素会留在原位置或移到原位置加 16 的桶里。若所有键的哈希相同，扩容也分不开它们。上表描述 OpenJDK 21 的实现细节，调试时可对照 `putVal`、`treeifyBin` 和 `TreeNode.split`。 [查看源码](https://github.com/openjdk/jdk21u/blob/master/src/java.base/share/classes/java/util/HashMap.java)
 
 ### 为什么重写 equals 必须重写 hashCode
 
-`HashMap` 先用 `hashCode` 找桶，再用 `equals` 比较。如果两个"内容相同"的对象 `hashCode` 不同，会落到不同桶里，`get` 就找不到之前 `put` 的值。
+`equals` 判定相等的键必须有相同的 `hashCode`。即使两个不同的哈希值碰巧落到同一桶，查找时也会先比较完整的扰动哈希。只改 `equals` 可能导致用等价的新键查不到旧值。
 
 ## 迭代器与 ConcurrentModificationException
 
@@ -520,14 +555,14 @@ Iterator<String> it = list.iterator();
 while (it.hasNext()) {
     String s = it.next();
     if (s.startsWith("a")) {
-        it.remove();          // ✅ 唯一安全的遍历时删除方式
+        it.remove();          // 当前迭代器支持删除时使用
     }
 }
 ```
 
 ### 遍历时修改的陷阱
 
-用增强 for 或 `forEach` 遍历时**直接调用集合的 `add/remove`** 会抛 `ConcurrentModificationException`：
+遍历 `ArrayList` 时直接增删元素可能抛出 `ConcurrentModificationException`，也可能漏掉元素。把下面的错误示例分开运行，每次都重新创建列表。再把增强 `for` 的删除目标从 `"a"` 换成 `"b"`，打印每次访问的值，观察是否还会访问 `"c"`。 [ArrayList 的快速失败机制](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/ArrayList.html)
 
 ```java
 List<String> list = new ArrayList<>(List.of("a", "b", "c"));
@@ -673,23 +708,24 @@ public class LibraryService {
 - `LinkedHashSet` 每个分类下的书去重
 - `computeIfAbsent` 优雅处理"key 不存在时创建集合"
 - `Optional` 表示可能不存在的结果
-- `Stream` 做过滤、映射、聚合（阶段十详细讲）
+- `Stream` 做过滤、映射、聚合（第 10 章详细讲）
 
 ## 这条链路在真实项目里的位置
 
-集合是业务代码出场率最高的工具：`List` 承载分页结果，`Map` 做按 ID 索引（把嵌套循环的 `O(N²)` 降到 `O(N)`），`Set` 做权限码/标签去重，`ArrayDeque` 做广度优先遍历或滑动窗口。从阶段十一进入并发场景后，还需要知道哪些集合不能跨线程共享。
+集合是业务代码出场率最高的工具：`List` 承载分页结果，`Map` 做按 ID 索引（把嵌套循环的 `O(N²)` 降到 `O(N)`），`Set` 做权限码/标签去重，`ArrayDeque` 做广度优先遍历或滑动窗口。从第 11 章进入并发场景后，还需要知道哪些集合不能跨线程共享。
 
 ## 常见坑
 
-- **遍历 `List` 时直接调用 `list.remove(x)`**：触发 `ConcurrentModificationException`；应使用 `removeIf(...)` 或 `Iterator.remove()`。
-- **用 `Arrays.asList(...)` 或 `List.of(...)` 后尝试 `add/remove`**：前者定长、后者完全不可变，修改会直接抛 `UnsupportedOperationException`；需要增删时包一层 `new ArrayList<>(...)`。
-- **把可变对象当作 `HashMap` 的 Key**：放入后修改参与 `hashCode` 的字段，会导致该条目再也查不到也删不掉（内存泄漏）。
+- 遍历 `ArrayList` 时直接调用 `list.remove(x)` 可能漏项。按条件删除用 `removeIf`，逐项判断时用支持删除的迭代器。
+- `Arrays.asList` 定长，允许 `set`。`List.of` 连 `set` 也会拒绝。需要增删时用 `new ArrayList<>(原列表)`。
+- 键放入 `HashMap` 后，修改参与哈希或相等判断的字段，可能导致查找和删除失败。
 
 ## 验收清单
 
 - [ ] 能根据查询/去重/排序需求正确在 `ArrayList`、`LinkedHashMap`、`HashSet`、`ArrayDeque` 间选型。
 - [ ] 能说清 `HashMap` 扩容（2 倍幂、负载因子 0.75）以及避免 `O(N²)` 关联查询的 Map 索引写法。
-- [ ] 已跑通文首的「内存任务板」，确认重复 ID 被拒绝且遍历删除不抛并发修改异常。
+- [ ] 数组和 Map 通过同一组登记检查，能解释为什么普通 `put` 会让最后一项失败。
+- [ ] 任务板能拒绝重复 ID，完成任务后，旧快照里的状态和标题都保持原值。
 
 ## 练习
 
@@ -723,9 +759,10 @@ Map<String, Integer> map = new HashMap<>();
 map.put("a", 1);
 map.get("a"); map.getOrDefault("b", 0);
 map.containsKey("a"); map.remove("a");
-map.computeIfAbsent("k", k -> new ArrayList<>());
+Map<String, List<Integer>> groups = new HashMap<>();
+groups.computeIfAbsent("k", k -> new ArrayList<>()).add(1);
 map.merge("k", 1, Integer::sum);
-map.forEach((k, v) -> ...);
+map.forEach((k, v) -> System.out.println(k + "=" + v));
 
 // Queue / Stack（用 ArrayDeque）
 Deque<String> q = new ArrayDeque<>();
@@ -734,9 +771,9 @@ q.push("a"); q.pop();                  // 栈
 
 // 排序
 Collections.sort(list);
-list.sort(Comparator.comparing(User::getName));
+list.sort(Comparator.naturalOrder());
 
-// 遍历时删除：只能用 Iterator.remove 或 removeIf
+// 按条件删除
 list.removeIf(s -> s.startsWith("a"));
 ```
 
@@ -744,15 +781,15 @@ list.removeIf(s -> s.startsWith("a"));
 
 - 默认选 `ArrayList` / `HashSet` / `HashMap`，需要顺序选 `Linked*`，需要排序选 `Tree*`
 - 队列和栈都用 `ArrayDeque`，别用 `Stack` 和 `LinkedList`
-- `List.of()` / `Map.of()` 创建的是**不可变**集合
-- 自定义类放进 `HashSet` / `HashMap` **必须重写 `equals` 和 `hashCode`**
-- 遍历中删除只能用 `Iterator.remove` 或 `removeIf`，直接 `list.remove` 抛 `ConcurrentModificationException`
+- `List.of()` / `Map.of()` 禁止修改集合本身，元素仍可能是可变对象
+- 自定义键按内容判等时，`equals` 和 `hashCode` 必须遵守同一规则
+- 迭代时直接修改源集合可能漏项或抛异常
 - `computeIfAbsent` 是分组场景的瑞士军刀
 - `merge(key, 1, Integer::sum)` 是计数的经典写法
-- `HashMap` 容量是 2 的幂，负载因子 0.75，链表长度 ≥ 8 转红黑树
+- `HashMap` 的默认负载因子为 0.75，树化还取决于桶数组容量
 
 下一阶段进入异常处理和泛型，这两块是 Java 里"看着复杂但用起来其实很规整"的东西。
 
 ---
 
-> **路线导航**：[← 上一篇：07 · 接口、抽象类与静态成员](/blog/posts/java-roadmap-07-interface-abstract/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：09 · 异常处理与泛型 →](/blog/posts/java-roadmap-09-exception-generics/)
+> **教材导航**：[← 上一章：第 07 章 · 接口、抽象类与面向接口设计](/blog/posts/java-roadmap-07-interface-abstract/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 09 章 · 异常处理与泛型编程 →](/blog/posts/java-roadmap-09-exception-generics/)

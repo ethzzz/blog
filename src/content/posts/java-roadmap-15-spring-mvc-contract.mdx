@@ -1,20 +1,32 @@
 ---
-title: 'Java 阶段十四：Spring MVC 与接口契约'
+title: '第 15 章 · Web 接口契约：Spring MVC、参数校验与 OpenAPI / RestClient'
 published: 2026-11-12T10:00:00+08:00
-description: '从 DispatcherServlet 到统一错误响应，讲清一个接口如何做到参数可信、错误可读，并给出可 curl 验证的完整链路。'
-tags: [Java, SpringMVC, 接口契约, 参数校验, 学习路线]
+updated: 2026-12-22
+description: '从 DispatcherServlet 到统一错误响应、分组校验、三层拦截、文件上传安全闸、Long 精度与时区契约，再补齐 OpenAPI 可视化文档与 Spring RestClient 外部调用。'
+tags: [Java, SpringMVC, 接口契约, 参数校验, OpenAPI, 学习路线]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 把接口契约写给调用方**
->
-> 列出创建成功、标题为空和请求体无法解析的预期，再按本文调整 DTO。
->
-> **过关** · 成功得到 201，错误返回 400，traceId 能关联同一次请求。 [继续 15 读一份执行计划](/blog/posts/java-roadmap-15-mysql-index-transaction/)
+> **教材学习卡 · 第四篇：Spring Boot 后端工程实战（3/8）**
+> - **先修要求**：完成 [第 13–14 章](/blog/posts/java-roadmap-14-spring-core-ioc-aop/)，已理解分层架构与动态代理。
+> - **预计学时**：3.5–4.5 小时（建议分两轮阅读）。
+> - **本章目标**：① 掌握 DTO 隔离、`@Validated` 分组校验与统一 `ApiResponse`/`ErrorCode`/`traceId` 契约；② 分清 Filter、Interceptor、AOP 三层拦截分工与文件上传三道安全闸；③ 接入 OpenAPI/Swagger 可视化联调并用 Spring `RestClient` 优雅调用外部 HTTP 接口。
+> - **本章实验与过关**：在实验包根目录执行 `mvn -f task-mvc/pom.xml verify` 通过 `TaskMvcIT`，验证成功返回 `201`、校验失败返回 `400/40000`、`traceId` 在响应头与响应体保持一致。
+
+> [!TIP]
+> **两轮读法导览（防大章过载）**
+> - **首轮必读（做出规范接口）**：重点看 **第一、三、四、五、九节**（请求链路、参数绑定、统一校验与错误契约、OpenAPI 可视化调试与 `RestClient`）。
+> - **二刷深入（生产防坑）**：再精读 **第二、六、七、八节**（DispatcherServlet 内核、三层拦截顺序、文件上传防路径穿越、JS `Long` 精度与 ISO 8601 时区细节）。
+
+### 把旧请求送给新接口
+
+按 [上机指南](/blog/posts/java-roadmap-00-overview/#从任务到工单) 准备环境，执行 `mvn -f task-mvc/pom.xml verify`。打开 `TaskMvcIT`，先去掉成功请求里的 `dueAt`，重跑测试。请求应该从 201 变为 400，业务码是 40000。恢复字段，再把 `meta.estimateMinutes` 分别改成 480 和 481，检查边界在哪一层生效。
+
+实验包的 `task-mvc` 会自动执行 V1–V3 迁移。用 `mvn -f task-mvc/pom.xml spring-boot:run` 就能调试正文的请求。先试一次在响应头和响应体里找到相同的请求编号，再进入第 16 章。 [下载实验包](/blog/java-roadmap/labs.tar.gz)
 
 > [!NOTE]
-> [阶段十二](/blog/posts/java-roadmap-12-springboot-mybatis/) 把 task-center 跑到了能增删改查，阶段十三解释了容器、代理与事务边界。这一篇只做一件事：把「能调用」推进到「有契约」。同样是 `POST /api/tasks`，这次从 DTO、参数校验、Service 到统一错误响应，每一步都给出完整文件、启动命令和 curl 输出；然后再拆开 DispatcherServlet，看这些注解究竟在哪一层生效。
+> [第 13 章](/blog/posts/java-roadmap-13-springboot-mybatis/) 把 task-center 跑到了能增删改查，第 14 章解释了容器、代理与事务边界。这一篇只做一件事：把「能调用」推进到「有契约」。同样是 `POST /api/tasks`，这次从 DTO、参数校验、Service 到统一错误响应，每一步都给出完整文件、启动命令和 curl 输出；然后再拆开 DispatcherServlet，看这些注解究竟在哪一层生效。
 >
 > 读完应当能做到：给接口加一个字段时，先改 DTO 和错误码，再改实现，最后用五条 curl 证明新字段生效、旧行为没坏。前置是 12 的工程能启动，13 的「Bean 被代理」不陌生。
 
@@ -57,14 +69,14 @@ task-center/src/main/java/com/demo/taskcenter/
 
 表结构只加列，不改已有列的类型：
 
-```sql
+```sql title="V2__metadata.sql"
 ALTER TABLE task
   ADD COLUMN due_at DATETIME NULL COMMENT '截止时间',
   ADD COLUMN remark VARCHAR(200) NULL COMMENT '备注',
   ADD COLUMN estimate_minutes INT NULL COMMENT '预估工时（分钟）';
 ```
 
-索引留到[阶段十五](/blog/posts/java-roadmap-15-mysql-index-transaction/)：那时会用十万行数据跑 `EXPLAIN`，由扫描行数决定该建 `(done, priority, id)` 还是 `(due_at)`。现在先加列，是因为契约里出现了「截止时间」这个可筛选字段，没有列就谈不上契约。
+索引留到[第 16 章](/blog/posts/java-roadmap-16-mysql-index-transaction/)：那时会用十万行数据跑 `EXPLAIN`，由扫描行数决定该建 `(done, priority, id)` 还是 `(due_at)`。现在先加列，是因为契约里出现了「截止时间」这个可筛选字段，没有列就谈不上契约。
 
 ### 2. 响应外壳：code、message、data、traceId
 
@@ -103,6 +115,13 @@ public enum ErrorCode {
     RESOURCE_NOT_FOUND(40400, HttpStatus.NOT_FOUND, "资源不存在"),
     TASK_NOT_FOUND(40401, HttpStatus.NOT_FOUND, "任务不存在"),
     TASK_TITLE_DUPLICATED(40901, HttpStatus.CONFLICT, "同名任务已存在"),
+    UNAUTHENTICATED(40101, HttpStatus.UNAUTHORIZED, "未登录或令牌已失效"),
+    ACCESS_DENIED(40301, HttpStatus.FORBIDDEN, "没有权限访问该资源"),
+    NOT_ASSIGNEE(40302, HttpStatus.FORBIDDEN, "工单不在你名下"),
+    ROLE_REQUIRED(40303, HttpStatus.FORBIDDEN, "当前角色不能执行该操作"),
+    WORK_ORDER_NOT_FOUND(40402, HttpStatus.NOT_FOUND, "工单不存在"),
+    INVALID_TRANSITION(40911, HttpStatus.CONFLICT, "当前状态不允许该操作"),
+    VERSION_CONFLICT(40912, HttpStatus.CONFLICT, "工单已被修改"),
     UPLOAD_TOO_LARGE(41301, HttpStatus.PAYLOAD_TOO_LARGE, "文件超过大小限制"),
     MEDIA_TYPE_UNSUPPORTED(41500, HttpStatus.UNSUPPORTED_MEDIA_TYPE, "不支持的 Content-Type"),
     INTERNAL_ERROR(50000, HttpStatus.INTERNAL_SERVER_ERROR, "服务器开小差了，请稍后再试");
@@ -187,7 +206,7 @@ public class TraceIdFilter extends OncePerRequestFilter {
                                     HttpServletResponse response,
                                     FilterChain chain) throws ServletException, IOException {
         String traceId = request.getHeader(TRACE_HEADER);
-        if (traceId == null || traceId.isBlank() || traceId.length() > 64) {
+        if (traceId == null || !traceId.matches("[A-Za-z0-9_-]{1,64}")) {
             traceId = UUID.randomUUID().toString().replace("-", "");
         }
         MDC.put(TRACE_KEY, traceId);
@@ -195,6 +214,8 @@ public class TraceIdFilter extends OncePerRequestFilter {
         try {
             chain.doFilter(request, response);
         } finally {
+            org.slf4j.LoggerFactory.getLogger(TraceIdFilter.class)
+                    .info("method={} status={}", request.getMethod(), response.getStatus());
             MDC.remove(TRACE_KEY);
         }
     }
@@ -664,7 +685,7 @@ public class TaskService {
 
 `total == 0` 时直接返回空列表，避免了一次必然空的 `LIMIT/OFFSET` 查询。这不是性能优化，是契约清晰：`total` 为 0 时 `items` 一定是空数组，前端不用判断 `null`。
 
-重复标题的检查是「先查后插」，两个请求同时提交仍可能都通过。真正的兜底是给 `title` 加唯一索引，并把插入时的 `DuplicateKeyException` 翻译成 40901；索引与并发留到阶段十五，本篇先把错误码定下来，让后续改动不用动前端。
+重复标题的检查是「先查后插」，两个请求同时提交仍可能都通过。真正的兜底是给 `title` 加唯一索引，并把插入时的 `DuplicateKeyException` 翻译成 40901；索引与并发留到第 16 章，本篇先把错误码定下来，让后续改动不用动前端。
 
 ### 8. Controller 只做三件事：收参、调用、定状态
 
@@ -1210,7 +1231,7 @@ curl -s -X POST http://127.0.0.1:8081/api/tasks/1/attachments \
 
 这两类问题有个共同点：本地自测全对，上线后偶发，日志里看不出异常。
 
-**先说 Long。** task 表的 `id` 是自增，现在只有个位数，序列化成字符串看不出必要性；但同一套序列化规则会复制到阶段二十的工单表，那里的编号由雪花算法生成，19 位，量级在 1.8×10^18。JavaScript 的 `Number` 是双精度浮点，能精确表示的整数上限是 `2^53 - 1`，即 `9007199254740991`，16 位；在这个量级上，相邻可表示值的间隔是 256。
+**先说 Long。** task 表的 `id` 是自增，现在只有个位数，序列化成字符串看不出必要性；但同一套序列化规则会复制到第 21 章的工单表，那里的编号由雪花算法生成，19 位，量级在 1.8×10^18。JavaScript 的 `Number` 是双精度浮点，能精确表示的整数上限是 `2^53 - 1`，即 `9007199254740991`，16 位；在这个量级上，相邻可表示值的间隔是 256。
 
 ```js
 const id = '1839661200473890847';
@@ -1246,6 +1267,68 @@ ECMAScript 只保证 ISO 8601 形式（带 `T`）的解析结果，空格分隔�
 
 如果接口需要跨时区正确，比如海外用户看到的是自己本地时间，那就不要用 `LocalDateTime`，改成 `OffsetDateTime` 或 `Instant`，让 JSON 里带上 `+08:00` 或 `Z`。此时 `spring.jackson.time-zone` 才真正有用：它决定 `Date` 序列化成哪个偏移。数据库侧同理：`DATETIME` 存的是墙上时间，不做换算；`TIMESTAMP` 会按会话时区转换。连接串里的 `connectionTimeZone=Asia/Shanghai` 决定驱动如何解释 `TIMESTAMP`，它默认不会修改 MySQL 会话的 `time_zone`；而 `CURRENT_TIMESTAMP` 是按会话时区求值的。容器时区、会话时区、驱动时区三者不一致时，默认值写入的墙上时间就会偏 8 小时。
 
+## 九、可视化接口文档（OpenAPI / Swagger UI）与外部调用（RestClient）
+
+在团队协作里，只靠口头或手工 `curl` 联调成本极高；同时，真实后端服务几乎必然要作为「HTTP 客户端」去调用第三方 API（短信、支付、企微通知、大模型网关）。Spring Boot 3.5 对这两件事都有开箱即用的现代方案。
+
+### 1. 用 `springdoc-openapi` 自动生成可视化联调文档
+
+在 `pom.xml` 引入一个依赖，零手写配置文件即可基于你现有的 `@RestController`、`@Valid` 注解自动生成 OpenAPI 3 规范与可交互网页：
+
+```xml
+<dependency>
+  <groupId>org.springdoc</groupId>
+  <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+  <version>2.8.6</version>
+</dependency>
+```
+
+启动服务后打开 `http://127.0.0.1:8081/swagger-ui.html`，就能直接可视化填写 JSON、点「Execute」发请求并查看完整响应头与 `X-Trace-Id`，无需记忆复杂 `curl` 转义；也可导出 `/v3/api-docs` 导入 Apifox / Postman 供前端一键生成 TypeScript 类型。
+
+> [!WARNING]
+> **生产环境必须关闭 Swagger UI**！不要把内部接口结构暴露到公网——在 `application-prod.yml` 中配置 `springdoc.api-docs.enabled: false` 与 `springdoc.swagger-ui.enabled: false`，仅在 `dev` / 测试环境开启。
+
+### 2. 用 Spring 6 / Boot 3.5 `RestClient` 优雅调用外部 HTTP 服务
+
+过去 Java 开发者常纠结 `RestTemplate`（已进入维护模式）还是引入沉重的 `WebFlux WebClient`。Spring Boot 3.2+ 官方推出了同步流式客户端 **`RestClient`**，写法现代、零额外响应式负担，并且**务必显式设置连接与读超时**（绝不让慢第三方接口拖垮本机线程池）：
+
+```java
+@Configuration
+public class HttpClientConfig {
+
+    @Bean
+    RestClient webhookRestClient(RestClient.Builder builder,
+                                 @Value("${app.webhook.base-url}") String baseUrl) {
+        var factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(Duration.ofSeconds(3));
+        factory.setReadTimeout(Duration.ofSeconds(5));
+        return builder
+                .baseUrl(baseUrl)
+                .requestFactory(factory)
+                .defaultHeader(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE)
+                .build();
+    }
+}
+```
+
+业务 Service 中调用外部接口并把 4xx/5xx 精准转成业务可诊断异常：
+
+```java
+public NotifyResult sendWebhook(String traceId, NotifyPayload payload) {
+    return webhookRestClient.post()
+            .uri("/v1/notify")
+            .header("X-Trace-Id", traceId)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body(payload)
+            .retrieve()
+            .onStatus(HttpStatusCode::isError, (req, res) -> {
+                throw new BusinessException(ErrorCode.EXTERNAL_SERVICE_ERROR,
+                        "下游通知服务返回 HTTP " + res.getStatusCode().value());
+            })
+            .body(NotifyResult.class);
+}
+```
+
 ## 这条链路在真实项目里的位置
 
 把这一篇的改动放回一次真实迭代，顺序是这样的：
@@ -1253,7 +1336,7 @@ ECMAScript 只保证 ISO 8601 形式（带 `T`）的解析结果，空格分隔�
 | 阶段 | 产出 | 本步在 task-center 的落点 |
 | :-- | :-- | :-- |
 | 需求 | 「创建任务必须能拒绝空标题、超长标题、过去的截止时间」 | 三条验收用例，写在接口文档里 |
-| 数据 | `task` 加 `due_at`、`remark`、`estimate_minutes` | 本节开头的 `ALTER TABLE`，索引留给阶段十五 |
+| 数据 | `task` 加 `due_at`、`remark`、`estimate_minutes` | 本节开头的 `ALTER TABLE`，索引留给第 16 章 |
 | 契约 | 请求体、响应体、错误码表 | `TaskSaveReq`、`TaskMeta`、`TaskQuery`、`ApiResponse`、`ErrorCode` |
 | 实现 | Controller 编排、Service 规则、Mapper SQL | `TaskController`、`TaskService`、`TaskMapper` |
 | 验证 | 五条 curl 加一条切片测试 | 成功 201、校验 400、坏 JSON 400、错类型 415、越权 404 |
@@ -1270,7 +1353,7 @@ ECMAScript 只保证 ISO 8601 形式（带 `T`）的解析结果，空格分隔�
 | `common/TraceIdFilter.java` | 新增 | traceId 必须在进入 MVC 前写入 MDC |
 | `common/PageResult.java` | 新增 | 分页返回体从 `List` 升级成带 `total` 的结构 |
 | `config/JacksonConfig.java` | 新增 | `LocalDateTime` 的输入输出格式只在这里定义 |
-| `config/SlowApiInterceptor.java`、`config/WebConfig.java` | 新增 | 拦截器与注册，给阶段十九的排查留钩子 |
+| `config/SlowApiInterceptor.java`、`config/WebConfig.java` | 新增 | 拦截器与注册，给第 20 章的排查留钩子 |
 | `task/dto/` 四个文件 | 新增 | 写入与查询的契约，不再用实体接参 |
 | `task/Task.java` | 改 | 三个新字段，`id` 序列化成字符串 |
 | `task/TaskMapper.java` | 改 | 新列、按标题计数、分页查询 |
@@ -1279,7 +1362,7 @@ ECMAScript 只保证 ISO 8601 形式（带 `T`）的解析结果，空格分隔�
 | `task/TaskAttachmentController.java` | 新增 | 上传的大小、类型、路径三道闸 |
 | `application.yml` | 改 | multipart、Jackson、日志格式、上传目录 |
 
-**这一步不做什么，也要写清楚。** 不加认证和权限，那是阶段十六；不建索引、不调隔离级别，那是阶段十五；不上缓存和异步，那是阶段十八。每一步只改自己该改的文件，后面的文章才不会因为「表结构又变了」而集体失效。
+**这一步不做什么，也要写清楚。** 不加认证和权限，那是第 17 章；不建索引、不调隔离级别，那是第 16 章；不上缓存和异步，那是第 19 章。每一步只改自己该改的文件，后面的文章才不会因为「表结构又变了」而集体失效。
 
 ## 常见坑
 
@@ -1329,4 +1412,4 @@ ECMAScript 只保证 ISO 8601 形式（带 `T`）的解析结果，空格分隔�
 
 ---
 
-> **路线导航**：[← 上一篇：13 · Spring 核心：IoC、生命周期与 AOP](/blog/posts/java-roadmap-13-spring-core-ioc-aop/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：15 · MySQL 索引、事务与慢 SQL →](/blog/posts/java-roadmap-15-mysql-index-transaction/)
+> **教材导航**：[← 上一章：第 14 章 · Spring 核心原理：IoC 容器、生命周期与 AOP 事务](/blog/posts/java-roadmap-14-spring-core-ioc-aop/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 16 章 · 数据库进阶：MySQL 索引、事务隔离与慢 SQL 优化 →](/blog/posts/java-roadmap-16-mysql-index-transaction/)

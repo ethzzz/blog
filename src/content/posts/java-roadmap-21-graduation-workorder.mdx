@@ -1,20 +1,44 @@
 ---
-title: '毕业项目：任务工单系统'
+title: '第 21 章 · 毕业项目：任务工单系统'
 published: 2026-11-12T16:00:00+08:00
-description: '按里程碑交付任务工单系统，完成六张表、状态机、权限、审计、通知、测试与容器化，附 25 条验收。'
+updated: 2026-12-22
+description: '第五篇开篇：按四轮里程碑完整交付生产级任务工单系统，串联六张业务表、正交状态机与角色授权、行锁并发抢单、审计通知同事务、三层测试与容器化回滚，附 25 条硬验收。'
 tags: [Java, 毕业项目, SpringBoot, 工单系统, 学习路线]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 用工单验证业务边界**
->
-> 先画状态与角色表，自检本章的状态机，再实现新库里的建单与受理。
->
-> **过关** · 一个工单走完后，重复受理和无关账号访问都有明确结果。 [继续 22 独立项目挑战](/blog/posts/java-roadmap-22-independent-project/)
+> **教材学习卡 · 第五篇：综合实战与独立交付（1/2 · 综合毕业项目）**
+> - **先修要求**：完成第一至第四篇（[第 01–20 章](/blog/posts/java-roadmap-20-deploy-and-troubleshoot/)），掌握 Spring Boot、MyBatis/JDBC、Flyway、JWT、测试与 Docker。
+> - **预计学时**：5–7 天（分 4 轮里程碑交付）。
+> - **本章目标**：① 用「状态机 × 角色归属」两条正交轴治理复杂业务规则；② 用数据库行锁与乐观版本号彻底解决多人并发抢单；③ 交付六张表、三层测试、容器镜像与可验证回滚方案。
+> - **本章实验与过关**：在实验包根目录执行 `mvn -f workorder/pom.xml verify` 与 `node check.mjs orders`，逐条通过文末 25 条硬验收。
 
 > [!NOTE]
-> 以阶段十二的 Maven 工程为起点，沿用已验证过的 HTTP 错误响应、JWT 与测试分层。正文给出关键部件、实现顺序和验收方法。应用入口、Mapper 接口与文件装配由你完成。参考环境是 JDK 21、Spring Boot 3.5.x、Maven 3.9、MySQL 8.0、Redis 7.2。 [路线总览](/blog/posts/java-roadmap-00-overview/)
+> 本章以第 13 章起的 Maven 后端骨架为底座，沿用已验证过的 HTTP 错误契约、JWT 认证与三层测试体系，升级为一个完整的六表工单系统（环境：JDK 21、Spring Boot 3.5.x、Maven 3.9、MySQL 8.0、Redis 7）。动手前先在纸上画一张「角色 × 动作」表，再对照下文六条合法迁移。 [全书目录](/blog/posts/java-roadmap-00-overview/)
+
+### 一台电脑模拟三人抢单场景
+
+alice 报修，bob 和 carol 同时点受理。先写下两种可能的失败响应，再猜一下，最终应该有几条审计、几条通知、哪个版本号？
+
+按 [上机指南](/blog/posts/java-roadmap-00-overview/#从任务到工单) 准备环境，在 [实验包](/blog/java-roadmap/labs.tar.gz) 根目录执行下面三步。脚本会自动登录、传递真实工单 ID、并发提交请求，并保留生成的工单供复盘。
+
+```bash
+SPRING_PROFILES_ACTIVE=dev mvn -f workorder/pom.xml verify
+docker compose up -d --build --wait workorder
+node check.mjs orders
+```
+
+| 观察什么 | 先打开哪个文件 | 再做一次实验 |
+| :-- | :-- | :-- |
+| 谁可以受理 | `WorkOrderService.java` | 用提交人执行 ACCEPT，核对 40303 |
+| 谁真正抢到了单 | `WorkOrderRepository.java` | 查受影响行数和版本，受理成功一次，版本为 1 |
+| 失败后是否留下半张单 | `WorkOrderIT.java` | 让通知抛错，核对状态回到 PENDING，审计只剩建单 |
+| 两个处理人的响应为何会变化 | `workorder.json` | 重跑几次。后读到归属变化可得到 40302，读到旧版本再更新可得到 40912 |
+
+**先独立加一条规则。** 要求退回时必填原因。先写一个空原因被拒的测试，同时检查版本和审计。再为合法退回补测试，验证原处理人仍能重新提交。最后决定如何让旧客户端升级，并按包内 README 做一次回退。
+
+参考工程使用 `JdbcClient` 和 `JdbcTemplate` 实现仓储，`scope=mine/assigned/pool/all` 搭配 `page` 和 `size` 查询。下文的 Mapper、游标分页和多阶段镜像可用于继续改造。使用包内容器时将 `BASE` 设为 `http://127.0.0.1:18082`，跳过下一节手工创建容器的命令。
 
 ## 一、按四轮完成工单
 
@@ -42,7 +66,7 @@ cd task-center && SPRING_PROFILES_ACTIVE=dev mvn -q spring-boot:run
 启用 `dev` 配置后，Flyway 建表与角色，`DemoDataInitializer` 再建 alice、bob、carol、admin 四个账号，密码都是 `s3cret-pass`，角色依次是 REPORTER、AGENT、AGENT、ADMIN。散列由 `BCryptPasswordEncoder(12)` 现算，仓库里不存散列字面量。用 `jq` 读取下面的响应，将创建结果里的 `data.id` 填入 `ORDER_ID`，后续都用同一个实际 ID。
 
 ```bash
-BASE=http://127.0.0.1:8081
+BASE=${BASE:-http://127.0.0.1:8081}
 tok() { curl -s -X POST $BASE/api/auth/login -H 'Content-Type: application/json' \
   -d "{\"username\":\"$1\",\"password\":\"s3cret-pass\"}" | jq -r .data.accessToken; }
 ALICE=$(tok alice); BOB=$(tok bob); CAROL=$(tok carol); H='Content-Type: application/json'
@@ -86,9 +110,9 @@ curl -s -X POST "$BASE/api/work-orders/$ORDER_ID/transitions" -H "Authorization:
 
 ## 三、六张表
 
-身份三张（`app_user`、`role`、`user_role`），业务三张（`work_order`、`audit_log`、`notification`）。阶段十六的 `permission` 表被收进代码枚举，少一张要运维配置的表。
+身份三张（`app_user`、`role`、`user_role`），业务三张（`work_order`、`audit_log`、`notification`）。第 17 章的 `permission` 表被收进代码枚举，少一张要运维配置的表。
 
-```sql
+```sql title="V1__schema.sql"
 -- db/migration/V1__schema.sql；六张表统一 InnoDB 与 utf8mb4
 CREATE TABLE app_user (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -151,7 +175,7 @@ CREATE TABLE notification (
 
 在 `pom.xml` 加入 `org.flywaydb:flyway-core` 与 `org.flywaydb:flyway-mysql`。建表脚本保存到 `src/main/resources/db/migration/V1__schema.sql`，关闭十二篇的 `spring.sql.init.mode: always`。将下列角色数据保存为 `V2__seed_roles.sql`。开发账号由 `dev` 配置的初始化器创建，并按用户名查回各自生成的 ID。
 
-```sql
+```sql title="V2__seed_roles.sql"
 INSERT INTO role (code) VALUES ('REPORTER'), ('AGENT'), ('ADMIN');
 ```
 
@@ -183,7 +207,7 @@ INSERT INTO role (code) VALUES ('REPORTER'), ('AGENT'), ('ADMIN');
 
 DONE 与 CANCELLED 是终态；REJECT 是唯一回退边，只把责任推回处理人。管理员能代替某一方执行动作，但不能绕过状态机，所以没有「直接改状态」的接口。
 
-```java
+```java title="WorkOrderStatus.java"
 public enum WorkOrderStatus {
     PENDING, IN_PROGRESS, WAITING_CONFIRM, DONE, CANCELLED;
 
@@ -317,7 +341,7 @@ public TransitionResult transition(long id, Action action, long userId, Long req
 | GET | `/api/notifications` | 本人 | 200 |
 | POST | `/api/notifications/:id/read` | 本人 | 200 |
 
-响应外壳沿用阶段十四的 `code`、`message`、`data`、`traceId`。新增八个码，规则仍是「HTTP 状态乘一百加两位序号」：
+响应外壳沿用第 15 章的 `code`、`message`、`data`、`traceId`。新增八个码，规则仍是「HTTP 状态乘一百加两位序号」：
 
 ```java
 public enum ErrorCode {
@@ -384,9 +408,9 @@ INSERT INTO audit_log (actor_id, action, target_id, from_status, to_status, summ
 VALUES (#{actorId}, #{action}, #{targetId}, #{from}, #{to}, #{summary});
 ```
 
-审计从 Service 显式写入业务事务。这样可以在测试里让审计写入失败，直接检查工单的状态和版本是否回滚。切面和事务拦截器的相对顺序取决于配置，阶段十三的代理实验可用于观察这种差别。
+审计从 Service 显式写入业务事务。这样可以在测试里让审计写入失败，直接检查工单的状态和版本是否回滚。切面和事务拦截器的相对顺序取决于配置，第 14 章的代理实验可用于观察这种差别。
 
-站内通知只是同一个 MySQL 库里的数据库行，随工单一同提交。用更新后的工单选收件人，ACCEPT 与 SUBMIT 通知提交人，CONFIRM 与 REJECT 通知处理人。取消由发起者以外的另一方收到通知。若要接外部邮件服务，在事务里持久化事件，交给阶段十八的 Outbox 处理器重试。Spring 的提交后事件适合安排提交后的工作，进程崩溃时要依靠持久化记录恢复。 [Spring 事务事件](https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html) · [Outbox 实验](/blog/posts/java-roadmap-18-redis-cache-async/)
+站内通知只是同一个 MySQL 库里的数据库行，随工单一同提交。用更新后的工单选收件人，ACCEPT 与 SUBMIT 通知提交人，CONFIRM 与 REJECT 通知处理人。取消由发起者以外的另一方收到通知。若要接外部邮件服务，在事务里持久化事件，交给第 19 章的 Outbox 处理器重试。Spring 的提交后事件适合安排提交后的工作，进程崩溃时要依靠持久化记录恢复。 [Spring 事务事件](https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html) · [Outbox 实验](/blog/posts/java-roadmap-19-redis-cache-async/)
 
 ```java
 @Component
@@ -573,7 +597,7 @@ curl -fsS http://127.0.0.1:8081/actuator/health/readiness
 | 验证 | 怎么证明没漏权限、没丢审计 | 七条负向用例、切片断言码、集成断言行数 |
 | 上线 | 挂了怎么摘流量、发错了怎么退 | readiness、sha 标签、兼容式迁移 |
 
-对应文件：`security/` 沿用阶段十六，`workorder/` 下新增 `WorkOrderStatus`、`WorkOrderPolicy`、`WorkOrderService`、`WorkOrderController`、`WorkOrderNotifier`、`AuditRecorder`，迁移是 `V1__schema.sql` 与 `V2__seed_roles.sql`。**不做什么**：不做附件、SLA 计时、多租户、SSO，每一项都会把状态机与表结构再拉宽一圈。
+对应文件：`security/` 沿用第 17 章，`workorder/` 下新增 `WorkOrderStatus`、`WorkOrderPolicy`、`WorkOrderService`、`WorkOrderController`、`WorkOrderNotifier`、`AuditRecorder`，迁移是 `V1__schema.sql` 与 `V2__seed_roles.sql`。**不做什么**：不做附件、SLA 计时、多租户、SSO，每一项都会把状态机与表结构再拉宽一圈。
 
 ## 常见坑
 
@@ -631,7 +655,7 @@ curl -fsS http://127.0.0.1:8081/actuator/health/readiness
 
 22. `mvn -Dtest=WorkOrderServiceTest test` 全绿，无 `UnnecessaryStubbing`。
 23. `mvn -Dtest=WorkOrderControllerTest test` 覆盖 40101、40301、40911 三个码。
-24. 为 `*IT` 配置 Failsafe 的 `integration-test` 与 `verify` 目标，再执行 `mvn verify`。测试报告必须包含实际执行结果，无 Docker 的跳过结果单独记录。 [第 17 篇的集成测试装配](/blog/posts/java-roadmap-17-testing-junit-mockito/)
+24. 为 `*IT` 配置 Failsafe 的 `integration-test` 与 `verify` 目标，再执行 `mvn verify`。测试报告必须包含实际执行结果，无 Docker 的跳过结果单独记录。 [第 17 篇的集成测试装配](/blog/posts/java-roadmap-18-testing-junit-mockito/)
 
 **部署与回滚**
 
@@ -695,4 +719,4 @@ echo "审计条数: $AUDIT_COUNT 失败项: $FAIL"
 
 ---
 
-> **路线导航**：[← 上一篇：19 · 部署、日志与线上排查](/blog/posts/java-roadmap-19-deploy-and-troubleshoot/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：挑战 · 独立设计设备借还系统 →](/blog/posts/java-roadmap-22-independent-project/)
+> **教材导航**：[← 上一章：第 20 章 · 生产交付与线上排查：容器化、日志与回滚](/blog/posts/java-roadmap-20-deploy-and-troubleshoot/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 22 章 · 独立实战挑战：从零设计设备借还系统 →](/blog/posts/java-roadmap-22-independent-project/)

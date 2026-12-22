@@ -1,22 +1,50 @@
 ---
-title: 'Java 阶段十二：Spring Boot + MyBatis——把语法拼成一条业务链路'
+title: '第 13 章 · 第一个 Web 服务：Spring Boot 与 MyBatis'
 published: 2026-11-05T09:00:00+08:00
-description: '从空目录搭建 task-center，用完整的 Spring Boot + MyBatis 示例跑通任务增删改查、参数校验、事务回滚与 MySQL 集成测试。'
+updated: 2026-12-22
+description: '第四篇开篇：补齐 HTTP/SQL/Docker 最小前置桥与持久层选型对照，从空目录搭建 task-center，用 Spring Boot 3.5 + MyBatis 跑通任务 CRUD、参数校验、事务回滚与 MySQL 集成测试。'
 tags: [Java, SpringBoot, MyBatis, 事务, 参数校验, 后端]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 从一条 POST 追到数据库**
->
-> 启动最小工程，建一条任务并按 ID 查回。把构造校验经验带进请求 DTO。
->
-> **过关** · 看见生成的 ID，空标题得到 400，回滚后任务仍未完成。 [继续 13 找到事务边界](/blog/posts/java-roadmap-13-spring-core-ioc-aop/)
+> **教材学习卡 · 第四篇：Spring Boot 后端工程实战（1/8）**
+> - **先修要求**：完成 [第 12 章 Maven 与 JUnit](/blog/posts/java-roadmap-12-maven-io-junit/)，并按[卷首导读 · 第 3 批工具](/blog/posts/java-roadmap-00-overview/#第-3-批学到第-13-章进入后端时安装docker-desktop--联调工具)装好 Docker Desktop。
+> - **预计学时**：3–4 小时。
+> - **本章目标**：① 掌握 Spring Boot 分层骨架（Controller → Service → Mapper）与构造器依赖注入；② 跑通真实 MySQL 建表、MyBatis 映射与 `@Transactional` 事务回滚；③ 看懂 MyBatis、MyBatis-Plus 与 Spring Data JPA 的工程选型边界。
+> - **本章实验与过关**：启动 `task-center` 跑通创建/查询/修改/删除任务；看见生成的自增 ID、空标题返回 400、更新异常回滚后库内状态保持未完成。
 
-> [!NOTE]
-> 从空目录建立 `task-center`，通过 HTTP 创建、读取、修改和删除任务。保留 [11A 工程预备实验](/blog/posts/java-roadmap-11a-maven-io-lab/) 的 Maven 目录和测试经验，本篇加入 Spring 容器、HTTP 请求和真实的 MySQL 连接。
+## 零、进入后端前的三件套过渡桥（零基础必读）
 
-可以解压源码包，进入 `java-roadmap-labs/task-center`。按本篇「启动和验证」启动 MySQL 后执行 `mvn test`，对照请求、事务和数据库结果阅读正文。 [下载 Maven 实验](/blog/java-roadmap/labs.tar.gz)
+从本章起，你的程序不再只是在终端打印几行文字，而是变成一个**持续监听网络端口、读写数据库的后端服务**。如果此前未接触过 Web 后端，先花 3 分钟对齐以下三个最小概念（需要系统补课时可跳转对应前置路线）：
+
+| 必备前置 | 本章只需会什么 | 需要系统补课点这里 |
+| --- | --- | --- |
+| **HTTP 与 JSON** | 请求由「方法（`GET/POST/PUT/DELETE`）+ 路径（`/api/tasks`）+ JSON 请求体」组成；响应包含状态码（`200` 成功、`400` 参数错、`500` 服务端崩）与 JSON 响应体 | 跟着本章用 `curl` 或 Apifox 发 4 条请求即可直觉掌握 |
+| **关系数据库与 SQL** | 数据按表（Table）、行（Row）、列（Column）存进 MySQL；本章只用到 `CREATE TABLE`、`INSERT`、`SELECT`、`UPDATE`、`DELETE` 五条基础语句 | [SQL 数据库路线总览](/blog/posts/sql-roadmap-00-overview/) |
+| **Docker 容器** | 用一行 `docker compose up -d mysql` 在隔离环境拉起干净的 MySQL 8.0，不用污染本机系统、删容器即恢复洁净 | [Docker 路线第 01–04 章](/blog/posts/docker-roadmap-01-first-container/) |
+
+### 顺便答疑：主线为什么用 MyBatis？它和 MyBatis-Plus、JPA 有何区别？
+
+很多初学者刚进 Java 生态就会被三个数据访问框架绕晕。一表定乾坤：
+
+| 方案 | 风格与特点 | 本教材中的位置 | 真实工作选型建议 |
+| --- | --- | --- | --- |
+| **原生 MyBatis** | 手写清晰 SQL + 接口映射，所见即所得，能直观看到每一条 SQL 与执行计划 | **本教材第四、五篇主线** | 适合打牢 SQL 基本功、需要精细调优复杂查询的业务系统 |
+| **MyBatis-Plus** | 在 MyBatis 上自动生成单表 CRUD 与分页插件，保留手写复杂 SQL 的全部能力 | 进阶企业项目（见 [RuoYi 拆解](/blog/posts/ruoyi-roadmap-00-overview/)） | 国内中后台业务最主流，学会原生 MyBatis 后 1 小时即可无缝上手 |
+| **Spring Data JPA** | 面向对象的 ORM，方法名自动生成 SQL，省写样板但需防 N+1 与隐式 SQL 陷阱 | **本教材[附录速查手册](/blog/posts/java-roadmap-appendix-quick-reference/)** | 海外团队、快速原型及领域驱动（DDD）项目常用 |
+
+> 记住：**先用原生 MyBatis 看清每一条发给 MySQL 的真实 SQL，再去用 MyBatis-Plus 或 JPA 提效，你才不会在慢 SQL 与事务锁面前两眼一抹黑。**
+
+### 第一次上机
+
+按 [上机指南](/blog/posts/java-roadmap-00-overview/#从任务到工单) 启动实验包的 MySQL。在包根目录运行下面的命令。使用这套环境时跳过正文的单独建库步骤。
+
+```bash
+DB_URL=jdbc:mysql://127.0.0.1:13306/taskcenter mvn -f task-center/pom.xml test
+```
+
+打开 `TaskControllerTest`，找到把优先级设为负数的那条测试。先猜测 `complete` 更新数据库后再抛异常会留下什么。临时撤掉该方法的事务注解，重跑，观察哪条断言失败。恢复注解，确认两个测试都通过。把「业务回滚后，失败日志要不要留下」带到第 13 篇。 [下载实验包](/blog/java-roadmap/labs.tar.gz)
 
 ## 知识地图
 
@@ -350,7 +378,7 @@ public class TaskService {
 }
 ```
 
-创建后查询一次，让数据库生成的 ID 和时间一起返回。修改前用 `FOR UPDATE` 锁定任务行，完成状态和标题变更同时到达时，两次写入会按顺序读写，避免拿着过期对象覆盖彼此的字段。`complete` 留给本篇的回滚测试，阶段十三会为它增加 HTTP 入口与审计。
+创建后查询一次，让数据库生成的 ID 和时间一起返回。修改前用 `FOR UPDATE` 锁定任务行，完成状态和标题变更同时到达时，两次写入会按顺序读写，避免拿着过期对象覆盖彼此的字段。`complete` 留给本篇的回滚测试，第 14 章会为它增加 HTTP 入口与审计。
 
 三个容易踩的点：
 
@@ -541,7 +569,7 @@ public class TaskController {
 }
 ```
 
-本篇将 `size` 限制在 1–100，页码小于 1 时从第一页取。先将 `page` 转为 `long`，极端页码也不会把偏移量算成负数。阶段十四会把越界改成显式报错，阶段十五再比较深分页的成本。
+本篇将 `size` 限制在 1–100，页码小于 1 时从第一页取。先将 `page` 转为 `long`，极端页码也不会把偏移量算成负数。第 15 章会把越界改成显式报错，第 16 章再比较深分页的成本。
 
 ### 启动和验证
 
@@ -575,7 +603,7 @@ curl -i -X DELETE "$BASE/$ID"
 curl -i "$BASE/$ID"
 ```
 
-按顺序核对 HTTP 状态 `200、200、200、200、400、200、404`。列表里应有修改后的标题。这个版本的创建接口返回 `200`，阶段十四会改成 `201` 和明确的响应契约。
+按顺序核对 HTTP 状态 `200、200、200、200、400、200、404`。列表里应有修改后的标题。这个版本的创建接口返回 `200`，第 15 章会改成 `201` 和明确的响应契约。
 
 ## 7. 最小测试
 
@@ -633,7 +661,7 @@ class TaskControllerTest {
 }
 ```
 
-阶段十七会用 Testcontainers 隔离集成测试数据库，并加入不依赖数据库的 Service 单测和 MVC 切片。
+第 18 章会用 Testcontainers 隔离集成测试数据库，并加入不依赖数据库的 Service 单测和 MVC 切片。
 
 ## 8. 上线前必须知道的坑
 
@@ -641,7 +669,7 @@ class TaskControllerTest {
 | :-- | :-- | :-- |
 | 查询值通过 `${}` 拼入 SQL | 用户输入改变查询语句结构 | 用 `#{}` 绑定值，排序列名单独映射 |
 | 驼峰没映射 | `createdAt` 永远 null | `map-underscore-to-camel-case: true` |
-| 时区错 8 小时 | 前端把没有偏移量的 `LocalDateTime` 当成 UTC | 先约定字段的业务语义，再按阶段十四确立序列化契约 |
+| 时区错 8 小时 | 前端把没有偏移量的 `LocalDateTime` 当成 UTC | 先约定字段的业务语义，再按第 15 章确立序列化契约 |
 | 事务不生效 | 异常了数据还在 | 检查同类调用、`rollbackFor`、方法是否 `public` |
 | N+1 查询 | 列表页 100 条发 101 条 SQL | 批量查询 `IN`、联表或两级缓存 |
 | 连接池打满 | 偶发超时 | 事务里别做 HTTP/文件操作，检查连接泄漏 |
@@ -657,7 +685,7 @@ class TaskControllerTest {
 - 校验放在 DTO 上、错误格式收在 `@RestControllerAdvice`，接口层只留编排；
 - 分页参数、排序字段、异常信息这三处是安全与稳定的高发区。
 
-下一步在同一个项目上做 [阶段十三：Spring 核心](/blog/posts/java-roadmap-13-spring-core-ioc-aop/)，沿着 `complete` 看事务代理与操作日志如何协作。
+下一步在同一个项目上做 [第 14 章：Spring 核心](/blog/posts/java-roadmap-14-spring-core-ioc-aop/)，沿着 `complete` 看事务代理与操作日志如何协作。
 
 ## 验收清单
 
@@ -680,4 +708,4 @@ class TaskControllerTest {
 
 ---
 
-> **路线导航**：[← 上一篇：11A · Maven、文件 I/O 与 JUnit 实验](/blog/posts/java-roadmap-11a-maven-io-lab/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：13 · Spring 核心：IoC、生命周期与 AOP →](/blog/posts/java-roadmap-13-spring-core-ioc-aop/)
+> **教材导航**：[← 上一章：第 12 章 · 工程化基石：Maven、文件 I/O 与 JUnit 单元测试](/blog/posts/java-roadmap-12-maven-io-junit/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 14 章 · Spring 核心原理：IoC 容器、生命周期与 AOP 事务 →](/blog/posts/java-roadmap-14-spring-core-ioc-aop/)

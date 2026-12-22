@@ -204,7 +204,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"改变取整方式后至少有一例失败。",
 				],
 				hint: "用参数表写清每个输入和期望税额。",
-				reviewPost: "java-roadmap-17-testing-junit-mockito",
+				reviewPost: "java-roadmap-18-testing-junit-mockito",
 			},
 			{
 				id: "staged-repository-test",
@@ -214,7 +214,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 				example: "repository.find 返回空时 verify never save。",
 				checks: ["有效分配持久化一次。", "失败路径中的通知通道没有调用。"],
 				hint: "只模拟依赖行为，断言返回值和副作用。",
-				reviewPost: "java-roadmap-17-testing-junit-mockito",
+				reviewPost: "java-roadmap-18-testing-junit-mockito",
 			},
 			{
 				id: "csv-io-import",
@@ -227,7 +227,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"含多列、缺列或未知状态时不会静默接受。",
 				],
 				hint: "使用 BufferedReader 逐行处理，try-with-resources 关闭资源。",
-				reviewPost: "java-roadmap-11a-maven-io-lab",
+				reviewPost: "java-roadmap-12-maven-io-junit",
 			},
 			{
 				id: "isolated-repository-tests",
@@ -237,7 +237,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 				example: "先创建 T1 后删除，查询变为空。",
 				checks: ["任意顺序执行都通过。", "覆盖重复 ID 以及不存在的删除。"],
 				hint: "每个用例创建相同失败场景所需的最小固定数据。",
-				reviewPost: "java-roadmap-17-testing-junit-mockito",
+				reviewPost: "java-roadmap-18-testing-junit-mockito",
 			},
 			{
 				id: "external-client-contract",
@@ -250,7 +250,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"测试只访问本地替身，端口自动分配。",
 				],
 				hint: "把 baseUrl、超时与传输对象注入并记录真实请求。",
-				reviewPost: "java-roadmap-17-testing-junit-mockito",
+				reviewPost: "java-roadmap-18-testing-junit-mockito",
 			},
 		],
 	},
@@ -336,7 +336,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"给业务规则写单元测试，再用 MockMvc 验证响应状态和 JSON 字段。",
 				],
 				hint: "用枚举表示状态和动作。让服务层决定是否允许转换，控制器负责输入和输出，集中处理业务异常的 HTTP 映射。",
-				reviewPost: "java-roadmap-14-spring-mvc-contract",
+				reviewPost: "java-roadmap-15-spring-mvc-contract",
 			},
 			{
 				id: "validated-post",
@@ -346,7 +346,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 				example: "标题 ' 处理报错 ' → '处理报错'。",
 				checks: ["空白和过长标题返回 400。", "成功响应 Location 指向新工单。"],
 				hint: "用请求 DTO 校验原始请求并定义清理规则，业务层赋初始状态。",
-				reviewPost: "java-roadmap-14-spring-mvc-contract",
+				reviewPost: "java-roadmap-15-spring-mvc-contract",
 			},
 			{
 				id: "paginated-query",
@@ -359,7 +359,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"无结果返回空列表与计数。",
 				],
 				hint: "在仓储按两个排序键查询，先规范分页参数。",
-				reviewPost: "java-roadmap-14-spring-mvc-contract",
+				reviewPost: "java-roadmap-15-spring-mvc-contract",
 			},
 			{
 				id: "uniform-errors",
@@ -372,7 +372,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"意外异常返回通用 500 文案。",
 				],
 				hint: "建立业务异常到稳定错误码的映射，避免直接返回堆栈。",
-				reviewPost: "java-roadmap-14-spring-mvc-contract",
+				reviewPost: "java-roadmap-15-spring-mvc-contract",
 			},
 			{
 				id: "inject-clock",
@@ -382,7 +382,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 				example: "12 月 1 日 09:00Z 创建，12 月 3 日 09:00Z 到期。",
 				checks: ["等于截止时间视为到期。", "测试不依赖机器时区和当前时间。"],
 				hint: "通过构造器注入 Clock，统一使用 Instant。",
-				reviewPost: "java-roadmap-13-spring-core-ioc-aop",
+				reviewPost: "java-roadmap-14-spring-core-ioc-aop",
 			},
 		],
 	},
@@ -403,7 +403,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"在扣库存后模拟保存失败，事务回滚后库存与预订表都恢复到原状态。",
 				],
 				hint: "在事务中先用唯一 requestId 插入预订，再用带库存条件的 UPDATE 扣减。库存不足就回滚整笔写入。遇到重复键时结束当前事务，再读取已提交的预订并校验参数。",
-				reviewPost: "java-roadmap-15-mysql-index-transaction",
+				reviewPost: "java-roadmap-16-mysql-index-transaction",
 			},
 			{
 				id: "ticket-query-index",
@@ -416,7 +416,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"给出索引列顺序的依据，避免仅比较一次毫秒值。",
 				],
 				hint: "先处理等值前缀，再考虑排序和主键。",
-				reviewPost: "java-roadmap-15-mysql-index-transaction",
+				reviewPost: "java-roadmap-16-mysql-index-transaction",
 			},
 			{
 				id: "optimistic-ticket-edit",
@@ -426,7 +426,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 				example: "两人都读到 v3，首个更新得 v4，第二个返回 409。",
 				checks: ["失败更新不能覆盖其他用户字段。", "用新版本重新编辑可成功。"],
 				hint: "在 SQL WHERE 中匹配 id 和旧 version，并检查更新行数。",
-				reviewPost: "java-roadmap-15-mysql-index-transaction",
+				reviewPost: "java-roadmap-16-mysql-index-transaction",
 			},
 			{
 				id: "transaction-labels",
@@ -439,7 +439,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"重复提交相同标签不产生重复关联。",
 				],
 				hint: "依赖事务边界和关联表唯一约束。",
-				reviewPost: "java-roadmap-15-mysql-index-transaction",
+				reviewPost: "java-roadmap-16-mysql-index-transaction",
 			},
 			{
 				id: "deterministic-keyset",
@@ -452,7 +452,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"格式错误的游标返回参数错误。",
 				],
 				hint: "使用比最后一项小的复合条件，索引顺序与排序一致。",
-				reviewPost: "java-roadmap-15-mysql-index-transaction",
+				reviewPost: "java-roadmap-16-mysql-index-transaction",
 			},
 		],
 	},
@@ -468,7 +468,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 				example: "第一次查库，第二次直接命中缓存。",
 				checks: ["缓存不可用时仍能服务数据库结果。", "更新成功后失效缓存键。"],
 				hint: "数据库提交完成后清缓存，在测试中用仓储替身统计读取次数。",
-				reviewPost: "java-roadmap-18-redis-cache-async",
+				reviewPost: "java-roadmap-19-redis-cache-async",
 			},
 			{
 				id: "safe-ttl-jitter",
@@ -478,7 +478,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 				example: "提供偏移 0 与 30，TTL 分别为 300 与 330 秒。",
 				checks: ["固定种子可重复验证。", "永远不产生负数或超出上限。"],
 				hint: "把随机选择和 TTL 计算分开。",
-				reviewPost: "java-roadmap-18-redis-cache-async",
+				reviewPost: "java-roadmap-19-redis-cache-async",
 			},
 			{
 				id: "publish-after-commit",
@@ -491,7 +491,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"状态冲突时不发送通知。",
 				],
 				hint: "利用事务提交后事件，明确通知失败如何记录。",
-				reviewPost: "java-roadmap-18-redis-cache-async",
+				reviewPost: "java-roadmap-19-redis-cache-async",
 			},
 			{
 				id: "idempotent-consumer",
@@ -501,7 +501,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 				example: "两条相同 eventId 并发消费，审计表只有一条。",
 				checks: ["处理失败时允许重试。", "不同事件可以独立处理。"],
 				hint: "用唯一约束登记事件，业务写入失败时一起回滚。",
-				reviewPost: "java-roadmap-18-redis-cache-async",
+				reviewPost: "java-roadmap-19-redis-cache-async",
 			},
 			{
 				id: "scheduled-cleanup",
@@ -514,7 +514,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"保留刚好在截止时间边界的草稿，按约定只删早于截止的记录。",
 				],
 				hint: "用固定截止时间与有索引的批量查询，每批独立提交。",
-				reviewPost: "java-roadmap-18-redis-cache-async",
+				reviewPost: "java-roadmap-19-redis-cache-async",
 			},
 		],
 	},
@@ -530,7 +530,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 				example: "超时设为 5 秒时可绑定并启动。",
 				checks: ["错误消息指出字段名。", "日志不回显数据库密码。"],
 				hint: "集中使用配置绑定与 Bean Validation。",
-				reviewPost: "java-roadmap-19-deploy-and-troubleshoot",
+				reviewPost: "java-roadmap-20-deploy-and-troubleshoot",
 			},
 			{
 				id: "correlation-log",
@@ -540,7 +540,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 				example: "同一请求的入口和业务日志带相同 ID。",
 				checks: ["并发请求的 ID 不串用。", "请求结束后清理线程上下文。"],
 				hint: "用过滤器设置 MDC，并在 finally 清理。",
-				reviewPost: "java-roadmap-19-deploy-and-troubleshoot",
+				reviewPost: "java-roadmap-20-deploy-and-troubleshoot",
 			},
 			{
 				id: "ready-versus-live",
@@ -550,7 +550,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 				example: "模拟数据库不可用，存活成功，就绪失败。",
 				checks: ["数据库恢复后就绪恢复。", "检查有超时，响应不含凭据。"],
 				hint: "将外部依赖放在 readiness 检查组。",
-				reviewPost: "java-roadmap-19-deploy-and-troubleshoot",
+				reviewPost: "java-roadmap-20-deploy-and-troubleshoot",
 			},
 			{
 				id: "versioned-seed",
@@ -560,7 +560,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 				example: "首次有一条示范行，第二次仍只有一条。",
 				checks: ["启动不能覆盖后写入的用户工单。", "测试库能从空库初始化。"],
 				hint: "用版本迁移管理 DDL，并用唯一键约束演示数据。",
-				reviewPost: "java-roadmap-12-springboot-mybatis",
+				reviewPost: "java-roadmap-13-springboot-mybatis",
 			},
 			{
 				id: "packaged-smoke",
@@ -573,7 +573,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"停止后没有遗留监听端口。",
 				],
 				hint: "用可重复的启动脚本串起就绪等待和必需的 HTTP 探针。",
-				reviewPost: "java-roadmap-19-deploy-and-troubleshoot",
+				reviewPost: "java-roadmap-20-deploy-and-troubleshoot",
 			},
 		],
 	},
@@ -589,7 +589,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 				example: "start 后 close，时间线有两条并按顺序显示。",
 				checks: ["失败的变更不写审计记录。", "相同时间的记录有稳定顺序。"],
 				hint: "将状态更新和审计追加放进同一事务。",
-				reviewPost: "java-roadmap-20-graduation-workorder",
+				reviewPost: "java-roadmap-21-graduation-workorder",
 			},
 			{
 				id: "scoped-project-access",
@@ -602,7 +602,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"切换 URL 中项目 ID 后不能读取其他项目工单。",
 				],
 				hint: "授权判断同时使用当前身份与资源所属项目。",
-				reviewPost: "java-roadmap-16-auth-and-security",
+				reviewPost: "java-roadmap-17-auth-and-security",
 			},
 			{
 				id: "workorder-acceptance",
@@ -615,7 +615,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"新环境能按约定完成迁移并启动。",
 				],
 				hint: "先定 HTTP 契约和状态机，再逐条跑通最小闭环。",
-				reviewPost: "java-roadmap-20-graduation-workorder",
+				reviewPost: "java-roadmap-21-graduation-workorder",
 			},
 			{
 				id: "background-report",
@@ -628,7 +628,7 @@ export const javaTopics: readonly PracticeTopic[] = [
 					"同步请求不会等待整个报表生成完。",
 				],
 				hint: "分离任务记录和执行器，用状态转换保护结果发布。",
-				reviewPost: "java-roadmap-20-graduation-workorder",
+				reviewPost: "java-roadmap-21-graduation-workorder",
 			},
 			{
 				id: "design-review",

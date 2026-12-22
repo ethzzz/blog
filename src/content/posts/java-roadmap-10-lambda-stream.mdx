@@ -1,19 +1,33 @@
 ---
-title: 'Java 阶段十：Lambda 与 Stream API'
+title: '第 10 章 · Lambda 表达式与 Stream API'
 published: 2026-09-05T09:00:00+08:00
-description: '函数式接口、Lambda、方法引用、Stream 三段式（source/intermediate/terminal）、Collectors、Optional、并行流，前端最容易上手的部分。'
+updated: 2026-12-22
+description: '第二篇收官：系统掌握函数式接口、Lambda 变量捕获、方法引用、Stream 三段式惰性流水线、Collectors 分组聚合、Optional 安全判空与并行流边界。'
 tags: [Java, Lambda, Stream, 函数式, Optional]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 从快照生成任务周报**
->
-> 用循环和 Stream 分别统计各优先级的未完成任务数。两次读取同一份任务快照。
->
-> **过关** · 两版统计相同，输入内容没有变化，空集合得到空统计。 [继续 11 验证并发完成](/blog/posts/java-roadmap-11-thread-basics/)
+> **教材学习卡 · 第二篇：面向对象与核心编程（6/6 · 任务板连贯实战 4/5）**
+> - **先修要求**：完成 [第 08–09 章](/blog/posts/java-roadmap-09-exception-generics/)，掌握集合与泛型。
+> - **预计学时**：2.5 小时。
+> - **本章目标**：① 掌握四大核心函数式接口（`Predicate`/`Function`/`Consumer`/`Supplier`）与方法引用；② 熟练用 Stream `filter`/`map`/`groupingBy`/`counting` 编写无副作用声明式统计；③ 避开流二次消费与 `parallelStream` 误用陷阱。
+> - **本章实验与过关**：在 `task-board` 编译并运行 `TaskReportLab.java`，用传统循环与 Stream 分别按优先级统计待办数量，两版结果完全一致且不修改原快照。
 
-前端工程师学 Java 最开心的一章来了。JDK 8 引入的 Lambda 和 Stream API 让 Java 有了跟 JS 数组方法几乎一一对应的能力：`map`、`filter`、`reduce`、`forEach` 全都有。这一篇把函数式编程在 Java 里的完整玩法过一遍。
+## 在周会上回答一个问题
+
+「优先级 5 的任务还剩几件？」把第 08 篇的 `TaskBoardLab.java` 放在手边。登记两件优先级 5 的任务和一件优先级 3 的任务，只完成第一件。先在纸上写出完成前后两份统计，再实现它们。 [下载路线实验包](/blog/java-roadmap/labs.tar.gz)
+
+在 `task-board` 目录打开或新建 `TaskReportLab.java`。先写循环版，再尝试用 `filter`、`groupingBy` 和 `counting` 表达同一条规则。只统计仍有待办的优先级。两版都接收 `List<TaskBoardLab.Task>`，返回 `Map<Integer, Long>`。
+
+只看输入就能先写两条检查。完成前应有 2 件 5 级和 1 件 3 级的待办，完成后各剩 1 件。再试试完成全部任务，应该得到空统计。 [对照实现与可执行检查](#任务周报参考实现)
+
+```bash
+javac -encoding UTF-8 TaskBoardLab.java TaskReportLab.java
+java TaskReportLab
+```
+
+运行后应看到五种情况全部通过。现在去掉 `filter`，重新编译运行。第一处失败发生在完成 12 号之后，优先级 5 被多算了一件。恢复过滤条件，再试试另一项需求「周报固定展示 1–5 级，空组也显示 0」。先改预期，再决定在哪一步补齐缺少的分组。
 
 ## 从匿名内部类到 Lambda
 
@@ -701,11 +715,65 @@ Java 版本看起来更"结构化"，JS 版本更"随手"，但表达力是一�
 ## 常见坑
 
 - **在 `Stream` 里偷偷修改外部可变集合（有副作用）**：并行流下会直接数据错乱，且违背函数式声明意图；收集结果一律用 `toList()` / `Collectors.toMap(...)`。
-- **`Collectors.toMap` 未指定合并函数遇重复 Key 直接崩**：一旦数据源出现重复 ID 立刻抛 `IllegalStateException: Duplicate key`，稳妥写法永远补上 `(a, b) -> a`。
+- `Collectors.toMap` 遇到重复键时，默认会抛 `IllegalStateException`。编号应唯一时，让测试暴露重复数据。只有业务明确要求保留首条时才用 `(a, b) -> a`。像周报这样要统计整组的场景，用 `groupingBy`。
 - **拿 `Optional` 当类字段或方法参数**：`Optional` 不可序列化且平添装箱开销，它只适合作为「可能无值」的方法**返回值**。
+
+## 任务周报参考实现
+
+把两个文件放在同一目录。`TaskBoardLab.Task` 指第 08 篇定义的嵌套类型。这里直接读任务板的快照，用手算结果检查两种写法，防止它们恰好犯同一个错误。
+
+```java title="TaskReportLab.java"
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+public class TaskReportLab {
+    static Map<Integer, Long> byLoop(List<TaskBoardLab.Task> tasks) {
+        Map<Integer, Long> counts = new HashMap<>();
+        for (var task : tasks) {
+            if (!task.done()) counts.merge(task.priority(), 1L, Long::sum);
+        }
+        return counts;
+    }
+
+    static Map<Integer, Long> byStream(List<TaskBoardLab.Task> tasks) {
+        return tasks.stream()
+            .filter(task -> !task.done())
+            .collect(Collectors.groupingBy(TaskBoardLab.Task::priority, Collectors.counting()));
+    }
+
+    static void verify(List<TaskBoardLab.Task> tasks, Map<Integer, Long> expected) {
+        var original = new java.util.ArrayList<>(tasks);
+        var loop = byLoop(tasks);
+        var stream = byStream(tasks);
+        if (!expected.equals(loop) || !expected.equals(stream) || !original.equals(tasks)) {
+            throw new AssertionError("预期 " + expected + "，循环 " + loop + "，流 " + stream);
+        }
+    }
+
+    public static void main(String[] args) {
+        var board = new TaskBoardLab.TaskBoard();
+        verify(board.snapshot(), Map.of());
+        board.add(new TaskBoardLab.Task(12, "整理工单", false, 5));
+        board.add(new TaskBoardLab.Task(3, "写回归测试", false, 3));
+        board.add(new TaskBoardLab.Task(9, "修复导入", false, 5));
+        var before = board.snapshot();
+        board.complete(12);
+        verify(before, Map.of(5, 2L, 3, 1L));
+        verify(board.snapshot(), Map.of(5, 1L, 3, 1L));
+        board.complete(9);
+        verify(board.snapshot(), Map.of(3, 1L));
+        board.complete(3);
+        verify(board.snapshot(), Map.of());
+        System.out.println("通过：空板、历史快照、完成一件、分组消失、全部完成");
+    }
+}
+```
 
 ## 验收清单
 
+- [ ] 任务周报能通过五种输入检查，能解释为什么一组任务全部完成后，对应的键会消失。
 - [ ] 能熟练用 `filter` / `map` / `flatMap` / `groupingBy` 完成订单或任务的多维聚合统计。
 - [ ] 记住 `Collectors.toMap` 的重复键合并策略，避免线上脏数据引发 500。
 - [ ] 知道为什么小数据量与带阻塞 I/O 的任务绝不要随手加 `.parallelStream()`。
@@ -804,4 +872,4 @@ list.parallelStream()...
 
 ---
 
-> **路线导航**：[← 上一篇：09 · 异常处理与泛型](/blog/posts/java-roadmap-09-exception-generics/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：11 · 多线程入门 →](/blog/posts/java-roadmap-11-thread-basics/)
+> **教材导航**：[← 上一章：第 09 章 · 异常处理与泛型编程](/blog/posts/java-roadmap-09-exception-generics/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 11 章 · 并发编程入门：线程、锁与线程池 →](/blog/posts/java-roadmap-11-thread-basics/)

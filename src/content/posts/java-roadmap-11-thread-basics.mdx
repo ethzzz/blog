@@ -1,22 +1,26 @@
 ---
-title: 'Java 阶段十一：多线程入门'
+title: '第 11 章 · 并发编程入门：线程、锁与线程池'
 published: 2026-09-05T14:00:00+08:00
-description: '前端视角看 Java 并发：线程创建、synchronized/volatile、死锁、线程池 ExecutorService、Future、并发集合、原子类。'
+updated: 2026-12-22
+description: '第三篇开篇（内存任务板收官站）：系统掌握 Java 多线程模型、竞态条件复现、synchronized/volatile 与死锁、有界线程池 ExecutorService、CompletableFuture 与并发集合。'
 tags: [Java, 多线程, 并发, 线程池, synchronized]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 让两次完成请求同时起跑**
->
-> 用 CountDownLatch 放行两条线程，再把判定与更新收进一次原子操作。
->
-> **过关** · 设置等待超时并收集两条结果，同一任务只产生一次状态变化。 [继续 11A 导入任务文件](/blog/posts/java-roadmap-11a-maven-io-lab/)
+> **教材学习卡 · 第三篇：并发与工程预备（1/2 · 任务板连贯实战收官 5/5）**
+> - **先修要求**：完成第二篇（[第 05–10 章](/blog/posts/java-roadmap-10-lambda-stream/)），熟悉 `TaskBoardLab` 与 Lambda。
+> - **预计学时**：2.5–3 小时。
+> - **本章目标**：① 复现并解释多线程共享内存引发的竞态条件；② 掌握 `synchronized`、`volatile`、原子类与防死锁策略；③ 理解为何生产严禁无界线程池，会用 `CompletableFuture` 与 `ConcurrentHashMap`。
+> - **本章实验与过关**：在 `task-board` 运行 `java CompleteRace.java`，观察无锁轮产生 2 次成功、加锁原子更新轮严格只有 1 次成功，且 `CountDownLatch` 均设超时防挂死。
 
-前端的世界是**单线程 + 事件循环**，异步靠 `Promise` 和 `async/await`。Java 是**真·多线程**，多个线程同时读写同一份数据，稍不留神就会遇到竞态条件、死锁、内存可见性问题。这一篇是入门级导览，把心智模型和最基本的工具建起来。
+在上一章的周报里，12 号任务从待办中消失了一次。如果两个人同时点击「完成」，最终状态仍是已完成，系统会不会发两条奖励？进入实验包的 `task-board` 目录，执行 `java CompleteRace.java`。先找出为什么第一轮有两次成功，再看第二轮怎样把成功限制在一次。 [跳到并发实验](#两个人同时完成一条任务) · [下载全套实验包](/blog/java-roadmap/labs.tar.gz)
 
 > [!IMPORTANT]
-> 多线程是 Java 里最容易出 bug 也最难调试的部分。这个阶段的目的是让你**能看懂**、**能写简单的并发代码**、**知道坑在哪里**。真正深入的并发编程需要单独花几个月学 `java.util.concurrent`（JUC）包。
+> 多线程是后端工程中最容易出 Bug 也最难排查的领域。本章目标不是让你背完整个 `java.util.concurrent`（JUC），而是建立**共享内存并发心智**——能复现竞态、会用锁与原子操作保护关键临界区、懂得规范配置线程池，为后续数据库锁（第 16 章）与分布式锁/异步任务（第 19 章）打下地基。
+
+> [!TIP]
+> **如果你有前端 JS/TS 背景**：下面表格保留了单线程事件循环与 Java 多线程共享内存的对照，帮助你快速切换思维；零基础读者直接看右侧 Java 列即可。
 
 ## 前端 vs Java 的并发模型
 
@@ -193,7 +197,7 @@ try {
 
 ### 两个人同时完成一条任务
 
-把阶段八的「先读取，再替换」缩成一次状态变化。下面用两个闩锁使错误写法可重复：两个线程先读，等它们都读到旧状态后再一起写。第二轮把检查和更新放进同一次 `compareAndSet`。
+把第 08 章的「先读取，再替换」缩成一次状态变化。下面用两个闩锁使错误写法可重复：两个线程先读，等它们都读到旧状态后再一起写。第二轮把检查和更新放进同一次 `compareAndSet`。
 
 ```java title="CompleteRace.java"
 import java.util.concurrent.CountDownLatch;
@@ -243,7 +247,7 @@ public class CompleteRace {
 }
 ```
 
-将文件保存后运行 `java CompleteRace.java`，预期先输出「分开读写 → 成功次数 2」，再输出「原子更新 → 成功次数 1」。两轮最终都是已完成，只看最后状态会漏掉重复完成的业务问题。阶段二十把同一思路写成条件 UPDATE，用受影响行数决定哪次请求能追加审计和通知。
+将文件保存后运行 `java CompleteRace.java`，预期先输出「分开读写 → 成功次数 2」，再输出「原子更新 → 成功次数 1」。两轮最终都是已完成，只看最后状态会漏掉重复完成的业务问题。第 21 章把同一思路写成条件 UPDATE，用受影响行数决定哪次请求能追加审计和通知。
 
 
 **经典反例**：两个线程同时对一个变量做 `count++`：
@@ -866,7 +870,7 @@ public class ConcurrentDownloader {
 
 ## 这条链路在真实项目里的位置
 
-阶段十八的异步导出、多模型并发探活以及阶段十九的死锁排查都直接建立在今天的心智模型上：Spring Web 容器本身就是多线程处理请求，任何共享状态（静态缓存、非线程安全集合、`ThreadLocal` 上下文传递）一旦没做好隔离，上线并发一来就会立刻炸锅。
+第 19 章的异步导出、多模型并发探活以及第 20 章的死锁排查都直接建立在今天的心智模型上：Spring Web 容器本身就是多线程处理请求，任何共享状态（静态缓存、非线程安全集合、`ThreadLocal` 上下文传递）一旦没做好隔离，上线并发一来就会立刻炸锅。
 
 ## 常见坑
 
@@ -964,8 +968,8 @@ Executors.newVirtualThreadPerTaskExecutor();
 - **八 ~ 十**：日常业务代码的核心工具（集合、异常泛型、Lambda Stream）
 - **十一**：并发入门
 
-继续做 [11A 工程预备实验](/blog/posts/java-roadmap-11a-maven-io-lab/)，把读文件、校验和测试收进一个 Maven 项目，再用 [Spring Boot + MyBatis](/blog/posts/java-roadmap-12-springboot-mybatis/) 把任务写入数据库。此处练过的线程池、异常传递和任务取消，会在 [Redis 与异步任务](/blog/posts/java-roadmap-18-redis-cache-async/) 的导出流程中用到。
+继续做 [第 12 章 工程预备实验](/blog/posts/java-roadmap-12-maven-io-junit/)，把读文件、校验和测试收进一个 Maven 项目，再用 [Spring Boot + MyBatis](/blog/posts/java-roadmap-13-springboot-mybatis/) 把任务写入数据库。此处练过的线程池、异常传递和任务取消，会在 [Redis 与异步任务](/blog/posts/java-roadmap-19-redis-cache-async/) 的导出流程中用到。
 
 ---
 
-> **路线导航**：[← 上一篇：10 · Lambda 与 Stream API](/blog/posts/java-roadmap-10-lambda-stream/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：11A · Maven、文件 I/O 与 JUnit 实验 →](/blog/posts/java-roadmap-11a-maven-io-lab/)
+> **教材导航**：[← 上一章：第 10 章 · Lambda 表达式与 Stream API](/blog/posts/java-roadmap-10-lambda-stream/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 12 章 · 工程化基石：Maven、文件 I/O 与 JUnit 单元测试 →](/blog/posts/java-roadmap-12-maven-io-junit/)

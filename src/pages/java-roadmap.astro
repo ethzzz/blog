@@ -1,7 +1,7 @@
 ---
 import { getCollection } from "astro:content";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
-import { getPostUrlBySlug } from "@utils/url-utils";
+import { getPostUrlBySlug, url } from "@utils/url-utils";
 
 // 获取所有 Java 学习路线文章
 const allPosts = await getCollection("posts", ({ data }) => {
@@ -17,66 +17,75 @@ const overviewPost = allPosts.find(
 const chapters = allPosts
 	.filter((post) => post !== overviewPost)
 	.map((post) => {
-		const rawLabel = post.slug.match(/^java-roadmap-(\d+[a-z]*)-/)?.[1] ?? "";
-		const stage = Number.parseInt(rawLabel, 10);
-		const label =
-			stage === 22 ? "挑战" : stage === 21 ? "附录" : rawLabel.toUpperCase();
-		return { post, stage, label, sortKey: rawLabel.toUpperCase() };
+		const isAppendix = post.slug === "java-roadmap-appendix-quick-reference";
+		const rawNum = post.slug.match(/^java-roadmap-(\d+)-/)?.[1] ?? "";
+		const stage = isAppendix ? 99 : Number.parseInt(rawNum, 10);
+		const label = isAppendix ? "附录" : rawNum;
+		return { post, stage, label };
 	})
-	.sort((a, b) => a.sortKey.localeCompare(b.sortKey, "en", { numeric: true }));
+	.sort((a, b) => a.stage - b.stage);
 
 const groups = [
 	{
-		title: "语法与面向对象",
-		description: "编译和调试一个命令行程序，用类和接口表达任务行为。",
-		chapters: chapters.filter(({ stage }) => stage >= 1 && stage <= 7),
-	},
-	{
-		title: "语言进阶与工程预备",
+		title: "第一篇 · Java 语言基础（第 01–04 章）",
 		description:
-			"练习集合、异常、Stream 和并发，再用 Maven 和 JUnit 验证任务文件导入。",
-		chapters: chapters.filter(({ stage }) => stage >= 8 && stage <= 11),
+			"从零搭建 JDK 21 环境，掌握编译运行原理、类型系统、流程控制、数组与字符串处理。",
+		chapters: chapters.filter(({ stage }) => stage >= 1 && stage <= 4),
 	},
 	{
-		title: "后端工程",
+		title: "第二篇 · 面向对象与核心编程（第 05–10 章）",
 		description:
-			"从任务 CRUD 做起，逐步加入接口契约、数据库优化、权限、测试、缓存和部署。",
-		chapters: chapters.filter(({ stage }) => stage >= 12 && stage <= 19),
+			"用类、继承、接口与 record 建模，掌握集合、异常、泛型与 Stream，并用内存任务板串起实战。",
+		chapters: chapters.filter(({ stage }) => stage >= 5 && stage <= 10),
 	},
 	{
-		title: "毕业项目",
-		description: "交付任务工单服务，验证工单流转、数据权限、审计与回滚。",
-		chapters: chapters.filter(({ stage }) => stage === 20),
-	},
-	{
-		title: "独立项目挑战",
-		description: "从一份需求出发，自行设计、实现并交付设备借还服务。",
-		chapters: chapters.filter(({ stage }) => stage === 22),
-	},
-	{
-		title: "进阶选修专题",
+		title: "第三篇 · 并发与工程预备（第 11–12 章）",
 		description:
-			"面向中高级后端与 AI 工程化：JVM 调优排查、大模型网关与 Agent 编排。",
-		chapters: chapters.filter(({ stage }) => stage >= 23),
+			"打通多线程并发竞态与线程池边界，掌握 Maven 工程管理、UTF-8 文件 I/O 与 JUnit 单元测试。",
+		chapters: chapters.filter(({ stage }) => stage >= 11 && stage <= 12),
 	},
 	{
-		title: "独立速成教程",
+		title: "第四篇 · Spring Boot 后端工程实战（第 13–20 章）",
 		description:
-			"按主题复习 Java 和 Spring Boot，数据库示例使用 Spring Data JPA。",
-		chapters: chapters.filter(
-			({ stage }) => stage === 21 || Number.isNaN(stage),
-		),
+			"围绕任务服务逐章演进：Spring Boot + MyBatis、IoC/AOP 事务、接口契约与 OpenAPI、MySQL 调优、JWT 安全、三层测试、Redis 异步与容器交付。",
+		chapters: chapters.filter(({ stage }) => stage >= 13 && stage <= 20),
+	},
+	{
+		title: "第五篇 · 综合实战与独立交付（第 21–22 章）",
+		description:
+			"先按里程碑交付六表任务工单系统（25 条验收），再脱手独立设计并交付设备借还服务（12 条硬验收）。",
+		chapters: chapters.filter(({ stage }) => stage >= 21 && stage <= 22),
+	},
+	{
+		title: "第六篇 · 进阶选修专题（第 23–24 章）",
+		description:
+			"面向中高级后端与 AI 工程化：JVM 内存与 G1/ZGC OOM 排查、Spring Boot 接入大模型网关与 Tool Calling Agent。",
+		chapters: chapters.filter(({ stage }) => stage >= 23 && stage <= 24),
+	},
+	{
+		title: "附录 · 全书速查手册",
+		description:
+			"全书语法与 Spring Boot 横向速查手册（含 Spring Data JPA 对照示例，与主线 MyBatis 互补）。",
+		chapters: chapters.filter(({ stage }) => stage === 99),
 	},
 ].filter(({ chapters }) => chapters.length > 0);
 ---
 
-<MainGridLayout title="Java 学习路线合集">
+<MainGridLayout title="Java 全栈后端教材 · 学习路线合集">
 	<div class="onload-animation">
 		<!-- 页面标题 -->
 		<div class="mb-8">
-			<h1 class="text-3xl font-bold text-90 mb-2">Java 学习路线</h1>
-			<p class="text-75 text-lg">从 Java 基础到交付 Spring Boot 工单服务 · 共 {allPosts.length} 篇</p>
+			<h1 class="text-3xl font-bold text-90 mb-2">Java 学习路线（系统教材版）</h1>
+			<p class="text-75 text-lg">按 6 篇 24 章 + 附录严格顺排：从零基础环境与语法到 Spring Boot 工单服务与独立交付 · 共 {allPosts.length} 篇</p>
+			<nav aria-label="按基础选择起点" class="flex flex-wrap gap-x-5 gap-y-2 mt-4">
+				<a class="link text-[var(--primary)]" href={getPostUrlBySlug("java-roadmap-00-overview")}>零基础 · 先读全书导读与装环境</a>
+				<a class="link text-[var(--primary)]" href={getPostUrlBySlug("java-roadmap-07-interface-abstract")}>会语法 · 做内存任务板（第 07 章）</a>
+				<a class="link text-[var(--primary)]" href={getPostUrlBySlug("java-roadmap-13-springboot-mybatis")}>进后端 · 第一个 Spring Boot 服务（第 13 章）</a>
+				<a class="link text-[var(--primary)]" href={getPostUrlBySlug("java-roadmap-22-independent-project")}>有经验 · 独立实战挑战（第 22 章）</a>
+			</nav>
 			<div class="flex flex-wrap gap-4 mt-3 text-sm">
+				<a href={url("/java-roadmap/labs.tar.gz")} download class="link text-[var(--primary)]">下载全套实验源码与验收脚本</a>
+				<a href={getPostUrlBySlug("java-roadmap-00-overview") + "#从任务到工单"} class="link text-[var(--primary)]">第 13–21 章上机指南</a>
 				<a href="https://haolo.cloud/learn/java" class="link text-[var(--primary)]">配套：站内 Java 交互练习</a>
 				<a href="https://haolo.cloud/tools/flashcards" class="link text-[var(--primary)]">配套：SM-2 速查卡复习</a>
 			</div>

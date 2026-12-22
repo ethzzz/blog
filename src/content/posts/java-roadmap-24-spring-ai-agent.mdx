@@ -1,17 +1,24 @@
 ---
-title: 'Java 进阶选修：Spring Boot 接入大模型网关与 Tool Calling Agent'
+title: '第 24 章 · Spring Boot 接入大模型网关与 Tool Calling Agent'
 published: 2026-12-10T10:15:00+08:00
-description: '基于真实生产架构，用 Spring Boot 落地多平台模型网关、多 Key 冷却轮换、SSE 流式对话、OpenAI Tool Calling 多步 ReAct 循环与人工确认门禁。'
+updated: 2026-12-22
+description: '第六篇进阶选修（二）：不依赖黑盒重框架，用 JDK 21 + Spring Boot 落地多平台模型网关、多 Key 冷却轮换、Tool Calling 建模、带坏 JSON 自修与人工确认门禁的 ReAct Agent、SSE 实时流式推送与确定性 JUnit 5 单测。'
 tags: [Java, SpringBoot, AI工程, Agent, ToolCalling, SSE]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务**：不引入臃肿黑盒框架，用原生 `java.net.http.HttpClient` + Spring Boot 搭出统一 `LlmGateway`，跑通「单轮流式对话 → 多步 Tool Calling Agent → Human-in-the-Loop 人工确认落库」。 [回到总览](/blog/posts/java-roadmap-00-overview/)
+> **教材学习卡 · 第六篇：进阶选修专题（2/2 · 全书主线收官）**
+> - **先修要求**：完成第一至第四篇主线（尤其[第 15 章接口与 RestClient](/blog/posts/java-roadmap-15-spring-mvc-contract/)、[第 18 章 JUnit 5](/blog/posts/java-roadmap-18-testing-junit-mockito/)与[第 20 章 Nginx 配置](/blog/posts/java-roadmap-20-deploy-and-troubleshoot/)）。
+> - **预计学时**：3 小时。
+> - **本章目标**：① 用分层网关隔离 API Key 与模型厂商差异，实现 `401/429` 自动冷却轮换；② 用 JDK 21 `record` 建模 `ToolCall` / `ToolTurn`，手写带四道安全护栏的 ReAct 多步循环；③ 打通 Spring `SseEmitter` + Nginx `proxy_buffering off` 实时流式输出，并用 Mock `ModelCaller` 写出零费用确定性单测。
+> - **本章实验与过关**：不调用真实付费模型，用 JUnit 5 注入假 `ModelCaller` 跑通「调用工具 → 参数坏 JSON 回传自修 → 产出写操作人工确认 `proposal` → 输出最终回答」全链路断言。
 
-很多 Java 后端一提接入 AI 就觉得非得单独起一套 Python 微服务。其实在真实业务里，**模型推理在云端 API，业务权限、数据库事务、领域规则全在 Java 侧**。只要把 OpenAI 兼容协议（Chat Completions + `tools` + SSE）封装成干净的网关与编排层，Spring Boot 就能直接驱动生产级 Agent——本站的「个人第二大脑 Agent」与「尖塔数值仿真 Multi-Agent」正是这套架构。
+很多 Java 工程师一听到「接入大模型 / 做 Agent」，第一反应就是「要不要单独起一套 Python FastAPI 微服务？」。但在真实业务系统里，**模型推理跑在云端 API，而用户鉴权、RBAC 权限、MySQL 事务、领域不变量全都在你的 Java Spring Boot 服务里**。跨语言再绕一层 Python 服务，反而凭空多出鉴权透传、内网延迟、双套运维与事务割裂。只要把 OpenAI 兼容协议封装成干净的「网关层 + ReAct 编排层」，Spring Boot 本身就是极佳的生产级 Agent 载体。
 
-## 一、架构全貌：网关隔离密钥，Agent 只管编排
+---
+
+## 一、生产架构全貌：网关隔离密钥，Agent 只管编排
 
 ```text
 ┌──────────────────┐   ┌───────────────────────┐   ┌──────────────────────┐   ┌────────────────────────┐
@@ -21,26 +28,88 @@ draft: false
                                    │ 写操作只产出 proposal（Human-in-the-Loop 人工确认门禁）
                                    ▼
                        ┌──────────────────────────────────────────────────┐
-                       │ 确定性业务工具（查库 / 仿真器 / 检索）            │
-                       │ 执行结果包装为 role="tool" 回传进入下一轮推理     │
+                       │ 确定性业务工具（查库 / 检索 / 规则校验）          │
+                       │ 结果包装为 role="tool" 回传进入下一轮推理         │
                        └──────────────────────────────────────────────────┘
 ```
 
-核心分层铁律：
-- **业务 Service 永远看不到 API Key**：调用方只传意图别名（如 `LlmGateway.chatWithTools("chat", messages, tools)`），由 `ModelRegistry` 解析平台与模型白名单，由 `KeyRing` 在遇到 `401 / 429` 时自动冷却 30 分钟并切到下一把 Key；
-- **模型可替换、业务不锁死**：通过 `LlmTransport` 接口隔离 OpenAI 兼容协议，换 DeepSeek / 通义千问 / 硅基流动 / 本地 Ollama 只改配置不改一行业务代码。
+四条不可违背的分层铁律：
+1. **业务 Service 永远看不到明文 API Key**：业务代码只传能力意图别名（如 `"chat"`、`"fast-tool"`），由 `LlmGateway` 统一查白名单、选平台模型并记录 Token 账单。
+2. **厂商可热替换**：通过 `LlmTransport` 接口隔离 HTTP 细节，从 DeepSeek 切到通义千问、硅基流动或本地 Ollama 只改配置，不改一行业务代码。
+3. **写操作绝不让模型直接落库**：查库类工具可直接执行返回观测结果；凡是改库、发通知、删数据的工具统一设计为 `propose_xxx`，产出可编辑预览卡交由用户点击「确认」后再走标准业务接口。
+4. **模型调用必须可抽象可测**：将模型一轮请求抽象成单一函数式接口 `@FunctionalInterface ModelCaller`，测试时不花一分钱 API 费即可 100% 确定性覆盖全部异常分支。
 
-## 二、Tool Calling 的 Java 数据建模
+---
 
-用 JDK 17+ `record` 建模单步工具调用结果，**保留原始 `arguments` JSON 字符串**（不要在传输层直接反序列化失败就抛异常，而是交回 Agent 循环把格式错误喂回模型自修）：
+## 二、多 Key 冷却轮换器（`KeyRing`）：抗住 `401 / 429` 限流
+
+生产接入云端模型时，单把 Key 极易撞上并发 RPM 限流（`HTTP 429`）或余额耗尽（`HTTP 401/402`）。一个线程安全、带冷却窗口的 `KeyRing` 只需 50 行纯 Java 即可落地（注入 `Clock` 方便单元测试）：
 
 ```java
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class KeyRing {
+    private final List<String> keys;
+    private final Clock clock;
+    private final Duration cooldown;
+    private final AtomicInteger cursor = new AtomicInteger(0);
+    private final ConcurrentHashMap<String, Instant> cooledUntil = new ConcurrentHashMap<>();
+
+    public KeyRing(List<String> keys, Clock clock, Duration cooldown) {
+        if (keys == null || keys.isEmpty()) {
+            throw new IllegalArgumentException("至少配置一把模型 API Key");
+        }
+        this.keys = List.copyOf(keys);
+        this.clock = clock;
+        this.cooldown = cooldown;
+    }
+
+    /** 轮询挑选一把未处于冷却期的可用 Key */
+    public Optional<String> nextAvailable() {
+        Instant now = clock.instant();
+        int n = keys.size();
+        for (int i = 0; i < n; i++) {
+            String candidate = keys.get(Math.floorMod(cursor.getAndIncrement(), n));
+            Instant until = cooledUntil.get(candidate);
+            if (until == null || !now.isBefore(until)) {
+                return Optional.of(candidate);
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** 遇到 401 / 429 时拉黑冷却指定时长，自动切往下一把 Key */
+    public void markCooldown(String key) {
+        cooledUntil.put(key, clock.instant().plus(cooldown));
+    }
+}
+```
+
+---
+
+## 三、Tool Calling 建模与带四道护栏的 ReAct 编排器
+
+用 JDK 21 `record` 建模单次工具调用与单轮模型输出。注意**刻意将 `arguments` 保留为原始 JSON 字符串**：千万不要在 HTTP 反序列化层因为模型少写了一个引号就整次请求报错崩掉，而是留到工具执行器里把解析报错包装成 `role="tool"` 回喂给模型，让它在下一步自动修正！
+
+```java
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
+
 public record ToolCall(String id, String name, String arguments) {
     public Map<String, Object> toOpenAiMap() {
         return Map.of(
-            "id", id,
-            "type", "function",
-            "function", Map.of("name", name, "arguments", arguments)
+                "id", id,
+                "type", "function",
+                "function", Map.of("name", name, "arguments", arguments)
         );
     }
 }
@@ -49,50 +118,199 @@ public record ToolTurn(String content, List<ToolCall> toolCalls, String finishRe
     public boolean hasToolCalls() {
         return toolCalls != null && !toolCalls.isEmpty();
     }
+
+    public Map<String, Object> toAssistantMessage() {
+        var msg = new LinkedHashMap<String, Object>();
+        msg.put("role", "assistant");
+        msg.put("content", content == null ? "" : content);
+        if (hasToolCalls()) {
+            msg.put("tool_calls", toolCalls.stream().map(ToolCall::toOpenAiMap).toList());
+        }
+        return msg;
+    }
+}
+
+public record ToolResult(boolean ok, String summary, Map<String, Object> payload, boolean isProposal) {}
+
+@FunctionalInterface
+public interface ModelCaller {
+    ToolTurn call(List<Map<String, Object>> messages, List<Map<String, Object>> tools);
+}
+
+@FunctionalInterface
+public interface ToolExecutor {
+    ToolResult execute(String toolName, String rawArgumentsJson);
 }
 ```
 
-## 三、ReAct 多步循环与自修正闭环
-
-Agent 执行器的骨架非常克制，核心只有四道护栏：**最大步数 `maxSteps`**、**参数校验失败回传 `role="tool"`**、**确定性沙盒工具**、**写操作门禁（Human-in-the-Loop）**：
+### ReAct 多步循环编排器（四道安全护栏）
 
 ```java
-for (int step = 1; step <= maxSteps; step++) {
-    ToolTurn turn = caller.call(messages, tools);
-    if (!turn.hasToolCalls()) {
-        emit.accept(Map.of("type", "answer", "content", turn.content()));
-        break;
+public class ReActAgentRunner {
+    private final ModelCaller modelCaller;
+    private final ToolExecutor toolExecutor;
+    private final int maxSteps;
+
+    public ReActAgentRunner(ModelCaller modelCaller, ToolExecutor toolExecutor, int maxSteps) {
+        this.modelCaller = modelCaller;
+        this.toolExecutor = toolExecutor;
+        this.maxSteps = maxSteps;
     }
-    messages.add(turn.toAssistantMessage());
-    for (ToolCall tc : turn.toolCalls()) {
-        emit.accept(Map.of("type", "tool_call", "step", step, "name", tc.name()));
-        ToolResult res = executeToolSafely(tc.name(), tc.arguments());
-        emit.accept(Map.of("type", "tool_result", "ok", res.ok(), "summary", res.summary()));
-        // 哪怕参数 JSON 非法，也把错误原因作为 tool 观测回传给模型自行修正
-        messages.add(LlmGateway.toolResultMessage(tc.id(), JsonUtil.write(res.payload())));
+
+    public String run(List<Map<String, Object>> initialMessages,
+                      List<Map<String, Object>> tools,
+                      Consumer<Map<String, Object>> emit) {
+        var messages = new ArrayList<>(initialMessages);
+
+        // 护栏 1：严格限制最大推理步数，防止死循环刷爆预算
+        for (int step = 1; step <= maxSteps; step++) {
+            ToolTurn turn = modelCaller.call(List.copyOf(messages), tools);
+            if (!turn.hasToolCalls()) {
+                String answer = turn.content() == null ? "" : turn.content();
+                emit.accept(Map.of("type", "answer", "step", step, "content", answer));
+                return answer;
+            }
+
+            // 关键协议约束：必须先把带 tool_calls 的 assistant 消息追加进上下文！
+            messages.add(turn.toAssistantMessage());
+
+            for (ToolCall tc : turn.toolCalls()) {
+                emit.accept(Map.of("type", "tool_call", "step", step, "name", tc.name()));
+
+                // 护栏 2 & 3：隔离执行并捕获坏 JSON/业务报错，作为观测回传给模型自修
+                ToolResult res = toolExecutor.execute(tc.name(), tc.arguments());
+                emit.accept(Map.of(
+                        "type", res.isProposal() ? "proposal" : "tool_result",
+                        "step", step,
+                        "name", tc.name(),
+                        "ok", res.ok(),
+                        "summary", res.summary(),
+                        "payload", res.payload()
+                ));
+
+                // 必须原样回传 tool_call_id 与 role="tool"
+                messages.add(Map.of(
+                        "role", "tool",
+                        "tool_call_id", tc.id(),
+                        "content", res.payload().toString()
+                ));
+            }
+        }
+
+        // 护栏 4：超步数优雅收敛，不静默卡死
+        String fallback = "已达到最大推理步数（" + maxSteps + " 步），请缩小问题范围后重试。";
+        emit.accept(Map.of("type", "answer", "step", maxSteps, "content", fallback));
+        return fallback;
     }
 }
 ```
-
-**Human-in-the-Loop（人工确认门禁）**：凡是涉及写数据库、改配置、发消息的工具，不要直接执行落库，而是设计成 `propose_xxx` 工具——把待提交的数据作为 `type: "proposal"` 事件推送给前端渲染成可编辑预览卡，由用户核对修改后点击「确认」再走标准业务接口入库。
-
-## 四、SSE 流式输出与可测试性
-
-1. **Nginx 必配 `proxy_buffering off`**：否则后端每步 `SseUtil.send(...)` 推送的事件会被 Nginx 攒满 4 KB 缓冲区，前端看到的效果就是卡住 15 秒然后一次性刷出来；
-2. **用函数式接口隔离模型做单测**：把模型调用抽象成 `@FunctionalInterface ModelCaller`，在 JUnit 5 里注入返回固定 `ToolTurn` 的 Mock Caller，就能零费用、100% 确定性地测试「坏 JSON 自修」「超步数兜底」「Multi-Agent 收敛」等边界路径。
-
-## 常见坑
-
-- **忘了把 `assistant`（带 `tool_calls`）消息追加回 `messages`**：直接追加 `role="tool"` 会被所有 OpenAI 兼容接口直接打回 HTTP 400。
-- **把推理模型的思考过程和 Tool Calling 混在一起导致超时**：做纯工具调度轮次时，支持的情况下优先关闭深度思考（如 `enable_thinking: false`），把单步规划延迟从 15 秒压到 1~2 秒。
-- **不做单用户配额与最大步数限制**：一旦模型陷入死循环反复调同一个工具，几分钟就能刷光当日额度。
-
-## 验收清单
-
-- [ ] 用 Mock `ModelCaller` 跑通一条包含「工具调用 → 坏 JSON 回传自修 → 最终回答」的 JUnit 5 单测。
-- [ ] 验证 Nginx 代理下的 SSE 事件是逐条实时到达前端，而非等待整次请求结束才一次性返回。
-- [ ] 可打开站内已落地的两个真实例子对照源码体验：[个人第二大脑 Agent](https://haolo.cloud/tools/brain) · [AI 试验场 ReAct 工作台](https://haolo.cloud/ailab/#/agent)。
 
 ---
 
-> **路线导航**：[← 上一篇：进阶选修 · JVM 内存模型、G1/ZGC 与 OOM 排查](/blog/posts/java-roadmap-23-jvm-memory-gc/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/)
+## 四、SSE 流式推送与零费用确定性单测
+
+### 4.1 Spring Boot `SseEmitter` + Nginx 反代防缓冲
+
+Agent 多步执行通常耗时 5–20 秒，若等全部跑完才返回普通 JSON，用户会以为页面假死。用 `SseEmitter` 将每步的 `tool_call`、`tool_result`、`proposal`、`answer` 实时推向前端：
+
+```java
+@PostMapping(value = "/api/agent/chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+public SseEmitter chat(@Valid @RequestBody AgentChatReq req) {
+    SseEmitter emitter = new SseEmitter(120_000L);
+    agentExecutor.execute(() -> {
+        try {
+            agentRunner.run(buildMessages(req), toolSchemas, event -> {
+                try {
+                    emitter.send(SseEmitter.event().name("agent").data(event));
+                } catch (IOException ignored) {
+                    // 客户端主动断开连接，中止后续推送
+                }
+            });
+            emitter.complete();
+        } catch (Exception e) {
+            emitter.completeWithError(e);
+        }
+    });
+    return emitter;
+}
+```
+
+> **线上必配 Nginx 三件套**：`proxy_http_version 1.1;`、`proxy_set_header Connection "";` 与 **`proxy_buffering off;`**（否则 Nginx 会把事件攒满 4 KB 缓冲区，前端看到的是转圈 15 秒后瞬间吐出全部步骤！）。同时别忘了把 `agentExecutor` 配成**有界线程池**，严禁占用 Tomcat 主请求线程。
+
+### 4.2 零费用、100% 确定性的 JUnit 5 Agent 单测
+
+借助 `ModelCaller` 函数式接口，不用联网、不用消耗真实 Token，10 毫秒内就能把「坏 JSON 自修 → 产出 `proposal` → 输出最终回答」测得明明白白：
+
+```java
+@Test
+void selfRepairsBadJsonAndEmitsProposalBeforeFinalAnswer() {
+    var turnIndex = new AtomicInteger(0);
+    ModelCaller fakeModel = (messages, tools) -> switch (turnIndex.getAndIncrement()) {
+        // 第 1 步：模型故意传了缺右括号的坏 JSON
+        case 0 -> new ToolTurn("", List.of(new ToolCall("c1", "query_task", "{\"id\":")), "tool_calls");
+        // 第 2 步：收到 tool 报错反馈后自我修正，发起写操作 proposal
+        case 1 -> new ToolTurn("", List.of(new ToolCall("c2", "propose_close_task", "{\"id\":12}")), "tool_calls");
+        // 第 3 步：给出面向用户的最终确认文案
+        default -> new ToolTurn("已生成关闭 12 号任务的待确认提案，请核对后点击确认。", List.of(), "stop");
+    };
+
+    ToolExecutor fakeTools = (name, rawArgs) -> {
+        if (!rawArgs.endsWith("}")) {
+            return new ToolResult(false, "参数 JSON 格式无效，请补全闭合括号后重试", Map.of("error", "bad_json"), false);
+        }
+        return new ToolResult(true, "已生成提案", Map.of("taskId", 12, "action", "CLOSE"), true);
+    };
+
+    var events = new ArrayList<Map<String, Object>>();
+    var runner = new ReActAgentRunner(fakeModel, fakeTools, 5);
+    String finalAnswer = runner.run(List.of(Map.of("role", "user", "content", "帮我关掉 12 号任务")), List.of(), events::add);
+
+    assertTrue(finalAnswer.contains("待确认提案"));
+    assertEquals(1, events.stream().filter(e -> "proposal".equals(e.get("type"))).count());
+}
+```
+
+---
+
+## 常见坑速查表
+
+| 现象 | 根因 | 解法 |
+| --- | --- | --- |
+| 第二轮请求直接被上游打回 `HTTP 400` | 忘了把包含 `tool_calls` 的 `assistant` 消息追加回 `messages`，直接塞了 `role="tool"` | 严格按 `user → assistant(tool_calls) → tool(tool_call_id) → assistant` 协议顺序拼接 |
+| 模型工具调度每步都要等 15 秒才返回 | 用了默认开启深度思考的推理模型跑工具路由轮次 | 纯工具路由轮次优先切轻量快速模型，或显式关闭深度思考参数 |
+| 前端 SSE 转圈十多秒后一次性弹出所有步骤 | Nginx 开启了默认 `proxy_buffering on` 攒满缓冲区才转发 | 反代配置显式关闭 `proxy_buffering off` 并设置 `proxy_read_timeout 3600s` |
+| 模型偶发输出非法 JSON 参数导致整个请求 500 崩溃 | 在反序列化层直接抛未捕获异常终止循环 | 保留原始字符串，捕获解析错误包装成 `ToolResult(ok=false)` 回传让模型自修 |
+| 单个恶意/异常对话几分钟刷爆当月 API 额度 | 未限制 `maxSteps`、未做单用户速率限流、未记账 | 编排器强制 `maxSteps` 上限，Controller 层按用户做 Redis 限流与日配额校验 |
+
+---
+
+## 本章小结
+
+- 用 Spring Boot 直连云端模型 API，可以在不引入跨语言微服务的前提下直接复用现有 RBAC 鉴权、MySQL 事务与领域规则。
+- `LlmGateway` + `KeyRing` 负责隔离密钥、白名单治理与 `401/429` 冷却轮换；`ReActAgentRunner` 专注多步循环与四道安全护栏。
+- 涉及写数据库的高风险工具必须通过 `proposal` + 人工确认门禁（Human-in-the-Loop）把最终落库权交还用户。
+- 用函数式接口 `ModelCaller` 解耦真实模型请求，让 Agent 的每条复杂边界都能用 JUnit 5 在 10 毫秒内稳定回归。
+
+---
+
+## 验收清单
+
+- [ ] 写出 `KeyRing` 的 JUnit 5 单测，验证 `401/429` 冷却后自动切到下一把 Key、冷却过期后自动恢复
+- [ ] 用 Mock `ModelCaller` 跑通「坏 JSON 回传自修 → 产出 `proposal` → 最终回答」与「超过 `maxSteps` 安全兜底」两条单测
+- [ ] 核对 Nginx 反代配置包含 `proxy_buffering off`、`proxy_http_version 1.1` 与 `Connection ""`，确认 SSE 逐条即时到达前端
+- [ ] 可打开站内已落地的真实案例体验与对照：[个人第二大脑 Agent](https://haolo.cloud/tools/brain) · [AI 试验场 ReAct 工作台](https://haolo.cloud/ailab/#/agent)
+
+---
+
+## 练习
+
+1. **补齐 `KeyRing` 冷却恢复测试**：用 `Clock.fixed(...)` 和可变测试时钟验证：配置 2 把 Key、冷却 30 分钟；拉黑 Key 1 后连续两次调用均返回 Key 2；两把全拉黑时返回 `Optional.empty()`；时钟推进 31 分钟后 Key 1 自动恢复可用。
+   **自检**：4 条断言全部通过，且无 `Thread.sleep` 等待。
+2. **验证超步数兜底**：把上面单测里的 `fakeModel` 改成永远返回 `ToolCall`，用 `maxSteps = 3` 运行 `ReActAgentRunner`。
+   **自检**：循环精确执行 3 步后优雅返回兜底提示，不会无限死循环或抛 `StackOverflowError`。
+3. **接入真实业务只读工具**：为你第 21 章的工单系统新增一个只读工具 `search_my_work_orders`，要求工具执行器**强制从当前登录态取 `currentUserId`**，绝不信任模型在 JSON 参数里传来的 `userId`。
+   **自检**：即使 Prompt 诱导模型传入他人的 `userId`，工具也只返回当前登录用户可见的工单，彻底守住数据隔离防线。
+
+---
+
+> **教材导航**：[← 上一章：第 23 章 · JVM 内存模型、G1/ZGC 调优与 OOM 排查](/blog/posts/java-roadmap-23-jvm-memory-gc/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：附录 · Java 与 Spring Boot 全书速查手册 →](/blog/posts/java-roadmap-appendix-quick-reference/)

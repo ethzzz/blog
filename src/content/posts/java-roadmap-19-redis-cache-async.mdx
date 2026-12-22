@@ -1,29 +1,44 @@
 ---
-title: 'Java 阶段十八：Redis 缓存、分布式锁与异步任务'
+title: '第 19 章 · 缓存与异步架构：Redis、分布式锁与 Outbox'
 published: 2026-11-12T14:00:00+08:00
-description: '从穿透、击穿、雪崩到逻辑过期与 SET NX PX 锁，讲清缓存为什么会把库打挂，以及异步导出如何不把线程池撑爆。'
+updated: 2026-12-22
+description: '从缓存穿透、击穿、雪崩到逻辑过期、Redis SET NX PX 原子锁、有限线程池导出与持久化 Outbox 模式，讲清高并发读写分离与可靠异步任务的设计边界。'
 tags: [Java, Redis, 缓存, 分布式锁, 学习路线]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 让后台工作有可查的进度**
->
-> 先观察任务详情的缓存命中，再发起导出并在本地模拟一次处理失败。
->
-> **过关** · 能区分缓存与数据库的状态，失败记录可查，重试可用业务键识别重复。 [继续 19 演练发布与回退](/blog/posts/java-roadmap-19-deploy-and-troubleshoot/)
+> **教材学习卡 · 第四篇：Spring Boot 后端工程实战（7/8）**
+> - **先修要求**：完成 [第 16–18 章](/blog/posts/java-roadmap-18-testing-junit-mockito/)，已熟悉数据库事务、归属鉴权与测试体系。
+> - **预计学时**：4–5 小时（强烈建议分两轮阅读）。
+> - **本章目标**：① 准确区分缓存穿透、击穿、雪崩并落地对应防线；② 写出带唯一令牌与安全释放 Lua 的 Redis 分布式锁；③ 用有界线程池 + 任务表状态机实现可靠异步导出与 Outbox 投递。
+> - **本章实验与过关**：在 `task-api` 跑通 `TaskCacheServiceTest` 与导出任务实验，验证缓存命中时依然校验归属人、失败记录可查且重试按业务幂等键去重。
+
+> [!TIP]
+> **两轮读法导览（防大章过载）**
+> - **首轮必读（先落地缓存与异步导出）**：重点读 **第一、三、六、七节**，把 Redis 读写缓存 + 有界线程池导出跑通并完成测试即可推进第 20 章。
+> - **二刷深入（分布式高并发深水区）**：完成毕业项目后，回看 **第二、四、五节** 的双写一致性、延迟双删与分布式锁续期/超时的边界推演。
 
 > [!NOTE]
-> 阶段十七把 task-center 的回归测试补齐了，其中一条用例断言「查询不存在返回 404」。这一篇把同一个查询放进缓存，于是测试要回答的问题变了：**命中缓存的时候，这条用例还能证明什么**。
->
-> 全文只做两件能当场验证的事。一是用 Docker 起一个 Redis，把 `GET /api/tasks/{id}` 改成「查缓存 + 逻辑过期 + 互斥重建」，用 `redis-cli` 和两条并发 curl 看它究竟什么时候碰库。二是把「导出任务」做成先落表、再进线程池的异步任务：核心 2、队列 8、最大 4，用一批并发请求把 `CallerRunsPolicy` 逼出来，看它把活退回给 Tomcat 线程之后，接口到底付出了什么。
->
-> 数字只出现在两类地方：配置值（线程池参数、TTL 是我定的）和某一次运行的输出。不承诺命中率、QPS、耗时，那些必须在同一台机器、同一份数据、同一个并发模型下自己测。中间件版本写死为 Redis 7.4、Spring Boot 3.x、JDK 21，换版本结论可能变。
+> [第 18 章](/blog/posts/java-roadmap-18-testing-junit-mockito/) 把 `task-api` 的回归测试补齐了。本章把热点详情查询放进 Redis 缓存（逻辑过期 + 互斥重建），再把耗时导出做成「先落表、再进有限线程池」的可追溯异步任务，直面缓存一致性与背压拒载两大真实生产考验。中间件基线：Redis 7.x、Spring Boot 3.5.x、JDK 21。
 
 > [!TIP]
 > **长文分段导览（约 55 分钟 · 建议分 2 次读完）**
 > - **第一段（缓存与并发锁，30 分钟）**：`一、先跑起来` → `六、缓存实现` —— 区分穿透/击穿/雪崩、缓存一致性与 Redis 锁安全边界。
 > - **第二段（异步与 Outbox，25 分钟）**：`@Async` 线程池治理 → `验收清单` —— 落地可观测的导出任务与本地消息表重试闭环。
+
+### 缓存命中后，谁还能读到这条任务
+
+沿用第 17 篇通过测试的 `task-api`，先在 [实验包](/blog/java-roadmap/labs.tar.gz) 根目录运行下面两步。若从本章开始，先按 [上机指南](/blog/posts/java-roadmap-00-overview/#从任务到工单) 准备环境并执行 `SPRING_PROFILES_ACTIVE=dev mvn -f task-api/pom.xml verify`。
+
+```bash
+docker compose up -d --build --wait task-api
+node check.mjs tasks
+```
+
+脚本用 alice 读任务，再让 bob 读同一个 ID。接着执行完成操作，并用管理员身份导出 CSV。看到文件名后，回到 `TaskApiIT` 找到两次 `redis.hasKey`。一次验证缓存已经写入，另一次验证事务提交后缓存已被删除。想想如果在第二处先做了一次详情查询，断言为什么会变红。
+
+实验包的任务服务位于 `http://127.0.0.1:18081`，日志用 `docker compose logs --tail 80 task-api` 查看。手工完成下方的独立 Redis 实验时，再改用正文端口。
 
 ## 一、先跑起来
 
@@ -345,7 +360,7 @@ public class TaskCacheService {
 }
 ```
 
-替换阶段十六已有的详情方法，保留请求身份与归属检查。先在 `TaskMapper` 增加返回 `Long` 的 `findOwnerId`，SQL 为 `SELECT owner_id FROM task WHERE id = #{id}`。这个实验中归属写入后固定，主键不会复用。若后端支持任务转交，缓存键还要纳入归属或版本，更新时作废旧缓存。
+替换第 17 章已有的详情方法，保留请求身份与归属检查。先在 `TaskMapper` 增加返回 `Long` 的 `findOwnerId`，SQL 为 `SELECT owner_id FROM task WHERE id = #{id}`。这个实验中归属写入后固定，主键不会复用。若后端支持任务转交，缓存键还要纳入归属或版本，更新时作废旧缓存。
 
 ```java title="TaskController.java（替换详情方法）"
     @GetMapping("/{id}")
@@ -401,7 +416,7 @@ logging:
 
 `soft-ttl-ms` 在学习环境设成 20 秒，是为了不用等五分钟就能看到逻辑过期；生产上是分钟级。`page-delay-ms` 只服务于本节的并发实验，导出时每页之间停 200 毫秒，让线程池有机会被填满，上线前必须设成 0。`spring.cache.type` 显式写 `none` 是一句声明：本项目不使用 Spring Cache 抽象，理由在第六节。
 
-启动应用后，沿用阶段十六的登录步骤取得 alice 和 bob 的令牌。在下面的命令中用实际创建响应取得 ID。
+启动应用后，沿用第 17 章的登录步骤取得 alice 和 bob 的令牌。在下面的命令中用实际创建响应取得 ID。
 
 ```bash
 cd task-center && mvn -q spring-boot:run
@@ -439,7 +454,7 @@ wait
 
 先给导出一张表，让状态和尝试次数都能查询。主线里第 16 篇已经使用 `V4`，这里使用 `V5`。如果你的项目已给其他迁移用了 `V5`，给新脚本分配下一个可用版本。已经执行的迁移保留原文件。
 
-```sql
+```sql title="V5__export_task.sql"
 -- task-center/src/main/resources/db/migration/V5__export_task.sql
 CREATE TABLE export_task (
   id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -625,6 +640,13 @@ public class AsyncConfig {
 
 导出服务有两件事必须守住：任务先落库再提交给线程池（顺序反了，进程一崩任务就没了）；执行前先用条件更新认领（认领失败说明有人在做，直接放弃）。
 
+导出全量任务只开放给管理员。给 `TaskMapper` 增加下面的方法，普通用户的分页仍要带归属条件。实验期间固定数据集，观察各页按主键顺序写入。
+
+```java
+@Select("SELECT * FROM task ORDER BY id LIMIT #{limit} OFFSET #{offset}")
+List<Task> exportPage(@Param("limit") int limit, @Param("offset") int offset);
+```
+
 ```java title="task-center/src/main/java/com/demo/taskcenter/export/ExportService.java"
 package com.demo.taskcenter.export;
 
@@ -715,7 +737,7 @@ public class ExportService {
         StringBuilder csv = new StringBuilder("id,title,done,priority\n");
         int offset = 0;
         while (true) {
-            List<Task> page = taskMapper.page(null, null, "id", 100, offset);
+            List<Task> page = taskMapper.exportPage(100, offset);
             if (page.isEmpty()) {
                 break;
             }
@@ -782,7 +804,7 @@ public class ExportController {
 }
 ```
 
-这里导出全量任务，因此提交和查进度都限定管理员。先用阶段十六的角色装配获得 `ADMIN_TOKEN`，再用一个普通账号确认提交返回 403。核心 2、队列 8、最大 4，同时可容纳 4 个运行和 8 个排队任务。队列饱和后可以从日志观察调用者执行策略。
+这里导出全量任务，因此提交和查进度都限定管理员。先用第 17 章的角色装配获得 `ADMIN_TOKEN`，再用一个普通账号确认提交返回 403。核心 2、队列 8、最大 4，同时可容纳 4 个运行和 8 个排队任务。队列饱和后可以从日志观察调用者执行策略。
 
 ```bash
 for i in $(seq 1 18); do
@@ -1088,7 +1110,7 @@ Spring 提供了 `@Cacheable` 这一层抽象，看起来可以省掉本文手�
     }
 ```
 
-**边界一：自调用不生效。** `@Cacheable` 靠代理实现，和 `@Transactional`、`@Async` 是同一个机制（阶段十三讲过）。同类里 `this.findById(id)` 调用不经过代理，注解完全不执行，连日志都没有。这条几乎占了「注解不生效」问题的一半。
+**边界一：自调用不生效。** `@Cacheable` 靠代理实现，和 `@Transactional`、`@Async` 是同一个机制（第 14 章讲过）。同类里 `this.findById(id)` 调用不经过代理，注解完全不执行，连日志都没有。这条几乎占了「注解不生效」问题的一半。
 
 **边界二：异常不会被缓存，空结果却会。** 方法抛异常时不会写入任何东西，这是对的；但正常返回 `null` 时，`null` 照样会被写进缓存，而且用的是这个 cacheName 的统一 TTL。要挡穿透就得让空值活得更短，而 `@Cacheable` 的 TTL 只能通过 `RedisCacheManager` 的 `RedisCacheConfiguration` 全局或按 cacheName 配置，做不到「null 30 秒、正常 5 分钟」这种按值区分——除非给空值单开一个 cacheName，把复杂度又推回配置里。
 
@@ -1176,7 +1198,7 @@ Outbox 是同一套思路的延伸：导出的可靠性靠 `export_task`，跨�
 | 容量与淘汰 | 几 MB，超了直接抛错 | 由 `maxmemory` 决定，可配置淘汰策略 |
 | 重建 | 没有「重建」概念，取不到就重新请求 | 需要互斥重建，否则同一瞬间所有人一起查库 |
 
-一个具体的差别能说明问题。前端把用户信息存进 localStorage，多个标签页之间是共享的，但**跨用户的隔离是天然的**（每个浏览器就是一个人）。Redis 里存的是所有人的数据，key 少写一个 `userId`，就会让 A 看到 B 的任务——这不是缓存问题，是越权问题，阶段十六的归属校验就是防这个的。
+一个具体的差别能说明问题。前端把用户信息存进 localStorage，多个标签页之间是共享的，但**跨用户的隔离是天然的**（每个浏览器就是一个人）。Redis 里存的是所有人的数据，key 少写一个 `userId`，就会让 A 看到 B 的任务——这不是缓存问题，是越权问题，第 17 章的归属校验就是防这个的。
 
 第二个差别是「失效」的语义。localStorage 里没有 TTL，前端常见的做法是存一个 `expiresAt` 字段，读的时候自己判断——这个模式正好就是本文的逻辑过期。区别在于：浏览器里判断过期之后直接重新请求即可，因为只有一个客户端；Redis 里判断过期之后，可能有几千个客户端同时判断出过期，于是必须有互斥重建或者逻辑过期来吸收这个尖峰。
 
@@ -1186,7 +1208,7 @@ Outbox 是同一套思路的延伸：导出的可靠性靠 `export_task`，跨�
 
 ## 这条链路在真实项目里的位置
 
-把这一篇的改动放回一次真实迭代，顺序和阶段十四、十五是同一套：需求先于数据，数据先于契约，契约先于实现，验证先于上线。
+把这一篇的改动放回一次真实迭代，顺序和第 15 章、十五是同一套：需求先于数据，数据先于契约，契约先于实现，验证先于上线。
 
 | 阶段 | 本步要回答的问题 | 落点 |
 | :-- | :-- | :-- |
@@ -1210,15 +1232,15 @@ Outbox 是同一套思路的延伸：导出的可靠性靠 `export_task`，跨�
 | `export/ExportTaskMapper.java` | 新增 | 认领用的条件更新，是幂等的真正来源 |
 | `export/ExportService.java` | 新增 | 提交、认领、写 CSV、失败落库、定时重试 |
 | `export/ExportController.java` | 新增 | 提交与查状态两个端点 |
-| `task/TaskController.java` | 改 | 加详情端点，404 仍走阶段十四的错误码 |
+| `task/TaskController.java` | 改 | 加详情端点，404 仍走第 15 章的错误码 |
 | `task/TaskService.java` | 改 | 更新后 `evictAfterCommit`，而不是立即删 |
 | `pom.xml` | 改 | 加 `spring-boot-starter-data-redis` 与 `commons-pool2`，版本交给 BOM |
 | `application.yml` | 改 | Redis 连接与超时、`soft-ttl-ms`、日志加 `%thread` |
 | `db/migration/V5__export_task.sql` | 新增 | `export_task` 与索引 |
 
-**这一步不做什么，同样要写清楚。** 不做多级缓存（本地 Caffeine 留给真实的高并发场景）；不做 binlog 订阅（Outbox 的投递器先用手写轮询，需要时再换）；不做分布式事务（只承诺最终一致）；不调 Tomcat 线程数（那是阶段十九的事）。
+**这一步不做什么，同样要写清楚。** 不做多级缓存（本地 Caffeine 留给真实的高并发场景）；不做 binlog 订阅（Outbox 的投递器先用手写轮询，需要时再换）；不做分布式事务（只承诺最终一致）；不调 Tomcat 线程数（那是第 20 章的事）。
 
-**测试怎么写。** 阶段十七建立的三层测试在这一步各有用处。缓存逻辑用单元测试，Mockito 把 `StringRedisTemplate` 和 `TaskMapper` 换成 mock，**断言命中时一次库都不查**——这是缓存唯一能被自动证明的价值：
+**测试怎么写。** 第 18 章建立的三层测试在这一步各有用处。缓存逻辑用单元测试，Mockito 把 `StringRedisTemplate` 和 `TaskMapper` 换成 mock，**断言命中时一次库都不查**——这是缓存唯一能被自动证明的价值：
 
 ```java title="task-center/src/test/java/com/demo/taskcenter/cache/TaskCacheServiceTest.java"
 package com.demo.taskcenter.cache;
@@ -1274,7 +1296,7 @@ class TaskCacheServiceTest {
 
 异步那条链路不能用 mock 证明：`@Async` 的代理、线程池的拒绝、状态机的迁移，都要在真实容器里跑。切片测试提交 18 个导出，断言最终 18 行都是 `SUCCEEDED`、`attempts` 都是 1，再用 `Awaitility` 等状态收敛。**能证明「不重复执行」的，只有数据库里那行 `attempts = 1`**，日志不算。
 
-下一步是 [部署、日志与线上排查](/blog/posts/java-roadmap-19-deploy-and-troubleshoot/)：这一篇引入的线程名、`export_task` 表和 Redis 超时，正是那一步要观察的东西——线程池满了看什么指标，导出失败从哪张表查，缓存降级率怎么统计。
+下一步是 [部署、日志与线上排查](/blog/posts/java-roadmap-20-deploy-and-troubleshoot/)：这一篇引入的线程名、`export_task` 表和 Redis 超时，正是那一步要观察的东西——线程池满了看什么指标，导出失败从哪张表查，缓存降级率怎么统计。
 
 ## 常见坑
 
@@ -1300,7 +1322,7 @@ class TaskCacheServiceTest {
 - [ ] 连续两次 `GET /api/tasks/1`，第二次日志有 `cache hit`，且 `PTTL task:v1:detail:1` 明显大于 `softExpireAt - now`（物理 TTL 大于逻辑过期）。
 - [ ] 等过 `soft-ttl-ms` 再查一次，日志里出现 `cache stale`，而 `EXISTS task:v1:detail:1` 仍为 1（key 还在，只是软过期），说明走的是逻辑过期而不是「key 被删后重建」。
 - [ ] `redis-cli DEL task:v1:detail:1` 后并发查两次，日志里只有一次 `cache filled`，另一次是 `fallback to db` 或直接命中。
-- [ ] 更新一条任务后 `GET` 能读到新值，紧接着 `EXISTS task:v1:detail:1` 为 0，下一次 `GET` 才把它重建（删除发生在提交之后）。
+- [ ] 更新成功后，先查对应键的 `EXISTS`，结果应为 0。再发 `GET` 读回新值并确认键已重建。验证时关闭其他轮询该详情的页面。
 - [ ] 18 个并发 `POST /api/exports` 全部返回 200，日志里至少有一行 `export pool saturated`，且该行之后的 `export done` 的 `thread` 是 `http-nio-...`。
 - [ ] 正常导出时，`GET /api/exports/{id}` 返回 `SUCCEEDED`、`attempts=1` 和 CSV 文件名。制造一次写入失败后恢复目录可写，等待调度重试。核对最终状态为 `SUCCEEDED`，累计次数增加，`lastError` 为空。
 - [ ] 停掉 Redis 后 `GET /api/tasks/1` 仍返回 200（降级查库），日志里有 `cache read failed`，接口耗时变长但没有 500。
@@ -1328,4 +1350,4 @@ class TaskCacheServiceTest {
 
 ---
 
-> **路线导航**：[← 上一篇：17 · JUnit 5、Mockito 与切片测试](/blog/posts/java-roadmap-17-testing-junit-mockito/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：19 · 部署、日志与线上排查 →](/blog/posts/java-roadmap-19-deploy-and-troubleshoot/)
+> **教材导航**：[← 上一章：第 18 章 · 自动化测试体系：JUnit 5、Mockito 与 Testcontainers](/blog/posts/java-roadmap-18-testing-junit-mockito/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 20 章 · 生产交付与线上排查：容器化、日志与回滚 →](/blog/posts/java-roadmap-20-deploy-and-troubleshoot/)

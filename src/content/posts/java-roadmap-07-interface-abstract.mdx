@@ -1,19 +1,90 @@
 ---
-title: 'Java 阶段七：接口、抽象类与静态成员'
+title: '第 07 章 · 接口、抽象类与面向接口设计'
 published: 2026-09-04T09:00:00+08:00
-description: 'interface 定义与实现、默认方法、抽象类 vs 接口、常用标准接口（Comparable/Runnable）、内部类、密封类。'
+updated: 2026-12-22
+description: '内存任务板实战起点：掌握 interface 契约设计、默认/静态/私有方法、接口与抽象类取舍、常用标准接口（Comparable/Comparator/AutoCloseable）、内部类与 JDK 17+ 密封类 sealed。'
 tags: [Java, 接口, 抽象类, Comparable, 内部类]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 给任务存储留一个接口**
->
-> 定义 TaskStore 的按 ID 查找与保存方法，服务通过构造器接收实现。
->
-> **过关** · 切换到另一份内存数据时只调整装配，业务调用保持一致。 [继续 08 运行内存任务板](/blog/posts/java-roadmap-08-collections/)
+> **教材学习卡 · 第二篇：面向对象与核心编程（3/6 · 任务板五章连贯实战起点）**
+> - **先修要求**：完成 [第 05–06 章](/blog/posts/java-roadmap-06-oop-inheritance-polymorphism/)，理解类、封装与多态。
+> - **预计学时**：2 小时。
+> - **本章目标**：① 用接口隔离「业务调用」与「底层存储实现」；② 清楚接口与抽象类的工程选型边界；③ 掌握常用标准接口与 `sealed` 密封类型。
+> - **本章实验与过关**：在 `task-board` 运行 `java TaskStoreLab.java`，用数组实现存储接口并守住「重复编号绝不覆盖原任务」；删掉防重校验能观察失败，恢复后全部通过。
 
-如果说继承表达的是 "**is-a**"（Dog 是 Animal），接口表达的是 "**can-do**"（Dog 能跑、能叫）。Java 里接口用得比继承还多，尤其是 JDK 8 引入默认方法之后，接口能做的事大大扩展。这一篇把接口和抽象类彻底捋清楚。
+## 同一个编号能有两个标题吗
+
+小林登记了 12 号任务「整理工单」。小乔刷新页面，又用 12 号提交了「写测试」。如果系统提示重复，刷新后应该看到哪个标题？先写下答案，再运行下面的程序。
+
+把文件保存在 `task-center/labs/task-board/`，或解压后进入 `java-roadmap-labs/task-board/`。这里只用 JDK。先读 `verify` 的三项检查，再往上找实现。 [下载路线实验包](/blog/java-roadmap/labs.tar.gz)
+
+```java title="TaskStoreLab.java"
+public class TaskStoreLab {
+    record Task(long id, String title) {}
+
+    interface TaskStore {
+        boolean addIfAbsent(Task task);
+        Task find(long id); // 这版约定没找到时返回 null
+    }
+
+    static final class ArrayStore implements TaskStore {
+        private final Task[] tasks = new Task[4];
+        private int size;
+
+        @Override
+        public Task find(long id) {
+            for (int i = 0; i < size; i++) {
+                if (tasks[i].id() == id) return tasks[i];
+            }
+            return null;
+        }
+
+        @Override
+        public boolean addIfAbsent(Task task) {
+            if (find(task.id()) != null) return false;
+            if (size == tasks.length) throw new IllegalStateException("数组已满");
+            tasks[size++] = task;
+            return true;
+        }
+    }
+
+    static final class TaskService {
+        private final TaskStore store;
+
+        TaskService(TaskStore store) {
+            this.store = store;
+        }
+
+        String register(long id, String title) {
+            return store.addIfAbsent(new Task(id, title)) ? "已登记" : "编号重复";
+        }
+    }
+
+    static void verify(TaskStore store) {
+        TaskService service = new TaskService(store);
+        if (!service.register(12, "整理工单").equals("已登记")) {
+            throw new AssertionError("首次登记失败");
+        }
+        if (!service.register(12, "写测试").equals("编号重复")) {
+            throw new AssertionError("漏掉重复编号");
+        }
+        if (!new Task(12, "整理工单").equals(store.find(12))) {
+            throw new AssertionError("原任务丢失或被覆盖");
+        }
+        System.out.println(store.getClass().getSimpleName() + " 通过");
+    }
+
+    public static void main(String[] args) {
+        verify(new ArrayStore());
+    }
+}
+```
+
+执行 `java TaskStoreLab.java`，预期输出 `ArrayStore 通过`。临时删掉 `addIfAbsent` 的第一行判断，重跑应看到「漏掉重复编号」。恢复后，在 `main` 里再加一次 `verify(new ArrayStore())`。两次都通过，说明两份数组可以各自登记 12 号。
+
+`TaskService` 负责给用户反馈，`ArrayStore` 负责查找和保存。试着把数组容量从 4 改到 40，观察哪些代码需要动。接下来先看接口基础与默认方法，学完就可以去做 [第 08 篇的换存储实验](/blog/posts/java-roadmap-08-collections/#换掉数组再跑一次)。支付系统示例留作第二次练习。
 
 ## 接口基础
 
@@ -249,7 +320,7 @@ users.sort(byAgeDesc);
 users.sort(combined);
 ```
 
-`Comparator` 是 Lambda 和 Stream API 的基础，阶段十会大量用到。
+`Comparator` 是 Lambda 和 Stream API 的基础，第 10 章会大量用到。
 
 ### Runnable：无返回值的任务
 
@@ -381,7 +452,7 @@ Runnable r = new Runnable() {
 Runnable r2 = () -> System.out.println("running");
 ```
 
-Lambda 会在阶段十详细讲，这里先知道它是匿名内部类的语法糖即可。
+Lambda 会在第 10 章详细讲，这里先知道它是匿名内部类的语法糖即可。
 
 ## 密封类 sealed（JDK 17+）
 
@@ -541,7 +612,7 @@ Spring 的依赖注入和分层解耦全部建立在**面向接口编程**之上
 
 ## 验收清单
 
-- [ ] 能把 `task-center` 的内存存储抽成 `TaskStore` 接口，并用两种不同实现无缝替换。
+- [ ] 两个 `ArrayStore` 各自通过检查，能指出哪一行把存储实例交给了服务。
 - [ ] 能使用 `sealed interface` + `record` 建模有限结果类型，配合 `switch` 实现穷尽分支检查。
 - [ ] 知道接口 `default` 方法在向后兼容演进时的作用与菱形冲突解决规则。
 
@@ -615,4 +686,4 @@ new Outer.Inner();
 
 ---
 
-> **路线导航**：[← 上一篇：06 · 继承与多态](/blog/posts/java-roadmap-06-oop-inheritance-polymorphism/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：08 · 集合框架 List / Set / Map →](/blog/posts/java-roadmap-08-collections/)
+> **教材导航**：[← 上一章：第 06 章 · 面向对象（下）：继承、多态与组合](/blog/posts/java-roadmap-06-oop-inheritance-polymorphism/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 08 章 · 集合框架：List、Set、Map 与底层原理 →](/blog/posts/java-roadmap-08-collections/)

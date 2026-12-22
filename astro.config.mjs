@@ -65,6 +65,18 @@ export default defineConfig({
 		"/posts/ai-app-workshop-03-agent-mcp/": "/blog/posts/ai-app-workshop-be-02-agent-mcp-media/",
 		"/posts/ai-app-workshop-04-media/": "/blog/posts/ai-app-workshop-be-02-agent-mcp-media/",
 		"/posts/ai-app-workshop-05-release/": "/blog/posts/ai-app-workshop-be-03-eval-quota-deploy/",
+		// Java 教材化重排（2026-12-22）：11A 扶正为 12、原 12–20 顺延为 13–21、原 21 速成归位为附录
+		"/posts/java-roadmap-11a-maven-io-lab/": "/blog/posts/java-roadmap-12-maven-io-junit/",
+		"/posts/java-roadmap-12-springboot-mybatis/": "/blog/posts/java-roadmap-13-springboot-mybatis/",
+		"/posts/java-roadmap-13-spring-core-ioc-aop/": "/blog/posts/java-roadmap-14-spring-core-ioc-aop/",
+		"/posts/java-roadmap-14-spring-mvc-contract/": "/blog/posts/java-roadmap-15-spring-mvc-contract/",
+		"/posts/java-roadmap-15-mysql-index-transaction/": "/blog/posts/java-roadmap-16-mysql-index-transaction/",
+		"/posts/java-roadmap-16-auth-and-security/": "/blog/posts/java-roadmap-17-auth-and-security/",
+		"/posts/java-roadmap-17-testing-junit-mockito/": "/blog/posts/java-roadmap-18-testing-junit-mockito/",
+		"/posts/java-roadmap-18-redis-cache-async/": "/blog/posts/java-roadmap-19-redis-cache-async/",
+		"/posts/java-roadmap-19-deploy-and-troubleshoot/": "/blog/posts/java-roadmap-20-deploy-and-troubleshoot/",
+		"/posts/java-roadmap-20-graduation-workorder/": "/blog/posts/java-roadmap-21-graduation-workorder/",
+		"/posts/java-roadmap-21-complete-tutorial/": "/blog/posts/java-roadmap-appendix-quick-reference/",
 	},
 	// 混合渲染（hybrid）：整站仍是静态产物（默认 prerender=true），
 	// 只有 src/pages/solutions/ 下的两个页面显式 `export const prerender = false`。

@@ -1,74 +1,195 @@
 ---
-title: 'Java 学习路线总览：从语法到能上线的服务'
+title: 'Java 全栈后端教材 · 全书导读与环境配置'
 published: 2026-11-10T08:00:00+08:00
-description: '用 26 篇文章从命令行任务板走到 Spring Boot 工单服务，再独立交付设备借还系统并拓展 JVM 调优与大模型 Agent 网关。'
-tags: [Java, SpringBoot, 学习路线, 前端, 工程实践]
+updated: 2026-12-22
+description: '按 6 篇 24 章 + 附录严格顺排的 Java 系统教材：涵盖零基础环境安装、读懂报错堆栈、从命令行任务板到 Spring Boot 工单服务与独立交付设备借还系统的完整学习路径。'
+tags: [Java, SpringBoot, 学习路线, 教材, 工程实践]
 category: Java学习路线
 draft: false
 ---
 
-先做第一章，再按每篇开头的「本章任务」往下走。每一章先猜一个结果，跑一次示例，再改一个条件看结果怎么变。主线会从一个可调试的命令行程序，走到能验证权限、并发和回滚的任务工单服务。
+> [!NOTE]
+> **全书定位**：这是一本面向**零基础初学者与转栈开发者**的体系化 Java 工程教材。全书严格按「**先能跑通 → 再懂机制 → 再做工程 → 最后独立交付**」的认知顺序编排为 **6 篇 24 章 + 1 份速查附录**，绝不跳号、不前置倒挂。每一章均配齐「学习目标 + 动手实验 + 原理拆解 + 常见坑速查 + 验收清单 + 带自检练习」，只要按章节顺序逐章打勾，就能稳定走到独立开发并上线生产级 Java 后端服务。
 
-- **第一次学 Java** · 直接开始 01。先确认 `java -version` 和 `javac -version` 都是 21，安装与断点见第一章。 [运行第一段代码](/blog/posts/java-roadmap-01-env-and-hello/)
-- **已经会写 Java** · 先做 08 的内存任务板和 11A 的文件导入。能自己解释失败原因后，从 12 接入 HTTP 与 MySQL。 [内存任务板](/blog/posts/java-roadmap-08-collections/) · [文件导入](/blog/posts/java-roadmap-11a-maven-io-lab/)
-- **已经做过 Spring 项目** · 先用 20 的验收核对状态、权限与事务，再用 22 的新需求检验独立设计能力。 [工单毕业项目](/blog/posts/java-roadmap-20-graduation-workorder/) · [设备借还挑战](/blog/posts/java-roadmap-22-independent-project/)
+---
 
-## 每一阶段做出什么
+## 一、全书学习地图：按起点选读法
 
-| 阶段 | 这一阶段解决的问题 | 过关结果 |
-| :-- | :-- | :-- |
-| 01–07 | 如何表达一个任务与它的行为 | 能运行并调试任务计分器，能为任务建模并定义存储接口 |
-| 08–11A | 如何保存、查找、统计和导入任务 | 内存任务板能拒绝重复 ID，导入测试能定位坏行，能验证一次并发竞争 |
-| 12–14 | 如何让外部程序可靠调用任务服务 | 能追踪创建请求从校验到写库，能复现事务回滚并定位参数错误 |
-| 15–19 | 如何让服务在失败和变化下继续工作 | 查得到执行计划，验得到权限边界，可重跑测试，能观察异步进度并实际回退 |
-| 20 | 如何组织一组相互关联的业务规则 | 工单完成一次完整流转，能解释一个状态冲突、一个归属限制和一次发布回退 |
-| 22 | 能否从一份新需求独立交付 | 自己决定模型、接口与事务边界，做出设备借还服务和可复跑的验收记录 |
+| 你的当前基础 | 推荐起跳位置 | 本阶段通关标志 |
+| --- | --- | --- |
+| **零基础学编程 / 第一次学 Java** | 读完本页环境配置 → 从 [第 01 章](/blog/posts/java-roadmap-01-env-and-hello/) 顺读 | 能亲手装好 JDK 21、编译并断点调试程序，无阻力走完第一、二篇 |
+| **有 JS/TS/Python 等语言基础** | 快速浏览第 01–04 章（重点看类型与溢出）→ 精读 [第 05–12 章](/blog/posts/java-roadmap-05-oop-class-and-object/) | 用接口、集合、异常、Stream、并发与 Maven 跑通完整内存任务板与文件导入 |
+| **会 Java 语法，准备进后端开发** | 先确保通过 [第 12 章 Maven 与 JUnit](/blog/posts/java-roadmap-12-maven-io-junit/) → 从 [第 13 章](/blog/posts/java-roadmap-13-springboot-mybatis/) 起步 | 跑通 Spring Boot + MyBatis、事务、索引、JWT 安全、三层测试、Redis 与容器部署 |
+| **做过 Spring 项目，想查漏与拔高** | 直接验收 [第 21 章工单毕业项目](/blog/posts/java-roadmap-21-graduation-workorder/) → 挑战 [第 22 章设备借还](/blog/posts/java-roadmap-22-independent-project/) + [第 23–24 章选修](/blog/posts/java-roadmap-23-jvm-memory-gc/) | 独立完成需求建模、并发防重、权限隔离、OOM 排查与 AI Agent 网关 |
 
-工具在需要时再配置。01–11 用 JDK 21，从 11A 开始使用 Maven 3.9。12 用 Docker 启动 MySQL，具体镜像与配置见各篇。Windows 的 shell 示例按 Git Bash 编写，IDE 与终端选用同一 JDK。遇到编译版本不一致，先比较 `java -version` 和 `mvn -v`。
+---
 
-从 11A 或 12 补进度时，可以先解压源码包。进入 `task-import` 后运行 `mvn test`，无需数据库。进入 `task-center` 后按第 12 篇启动 MySQL，再运行测试。源码包由正文中带文件路径的代码块生成。 [下载两个 Maven 实验](/blog/java-roadmap/labs.tar.gz)
+## 二、零基础一站式环境准备（按需安装，绝不一步到位劝退）
 
-## 章节索引
+不要在第一天就同时装 JDK、Maven、IDEA、Docker、MySQL、Redis 六个软件！按全书进度分三批安装：
 
-| 编号 | 文章 | 本步留下的结果 |
-| :--: | :-- | :-- |
-| 00 | [从语法到能上线的服务](/blog/posts/java-roadmap-00-overview/) | 工具链与毕业标准 |
-| 01 | [JDK、JRE、JVM 与第一个程序](/blog/posts/java-roadmap-01-env-and-hello/) | 命令行入口与断点实验 |
-| 02 | [变量、数据类型与类型系统](/blog/posts/java-roadmap-02-variables-and-types/) | 编号、优先级、标题的类型选择 |
-| 03 | [运算符与流程控制](/blog/posts/java-roadmap-03-operators-and-control-flow/) | 处理边界输入的计分器 |
-| 04 | [数组与字符串](/blog/posts/java-roadmap-04-arrays-and-strings/) | 标题清理、遍历与文本处理 |
-| 05 | [面向对象：类与对象](/blog/posts/java-roadmap-05-oop-class-and-object/) | 有边界的任务对象 |
-| 06 | [继承与多态](/blog/posts/java-roadmap-06-oop-inheritance-polymorphism/) | 比较继承与组合，隔离变化点 |
-| 07 | [接口与抽象类](/blog/posts/java-roadmap-07-interface-abstract/) | 用接口定义依赖 |
-| 08 | [集合框架](/blog/posts/java-roadmap-08-collections/) | List 展示、Map 查找、Set 去重 |
-| 09 | [异常处理与泛型](/blog/posts/java-roadmap-09-exception-generics/) | 区分业务失败，保留异常链 |
-| 10 | [Lambda 与 Stream](/blog/posts/java-roadmap-10-lambda-stream/) | 筛选、分组与完成量统计 |
-| 11 | [多线程入门](/blog/posts/java-roadmap-11-thread-basics/) | 并发实验与线程池边界 |
-| 11A | [工程预备：Maven、文件 I/O 与 JUnit](/blog/posts/java-roadmap-11a-maven-io-lab/) | UTF-8 任务导入、行号错误与可重复测试 |
-| 12 | [Spring Boot + MyBatis](/blog/posts/java-roadmap-12-springboot-mybatis/) | `task-center` v1：任务 CRUD |
-| 13 | [Spring 核心：IoC、生命周期与 AOP](/blog/posts/java-roadmap-13-spring-core-ioc-aop/) | 容器、代理、操作日志与事务反例 |
-| 14 | [Spring MVC 与接口契约](/blog/posts/java-roadmap-14-spring-mvc-contract/) | DTO、校验、错误、ID 与时间契约 |
-| 15 | [MySQL 索引、事务与慢 SQL](/blog/posts/java-roadmap-15-mysql-index-transaction/) | 索引、游标与十万行 EXPLAIN 实验 |
-| 16 | [认证、授权与接口安全](/blog/posts/java-roadmap-16-auth-and-security/) | JWT、RBAC、归属与 401/403 |
-| 17 | [JUnit 5、Mockito 与切片测试](/blog/posts/java-roadmap-17-testing-junit-mockito/) | 单测、切片与真实 MySQL 集成测试 |
-| 18 | [Redis 缓存、锁与异步任务](/blog/posts/java-roadmap-18-redis-cache-async/) | 缓存、有限线程池、导出与 Outbox |
-| 19 | [部署、日志与线上排查](/blog/posts/java-roadmap-19-deploy-and-troubleshoot/) | 容器、探活、死锁排查与回滚 |
-| 20 | [毕业项目：任务工单系统](/blog/posts/java-roadmap-20-graduation-workorder/) | 六张业务表、状态机与 25 条验收 |
-| 22 | [独立项目挑战：设备借还系统](/blog/posts/java-roadmap-22-independent-project/) | 自行设计、验证并交付一套新业务（12 条硬验收） |
-| 23 | [进阶选修：JVM 内存模型、G1/ZGC 与 OOM 排查](/blog/posts/java-roadmap-23-jvm-memory-gc/) | 容器内存配额、GC 日志判读与 OOM 复现定位 |
-| 24 | [进阶选修：Spring Boot 接入大模型网关与 Agent](/blog/posts/java-roadmap-24-spring-ai-agent/) | 多平台路由、Key 轮换、SSE 与 Tool Calling ReAct 闭环 |
-| 21 | [附录 · Java 全面精通速成（16 章）](/blog/posts/java-roadmap-21-complete-tutorial/) | 独立速成教程，横向复习与速查 |
+### 第 1 批（学习第 01–11 章时安装）：JDK 21 + 代码编辑器
+1. **安装 JDK 21（LTS 长期支持版）**：推荐下载 Eclipse Temurin 21（Adoptium 官网安装包，勾选「Set `JAVA_HOME`」与「Add to `PATH`」）。
+2. **安装终端（Windows 强烈推荐 Git Bash）**：全书 Shell 命令统一使用标准 Bash 写法；Windows 安装 Git for Windows 后右键即可打开 Git Bash，避免 CMD/PowerShell 引号与换行差异。
+3. **安装 IDE**：推荐 **IntelliJ IDEA Community Edition**（免费社区版足够学完全书）。安装后检查两项默认配置：
+   - `Settings → Editor → File Encodings`：全部设为 **`UTF-8`**（防中文乱码）；
+   - `Project Structure → SDK`：选定刚安装的 **JDK 21**。
+4. **一行验证**：打开终端执行 `java -version` 与 `javac -version`，两者均显示 `21.x` 即过关。
 
-## 练习项目怎么组织
+### 第 2 批（学到第 12 章时安装）：Maven 3.9 + 国内镜像源
+1. 安装 **Apache Maven 3.9.x**，配置 `MAVEN_HOME` 并将 `%MAVEN_HOME%\bin` 加入 `PATH`。
+2. 终端执行 `mvn -v`，确认其中的 **Java version 也是 21**（若显示旧版本，说明系统 `JAVA_HOME` 指向了老 JDK）。
+3. **强烈建议配置阿里云镜像**（避免国内拉依赖超时）：在用户目录 `~/.m2/settings.xml` 写入：
+   ```xml
+   <settings>
+     <mirrors>
+       <mirror>
+         <id>aliyunmaven</id>
+         <mirrorOf>central</mirrorOf>
+         <name>Aliyun Central Mirror</name>
+         <url>https://maven.aliyun.com/repository/public</url>
+       </mirror>
+     </mirrors>
+   </settings>
+   ```
 
-把 01–11A 的独立示例放在 `task-center/labs/`，从 12 开始在 `task-center` 下建立 Maven 主工程。12–14、16–19 在同一套任务业务上演进。15 的执行计划和锁放到独立实验库，20 为工单新建开发库并用迁移创建表。把实验结论和测试带到下一章，在需要复盘时能打开旧快照重新运行。
+### 第 3 批（学到第 13 章进入后端时安装）：Docker Desktop + 联调工具
+1. 安装 **Docker Desktop**（启动后 `docker compose version` 有输出即可），用容器一键拉起 MySQL 8.0 与 Redis 7.2，省去宿主机污染与卸载难题。
+2. 准备接口调试工具：**Apifox / Postman**（图形化首选）或命令行 `curl` + `jq`（实验包自动化验收脚手架另需 Node.js 22+）。
 
-主工程准备使用 Flyway 时，在空的开发库重放迁移。用 12 的建表 SQL 建 `V1`，14 的扩展字段用 `V2`，15 的索引用 `V3`，16 的身份与归属结构用 `V4`，18 的导出任务用 `V5`。接入 Flyway 后关闭 `spring.sql.init.mode=always`。旧库已有练习数据时单独保留，迁移上生产前还要按实际所有者回填归属。工单库从自己的 `V1` 开始。 [部署与迁移](/blog/posts/java-roadmap-19-deploy-and-troubleshoot/) · [工单建表](/blog/posts/java-roadmap-20-graduation-workorder/#三六张表)
+---
 
-每个里程碑保留一份最小的记录。写下改动前的行为、运行命令、实际结果，以及遇到相同问题时可以先查的位置。记录可以只有四行，重点是有另一位开发者能复跑的输入。
+## 三、新手必会技能：3 步看懂 80 行 Java 报错堆栈
 
-做完正文的主任务，再挑一道能检验当前难点的篇末练习。先写下预期输出或失败条件，跑完只记录不一致的地方和原因。想换一个场景巩固同一技能，可从 [Java 专项练习](/blog/solutions/tracks/java/) 按主题选题，再回到自己的任务工程应用。
+很多初学者第一次看到 Spring Boot 吐出 80 行红色堆栈就慌了。记住**从底往上、只看三行**的铁律：
 
-工单项目跑通后，做一次新项目检验。先读设备借还的需求，关掉现成示例，自己写状态表与第一条测试。卡住时再按问题查回主线。能把新业务从空库启动、同时审批、进行权限检查、重试失败通知和回退旧版本，才算完成整条路线。 [开始独立项目挑战](/blog/posts/java-roadmap-22-independent-project/)
+1. **先拉到最底部找最后一个 `Caused by:`**：Spring 和容器会把原始异常层层包装，真正的根因永远藏在最底下那个 `Caused by:`（例如 `Access denied for user 'demo'` 或 `NullPointerException`）。
+2. **往下数，只看你自己包名开头的行（`at com.demo.taskcenter...`）**：跳过中间几十行 `org.springframework...`、`java.base/...` 框架内部调用，找到第一行属于自己写的代码文件名和行号（如 `TaskService.java:47`）。
+3. **把「异常类型 + 中文/英文报错短语 + 对应代码行」拼成一句完整因果**：90% 的编译与运行报错在 1 分钟内即可自行定位，不再靠盲搜碰运气。
 
-> **配套路线与站内练习** · [RuoYi 项目拆解](/blog/posts/ruoyi-roadmap-00-overview/) · [Docker 部署](/blog/posts/docker-roadmap-00-overview/) · [C 端 Java 交互练习](https://haolo.cloud/learn/java) · [SM-2 速查卡](https://haolo.cloud/tools/flashcards)
+---
+
+## 四、全书章节总目录（6 篇 24 章 + 附录）
+
+### 第一篇 · Java 语言基础（第 01–04 章，预计 4–5 天）
+> 解决「如何让第一段 Java 代码跑起来，并精确表达数字、逻辑分支与文本」。
+
+| 章号 | 章节标题 | 学完产出的硬结果 |
+| :-: | --- | --- |
+| 第 01 章 | [开发环境、JDK/JVM 原理与第一个程序](/blog/posts/java-roadmap-01-env-and-hello/) | 跑通命令行编译/运行、看懂字节码与断点调试 |
+| 第 02 章 | [变量、数据类型与类型系统](/blog/posts/java-roadmap-02-variables-and-types/) | 区分基本类型与引用类型、防整数溢出与精度丢失 |
+| 第 03 章 | [运算符与流程控制](/blog/posts/java-roadmap-03-operators-and-control-flow/) | 写出带边界校验的命令行任务计分器与模式匹配 |
+| 第 04 章 | [数组与字符串处理](/blog/posts/java-roadmap-04-arrays-and-strings/) | 掌握固定数组、不可变字符串、`StringBuilder` 与正则解析 |
+
+### 第二篇 · 面向对象与核心编程（第 05–10 章，预计 7–9 天）
+> 解决「如何用对象、接口、集合、异常与 Stream 组织清晰可维护的内存业务模块」。
+
+| 章号 | 章节标题 | 学完产出的硬结果 |
+| :-: | --- | --- |
+| 第 05 章 | [面向对象（上）：类、对象、封装与 record](/blog/posts/java-roadmap-05-oop-class-and-object/) | 设计带构造不变量的领域对象与不可变 `record` |
+| 第 06 章 | [面向对象（下）：继承、多态与组合](/blog/posts/java-roadmap-06-oop-inheritance-polymorphism/) | 掌握重写、动态绑定，并懂得何时优先使用组合 |
+| 第 07 章 | [接口、抽象类与面向接口设计](/blog/posts/java-roadmap-07-interface-abstract/) | 定义存储契约接口，跑通内存任务板第 1 站 `TaskStoreLab` |
+| 第 08 章 | [集合框架：List、Set、Map 与底层原理](/blog/posts/java-roadmap-08-collections/) | 把数组存储平滑替换为 `Map`，防重且保护快照不可变 |
+| 第 09 章 | [异常处理与泛型编程](/blog/posts/java-roadmap-09-exception-generics/) | 区分业务异常与输入错误、保留异常链、写类型安全泛型 |
+| 第 10 章 | [Lambda 表达式与 Stream API](/blog/posts/java-roadmap-10-lambda-stream/) | 用声明式流水线统计任务板周报，清晰区分纯计算与副作用 |
+
+### 第三篇 · 并发与工程预备（第 11–12 章，预计 3–4 天）
+> 解决「多线程并发竞争为什么会出错，以及如何用 Maven 和 JUnit 进入标准 Java 工程开发」。
+
+| 章号 | 章节标题 | 学完产出的硬结果 |
+| :-: | --- | --- |
+| 第 11 章 | [并发编程入门：线程、锁与线程池](/blog/posts/java-roadmap-11-thread-basics/) | 复现双人并发完成任务竞态并修复，理解有界线程池与异步编排 |
+| 第 12 章 | [工程化基石：Maven、文件 I/O 与 JUnit 单元测试](/blog/posts/java-roadmap-12-maven-io-junit/) | 搭建标准 Maven 工程，实现 UTF-8 任务文件导入与可复跑 JUnit 5 断言 |
+
+### 第四篇 · Spring Boot 后端工程实战（第 13–20 章，预计 14–18 天）
+> 解决「如何从零写出一个可连库、有契约、抗并发、能测试、易排查、可回滚的真实后端服务」。
+
+| 章号 | 章节标题 | 学完产出的硬结果 |
+| :-: | --- | --- |
+| 第 13 章 | [第一个 Web 服务：Spring Boot 与 MyBatis](/blog/posts/java-roadmap-13-springboot-mybatis/) | 跨过 HTTP/SQL/Docker 门槛，跑通 `task-center` 增删改查与事务回滚 |
+| 第 14 章 | [Spring 核心原理：IoC 容器、生命周期与 AOP 事务](/blog/posts/java-roadmap-14-spring-core-ioc-aop/) | 吃透依赖注入、动态代理自调用失效与独立事务操作日志 |
+| 第 15 章 | [Web 接口契约：Spring MVC、参数校验与 OpenAPI / RestClient](/blog/posts/java-roadmap-15-spring-mvc-contract/) | 统一 DTO/错误码/Long 精度/时区契约，接入 OpenAPI 调试与外部 HTTP 调用 |
+| 第 16 章 | [数据库进阶：MySQL 索引、事务隔离与慢 SQL 优化](/blog/posts/java-roadmap-16-mysql-index-transaction/) | 在十万行实验表上用 `EXPLAIN` 量化验证联合索引、覆盖索引与游标分页 |
+| 第 17 章 | [认证、授权与接口安全：JWT、Spring Security 与 RBAC](/blog/posts/java-roadmap-17-auth-and-security/) | 落地四表 RBAC、JWT 鉴权过滤器、数据归属防越权与 401/403 边界 |
+| 第 18 章 | [自动化测试体系：JUnit 5、Mockito 与 Testcontainers](/blog/posts/java-roadmap-18-testing-junit-mockito/) | 搭建单测、MVC 切片测试与真实 MySQL 容器集成测试三层防线 |
+| 第 19 章 | [缓存与异步架构：Redis、分布式锁与 Outbox](/blog/posts/java-roadmap-19-redis-cache-async/) | 处理穿透/击穿/雪崩、Redis 原子锁、有限线程池导出与持久化 Outbox |
+| 第 20 章 | [生产交付与线上排查：容器化、日志与回滚](/blog/posts/java-roadmap-20-deploy-and-troubleshoot/) | 多阶段打包、探活就绪、Nginx 代理、`traceId` 日志与 `jstack/jmap/Arthas` 排障 |
+
+### 第五篇 · 综合实战与独立交付（第 21–22 章，预计 7–10 天）
+> 检验标准：从「跟着教材写完」跃迁为「拿到一份新需求，独立设计并交付生产级服务」。
+
+| 章号 | 章节标题 | 学完产出的硬结果 |
+| :-: | --- | --- |
+| 第 21 章 | [毕业项目：任务工单系统](/blog/posts/java-roadmap-21-graduation-workorder/) | 交付 6 张表 + 状态机 + 并发抢单 + 审计通知的工单服务，通过 25 条验收 |
+| 第 22 章 | [独立实战挑战：从零设计设备借还系统](/blog/posts/java-roadmap-22-independent-project/) | 脱离参考代码，按 4 轮里程碑独立建模、并发防超借并交付 12 条硬验收 |
+
+### 第六篇 · 进阶选修专题（第 23–24 章，预计 3–4 天）
+> 面向中高级后端成长与现代 AI 工程化落地。
+
+| 章号 | 章节标题 | 学完产出的硬结果 |
+| :-: | --- | --- |
+| 第 23 章 | [JVM 内存模型、G1/ZGC 调优与 OOM 排查](/blog/posts/java-roadmap-23-jvm-memory-gc/) | 复现可控 Heap OOM、读懂 GC 日志与容器内存配额红线、掌握三步排查法 |
+| 第 24 章 | [Spring Boot 接入大模型网关与 Tool Calling Agent](/blog/posts/java-roadmap-24-spring-ai-agent/) | 落地多 Key 冷却网关、ReAct 多步工具循环、人工确认门禁、SSE 与确定性单测 |
+
+### 附录 · 横向速查手册
+| 编号 | 标题 | 定位说明 |
+| :-: | --- | --- |
+| 附录 | [Java 与 Spring Boot 全书速查手册（含 JPA 对照）](/blog/posts/java-roadmap-appendix-quick-reference/) | 16 节横向复习与面试速查；数据层附 Spring Data JPA 对照示例，与主线 MyBatis 互补 |
+
+---
+
+## 五、全套配套实验包使用指南（`labs.tar.gz`）
+
+全书配备可离线下载并直接编译运行的实验源码包：[下载全套实验源码与验收脚本](/blog/java-roadmap/labs.tar.gz)。实验按两大阶段组织，保证你在任何一章卡壳时都能直接打开对应阶段的可运行代码对照排查。
+
+### 阶段 A：用一块内存任务板串起第 07–12 章（零数据库）
+
+解压后进入 `java-roadmap-labs/task-board`（纯 JDK 21 即可运行）：
+
+| 章节与核心问题 | 在 `task-board` 目录运行 | 过关现象 |
+| --- | --- | --- |
+| [第 07 章：谁负责拒绝重复登记](/blog/posts/java-roadmap-07-interface-abstract/) | `java TaskStoreLab.java` | 删掉防重判断能看到检查失败，恢复后通过 |
+| [第 08 章：换成 Map 会覆盖旧标题吗](/blog/posts/java-roadmap-08-collections/) | 补好 Map 实现后重跑，再执行 `java TaskBoardLab.java` | 两种存储均通过，完成后旧快照仍显示待办 |
+| [第 09 章：编号冲突与输入错误如何区分](/blog/posts/java-roadmap-09-exception-generics/) | 改完异常类后重跑 `java TaskBoardLab.java` | 调用方能取到冲突编号，失败后内存数据完整 |
+| [第 10 章：统计高优先级待办周报](/blog/posts/java-roadmap-10-lambda-stream/) | `javac -encoding UTF-8 TaskBoardLab.java TaskReportLab.java && java TaskReportLab` | 循环与 Stream 结果一致，边界空集处理正确 |
+| [第 11 章：双人同时完成会重复发奖吗](/blog/posts/java-roadmap-11-thread-basics/#两个人同时完成一条任务) | `java CompleteRace.java` | 竞态轮出现 2 次成功，加锁修复后严格为 1 次 |
+
+完成后进入同级 `task-import` 目录执行 `mvn test`，验证 [第 12 章的 Maven 文件导入与 JUnit 单元测试](/blog/posts/java-roadmap-12-maven-io-junit/)。
+
+### 从任务到工单
+
+进入第四、五篇（第 13–21 章）后，在解压出的 `java-roadmap-labs` 根目录准备统一的本地 MySQL（`13306` 端口）与 Redis（`16379` 端口）。启动 Docker，确认 `mvn -v` 为 JDK 21 且本机装有 Node.js 22+，在 Git Bash / Bash 中运行：
+
+```bash
+node setup.mjs
+set -a
+source .env
+set +a
+docker compose up -d --wait mysql redis
+```
+
+> 首次运行 `node setup.mjs` 会生成本机随机口令 `.env`（切勿提交进 Git）；新开终端后重新加载 `.env` 即可。
+
+| 教材章节 | 对应实验工程 | 先自己思考再核对的问题 |
+| --- | --- | --- |
+| [第 13 章](/blog/posts/java-roadmap-13-springboot-mybatis/) | `task-center` | 更新 SQL 已经成功执行了，为什么抛异常后库里仍是未完成？ |
+| [第 14 章](/blog/posts/java-roadmap-14-spring-core-ioc-aop/) | `labs/13-proxy` | 同类内部 `this.method()` 与经代理调用，为什么事务行为不同？ |
+| [第 15 章](/blog/posts/java-roadmap-15-spring-mvc-contract/) | `task-mvc` | 给创建请求新增截止时间与工时校验，旧客户端只传标题会怎样？ |
+| [第 16 章](/blog/posts/java-roadmap-16-mysql-index-transaction/) | `plan.sql` | 十万行样本表加联合索引前后，`EXPLAIN` 的 `type/rows/Extra` 变了什么？ |
+| [第 17–19 章](/blog/posts/java-roadmap-17-auth-and-security/) | `task-api` | Redis 缓存已经命中了任务对象，为什么依然必须校验归属人？ |
+| [第 20 章](/blog/posts/java-roadmap-20-deploy-and-troubleshoot/) | `docker compose` + `check.mjs tasks` | 从 `v2` 镜像回退到 `v1` 时，已存在的数据库表与数据还能兼容吗？ |
+| [第 21 章](/blog/posts/java-roadmap-21-graduation-workorder/) | `workorder` + `check.mjs orders` | 多人同时抢同一张工单，除 HTTP 状态码外还必须核对哪三处数据？ |
+
+---
+
+## 六、如何高效读完这本教材（三条防弃坑心法）
+
+1. **大章走「两轮读法」，绝不死磕到底**：第 14、15、18、19 章内容极厚（含底层原理与高阶扩展）。每一篇开头都标出了「**首轮必读核心节**」与「**二刷深入节**」——第一遍先跟着把主实验跑绿、搞清主干链路就立刻进下一章，做完第 21 章毕业项目后再回头二刷细节。
+2. **用 Flyway 管理你的数据库演进**：主工程 `task-center` 演进时，`V1` 建任务表（第 13 章）、`V2` 扩元数据（第 15 章）、`V3` 建索引（第 16 章）、`V4` 加用户与归属（第 17 章）、`V5` 加导出任务表（第 19 章）；接入 Flyway 后务必关闭 `spring.sql.init.mode=always`。第 21 章工单项目新建独立库从自己的 `V1` 起步。
+3. **每章留一条「踩坑与自检记录」**：先写预期输出再敲命令，遇到预期不符把报错和根因记成 4 行笔记；学完每章还可在 [Java 专项练习](/blog/solutions/tracks/java/) 按主题加练巩固。
+
+---
+
+> **配套路线与站内工具** · [SQL 数据库路线](/blog/posts/sql-roadmap-00-overview/) · [Docker 容器路线](/blog/posts/docker-roadmap-00-overview/) · [RuoYi 企业源码拆解](/blog/posts/ruoyi-roadmap-00-overview/) · [C 端 Java 交互练习](https://haolo.cloud/learn/java) · [SM-2 速查卡](https://haolo.cloud/tools/flashcards)
+>
+> **教材导航**：[路线合集](/blog/java-roadmap/) · [下一章：第 01 章 · 开发环境、JDK/JVM 原理与第一个程序 →](/blog/posts/java-roadmap-01-env-and-hello/)

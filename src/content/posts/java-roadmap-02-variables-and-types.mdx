@@ -1,19 +1,23 @@
 ---
-title: 'Java 阶段二：变量、数据类型与类型系统'
+title: '第 02 章 · 变量、数据类型与类型系统'
 published: 2026-09-02T14:00:00+08:00
-description: 'Java 的 8 种基本类型、包装类、自动装箱、类型转换、var 推断、字符串不可变性，一篇对照 JS 讲清楚。'
+updated: 2026-12-22
+description: '系统掌握 Java 静态强类型系统：8 种基本类型与取值边界、整数溢出与 BigDecimal 金额计算、类型转换、包装类与自动装箱缓存陷阱、var 推断，以及不可变字符串与 equals 比较。'
 tags: [Java, 数据类型, 变量, 类型系统]
 category: Java学习路线
 draft: false
 ---
 
-> **本章任务 · 为任务挑类型**
->
-> 在 jshell 保存 `3_000_000_000L`、优先级和标题。比较两个内容相同的字符串。
->
-> **过关** · ID 原样输出，能解释为何比较标题用 equals、将长整数 ID 发给 JS 时用字符串。 [继续 03 任务验收计分](/blog/posts/java-roadmap-03-operators-and-control-flow/)
+> **教材学习卡 · 第一篇：Java 语言基础（2/4）**
+> - **先修要求**：完成 [第 01 章](/blog/posts/java-roadmap-01-env-and-hello/)，能正常使用 `javac` / `java` 或 `jshell`。
+> - **预计学时**：1.5–2 小时。
+> - **本章目标**：① 准确选用 8 种基本类型并避开 `int` 溢出与浮点误差；② 理解自动装箱拆箱与 `Integer` 缓存陷阱；③ 讲清 `String` 不可变性与 `equals` vs `==` 的本质差异。
+> - **本章实验与过关**：在 `jshell` 中保存 `3_000_000_000L`、优先级和标题，比较两个内容相同但不同方式构造的字符串；长整数 ID 原样输出且能解释发往前端 JSON 时为何建议序列化为字符串。
 
-JS 里 `let x = 1` 一句就完事，`x` 可以是数字下一秒变字符串也没人管。Java 完全反过来：**先声明类型，再赋值，从此这个变量只能是这个类型**。这个阶段把所有类型相关的东西一次讲完。
+Java 是一门**静态强类型语言**：每个变量在声明时都必须确定类型，编译期就会严格拦截不兼容的赋值与运算，把大量低级错误挡在上线之前。本章把日常开发会遇到的全部类型规则与高频陷阱一次讲透。
+
+> [!TIP]
+> **如果你有前端 JS/TS 背景**：Java 的 `int`/`long`/`double` 将数字按位宽与定点/浮点拆开管理，`boolean` 没有 truthy/falsy 隐式转换，`final` 对应 `const`（对引用类型同样只锁引用不锁内部字段）。
 
 ## 变量声明的基本形式
 
@@ -350,7 +354,7 @@ String.join("-", "a","b","c");  // "a-b-c"
 
 ## 数组快速一瞥
 
-数组的详细用法放在阶段四，这里先见一面：
+数组的详细用法放在第 04 章，这里先见一面：
 
 ```java
 int[] nums = new int[5];          // 长度 5，全是 0
@@ -361,7 +365,7 @@ nums.length;      // 5，注意 length 是**字段**不是方法
 nums[0] = 10;     // 索引访问
 ```
 
-数组长度**固定不变**，想要动态数组用 `ArrayList`（阶段八讲）。
+数组长度**固定不变**，想要动态数组用 `ArrayList`（第 08 章讲）。
 
 ## 这条链路在真实项目里的位置
 
@@ -449,4 +453,4 @@ sb.toString();
 
 ---
 
-> **路线导航**：[← 上一篇：01 · JDK、JRE、JVM 与第一个程序](/blog/posts/java-roadmap-01-env-and-hello/) · [Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一篇：03 · 运算符与流程控制 →](/blog/posts/java-roadmap-03-operators-and-control-flow/)
+> **教材导航**：[← 上一章：第 01 章 · 开发环境、JDK/JVM 原理与第一个程序](/blog/posts/java-roadmap-01-env-and-hello/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 03 章 · 运算符与流程控制 →](/blog/posts/java-roadmap-03-operators-and-control-flow/)

@@ -1,30 +1,24 @@
 ---
-title: "附录 · Java 全面精通速成（16 章）"
+title: '附录 · Java 与 Spring Boot 全书速查手册（含 JPA 对照）'
 published: 2026-11-12T09:00:00+08:00
-description: "独立速成教程：JDK 21 语言核心、集合与并发、Spring Boot 3 分层与 JPA、Security、测试、配置与缓存异步，16 章覆盖语言核心与 Spring Boot 后端开发。"
-tags: [Java, SpringBoot, 速成教程, 学习路线]
+updated: 2026-12-22
+description: '全书横向复习与面试速查手册：16 节浓缩 JDK 21 语言核心、集合并发、Spring Boot 3 分层、Spring Data JPA 对照示例、安全测试与缓存异步，与主线 MyBatis 教材互补。'
+tags: [Java, SpringBoot, 速查手册, JPA, 学习路线]
 category: Java学习路线
 draft: false
 ---
 
-> [!NOTE]
-> 这是一份**独立速成教程**，不依赖前面的编号顺序：16 章覆盖「语言核心 → Spring Boot 后端开发」。
-> 说明：原文总览里的第三部分（17–20 章：生产环境与精通）未包含在本篇中，这部分请接着看主线的 [19 部署与排查](/blog/posts/java-roadmap-19-deploy-and-troubleshoot/) 与 [20 毕业项目](/blog/posts/java-roadmap-20-graduation-workorder/)。
-> 把这篇当速查，遇到问题按下表找主题。示例基于 JDK 21 与 Spring Boot 3，MVC 片段使用各节给出的项目上下文。做主线工单项目时继续沿用 MyBatis，阅读本篇 JPA 段时另建实验项目。
+> **附录使用指南（16 节 · 横向速查与 JPA 对照）**
+> - **与正文章节的关系**：本附录放在全书最末，**不按正文章节号递增**，专供学完前五篇后做**横向复习、面试速查**以及对比学习 **Spring Data JPA**（主线第 13–21 章采用原生 MyBatis，本附录第 12 节提供 JPA 对照，两者互不冲突；想动手练 JPA 请另建独立空工程）。
+> - **系统从零学习请回到**：[卷首导读与全书目录](/blog/posts/java-roadmap-00-overview/) · [第 01 章起步](/blog/posts/java-roadmap-01-env-and-hello/) · [第 21 章工单毕业项目](/blog/posts/java-roadmap-21-graduation-workorder/) · [第 22 章独立挑战](/blog/posts/java-roadmap-22-independent-project/)。
 
-需要从头动手时，回到 [Java 路线总览](/blog/posts/java-roadmap-00-overview/)。需要检验独立交付能力时，打开 [独立项目挑战](/blog/posts/java-roadmap-22-independent-project/)。
+## 速查总目录
 
-> [!TIP]
-> **速查使用说明（16 章 · 4.3 万字工具书）**
-> 本篇为独立横向速成与面试速查手册：**1~8 章**覆盖 Java 核心语法、集合、并发与测试，**9~16 章**覆盖 Spring Boot、JPA、安全与运维；建议按右侧目录跳转查阅，系统跟做请回到 [主线总览](/blog/posts/java-roadmap-00-overview/)。
-
-## 学习路线总览
-
-| 部分 | 内容 | 章节 |
-| --- | --- | --- |
-| 第一部分 | Java 语言核心 | 1-8 |
-| 第二部分 | Spring Boot 后端开发 | 9-16 |
-| 第三部分 | 生产环境与精通（本篇未收录，见主线 19–20） | 17-20 |
+| 模块 | 覆盖内容 | 速查节号 | 对应教材主线 |
+| --- | --- | :-: | --- |
+| 第一部分 | Java 21 语言核心（语法、OOP、集合泛型、Stream、异常、I/O、并发、Maven） | 1–8 | [第 01–12 章](/blog/posts/java-roadmap-01-env-and-hello/) |
+| 第二部分 | Spring Boot 3 后端开发（REST、DI、校验、Spring Data JPA、Security、测试、配置、缓存异步） | 9–16 | [第 13–19 章](/blog/posts/java-roadmap-13-springboot-mybatis/) |
+| 生产交付与实战 | 容器部署排查、六表工单、设备借还挑战、JVM 调优与 AI Agent | 见正文 | [第 20–24 章](/blog/posts/java-roadmap-20-deploy-and-troubleshoot/) |
 
 ## 环境准备
 
@@ -1721,3 +1715,7 @@ class BillingListener {
 ---
 
 > 回到主线：[Java 学习路线总览](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/)
+
+---
+
+> **教材导航**：[← 上一章：第 24 章 · Spring Boot 接入大模型网关与 Tool Calling Agent](/blog/posts/java-roadmap-24-spring-ai-agent/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/)

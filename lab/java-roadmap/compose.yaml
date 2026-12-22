@@ -1,0 +1,68 @@
+name: java-roadmap-labs
+x-backend: &backend
+  depends_on:
+    mysql:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8081/actuator/health/readiness"]
+    interval: 3s
+    timeout: 3s
+    retries: 35
+  environment: &runtime
+    SPRING_PROFILES_ACTIVE: dev
+    SERVER_ADDRESS: 0.0.0.0
+    DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+    SPRING_DATA_REDIS_HOST: redis
+    SPRING_DATA_REDIS_PORT: 6379
+    REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+    JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_DATABASE: taskcenter
+      MYSQL_USER: demo
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    ports: ["127.0.0.1:13306:3306"]
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./init.sql:/docker-entrypoint-initdb.d/01-labs.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql -h127.0.0.1 -udemo workorder -e 'SELECT 1'"]
+      interval: 3s
+      timeout: 4s
+      retries: 35
+  redis:
+    image: redis:7-alpine
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}", "--save", "", "--appendonly", "no"]
+    ports: ["127.0.0.1:16379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+  task-api:
+    <<: *backend
+    profiles: [tasks]
+    image: java-roadmap-task:${LAB_TAG:-v1}
+    build: ./task-api
+    environment:
+      <<: *runtime
+      DB_URL: jdbc:mysql://mysql:3306/task_api
+    ports: ["127.0.0.1:18081:8081"]
+  workorder:
+    <<: *backend
+    profiles: [orders]
+    image: java-roadmap-order:${LAB_TAG:-v1}
+    build: ./workorder
+    environment:
+      <<: *runtime
+      DB_URL: jdbc:mysql://mysql:3306/workorder
+    ports: ["127.0.0.1:18082:8081"]
+volumes:
+  mysql-data:
