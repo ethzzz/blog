@@ -4,14 +4,30 @@ import { PROJECT_GROUP } from "@constants/roadmap-modules";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import { getPostUrlBySlug, url } from "@utils/url-utils";
 
-const project = PROJECT_GROUP.modules.find((entry) => entry.url === "/ai-workflow/")!;
-const posts = (await getCollection("posts", ({data}) =>
-	data.category === project.category && (!import.meta.env.PROD || !data.draft),
-)).sort((a,b) => a.slug.localeCompare(b.slug));
-const overview = posts.find(post => post.slug.endsWith("-00-overview"));
+const project = PROJECT_GROUP.modules.find(
+	(entry) => entry.url === "/ai-workflow/",
+);
+if (!project) throw new Error("缺少 AI 工作流项目配置");
+const posts = (
+	await getCollection(
+		"posts",
+		({ data }) =>
+			data.category === project.category &&
+			(!import.meta.env.PROD || !data.draft),
+	)
+).sort((a, b) => a.slug.localeCompare(b.slug));
+const overview = posts.find((post) => post.slug.endsWith("-00-overview"));
 const tracks = [
-	{title:"后端系列", name:"Spring Boot · MySQL · Redis", prefix:"ai-workflow-be-"},
-	{title:"前端系列", name:"React · TypeScript · React Flow", prefix:"ai-workflow-fe-"},
+	{
+		title: "后端系列",
+		name: "Spring Boot · MySQL · Redis",
+		prefix: "ai-workflow-be-",
+	},
+	{
+		title: "前端系列",
+		name: "React · TypeScript · React Flow",
+		prefix: "ai-workflow-fe-",
+	},
 ];
 ---
 <MainGridLayout title={project.title}>

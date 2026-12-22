@@ -28,13 +28,7 @@ export const GET: APIRoute = () => {
 	const root = resolve("lab");
 	const archive = execFileSync(
 		"tar",
-		[
-			"-czf",
-			"-",
-			"-C",
-			root,
-			...files.map((file) => `ai-workflow/${file}`),
-		],
+		["-czf", "-", "-C", root, ...files.map((file) => `ai-workflow/${file}`)],
 		{
 			maxBuffer: 4 * 1024 * 1024,
 		},
