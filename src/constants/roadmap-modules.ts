@@ -216,6 +216,16 @@ export const PROJECT_GROUP: RoadmapGroup = {
 	name: "项目实践",
 	modules: [
 		{
+			title: "AI 工作流自动化平台",
+			abbr: "流",
+			desc: "用 React Flow 编排工单分流和并行查询，基于 Spring Boot 执行 DAG，支持节点调试、版本回看和失败续跑。",
+			url: "/ai-workflow/",
+			category: "AI工作流实战",
+			slugPrefix: "ai-workflow-",
+			chips: ["React Flow", "Spring Boot", "WebSocket"],
+			badge: "前后端双系列",
+		},
+		{
 			title: "模型网关实战",
 			abbr: "GW",
 			desc: "前后端双系列做企业级 AI 模型网关：后端覆盖零依赖 Node 24、双协议代理、智能调度与成本审计，前端覆盖 React 19 控制台与 A/B 回归评测台。",

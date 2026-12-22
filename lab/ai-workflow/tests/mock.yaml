@@ -1,0 +1,13 @@
+services:
+  stub:
+    image: node:24-bookworm-slim
+    volumes:
+      - ./tests/stub.mjs:/stub.mjs:ro
+    command: ["node", "/stub.mjs"]
+  app:
+    environment:
+      MODEL_NAME: contract-test
+      MODEL_API_KEY: local-sample-only
+      MODEL_BASE_URL: http://stub:9000/v1
+      LOOKUP_URL: http://stub:9000/lookup
+      FLOW_ACCESS_KEY: local-contract-test-only-2026

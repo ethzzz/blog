@@ -1,0 +1,47 @@
+---
+import { getCollection } from "astro:content";
+import { PROJECT_GROUP } from "@constants/roadmap-modules";
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { getPostUrlBySlug, url } from "@utils/url-utils";
+
+const project = PROJECT_GROUP.modules.find((entry) => entry.url === "/ai-workflow/")!;
+const posts = (await getCollection("posts", ({data}) =>
+	data.category === project.category && (!import.meta.env.PROD || !data.draft),
+)).sort((a,b) => a.slug.localeCompare(b.slug));
+const overview = posts.find(post => post.slug.endsWith("-00-overview"));
+const tracks = [
+	{title:"后端系列", name:"Spring Boot · MySQL · Redis", prefix:"ai-workflow-be-"},
+	{title:"前端系列", name:"React · TypeScript · React Flow", prefix:"ai-workflow-fe-"},
+];
+---
+<MainGridLayout title={project.title}>
+	<div class="onload-animation">
+		<header class="mb-6">
+			<a href={url("/projects/")} class="link text-sm text-[var(--primary)]">项目实践</a>
+			<h1 class="text-3xl font-bold text-90 mt-2 mb-2">{project.title}</h1>
+			<p class="text-75">从客服工单分流到并行服务查询，跟着 {posts.length} 篇实战搭出一套可运行、可调试的工作流平台。</p>
+			<div class="flex flex-wrap gap-4 mt-4">
+				<a href="https://haolo.cloud/ai-workflow/" target="_blank" rel="noopener noreferrer" class="link text-[var(--primary)]">打开 Flowdesk 在线演练</a>
+				<a href={url("/ai-workflow/source.tar.gz")} class="link text-[var(--primary)]" data-no-swup download="ai-workflow.tar.gz">下载完整 Docker 源码</a>
+			</div>
+		</header>
+		{overview && <a href={getPostUrlBySlug(overview.slug)} class="block card-base card-shadow p-6 mb-6 hover:shadow-lg transition-all">
+			<h2 class="text-xl font-bold text-90 mb-2">{overview.data.title}</h2>
+			<p class="text-sm text-75">{overview.data.description}</p>
+		</a>}
+		<div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+			{tracks.map(track => <section>
+				<h2 class="text-lg font-bold text-90 mb-1">{track.title}</h2>
+				<p class="text-sm text-75 mb-4">{track.name}</p>
+				<ol class="space-y-3">
+					{posts.filter(post => post.slug.startsWith(track.prefix)).map(post =>
+						<li><a class="block card-base card-shadow p-5 hover:shadow-lg transition-all group" href={getPostUrlBySlug(post.slug)}>
+							<h3 class="font-bold text-90 group-hover:text-[var(--primary)] mb-2">{post.data.title}</h3>
+							<p class="text-sm text-75">{post.data.description}</p>
+						</a></li>
+					)}
+				</ol>
+			</section>)}
+		</div>
+	</div>
+</MainGridLayout>
