@@ -216,6 +216,16 @@ export const PROJECT_GROUP: RoadmapGroup = {
 	name: "项目实践",
 	modules: [
 		{
+			title: "AI 智能数据分析平台",
+			abbr: "BI",
+			desc: "基于 37,950 笔模拟电商订单搭建智能问数平台，覆盖受控 Text2SQL、多轮追问、城市降幅拆解与可视化看板。",
+			url: "/ai-bi/",
+			category: "AI智能数据分析实战",
+			slugPrefix: "ai-bi-",
+			chips: ["Spring AI", "pgvector", "ECharts"],
+			badge: "前后端双系列",
+		},
+		{
 			title: "AI 工作流自动化平台",
 			abbr: "流",
 			desc: "React Flow + Spring Boot 混合编排平台：覆盖 DAG 并行/分支调度、版本回看、失败续跑，以及嵌套 Agent 节点与人工审批挂起续跑。",

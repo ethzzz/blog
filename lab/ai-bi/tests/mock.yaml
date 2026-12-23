@@ -1,0 +1,12 @@
+services:
+  stub:
+    image: node:24-bookworm-slim
+    volumes: ["./tests/stub.mjs:/stub.mjs:ro"]
+    command: ["node","/stub.mjs"]
+  app:
+    image: prism-bi:local
+    environment:
+      MODEL_NAME: contract-test
+      MODEL_BASE_URL: http://stub:9100/v1
+      MODEL_API_KEY: example-test-token
+      BI_ACCESS_KEY: local-contract-key-for-test
