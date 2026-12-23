@@ -216,6 +216,16 @@ export const PROJECT_GROUP: RoadmapGroup = {
 	name: "项目实践",
 	modules: [
 		{
+			title: "AI 电商智能客服平台",
+			abbr: "Care",
+			desc: "在消费者端查询物流、申请退款，在客服工作台接管对话，在管理后台审核售后。配套 24 笔模拟订单、Spring AI 只读工具、pgvector 知识库和 RabbitMQ 退款任务。",
+			url: "/ai-support/",
+			category: "AI电商智能客服实战",
+			slugPrefix: "ai-support-",
+			chips: ["React 19", "Spring AI", "pgvector", "RabbitMQ", "Docker"],
+			badge: "三端联动",
+		},
+		{
 			title: "AgentStudio 多 Agent 协同系统",
 			abbr: "Multi",
 			desc: "Spring Boot 3 + React 19 多 Agent 深度研究与协同交付平台：后端覆盖任务规划闸门、子 Agent 上下文隔离、版本化共享黑板、Critic 反思熔断与分角色评测，前端覆盖多泳道并发流、单节点接管与证据溯源 Diff。",

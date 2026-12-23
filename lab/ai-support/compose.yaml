@@ -1,0 +1,87 @@
+name: qiji
+services:
+  mysql:
+    image: mysql:8.4
+    command: ["--performance-schema=OFF","--innodb-buffer-pool-size=64M","--max-connections=24"]
+    environment:
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      MYSQL_DATABASE: care
+      MYSQL_USER: care
+      MYSQL_PASSWORD: "${MYSQL_PASS:-local-mysql}"
+    volumes: ["orders:/var/lib/mysql"]
+    healthcheck:
+      test: ["CMD-SHELL","MYSQL_PWD=$$MYSQL_PASSWORD mysql -h 127.0.0.1 -u care care -e 'SELECT 1'"]
+      interval: 5s
+      timeout: 4s
+      retries: 36
+    restart: unless-stopped
+  pg:
+    image: pgvector/pgvector:pg16
+    command: ["postgres","-c","shared_buffers=32MB","-c","max_connections=20","-c","work_mem=2MB"]
+    environment:
+      POSTGRES_DB: care
+      POSTGRES_PASSWORD: "${PG_PASS:-local-pg}"
+      KB_PASS: "${KB_PASS:-local-kb}"
+    volumes:
+      - kb:/var/lib/postgresql/data
+      - ./data/kb.sql:/docker-entrypoint-initdb.d/01.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL","PGPASSWORD=$$KB_PASS psql -h 127.0.0.1 -U reader -d care -c 'SELECT 1 FROM knowledge LIMIT 1'"]
+      interval: 4s
+      retries: 36
+    restart: unless-stopped
+  rabbit:
+    image: rabbitmq:4-alpine
+    hostname: rabbit
+    environment:
+      RABBITMQ_DEFAULT_USER: care
+      RABBITMQ_DEFAULT_PASS: "${MQ_PASS:-local-mq}"
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 2:2 +A 4"
+    volumes: ["queue:/var/lib/rabbitmq"]
+    healthcheck:
+      test: ["CMD","rabbitmq-diagnostics","-q","ping"]
+      interval: 6s
+      timeout: 6s
+      retries: 30
+    restart: unless-stopped
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server","--maxmemory","24mb","--maxmemory-policy","allkeys-lru","--save",""]
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 4s
+      retries: 20
+    restart: unless-stopped
+  app:
+    image: qiji-care:local
+    build: .
+    depends_on:
+      mysql: {condition: service_healthy}
+      pg: {condition: service_healthy}
+      rabbit: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    environment:
+      JAVA_TOOL_OPTIONS: "-XX:ActiveProcessorCount=2 -XX:MaxRAMPercentage=52"
+      SPRING_DATASOURCE_PASSWORD: "${MYSQL_PASS:-local-mysql}"
+      KB_PASS: "${KB_PASS:-local-kb}"
+      SPRING_RABBITMQ_PASSWORD: "${MQ_PASS:-local-mq}"
+      MODEL_BASE_URL: "${MODEL_BASE_URL:-}"
+      MODEL_NAME: "${MODEL_NAME:-}"
+      MODEL_API_KEY: "${MODEL_API_KEY:-}"
+      BUYER_KEY: "${BUYER_KEY:-}"
+      AGENT_KEY: "${AGENT_KEY:-}"
+      ADMIN_KEY: "${ADMIN_KEY:-}"
+    ports: ["127.0.0.1:${CARE_PORT:-8798}:8080"]
+    mem_limit: 448m
+    read_only: true
+    tmpfs: ["/tmp"]
+    healthcheck:
+      test: ["CMD","wget","-q","-O","/dev/null","http://127.0.0.1:8080/api/health"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+    restart: unless-stopped
+volumes:
+  orders:
+  kb:
+  queue:

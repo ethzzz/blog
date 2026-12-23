@@ -1,0 +1,26 @@
+{
+  "name": "qiji-care",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "@ant-design/icons": "^6.1.0",
+    "@tanstack/react-query": "^5.90.0",
+    "antd": "^6.1.0",
+    "lucide-react": "^0.562.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zustand": "^5.0.9"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.2",
+    "@types/react-dom": "19.2.2",
+    "typescript": "5.9.3",
+    "vite": "8.4.0",
+    "tailwindcss": "^4.1.17",
+    "@tailwindcss/vite": "^4.1.17"
+  }
+}

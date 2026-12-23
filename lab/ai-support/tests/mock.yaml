@@ -1,0 +1,13 @@
+services:
+  stub:
+    image: node:24-bookworm-slim
+    volumes: ["./tests/stub.mjs:/stub.mjs:ro"]
+    command: ["node","/stub.mjs"]
+  app:
+    environment:
+      MODEL_NAME: qiji-test
+      MODEL_BASE_URL: http://stub:9100/v1
+      MODEL_API_KEY: local-test-only
+      BUYER_KEY: test-only-private-access-buyer
+      AGENT_KEY: test-only-private-access-agent
+      ADMIN_KEY: test-only-private-access-admin

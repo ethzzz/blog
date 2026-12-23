@@ -1,0 +1,87 @@
+---
+import { getCollection } from "astro:content";
+import { PROJECT_GROUP } from "@constants/roadmap-modules";
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { getPostUrlBySlug, url } from "@utils/url-utils";
+
+const project = PROJECT_GROUP.modules.find(
+	(entry) => entry.url === "/ai-support/",
+);
+if (!project) throw new Error("缺少 AI 电商智能客服项目配置");
+const posts = (
+	await getCollection(
+		"posts",
+		({ data }) =>
+			data.category === project.category &&
+			(!import.meta.env.PROD || !data.draft),
+	)
+).sort((a, b) => a.slug.localeCompare(b.slug));
+const overview = posts.find((post) => post.slug.endsWith("-00-overview"));
+const opsPosts = posts.filter((post) =>
+	post.slug.startsWith("ai-support-ops-"),
+);
+const tracks = [
+	{
+		title: "后端系列",
+		name: "Java 21 · Spring AI · MySQL · pgvector",
+		prefix: "ai-support-be-",
+	},
+	{
+		title: "前端系列",
+		name: "React 19 · TypeScript · Ant Design · WebSocket",
+		prefix: "ai-support-fe-",
+	},
+];
+---
+<MainGridLayout title={project.title}>
+	<div class="onload-animation">
+		<header class="mb-6">
+			<a href={url("/projects/")} class="link text-sm text-[var(--primary)]">项目实践</a>
+			<h1 class="text-3xl font-bold text-90 mt-2 mb-2">{project.title}</h1>
+			<p class="text-75">在同一浏览器打开三个标签页，用 24 笔模拟订单练习查物流、转人工、审核退款与评价。共 {posts.length} 篇，含前端、后端和部署验收。</p>
+			<div class="flex flex-wrap gap-4 mt-4">
+				<a href="https://haolo.cloud/ai-support/" target="_blank" rel="noopener noreferrer" class="link text-[var(--primary)]">打开消费者端</a>
+				<a href="https://haolo.cloud/ai-support/#agent" target="_blank" rel="noopener noreferrer" class="link text-[var(--primary)]">客服工作台</a>
+				<a href="https://haolo.cloud/ai-support/#admin" target="_blank" rel="noopener noreferrer" class="link text-[var(--primary)]">管理后台</a>
+				<a href={url("/ai-support/source.tar.gz")} class="link text-[var(--primary)]" data-no-swup download="ai-support.tar.gz">下载源码、模拟数据和 Docker 配置</a>
+			</div>
+		</header>
+		{overview && <a href={getPostUrlBySlug(overview.slug)} class="block card-base card-shadow p-6 mb-6 hover:shadow-lg transition-all">
+			<h2 class="text-xl font-bold text-90 mb-2">{overview.data.title}</h2>
+			<p class="text-sm text-75">{overview.data.description}</p>
+		</a>}
+		<div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+			{tracks.map(track => <section>
+				<h2 class="text-lg font-bold text-90 mb-1">{track.title}</h2>
+				<p class="text-sm text-75 mb-4">{track.name}</p>
+				<ol class="space-y-3">
+					{posts.filter(post => post.slug.startsWith(track.prefix)).map(post =>
+						<li><a class="block card-base card-shadow p-5 hover:shadow-lg transition-all group" href={getPostUrlBySlug(post.slug)}>
+							<h3 class="font-bold text-90 group-hover:text-[var(--primary)] mb-2">{post.data.title}</h3>
+							<p class="text-sm text-75">{post.data.description}</p>
+						</a></li>
+					)}
+				</ol>
+			</section>)}
+		</div>
+		{opsPosts.length > 0 && (
+			<section aria-labelledby="ai-support-iterations" class="mb-8">
+				<div class="flex items-center justify-between mb-3">
+					<h2 id="ai-support-iterations" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						部署与验收
+					</h2>
+					<span class="text-xs text-50">{opsPosts.length} 篇</span>
+				</div>
+				<div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+					{opsPosts.map((post) => (
+						<a href={getPostUrlBySlug(post.slug)} class="block card-base card-shadow p-5 hover:shadow-lg transition-all group">
+							<h3 class="font-bold text-90 group-hover:text-[var(--primary)] mb-2">{post.data.title}</h3>
+							<p class="text-sm text-75">{post.data.description}</p>
+						</a>
+					))}
+				</div>
+			</section>
+		)}
+	</div>
+</MainGridLayout>

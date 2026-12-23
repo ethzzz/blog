@@ -1,0 +1,15 @@
+CREATE TABLE IF NOT EXISTS workspaces (
+  id CHAR(36) PRIMARY KEY,
+  payload JSON NOT NULL,
+  updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX last_edit(updated)
+);
+CREATE TABLE IF NOT EXISTS refund_jobs (
+  job CHAR(36) PRIMARY KEY,
+  space CHAR(36) NOT NULL,
+  ticket VARCHAR(32) NOT NULL,
+  done BOOLEAN DEFAULT FALSE,
+  retry_at DATETIME(3) NOT NULL,
+  INDEX pending(done,retry_at),
+  FOREIGN KEY(space) REFERENCES workspaces(id) ON DELETE CASCADE
+);
