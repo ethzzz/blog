@@ -1,0 +1,173 @@
+---
+import { getCollection } from "astro:content";
+import { PROJECT_GROUP } from "@constants/roadmap-modules";
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { getPostUrlBySlug, url } from "@utils/url-utils";
+
+const module = PROJECT_GROUP.modules.find(
+	(entry) => entry.url === "/agent-desk/",
+);
+const posts = (
+	await getCollection(
+		"posts",
+		({ data }) =>
+			data.category === module?.category &&
+			(!import.meta.env.PROD || !data.draft),
+	)
+).sort((a, b) => a.slug.localeCompare(b.slug));
+const title = module?.title ?? "AgentDesk 自主 Agent 工作台";
+
+const overviewPost = posts.find((post) => post.slug.endsWith("-00-overview"));
+const backendPosts = posts.filter((post) => post.slug.includes("-be-"));
+const frontendPosts = posts.filter((post) => post.slug.includes("-fe-"));
+const iterationPosts = posts.filter((post) =>
+	post.slug.startsWith("agent-desk-iteration-"),
+);
+const totalPosts =
+	backendPosts.length +
+	frontendPosts.length +
+	iterationPosts.length +
+	(overviewPost ? 1 : 0);
+---
+
+<MainGridLayout title={title}>
+	<div class="onload-animation">
+		<header class="mb-6">
+			<a href={url("/projects/")} class="link text-sm text-[var(--primary)]">项目实践</a>
+			<h1 class="text-3xl font-bold text-90 mt-2 mb-2">{title}</h1>
+			<p class="text-75 text-lg">Spring Boot 3 + React 19 · 前后端双系列旗舰 · 共 {totalPosts} 篇</p>
+			<div class="flex flex-wrap gap-4 mt-3 text-sm">
+				<a href={url("/model-gateway/")} class="link text-[var(--primary)]">配套底座：模型网关实战</a>
+				<a href={url("/agent-frontend-roadmap/")} class="link text-[var(--primary)]">前端机制专题：AI Agent 前端实战</a>
+			</div>
+		</header>
+
+		<div class="card-base card-shadow p-5 mb-6 bg-gradient-to-r from-[var(--btn-regular-bg)] to-transparent">
+			<div class="flex items-start gap-4">
+				<div class="flex-shrink-0 w-12 h-12 rounded-lg bg-[var(--primary)] flex items-center justify-center text-white dark:text-black/70 font-bold text-base">
+					Desk
+				</div>
+				<div class="flex-1">
+					<h2 class="text-lg font-bold text-90 mb-1">L3 自主 Agent 全栈闭环 · 讲透做什么、踩什么坑、怎么解与怎么迭代</h2>
+					<p class="text-75 text-sm mb-2">
+						先签好 REST 与 9 类 SSE 事件协议，再按 Spring Boot 后端 5 篇（Runtime/SSE → Checkpoint 挂起审批 → 上下文与记忆 → MCP/沙箱安全 → Trace/Eval 迭代）与 React 19 前端 4 篇（流式状态机 → Message Parts 工具卡片 → 审批纠偏 → Trace/Eval 控制台）完整落地。
+					</p>
+					<div class="flex flex-wrap gap-2 text-xs">
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Java 21 / Spring Boot 3.5</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">React 19 / TypeScript</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">SSE 事件协议</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">HITL 审批续跑</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">MCP Client &amp; 沙箱</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Trajectory Eval</span>
+					</div>
+				</div>
+			</div>
+		</div>
+
+		{overviewPost && (
+			<a href={getPostUrlBySlug(overviewPost.slug)}
+			   class="block card-base card-shadow p-6 mb-6 hover:shadow-lg transition-all group">
+				<div class="flex items-start justify-between gap-4">
+					<div class="flex-1">
+						<div class="flex items-center gap-2 mb-2">
+							<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--primary)] text-white dark:text-black/70">
+								总览与共享事件协议
+							</span>
+						</div>
+						<h2 class="text-xl font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-2">
+							{overviewPost.data.title}
+						</h2>
+						<p class="text-75 text-sm">{overviewPost.data.description}</p>
+					</div>
+				</div>
+			</a>
+		)}
+
+		<div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+			<section aria-labelledby="ad-backend">
+				<div class="flex items-center justify-between mb-3">
+					<h2 id="ad-backend" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						后端系列（Spring Boot Agent Runtime 与治理）
+					</h2>
+					<span class="text-xs text-50">{backendPosts.length} 篇</span>
+				</div>
+				<div class="space-y-3">
+					{backendPosts.map((post, index) => (
+						<a href={getPostUrlBySlug(post.slug)}
+						   class="block card-base card-shadow p-4 hover:shadow-lg transition-all group">
+							<div class="flex items-start gap-3">
+								<div class="flex-shrink-0 w-8 h-8 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-sm group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
+									{index + 1}
+								</div>
+								<div class="flex-1 min-w-0">
+									<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-1">
+										{post.data.title}
+									</h3>
+									<p class="text-75 text-sm line-clamp-2">{post.data.description}</p>
+								</div>
+							</div>
+						</a>
+					))}
+				</div>
+			</section>
+
+			<section aria-labelledby="ad-frontend">
+				<div class="flex items-center justify-between mb-3">
+					<h2 id="ad-frontend" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						前端系列（React 19 流式工作台与调试台）
+					</h2>
+					<span class="text-xs text-50">{frontendPosts.length} 篇</span>
+				</div>
+				<div class="space-y-3">
+					{frontendPosts.map((post, index) => (
+						<a href={getPostUrlBySlug(post.slug)}
+						   class="block card-base card-shadow p-4 hover:shadow-lg transition-all group">
+							<div class="flex items-start gap-3">
+								<div class="flex-shrink-0 w-8 h-8 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-sm group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
+									{index + 1}
+								</div>
+								<div class="flex-1 min-w-0">
+									<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-1">
+										{post.data.title}
+									</h3>
+									<p class="text-75 text-sm line-clamp-2">{post.data.description}</p>
+								</div>
+							</div>
+						</a>
+					))}
+				</div>
+			</section>
+		</div>
+
+		{iterationPosts.length > 0 && (
+			<section aria-labelledby="ad-iterations" class="mb-8">
+				<div class="flex items-center justify-between mb-3">
+					<h2 id="ad-iterations" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						项目迭代
+					</h2>
+					<span class="text-xs text-50">{iterationPosts.length} 篇</span>
+				</div>
+				<div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+					{iterationPosts.map((post) => (
+						<a href={getPostUrlBySlug(post.slug)} class="block card-base card-shadow p-4 hover:shadow-lg transition-all group">
+							<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-1">
+								{post.data.title}
+							</h3>
+							<p class="text-75 text-sm">{post.data.description}</p>
+						</a>
+					))}
+				</div>
+			</section>
+		)}
+
+		<div class="card-base card-shadow p-5 text-sm text-75">
+			<p class="font-bold text-90 mb-2">建议学习顺序与前置衔接</p>
+			<p>
+				先通读总览定好 10 个 REST 端点与 9 类 SSE 事件协议；后端按 01 → 05 用 Java 21 + Spring Boot 3.5 跑通运行时、审批挂起、记忆压缩、MCP 沙箱与 Eval 迭代，前端按 01 → 04 用 React 19 + TypeScript 落地多会话状态机、Message Parts 与 Trace 调试台。模型上游调用通过 <code>X-Agent-Run-Id</code> 直接对接 <a class="link text-[var(--primary)]" href={url("/model-gateway/")}>模型网关实战</a>。
+			</p>
+		</div>
+	</div>
+</MainGridLayout>

@@ -216,6 +216,16 @@ export const PROJECT_GROUP: RoadmapGroup = {
 	name: "项目实践",
 	modules: [
 		{
+			title: "AgentDesk 自主 Agent 工作台",
+			abbr: "Desk",
+			desc: "Spring Boot 3 + React 19 生产级自主 Agent 全栈旗舰：后端覆盖 Runtime/SSE、Checkpoint 审批续跑、上下文压缩、MCP Client/沙箱与 Eval 迭代，前端覆盖多会话状态机、Message Parts、参数审批与 Trace 控制台。",
+			url: "/agent-desk/",
+			category: "AgentDesk全栈实战",
+			slugPrefix: "agent-desk-",
+			chips: ["Spring Boot", "React 19", "MCP", "HITL", "Eval"],
+			badge: "前后端双系列",
+		},
+		{
 			title: "AI 智能数据分析平台",
 			abbr: "BI",
 			desc: "基于 37,950 笔模拟电商订单搭建智能问数平台，覆盖受控 Text2SQL、多轮追问、城市降幅拆解与可视化看板。",
