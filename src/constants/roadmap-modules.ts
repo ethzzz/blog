@@ -216,6 +216,16 @@ export const PROJECT_GROUP: RoadmapGroup = {
 	name: "项目实践",
 	modules: [
 		{
+			title: "AgentStudio 多 Agent 协同系统",
+			abbr: "Multi",
+			desc: "Spring Boot 3 + React 19 多 Agent 深度研究与协同交付平台：后端覆盖任务规划闸门、子 Agent 上下文隔离、版本化共享黑板、Critic 反思熔断与分角色评测，前端覆盖多泳道并发流、单节点接管与证据溯源 Diff。",
+			url: "/agent-studio/",
+			category: "MultiAgent协同实战",
+			slugPrefix: "agent-studio-",
+			chips: ["Spring Boot", "React 19", "Multi-Agent", "黑板模式", "Critic"],
+			badge: "前后端双系列",
+		},
+		{
 			title: "AgentDesk 自主 Agent 工作台",
 			abbr: "Desk",
 			desc: "Spring Boot 3 + React 19 生产级自主 Agent 全栈旗舰：后端覆盖 Runtime/SSE、Checkpoint 审批续跑、上下文压缩、MCP Client/沙箱与 Eval 迭代，前端覆盖多会话状态机、Message Parts、参数审批与 Trace 控制台。",
