@@ -17,6 +17,9 @@ const posts = (
 	)
 ).sort((a, b) => a.slug.localeCompare(b.slug));
 const overview = posts.find((post) => post.slug.endsWith("-00-overview"));
+const iterationPosts = posts.filter((post) =>
+	post.slug.startsWith("ai-workflow-iteration-"),
+);
 const tracks = [
 	{
 		title: "后端系列",
@@ -59,5 +62,24 @@ const tracks = [
 				</ol>
 			</section>)}
 		</div>
+		{iterationPosts.length > 0 && (
+			<section aria-labelledby="ai-workflow-iterations" class="mb-8">
+				<div class="flex items-center justify-between mb-3">
+					<h2 id="ai-workflow-iterations" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						项目迭代（混合编排与 Agent 进阶）
+					</h2>
+					<span class="text-xs text-50">{iterationPosts.length} 篇</span>
+				</div>
+				<div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+					{iterationPosts.map((post) => (
+						<a href={getPostUrlBySlug(post.slug)} class="block card-base card-shadow p-5 hover:shadow-lg transition-all group">
+							<h3 class="font-bold text-90 group-hover:text-[var(--primary)] mb-2">{post.data.title}</h3>
+							<p class="text-sm text-75">{post.data.description}</p>
+						</a>
+					))}
+				</div>
+			</section>
+		)}
 	</div>
 </MainGridLayout>

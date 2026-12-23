@@ -95,6 +95,7 @@ draft: false
 
 模型网关仍在持续演进。为了避免「代码每改一次就要推翻重写全套文章」，本系列约定：
 - 以上 8 篇构成 **v1 完整架构基线**，正文只讲契约、核心机制、边界与可验证断言，不搬运整文件源码；
-- 后续每落地一个独立里程碑并同步开源版本时，以 `model-gateway-iteration-NN-*` 追加到合集页下方的「项目迭代」区，并同步更新本文目录。
+- 后续每落地一个独立里程碑并同步开源版本时，以 `model-gateway-iteration-NN-*` 追加到合集页下方的「项目迭代」区，并同步更新本文目录：
+  - [迭代 01 · 面向 Agent 场景升级：Run 级成本聚合、死循环熔断与 Tool Call 健康监控](/blog/posts/model-gateway-iteration-01-agent-observability/)
 
 [进入后端 01](/blog/posts/model-gateway-be-01-foundation-and-auth/) · [进入前端 01](/blog/posts/model-gateway-fe-01-console-and-contracts/) · [返回项目合集](/blog/model-gateway/)

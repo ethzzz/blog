@@ -99,6 +99,7 @@ JS
 - 后端从 `service/src/main/resources/schema.sql` 开始，依次实现版本管理、图校验、调度、连接器和恢复。每次修改后用 `node smoke.mjs` 回归。
 - 前端从 `ui/src/types.ts` 开始，依次实现数据转换、画布、配置、运行监视和历史。开发时只替换前端，保留 Docker 内的 API。
 - 联调时先用规则得到可预测的断言，再在私有环境接入模型。历史保留约七天，适合练习和短期排查。多人正式使用还需要账户权限、长期存档与敏感数据处理。
+- 完成 v1 DAG 基线后，继续阅读 [迭代 01 · 混合编排进阶：在 DAG 引擎中新增 Agent 节点与人工审批挂起续跑](/blog/posts/ai-workflow-iteration-01-agent-node-and-hitl/)，掌握 Workflow 嵌套 Agent 与零线程占用审批续跑。
 
 ---
 

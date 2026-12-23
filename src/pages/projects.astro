@@ -3,7 +3,71 @@ import { getCollection } from "astro:content";
 import RoadmapModuleCard from "@components/RoadmapModuleCard.astro";
 import { PROJECT_GROUP } from "@constants/roadmap-modules";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
-import { getPostUrlBySlug } from "@utils/url-utils";
+import { getPostUrlBySlug, url } from "@utils/url-utils";
+
+const agentFullstackPath = [
+	{
+		level: "L0 基础设施层",
+		title: "模型出口、容灾与 Agent 成本熔断",
+		summary:
+			"先解决多供应商鉴权、SSE 透传、Run 级成本聚合与死循环硬熔断，避免失控 Agent 直接打穿预算。",
+		links: [
+			{ label: "模型网关实战", href: url("/model-gateway/") },
+			{
+				label: "Agent 观测与熔断迭代",
+				href: getPostUrlBySlug(
+					"model-gateway-iteration-01-agent-observability",
+				),
+			},
+		],
+	},
+	{
+		level: "L1 应用与 Copilot 层",
+		title: "流式对话、RAG 引用与结构化人工确认",
+		summary:
+			"掌握流式传输、原文引用核验、受控写操作草案确认与只读 MCP，先建立确定性边界意识。",
+		links: [
+			{ label: "AI 应用工作坊", href: url("/ai-app-workshop/") },
+			{ label: "AI 运营物料投放", href: url("/ai-ops-workshop/") },
+		],
+	},
+	{
+		level: "L2 混合编排与演进层",
+		title: "Workflow 嵌套 Agent 与固定管线升级决策",
+		summary:
+			"讲清何时该用确定性 DAG、何时局部引入 Agent 节点与人工审批挂起，以及固定管线演进到自主调查 Agent 的实测取舍。",
+		links: [
+			{ label: "AI 工作流自动化平台", href: url("/ai-workflow/") },
+			{
+				label: "Agent 节点与审批挂起",
+				href: getPostUrlBySlug("ai-workflow-iteration-01-agent-node-and-hitl"),
+			},
+			{ label: "AI 日志排障实战", href: url("/ai-log-workshop/") },
+			{
+				label: "固定管线演进自主 Agent",
+				href: getPostUrlBySlug(
+					"ai-log-workshop-iteration-01-fixed-pipeline-to-agent",
+				),
+			},
+		],
+	},
+	{
+		level: "L3 交互底座与自主 Agent",
+		title: "前后端全链路 Agent 运行时与工程闭环",
+		summary:
+			"结合前端流式状态机、Message Parts、审批卡片与 Trace/Eval 回归，衔接下一阶段 Spring Boot + React 自主 Agent 工作台。",
+		links: [
+			{
+				label: "AI Agent 前端实战（12 篇）",
+				href: url("/agent-frontend-roadmap/"),
+			},
+			{
+				label: "Java 24 章 · Spring AI Agent",
+				href: getPostUrlBySlug("java-roadmap-24-spring-ai-agent"),
+			},
+		],
+	},
+];
 
 const singleProjectGroups = [
 	{
@@ -77,8 +141,43 @@ const specializedSeries = projectSeries.filter(
 	<div class="onload-animation">
 		<header class="mb-8">
 			<h1 class="text-3xl font-bold text-90 mb-2">{PROJECT_GROUP.name}</h1>
-			<p class="text-75 text-lg">全栈项目统一按「共享总览 + 后端系列 + 前端系列」组织，单篇实战按前后端分组挑练。</p>
+			<p class="text-75 text-lg">全栈项目统一按「共享总览 + 后端系列 + 前端系列 + 迭代篇」组织，单篇实战按前后端分组挑练。</p>
 		</header>
+
+		<section aria-labelledby="agent-fullstack-map" class="mb-8">
+			<div class="flex flex-wrap items-baseline justify-between gap-2 mb-3">
+				<div>
+					<h2 id="agent-fullstack-map" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						Agent 全栈工程师能力版图（L0 → L3 推荐顺序）
+					</h2>
+					<p class="text-xs text-50 mt-0.5">
+						按「底座治理 → 应用与 Copilot → 混合编排与演进 → 自主 Agent 全链路」串起现有项目，讲通做什么、踩什么坑、怎么解和怎么迭代。
+					</p>
+				</div>
+				<span class="text-xs text-50">4 个进阶层级</span>
+			</div>
+			<div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+				{agentFullstackPath.map((tier) => (
+					<div class="card-base card-shadow p-5 flex flex-col justify-between gap-3">
+						<div>
+							<span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-[var(--btn-regular-bg)] text-[var(--btn-content)] mb-2">
+								{tier.level}
+							</span>
+							<h3 class="text-base font-bold text-90 mb-1">{tier.title}</h3>
+							<p class="text-sm text-75">{tier.summary}</p>
+						</div>
+						<div class="flex flex-wrap gap-x-4 gap-y-1.5 text-xs pt-2 border-t border-black/5 dark:border-white/10">
+							{tier.links.map((item) => (
+								<a href={item.href} class="link text-[var(--primary)] font-medium">
+									{item.label} →
+								</a>
+							))}
+						</div>
+					</div>
+				))}
+			</div>
+		</section>
 
 		<section aria-labelledby="dual-track-series" class="mb-8">
 			<div class="flex items-center justify-between mb-3">

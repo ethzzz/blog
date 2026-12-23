@@ -74,5 +74,6 @@ draft: false
 1. **先看成品行为**：打开[在线演练](https://haolo.cloud/ai-log-workbench/)，先后运行「订单接口 502」与「只有网关日志」两个场景，直观对比「初步定位」与「证据不足」两种报告形态。
 2. **后端先行或双端并行**：先按后端 01–02 启动 `:8080` 服务并用 `curl` 验通 `/api/metadata` 与 `/api/investigations`；前端同时在 `ui/` 下用 Vite 代理 `/api` 独立开发并验证三种报告状态与证据跳转。
 3. **打包合流与回归**：通过后端 01 的 Docker 多阶段构建将 Vite 产物嵌入 Spring Boot `static` 目录，最后按后端 03 运行 `node smoke.mjs` 完成全链路交付验收。
+4. **向自主 Agent 演进**：跑通 v1 受控两轮固定管线后，继续阅读 [迭代 01 · 从固定两轮管线演进到受控自主调查 Agent（Spring Boot v1→v2 实录）](/blog/posts/ai-log-workshop-iteration-01-fixed-pipeline-to-agent/)，对照量化数据理解何时保留固定管线、何时升级多工具 Agent。
 
 [进入后端 01](/blog/posts/ai-log-workshop-be-01-setup-and-sources/) · [进入前端 01](/blog/posts/ai-log-workshop-fe-01-app-and-auth/) · [返回项目合集](/blog/ai-log-workshop/)

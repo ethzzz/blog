@@ -20,8 +20,14 @@ const title = module?.title ?? "AI 日志排障实战";
 const overviewPost = posts.find((post) => post.slug.endsWith("-00-overview"));
 const backendPosts = posts.filter((post) => post.slug.includes("-be-"));
 const frontendPosts = posts.filter((post) => post.slug.includes("-fe-"));
+const iterationPosts = posts.filter((post) =>
+	post.slug.startsWith("ai-log-workshop-iteration-"),
+);
 const totalPosts =
-	backendPosts.length + frontendPosts.length + (overviewPost ? 1 : 0);
+	backendPosts.length +
+	frontendPosts.length +
+	iterationPosts.length +
+	(overviewPost ? 1 : 0);
 ---
 
 <MainGridLayout title={title}>
@@ -134,6 +140,28 @@ const totalPosts =
 				</div>
 			</section>
 		</div>
+
+		{iterationPosts.length > 0 && (
+			<section aria-labelledby="ai-log-iterations" class="mb-8">
+				<div class="flex items-center justify-between mb-3">
+					<h2 id="ai-log-iterations" class="text-lg font-bold text-90 flex items-center gap-2">
+						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+						项目迭代（向自主调查 Agent 演进）
+					</h2>
+					<span class="text-xs text-50">{iterationPosts.length} 篇</span>
+				</div>
+				<div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+					{iterationPosts.map((post) => (
+						<a href={getPostUrlBySlug(post.slug)} class="block card-base card-shadow p-4 hover:shadow-lg transition-all group">
+							<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-1">
+								{post.data.title}
+							</h3>
+							<p class="text-75 text-sm">{post.data.description}</p>
+						</a>
+					))}
+				</div>
+			</section>
+		)}
 
 		<div class="card-base card-shadow p-5 text-sm text-75">
 			<p class="font-bold text-90 mb-2">阅读与联调顺序</p>
