@@ -8,7 +8,21 @@ draft: false
 ---
 
 > [!NOTE]
-> 这是「AgentDesk 自主 Agent 工作台」的共享总览（L3 自主 Agent 旗舰项目）。合集页：[AgentDesk 全栈实战](/blog/agent-desk/) · [配套模型网关](/blog/model-gateway/) · [前端机制专题](/blog/agent-frontend-roadmap/) · [项目实践](/blog/projects/)
+> 这是「AgentDesk 自主 Agent 工作台」的共享总览（L3 自主 Agent 旗舰项目）。合集页：[AgentDesk 全栈实战](/blog/agent-desk/) · [下载完整 Docker 源码包](/blog/agent-desk/source.tar.gz) · [配套模型网关](/blog/model-gateway/) · [前端机制专题](/blog/agent-frontend-roadmap/)
+
+## 0. 五行命令把完整工程跑起来
+
+本系列配套的完整 Spring Boot 3 + React 19 + MySQL 8.4 参考源码位于 `lab/agent-desk/`（默认内置免密钥确定性模拟大脑，支持 5 类完整场景与一键接入模型网关）：
+
+```bash
+curl -fL https://haolo.cloud/blog/agent-desk/source.tar.gz -o agent-desk.tar.gz
+tar -xzf agent-desk.tar.gz
+cd agent-desk
+docker compose up -d --build --wait
+node smoke.mjs
+```
+
+启动完成后访问 `http://127.0.0.1:8797/` 即可在浏览器体验流式事件、Artifact 分页、高危写操作挂起审批（批准/改参/驳回重提）、Steer 中途纠偏、长期记忆管理、Trace 抽屉与 Trajectory Eval 回归台。
 
 很多教程里的「Agent 项目」本质上只是一个套壳聊天框加两段 `if/else` 工具调用——同步请求转圈 20 秒、刷新页面对话丢失、工具吐出 50KB JSON 直接把模型撑傻、写操作没审批就误改线上数据，更谈不上出问题后怎么回放 Trace 和量化迭代。
 

@@ -1,0 +1,43 @@
+name: agentdesk
+services:
+  mysql:
+    image: mysql:8.4
+    command: ["--performance-schema=OFF", "--innodb-buffer-pool-size=64M", "--max-connections=30"]
+    environment:
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      MYSQL_DATABASE: agentdesk
+      MYSQL_USER: agentdesk
+      MYSQL_PASSWORD: "${DESK_DB_PASSWORD:-local-agentdesk-demo}"
+    volumes:
+      - data:/var/lib/mysql
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql -h 127.0.0.1 -u agentdesk agentdesk -e 'SELECT 1'"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+  app:
+    build: .
+    image: agentdesk-app:local
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${DESK_PORT:-8797}:8080"
+    environment:
+      JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=55 -XX:ActiveProcessorCount=2"
+      SPRING_DATASOURCE_PASSWORD: "${DESK_DB_PASSWORD:-local-agentdesk-demo}"
+      MODEL_BASE_URL: "${MODEL_BASE_URL:-}"
+      MODEL_API_KEY: "${MODEL_API_KEY:-}"
+      MODEL_NAME: "${MODEL_NAME:-}"
+    read_only: true
+    tmpfs: ["/tmp"]
+    mem_limit: 416m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+volumes:
+  data:

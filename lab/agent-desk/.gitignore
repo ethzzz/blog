@@ -1,0 +1,4 @@
+.env
+service/target/
+ui/node_modules/
+ui/dist/
