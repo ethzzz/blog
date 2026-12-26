@@ -5,6 +5,7 @@ import PostPage from "../components/PostPage.astro";
 import { PAGE_SIZE } from "../constants/constants";
 import MainGridLayout from "../layouts/MainGridLayout.astro";
 import { getSortedPosts } from "../utils/content-utils";
+import { url } from "../utils/url-utils";
 
 export const getStaticPaths = (async ({ paginate }) => {
 	const allBlogPosts = await getSortedPosts();
@@ -15,9 +16,58 @@ export const getStaticPaths = (async ({ paginate }) => {
 const { page } = Astro.props;
 
 const len = page.data.length;
+
+const quickTracks = [
+	{
+		tag: "Agent 全栈",
+		title: "L0→L4 项目实践",
+		desc: "模型网关、AgentDesk 与多 Agent 协同",
+		href: url("/projects/"),
+	},
+	{
+		tag: "后端主线",
+		title: "Java 24 章教材",
+		desc: "从零基础到 Spring Boot 工单交付",
+		href: url("/java-roadmap/"),
+	},
+	{
+		tag: "系统路线",
+		title: "22 条学习路线",
+		desc: "前端、Agent 交互、Go/Rust 与数据库",
+		href: url("/roadmaps/"),
+	},
+	{
+		tag: "面试冲刺",
+		title: "宝典与练习题解",
+		desc: "高频追问骨架、AI 工程题与算法精练",
+		href: url("/interview-guide/"),
+	},
+];
 ---
 
 <MainGridLayout>
-    <PostPage page={page}></PostPage>
-    <Pagination class="mx-auto onload-animation" page={page} style={`animation-delay: calc(var(--content-delay) + ${(len)*50}ms)`}></Pagination>
+	{page.currentPage === 1 && (
+		<section class="card-base card-shadow px-5 py-4 mb-4 onload-animation" aria-label="快速导览">
+			<div id="continue-reading-bar" class="hidden mb-3 pb-3 border-b border-black/5 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 text-sm">
+				<div class="flex items-center gap-2 min-w-0">
+					<span class="shrink-0 px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--primary)] text-white dark:text-black/70">
+						继续阅读
+					</span>
+					<a id="continue-reading-link" href="#" class="font-bold text-90 hover:text-[var(--primary)] truncate transition-colors"></a>
+				</div>
+				<span id="continue-reading-meta" class="shrink-0 text-xs text-50"></span>
+			</div>
+			<div class="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+				{quickTracks.map((track) => (
+					<a href={track.href} class="group rounded-xl p-3 bg-black/[0.025] dark:bg-white/[0.04] hover:bg-[var(--btn-plain-bg-hover)] transition-all">
+						<div class="text-[11px] font-medium text-[var(--primary)] mb-0.5">{track.tag}</div>
+						<div class="text-sm font-bold text-90 group-hover:text-[var(--primary)] transition-colors">{track.title}</div>
+						<div class="text-xs text-50 mt-0.5 line-clamp-1">{track.desc}</div>
+					</a>
+				))}
+			</div>
+		</section>
+	)}
+	<PostPage page={page}></PostPage>
+	<Pagination class="mx-auto onload-animation" page={page} style={`animation-delay: calc(var(--content-delay) + ${(len) * 50}ms)`}></Pagination>
 </MainGridLayout>

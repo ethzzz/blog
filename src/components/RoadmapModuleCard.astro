@@ -11,6 +11,9 @@ const { module, count } = Astro.props;
 ---
 
 <a href={url(module.url)}
+	data-module-category={module.category}
+	data-module-prefix={module.slugPrefix ?? ""}
+	data-module-total={count}
 	class="card-base card-shadow p-5 flex items-start gap-4 hover:shadow-lg transition-all group">
 	<div class="shrink-0 w-12 h-12 rounded-lg bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
 		{module.abbr}
@@ -27,7 +30,10 @@ const { module, count } = Astro.props;
 					</span>
 				)}
 			</div>
-			<span class="shrink-0 text-xs text-50">{count} 篇</span>
+			<div class="shrink-0 flex items-center gap-1.5">
+				<span data-module-progress class="hidden px-1.5 py-0.5 rounded text-[11px] font-medium bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"></span>
+				<span class="text-xs text-50">{count} 篇</span>
+			</div>
 		</div>
 		<p class="text-75 text-sm mb-2">{module.desc}</p>
 		<div class="flex flex-wrap gap-1.5 text-xs">

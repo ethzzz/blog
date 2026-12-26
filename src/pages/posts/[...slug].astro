@@ -7,7 +7,7 @@ import { i18n } from "@i18n/translation";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import { getSortedPosts } from "@utils/content-utils";
 import { buildSeriesBySlug } from "@utils/series-utils";
-import { getDir, getPostUrlBySlug } from "@utils/url-utils";
+import { getDir, getPostUrlBySlug, url } from "@utils/url-utils";
 import { Icon } from "astro-icon/components";
 import { licenseConfig } from "src/config";
 import ImageWrapper from "../../components/misc/ImageWrapper.astro";
@@ -50,7 +50,12 @@ const jsonLd = {
 <MainGridLayout banner={entry.data.image} title={entry.data.title} description={entry.data.description} lang={entry.data.lang} setOGTypeArticle={true} headings={headings}>
     <script is:inline slot="head" type="application/ld+json" set:html={JSON.stringify(jsonLd)}></script>
     <div class="flex w-full rounded-[var(--radius-large)] overflow-hidden relative mb-4">
-        <div id="post-container" class:list={["card-base z-10 px-6 md:px-9 pt-6 pb-4 relative w-full ",
+        <div id="post-container"
+             data-post-slug={entry.slug}
+             data-post-title={entry.data.title}
+             data-post-category={entry.data.category ?? ""}
+             data-post-url={getPostUrlBySlug(entry.slug)}
+             class:list={["card-base z-10 px-6 md:px-9 pt-6 pb-4 relative w-full ",
             {}
         ]}>
             <!-- word count and reading time -->
@@ -160,8 +165,9 @@ const jsonLd = {
                             data-current={index === series.currentIndex ? "true" : undefined}
                             aria-current={index === series.currentIndex ? "page" : undefined}
                         >
-                            <span class="series-item-index">{item.order ?? index + 1}</span>
+                            <span class="series-item-index">{item.badge}</span>
                             <span class="series-item-title">{item.label}</span>
+                            <span class="series-item-read hidden text-[11px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" data-read-slug={item.slug}>已读</span>
                             {index === series.currentIndex &&
                                 <span class="series-item-badge">当前</span>
                             }
@@ -170,8 +176,8 @@ const jsonLd = {
                 ))}
             </ol>
             {series.roadmapUrl &&
-                <a href={series.roadmapUrl} class="series-overview-link">
-                    查看路线总览
+                <a href={url(series.roadmapUrl)} class="series-overview-link">
+                    查看系列合集
                     <Icon name="material-symbols:arrow-forward-rounded" class="text-[1rem]"></Icon>
                 </a>
             }

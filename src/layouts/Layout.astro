@@ -171,6 +171,7 @@ const bannerOffset =
 	<body class=" min-h-screen transition " class:list={[{"lg:is-home": isHomePage, "enable-banner": enableBanner}]}
 		  data-overlayscrollbars-initialize
 	>
+		<div id="reading-progress-bar" aria-hidden="true" class="fixed top-0 left-0 right-0 h-[2.5px] z-[60] pointer-events-none origin-left opacity-0 transition-opacity duration-150" style="background: var(--primary); transform: scaleX(0);"></div>
 		<ConfigCarrier></ConfigCarrier>
 		<slot />
 
@@ -244,6 +245,7 @@ import {
 	// ClickScrollPlugin
 } from 'overlayscrollbars';
 import {getHue, getStoredTheme, setHue, setTheme} from "../utils/setting-utils";
+import {syncReadingUi, updateReadingProgressBar} from "../utils/reading-progress";
 import {pathsEqual, url} from "../utils/url-utils";
 import {
 	BANNER_HEIGHT,
@@ -422,6 +424,7 @@ function init() {
 	loadHue();
 	initCustomScrollbar();
 	showBanner();
+	syncReadingUi(getScrollTop());
 }
 
 /* Load settings when entering the site */
@@ -499,6 +502,7 @@ const setup = () => {
 		if (heightExtend) {
 			heightExtend.classList.remove('hidden')
 		}
+		syncReadingUi(getScrollTop())
 	});
 	window.swup.hooks.on('visit:end', (_visit: {to: {url: string}}) => {
 		setTimeout(() => {
@@ -550,6 +554,7 @@ function getNavbarHideThreshold() {
 
 function scrollFunction() {
 	let scrollTop = getScrollTop()
+	updateReadingProgressBar(scrollTop)
 	let bannerHeight = window.innerHeight * (BANNER_HEIGHT / 100)
 
 	// 「回到顶部」：越过标题隐藏区域就出现，滚回去就消失

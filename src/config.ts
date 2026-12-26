@@ -9,11 +9,31 @@ import type {
 } from "./types/config";
 import { LinkPreset } from "./types/config";
 
-// 「学习路线」下拉子菜单与总览页共用同一份模块注册表，改模块只改 roadmap-modules.ts
+// 「学习路线」与「项目实践」下拉子菜单与总览页共用同一份模块注册表，改模块只改 roadmap-modules.ts
 const roadmapChildren = ROADMAP_GROUPS.map((group) => ({
 	title: group.name,
 	items: group.modules.map((m) => ({ name: m.title, url: m.url })),
 }));
+
+const isAiProject = (urlPath: string) =>
+	urlPath.startsWith("/ai-") ||
+	urlPath.startsWith("/agent-") ||
+	urlPath === "/model-gateway/";
+
+const projectChildren = [
+	{
+		title: "AI 与 Agent 项目",
+		items: PROJECT_GROUP.modules
+			.filter((m) => isAiProject(m.url))
+			.map(({ title, url }) => ({ name: title, url })),
+	},
+	{
+		title: "全栈业务与专项",
+		items: PROJECT_GROUP.modules
+			.filter((m) => !isAiProject(m.url))
+			.map(({ title, url }) => ({ name: title, url })),
+	},
+].filter((group) => group.items.length > 0);
 
 export const siteConfig: SiteConfig = {
 	title: "我的博客",
@@ -60,15 +80,7 @@ export const navBarConfig: NavBarConfig = {
 		{
 			name: PROJECT_GROUP.name,
 			url: "/projects/",
-			children: [
-				{
-					title: "项目系列",
-					items: PROJECT_GROUP.modules.map(({ title, url }) => ({
-						name: title,
-						url,
-					})),
-				},
-			],
+			children: projectChildren,
 		},
 		{
 			name: "练习实践",
