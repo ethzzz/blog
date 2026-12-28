@@ -27,10 +27,10 @@ export const ROADMAP_GROUPS: RoadmapGroup[] = [
 			{
 				title: "Agent 全栈开发路线",
 				abbr: "全栈",
-				desc: "对标 Agent 全栈 JD 全链路：LLM 推理原理、Context/Loop 工程、生产级 RAG、LangGraph/LlamaIndex/CrewAI、C/B 端系统集成与产品 Sense",
+				desc: "5 篇 15 章完整体系：LLM 原理、Context/Loop、生产 RAG、LangGraph/LlamaIndex/CrewAI、C/B 端集成、MCP/Skills/A2A、多 Agent、沙箱/Browser Use、评测可观测、长期记忆与安全降本",
 				url: "/agent-fullstack-roadmap/",
 				category: "Agent全栈学习路线",
-				chips: ["Context/Loop", "LangGraph", "生产 RAG", "C/B 端落地"],
+				chips: ["Context/Loop", "LangGraph", "MCP/A2A", "沙箱与评测"],
 				badge: "JD 专项",
 			},
 			{

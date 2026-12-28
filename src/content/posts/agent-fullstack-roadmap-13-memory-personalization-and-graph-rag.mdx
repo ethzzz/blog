@@ -1,0 +1,162 @@
+---
+title: '13 · 长期记忆引擎、个性化与 Agentic RAG / GraphRAG 演进'
+published: 2026-12-28T22:40:00+08:00
+description: '突破普通向量检索与简单聊天记录的天花板：吃透 Agentic RAG 自主检索引擎、GraphRAG 多跳推理与全局汇总的落地取舍，以及带冲突合并（ADD/UPDATE/DELETE）、时间衰减与隐私遗忘机制的生产级长期记忆引擎。'
+tags: [Agent全栈, 长期记忆, Agentic RAG, GraphRAG, 个性化, 知识图谱]
+category: Agent全栈学习路线
+draft: false
+---
+
+> [!NOTE]
+> **当你的 RAG 与对话助手跑过半年后，用户一定会抛出两类让普通向量库瞬间失灵的问题**：
+> 1. **跨文档多跳与全局统计**：例如「把公司过去两年所有合同里，违约金超过 20% 且关联同一控股母公司的供应商清单汇总出来」——普通 Top-5 向量检索只能捞到 5 个零散片段，永远凑不齐全局答案；
+> 2. **跨月记忆与偏好演变**：例如「我上个月说过对花生过敏，上周又从北京搬到了上海，帮我订今晚客户晚宴餐厅」——简单把历史对话做向量检索会把「北京」和「上海」两条矛盾记录一起捞出来，让模型陷入错乱。
+>
+> 本章系统拆解 **Agentic RAG → GraphRAG** 的检索演进边界，以及 **带冲突消解的长期记忆引擎（Mem0 / Zep 工程架构）**。
+
+---
+
+## 1. 从 Naive RAG 到 Agentic RAG 与 GraphRAG 的演进选型
+
+| 架构阶段 | 核心运行方式 | 解决什么痛点 | 额外代价 | 生产推荐度 |
+| --- | --- | --- | --- | --- |
+| **1. Naive / Hybrid RAG** | 固定流水线：提问 → 混合召回 → 重排 → 生成 | 单点事实查找、制度 FAQ（覆盖 75% 常规问答） | 无法多跳关联、缺全局视图、检索差无法自救 | **默认起点**（见 [第 04 章](/blog/posts/agent-fullstack-roadmap-04-production-rag/)） |
+| **2. Agentic RAG（自主修正检索）** | 把检索器、SQL 查询、文档目录封装成工具；模型**自主评估召回质量**，不足则改写 Query、换工具或翻看相邻章节再查 | 复杂复合问题、单次召回偏题（Corrective RAG）、结构化与非结构化混合查数 | 多 1–2 轮推理，TTFT 增加 1–2 秒（需限最多 3 次重检） | **中复杂业务首选**（性价比远高于盲目上知识图谱） |
+| **3. GraphRAG（知识图谱增强）** | 离线抽取「实体-关系三元组」建图并做社区聚类摘要；在线支持 **Local Search（沿实体多跳展开）** 与 **Global Search（汇总社区摘要）** | 跨百篇文档的全局趋势汇总、隐蔽股权/供应链多跳关联分析 | **离线建图 Token 消耗极高**，增量更新与实体消歧复杂 | **仅在高价值研报、风控尽调、法务合规等重度多跳场景引入** |
+
+### 1.1 Agentic RAG 落地三步法（Corrective Retrieval）
+不要让检索变成「一锤子买卖」，给检索环节加上轻量自检闭环：
+1. **相关性自评（Grade）**：粗召回 + 重排后，检查 Top-3 分数是否过阈、或由快模型判断「这些片段能否回答问题」；
+2. **动态改写与跨源切换**：若文档库没命中，自动剥离口语噪声换同义词重搜一次，或转调结构化 API / 目录树工具 `list_sections(doc_id)` 精准翻页；
+3. **硬停机防死循环**：最多允许 2 次检索改写，仍无证据则体面拒答并提示缺失材料。
+
+### 1.2 轻量化 GraphRAG 工程折中方案（Hybrid Entity + Vector）
+全量 LLM 抽取全库文档建图（例如 10 万篇文档）光离线建图费用就可能高达数万元且维护极重。大多数企业团队更适合 **轻量实体图 + 向量库双联**：
+- 只针对核心业务实体（公司、合同编号、产品型号、人员、监管条款）用规则 + 轻量模型抽取结构化关系表存进 **PostgreSQL（递归 CTE）或 Neo4j**；
+- 在线先查图扩展关联实体清单（如「某母公司旗下 6 家子公司」），再把实体 ID 作为元数据过滤条件喂给 `pgvector` 拉取原文片段；
+- **成本只有全量 GraphRAG 的 1/10，却能解决 90% 的多跳查数需求**！
+
+---
+
+## 2. 生产级长期记忆引擎：抽取、冲突合并与时间衰减
+
+把聊天记录一股脑塞进向量库**不叫长期记忆**，那只是「发霉的聊天日志」。真正的长期记忆引擎（如 Mem0 / Zep / Temporal Knowledge Graph 的核心思想）必须解决四大问题：
+
+```text
+用户与 Agent 完成一轮对话（在线主链路零阻塞，异步触发记忆管线）
+  │
+  ▼ [1. 异步事实抽取 Extractor]
+  提取候选原子记忆（过滤寒暄与一次性指令，如「帮我翻译这段话」不入库）
+  例：提取出 "用户目前常驻城市：上海" (confidence=0.95)
+  │
+  ▼ [2. 召回相似旧记忆 Retriever]
+  在当前 (tenant_id, user_id, scope) 下检索 Top 5 已有相关记忆
+  例：命中旧记忆 mem_108 "用户常驻城市：北京" (valid_from=2025-03)
+  │
+  ▼ [3. 冲突消解决策器 Conflict Resolver]
+  输出严格枚举操作：ADD | UPDATE | DELETE | NOOP
+  例：判定为 UPDATE(mem_108) → 将旧记录标记 superseded_at=now，写入新记录 mem_402
+  │
+  ▼ [4. 检索加权与遗忘控制]
+  查询综合分 = 0.65 * 语义相似度 + 0.20 * 时间衰减(Recency) + 0.15 * 重要度(Importance)
+```
+
+### 2.1 记忆数据模型设计（带版本、生效时间与作用域隔离）
+
+```sql
+CREATE TABLE agent_memories (
+  memory_id       VARCHAR(64) PRIMARY KEY,
+  tenant_id       VARCHAR(64) NOT NULL,
+  scope_type      VARCHAR(16) NOT NULL, -- USER | ORG | AGENT
+  scope_id        VARCHAR(64) NOT NULL,
+  category        VARCHAR(32) NOT NULL, -- PREFERENCE | PROFILE_FACT | EPISODIC_RULE
+  content         TEXT NOT NULL,
+  importance      SMALLINT NOT NULL DEFAULT 3, -- 1~5
+  source_trace_id VARCHAR(64) NOT NULL,        -- 可溯源到产生该记忆的原始会话
+  valid_from      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  superseded_at   TIMESTAMP NULL,              -- 被新事实覆盖时软失效，保留历史可回溯
+  embedding       vector(1024) NOT NULL
+);
+
+CREATE INDEX idx_mem_scope_active ON agent_memories (tenant_id, scope_type, scope_id)
+  WHERE superseded_at IS NULL;
+```
+
+### 2.2 冲突合并器核心代码骨架（TypeScript）
+
+```ts
+export type ExistingMemory = {
+  memoryId: string;
+  content: string;
+  validFrom: string;
+};
+
+export type MemoryAction =
+  | { op: "ADD"; content: string; category: "PREFERENCE" | "PROFILE_FACT" | "EPISODIC_RULE"; importance: number }
+  | { op: "UPDATE"; targetMemoryId: string; newContent: string; reason: string }
+  | { op: "DELETE"; targetMemoryId: string; reason: string }
+  | { op: "NOOP"; reason: string };
+
+export async function consolidateMemory(params: {
+  candidateFact: string;
+  relatedMemories: ExistingMemory[];
+  decideByLlm: (candidate: string, existing: ExistingMemory[]) => Promise<MemoryAction>;
+  store: {
+    insert: (fact: string, category: string, importance: number) => Promise<void>;
+    supersedeAndInsert: (oldId: string, newFact: string) => Promise<void>;
+    softDelete: (oldId: string) => Promise<void>;
+  };
+}): Promise<MemoryAction> {
+  const action = await params.decideByLlm(params.candidateFact, params.relatedMemories);
+
+  switch (action.op) {
+    case "ADD":
+      await params.store.insert(action.content, action.category, action.importance);
+      break;
+    case "UPDATE":
+      // 软失效旧记忆 + 写入新记忆，保留审计时间线（支持回答「我以前住哪」）
+      await params.store.supersedeAndInsert(action.targetMemoryId, action.newContent);
+      break;
+    case "DELETE":
+      await params.store.softDelete(action.targetMemoryId);
+      break;
+    case "NOOP":
+      break;
+  }
+  return action;
+}
+
+/** 融合语义相似度、时间指数衰减与重要度的最终记忆召回打分 */
+export function scoreMemory(params: {
+  cosineSimilarity: number; // 0~1
+  ageDays: number;
+  importance: number;       // 1~5
+  halfLifeDays?: number;
+}): number {
+  const halfLife = params.halfLifeDays ?? 30;
+  const recency = Math.pow(0.5, Math.max(0, params.ageDays) / halfLife);
+  const normImportance = Math.min(5, Math.max(1, params.importance)) / 5;
+  return +(0.65 * params.cosineSimilarity + 0.2 * recency + 0.15 * normImportance).toFixed(4);
+}
+```
+
+---
+
+## 3. 长期记忆落地的四条隐私与工程红线
+
+1. **绝不在在线回答路径里同步跑记忆抽取**：记忆抽取和冲突合并全部放进消息队列/后台异步任务，否则每轮对话平白多 1.5 秒延迟。
+2. **禁止「悄悄记住」而不给用户管理权**：在前端提供清晰的「已记住的偏好」设置页，允许用户随时查看记忆来源、编辑或一键删除（满足 GDPR / 个人信息保护法「被遗忘权」）。
+3. **严格隔离作用域（User vs Org）**：员工在私人对话里的个人习惯（`scope_type=USER`）绝不能写进团队公共记忆（`scope_type=ORG`），避免私人信息串给同事。
+4. **给情景记忆设置上限与冷却**：单次注入上下文的长期记忆不超过 **5–8 条（约 300–500 token）**，过量注入反而造成上下文噪声污染。
+
+---
+
+## 4. 本章验收清单
+
+- [ ] 举例说明两类普通向量 RAG 必然答错的问题，并解释分别该用 Agentic RAG 还是轻量实体图 + 向量来解。
+- [ ] 用冲突合并测试用例验证：连续输入「我常驻北京」和「我上个月调岗到上海了」后，活跃记忆只保留「上海」，且旧记录「北京」被标记 `superseded_at` 而不是丢失或同时并存。
+- [ ] 检查你的长期记忆查询 SQL：确认强制带上了 `tenant_id`、`scope_id` 与 `superseded_at IS NULL` 三个条件。
+
+---
+
+> **路线导航**：[← 上一章：12 · Agent 评测与全链路可观测性](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：14 · Agent 安全攻防红蓝对抗、护栏与多模型路由/微调降本 →](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)

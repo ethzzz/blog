@@ -42,16 +42,22 @@ const groups = [
 		chapters: pickByStages([4, 5]),
 	},
 	{
-		title: "第三篇 · C 端与 B 端行业落地（06–07）",
+		title: "第三篇 · C 端与 B 端行业落地及产品迭代（06–08）",
 		description:
-			"直击招聘加分项：C 端 AI 助手/智能客服/搜索推荐/AIGC 增长投放，以及 B 端风控/合规/财务/法务/人力高合规系统集成。",
-		chapters: pickByStages([6, 7]),
+			"直击招聘加分项：C 端 AI 助手/智能客服/搜索推荐/AIGC 增长投放、B 端风控/合规/财务/法务/人力高合规系统集成，以及产品 Sense、ROI 算账与数据驱动迭代飞轮。",
+		chapters: pickByStages([6, 7, 8]),
 	},
 	{
-		title: "第四篇 · 产品 Sense 与数据驱动迭代（08）",
+		title: "第四篇 · 协议生态、多 Agent 与沙箱执行（09–11）",
 		description:
-			"建立 AI 需求四象限筛选法、Token 成本与 ROI 算账模型、信任交互设计与线上反馈驱动的 Bad Case 飞轮闭环。",
-		chapters: pickByStages([8]),
+			"掌握远程 MCP / Agent Skills / A2A 跨体协作协议、Supervisor/Handoff/黑板多 Agent 架构模式，以及代码执行沙箱（gVisor/Firecracker）与 Browser/Computer Use 隔离工程。",
+		chapters: pickByStages([9, 10, 11]),
+	},
+	{
+		title: "第五篇 · 评测可观测、记忆演进与安全降本（12–14）",
+		description:
+			"补齐规模化生产护城河：Trajectory 轨迹评测与 OpenTelemetry/Langfuse 全链路追踪、长期记忆冲突合并与 Agentic/GraphRAG，以及红蓝攻防护栏与模型级联路由/微调降本。",
+		chapters: pickByStages([12, 13, 14]),
 	},
 ].filter((g) => g.chapters.length > 0);
 
@@ -94,7 +100,7 @@ const companionLinks = [
 		<div class="mb-8">
 			<h1 class="text-3xl font-bold text-90 mb-2">Agent 全栈开发路线</h1>
 			<p class="text-75 text-lg">
-				对标一线 AI Agent 全栈工程师 JD：LLM 底层原理、Prompt/Context/Loop Engineering、生产级 RAG、主流框架实战、C/B 端行业集成与产品 Sense · 共 {allPosts.length} 篇
+				对标一线 AI Agent 全栈工程师 JD（5 篇 15 章）：LLM 底层原理、Prompt/Context/Loop、生产级 RAG、主流框架、C/B 端集成、MCP/Skills/A2A、多 Agent、沙箱/Browser Use、评测可观测、长期记忆与安全降本 · 共 {allPosts.length} 篇
 			</p>
 			<div class="flex flex-wrap gap-4 mt-3 text-sm">
 				<a href={url("/projects/")} class="link text-[var(--primary)]">配套 L0→L4 实战项目 →</a>
@@ -116,10 +122,11 @@ const companionLinks = [
 					<div class="flex flex-wrap gap-2 text-xs">
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">LLM 推理原理</span>
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Context & Loop</span>
-						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">生产级 RAG</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">生产级 RAG / GraphRAG</span>
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">LangGraph / LlamaIndex / CrewAI</span>
-						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">C/B 端集成</span>
-						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">产品 Sense</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">MCP / Skills / A2A</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Multi-Agent / 沙箱</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Eval / OTel / 安全降本</span>
 					</div>
 				</div>
 			</div>

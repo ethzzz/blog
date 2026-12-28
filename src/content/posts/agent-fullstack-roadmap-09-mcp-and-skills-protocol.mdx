@@ -1,0 +1,217 @@
+---
+title: '09 · 工具协议生态：远程 MCP、Agent Skills 与 A2A 跨体协作'
+published: 2026-12-28T22:00:00+08:00
+description: '吃透现代 Agent 协议与能力封装体系：Streamable HTTP 远程 MCP 鉴权与租户隔离、Agent Skills 渐进式能力披露机制、A2A 跨组织智能体协作协议，以及企业统一工具网关的工程落地。'
+tags: [Agent全栈, MCP, Agent Skills, A2A, 工具协议, 系统架构]
+category: Agent全栈学习路线
+draft: false
+---
+
+> [!NOTE]
+> **从「手写几个 Function」到「标准化能力生态」**：
+> 当团队只做一个 Demo 时，把 5 个函数硬编码在代码里完全够用；但当企业同时拥有客服 Agent、运维 Agent、研报 Agent、IDE 编程助手，并且要安全复用几十个内部系统接口和领域 SOP 时，就会撞上**重复对接、上下文被工具 Schema 撑爆、跨团队 Agent 无法互通**三座大山。
+> 本章在 [MCP 入门篇](/blog/posts/ai-app-roadmap-14-mcp-tools/) 之上，系统讲清 **远程 MCP、Agent Skills、A2A 协议** 三者的边界、协同方式与生产级工具网关实现。
+
+---
+
+## 1. Function Calling、MCP、Agent Skills 与 A2A 的精准边界
+
+这四个名词经常在技术评审和面试里被混为一谈。记住「**纵向接工具、横向连 Agent、按需装知识**」三句话就能彻底分清：
+
+| 机制 / 协议 | 解决的核心问题 | 典型形态 | 上下文开销特征 | 最适合做什么 |
+| --- | --- | --- | --- | --- |
+| **Function Calling** | 模型在单次推理内表达「我要调哪个本地函数」 | LLM API 的 `tools` JSON Schema 数组 | 每轮请求随 Prompt 携带 | 应用内部紧耦合、极低延迟的核心动作 |
+| **MCP（Model Context Protocol）** | **纵向连接**：把工具、数据源、资源封装成标准 Server，实现 M 个宿主 × N 个系统的解耦 | JSON-RPC 2.0（本地 `stdio` / 远程 **Streamable HTTP**） | Client 连接后拉取 `tools/list`，过多需经网关按需裁剪 | 跨宿主复用的企业系统接口（Jira、DB、ERP、Git、内部搜索） |
+| **Agent Skills** | **能力与 SOP 渐进式披露**：把领域工作流、规范、模板脚本打包成轻量技能目录，避免一次性塞爆 System Prompt | 目录包（`SKILL.md` 元信息 + 完整指令 + 脚本/参考文档） | 启动仅加载百字级摘要，命中任务后再按需读取完整指令与脚本 | 编码规范、财报分析流程、发布检查清单、复杂多步工具组合指南 |
+| **A2A（Agent-to-Agent）** | **横向协作**：不同团队、不同框架甚至不同组织的黑盒 Agent 之间发现能力、委派异步任务与交付产物 | HTTP + JSON-RPC / SSE + `Agent Card`（`/.well-known/agent.json`） | 不共享内部思考与私有工具，只交换 Task 状态与最终 Artifact | 财务 Agent 委派法务 Agent 审合同、研发 Agent 委派运维 Agent 查集群 |
+
+```text
+                [宿主应用 / 主 Agent Runtime]
+                  /           │            \
+    按需加载 SOP /            │ 纵向调工具    \ 横向委派跨团队任务
+                ▼             ▼               ▼
+       [Agent Skills]   [MCP Gateway]    [远端 A2A Agent]
+       (SKILL.md+脚本)  (Streamable HTTP) (Agent Card + Task/Artifact)
+                              │
+                   ┌──────────┴──────────┐
+                   ▼                     ▼
+             [ERP MCP Server]     [检索 MCP Server]
+```
+
+---
+
+## 2. 生产级远程 MCP：Streamable HTTP、OAuth 2.1 鉴权与租户隔离
+
+本地开发用 `stdio` 管道启动一个子进程很方便，但生产环境多个后端实例、多租户用户并发访问企业接口，必须使用 **Streamable HTTP 远程 MCP**，并补齐四道生产防线：
+
+### 2.1 为什么生产弃用旧版双端点 SSE、统一采用 Streamable HTTP？
+旧版 MCP 把上行 `POST /messages` 和下行 `GET /sse` 拆成两条独立连接，在 Kubernetes / Nginx 负载均衡下**极易落到不同 Pod 上导致会话丢失**，必须配粘性会话（Sticky Session）。
+**Streamable HTTP** 收敛为单个 `/mcp` 端点：
+- 普通短耗时工具调用：客户端 `POST /mcp`，服务端直接返回单个 `application/json` 响应，**天然无状态、任意水平扩容**；
+- 长耗时需回报进度的工具：服务端按需把该响应升级为 `text/event-stream` 流式推送进度与最终结果，并支持 `Mcp-Session-Id` 与 `Last-Event-ID` 断线续传。
+
+### 2.2 远程 MCP 鉴权与权限透传铁律
+千万不要给整个公司共用一把写死在 MCP Server 环境变量里的「超级管理员 API Key」——否则任何普通员工通过 Agent 都能越权删库或看高管数据！
+
+生产正确链路是 **OAuth 2.1 / 短时效签名 Token 透传（On-Behalf-Of）**：
+1. 宿主 BFF 校验登录用户，申请绑定该用户权限范围（Scope）的短时效访问令牌（如 `erp:order:read`）；
+2. 调用远程 MCP Server 时通过 `Authorization: Bearer <token>` 传递，MCP Server 验签并解析 `sub`（用户 ID）、`tenant_id` 与 `scopes`；
+3. **动态裁剪 `tools/list`**：只向当前用户返回其有权调用的工具清单（无写权限的人连 `approve_payment` 工具定义都看不到），同时在 `tools/call` 执行前再次强制鉴权。
+
+### 2.3 生产级 MCP 工具网关核心骨架（TypeScript）
+
+当企业内部长出 20 个 MCP Server、共 150 个工具时，绝不能让业务 Agent 逐个直连。引入一层轻量 **MCP Gateway** 统一做鉴权、动态过滤、限流、超时和审计：
+
+```ts
+export type AuthPrincipal = {
+  tenantId: string;
+  userId: string;
+  scopes: Set<string>;
+};
+
+export type RegisteredMcpTool = {
+  serverId: string;
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  requiredScope: string;
+  riskLevel: "READ" | "WRITE_HIGH";
+  timeoutMs: number;
+};
+
+export class McpToolGateway {
+  constructor(
+    private readonly registry: RegisteredMcpTool[],
+    private readonly invokeRemote: (
+      serverId: string,
+      toolName: string,
+      args: Record<string, unknown>,
+      principal: AuthPrincipal,
+      timeoutMs: number,
+    ) => Promise<unknown>,
+    private readonly writeAudit: (entry: Record<string, unknown>) => Promise<void>,
+  ) {}
+
+  /** 按权限过滤 + 按意图关键词/向量精选 TopK 工具，避免 150 个工具撑爆上下文 */
+  listAuthorizedTools(principal: AuthPrincipal, intentKeywords: string[], limit = 12) {
+    const allowed = this.registry.filter((t) => principal.scopes.has(t.requiredScope));
+    if (intentKeywords.length === 0) return allowed.slice(0, limit);
+
+    return allowed
+      .map((t) => {
+        const hay = `${t.name} ${t.description}`.toLowerCase();
+        const score = intentKeywords.reduce(
+          (acc, kw) => acc + (hay.includes(kw.toLowerCase()) ? 1 : 0),
+          0,
+        );
+        return { tool: t, score };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit)
+      .map((item) => item.tool);
+  }
+
+  /** 统一执行拦截：强鉴权 + 防参数污染 + 超时控制 + 强制审计 */
+  async callTool(
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+    principal: AuthPrincipal,
+    traceId: string,
+  ) {
+    const tool = this.registry.find((t) => t.name === toolName);
+    if (!tool) throw new Error(`UNKNOWN_TOOL:${toolName}`);
+    if (!principal.scopes.has(tool.requiredScope)) {
+      await this.writeAudit({ traceId, userId: principal.userId, toolName, outcome: "DENIED" });
+      throw new Error(`FORBIDDEN_SCOPE:${tool.requiredScope}`);
+    }
+
+    // 剥离模型可能伪造的敏感上下文保留字段，强行覆盖为服务端可信主体
+    const sanitizedArgs = { ...rawArgs };
+    delete sanitizedArgs.tenantId;
+    delete sanitizedArgs.userId;
+    delete sanitizedArgs.role;
+
+    const startedAt = Date.now();
+    try {
+      const result = await this.invokeRemote(
+        tool.serverId,
+        tool.name,
+        sanitizedArgs,
+        principal,
+        tool.timeoutMs,
+      );
+      await this.writeAudit({
+        traceId,
+        tenantId: principal.tenantId,
+        userId: principal.userId,
+        toolName,
+        latencyMs: Date.now() - startedAt,
+        outcome: "OK",
+      });
+      return result;
+    } catch (err) {
+      await this.writeAudit({
+        traceId,
+        tenantId: principal.tenantId,
+        userId: principal.userId,
+        toolName,
+        latencyMs: Date.now() - startedAt,
+        outcome: "ERROR",
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
+  }
+}
+```
+
+---
+
+## 3. Agent Skills：用「渐进式披露」解决 SOP 膨胀难题
+
+很多人把公司 20 项业务流程的详细 SOP（发版规范、SQL 审查规范、合同审查清单、周报模板）全贴进 System Prompt，结果 System Prompt 涨到 18,000 token，不仅每轮烧钱，还让不同规则互相打架。
+
+**Agent Skills** 的工程本质非常朴素，核心是 **三层按需加载（Progressive Disclosure）**：
+
+1. **第 1 层 · 轻量技能索引（常驻上下文，极省 Token）**：System Prompt 里只注入每个技能的 `name + 一句话触发条件`（20 个技能总共不到 600 token）；
+2. **第 2 层 · 按需激活正文（命中后才读入）**：当用户问「帮我审核这份 PR 的数据库迁移脚本」时，Agent 识别出匹配 `db-migration-review` 技能，调用 `load_skill("db-migration-review")` 把该技能的完整检查规则与输出模板加载进当前上下文；
+3. **第 3 层 · 确定性附带脚本与参考资产**：复杂计算、格式校验、正则扫描不靠 LLM 硬算，直接由技能目录附带的脚本工具执行并回传校验结果。
+
+> **架构互补**：**MCP 负责提供「手脚」（安全连接外部系统与数据）**，**Skills 负责提供「作业指导书」（教 Agent 怎么按企业最佳实践组合这些手脚）**。两者配合能把通用基座模型快速塑造成懂行业规范的专业数字员工。
+
+---
+
+## 4. A2A 跨体协作协议：何时不该硬塞进同一个进程？
+
+当你的业务跨部门扩展时（例如「采购 Agent」需要让「法务部门独立维护的合同 Agent」审一份协议），如果把法务的 Prompt、私有法规库和代码全耦合进采购团队的仓库里，很快就会陷入权限越界与发布互相阻塞。
+
+**A2A 协议**把协作抽象成标准的异步任务交互：
+1. **能力发现（Agent Card）**：远端 Agent 暴露标准描述文件（包含名称、支持的技能标签、输入输出 MIME 类型、认证方式与流式能力）；
+2. **异步 Task 生命周期**：主 Agent 发起 `tasks/send`（或 `tasks/sendSubscribe` 流式订阅），远端 Agent 返回 `taskId` 与状态流转：`submitted → working → input-required（需补充材料/人工确认）→ completed / failed / canceled`；
+3. **黑盒隔离交付（Artifact）**：法务 Agent 内部调用了多少次私有库、换了什么底层框架（LangGraph 还是 Spring AI）对调用方完全透明，最终只交付带版本和签名的结构化 `Artifact`（审查报告 + 修订条款列表）。
+
+### 什么时候该用 A2A，什么时候用进程内子 Agent？
+- **同一团队、同一代码仓、共享数据库且追求亚秒级联动**：用进程内 Subgraph / Sub-Agent（见 [第 10 章](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/)），省掉网络序列化与跨服务排障开销；
+- **跨团队/跨组织、权限与模型栈异构、或任务耗时分钟级以上**：用 A2A（或标准异步事件 + 回调契约），守住清晰的组织与安全边界。
+
+---
+
+## 5. 工具契约设计的五条血泪避坑法则
+
+1. **按「业务意图」而不是「底层 REST CRUD」设计工具**：别把 12 个细碎表接口（`get_user` / `get_orders` / `get_order_items` / `get_logistics`）原样丢给模型，让它连调 4 轮拼数据；聚合成 1 个高内聚业务工具 `get_order_full_timeline(order_id)`，**一次省 3 轮延迟和 60% Token**。
+2. **强类型枚举优于自由字符串**：参数里写 `status: "PAID" | "SHIPPED" | "REFUNDED"`，别写 `status: string` 并指望模型猜出库里存的是 `"paid"` 还是 `2`。
+3. **显式返回「下一步行动线索」**：当查询返回空列表时，不要只返回 `[]`，返回 `{"items":[],"hint":"该订单号不存在，请确认位数或改用 search_orders_by_phone 查询"}`，引导模型一次纠偏成功。
+4. **写操作强制幂等与预览分离**：拆成 `preview_refund`（只读试算）与 `commit_refund(draft_id, idempotency_key)`（需审批确认的写操作），绝不让一个工具既查又改。
+5. **工具返回严控体积**：所有列表类工具强制带 `limit` 上限（如默认 10、最大 20）与 `has_more` 标志，防止单次调用吐出 5MB JSON 直接冲爆上下文。
+
+---
+
+## 6. 本章验收清单
+
+- [ ] 能用 1 分钟画出 Function Calling、MCP、Agent Skills 与 A2A 四者的分工关系图。
+- [ ] 检查你的 MCP Server 或工具网关：是否实现了基于当前用户身份的动态工具过滤，以及写操作字段白名单（剥离模型伪造的 `userId`/`tenantId`）。
+- [ ] 挑一个你项目里最啰嗦的 System Prompt 模块，把它改造成「索引摘要 + 按需 `load_skill` 加载」的两层结构，并测算输入 Token 降幅。
+
+---
+
+> **路线导航**：[← 上一章：08 · 产品 Sense、ROI 与数据驱动迭代](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：10 · 多 Agent 系统架构设计 →](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/)

@@ -1,7 +1,7 @@
 ---
 title: '00 · Agent 全栈工程师学习总览与 JD 能力矩阵'
 published: 2026-12-28T15:00:00+08:00
-description: '逐条拆解一线 AI Agent 全栈开发工程师 JD 的 8 项任职要求与 3 项加分项，串联本路线 8 篇核心教材与站内 9 套 AI/Agent 实战项目、前后端基础设施路线，构建可验证的全栈能力闭环。'
+description: '逐条拆解一线 AI Agent 全栈开发工程师 JD 的 8 项任职要求与 3 项加分项，以 5 篇 15 章完整覆盖 LLM 原理、Context/Loop、生产 RAG、主流框架、C/B 端落地、MCP/Skills/A2A、多 Agent、沙箱执行、评测可观测、长期记忆与安全降本。'
 tags: [Agent全栈, AI工程, 学习路线, JD拆解, 系统设计]
 category: Agent全栈学习路线
 draft: false
@@ -25,11 +25,12 @@ draft: false
 | **3. Prompt / Context / Loop Engineering** | 上下文塞满变傻怎么治理？多轮工具调用死循环、报错自愈、人工审批断点续跑怎么做？ | [02 · Prompt 与 Context 工程](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) · [03 · Loop 工程与状态机](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/) | [AI Agent 前端实战](/blog/agent-frontend-roadmap/) · [AgentDesk 旗舰](/blog/agent-desk/) · [AgentStudio 多 Agent](/blog/agent-studio/) |
 | **4. 生产级 RAG 与主流框架** | HNSW/pgvector/Qdrant 怎么选？切分/混合召回/重排怎么提准？LangGraph/LlamaIndex/CrewAI 怎么选型与落地？ | [04 · 生产级 RAG 与知识检索](/blog/posts/agent-fullstack-roadmap-04-production-rag/) · [05 · 主流 Agent/LLM 框架实战](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/) | [AI 应用开发](/blog/ai-app-roadmap/) · [AI 智能数据分析 BI](/blog/ai-bi/) |
 | **5. C 端与 B 端业务场景落地** | C 端智能客服/投放/搜索推荐怎么控延迟提留存？B 端风控/合规/财务/法务怎么做权限审计与 ERP/钉钉集成？ | [06 · C 端 AI Agent 实战](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) · [07 · B 端企业级 Agent 与集成](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/) | [AI 电商智能客服](/blog/ai-support/) · [AI 运营投放](/blog/ai-ops-workshop/) · [AI 工作流](/blog/ai-workflow/) · [AI 日志排障](/blog/ai-log-workshop/) |
-| **6. 产品 Sense 与数据驱动迭代** | 什么需求该用规则代码而非 Agent？如何算 Token 单笔毛利？如何把点踩/修改率变成 Eval 飞轮？ | [08 · 产品 Sense、ROI 与迭代闭环](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/) | [AI 工程面试题](/blog/posts/interview-guide-22-ai-engineering/) |
+| **6. 产品 Sense 与数据驱动迭代** | 什么需求该用规则代码而非 Agent？如何算 Token 单笔毛利？如何把点踩/修改率变成 Eval 飞轮？ | [08 · 产品 Sense、ROI 与迭代闭环](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/) · [12 · 评测与全链路可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) | [AI 工程面试题](/blog/posts/interview-guide-22-ai-engineering/) |
+| **7. 高阶架构、沙箱、记忆与安全降本** | 远程 MCP/Skills/A2A 怎么协同？多 Agent 如何防通信爆炸？代码沙箱/Browser Use 怎么隔离？红蓝攻防与微调降本怎么做？ | [09 · 协议生态](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/) · [10 · 多 Agent 架构](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/) · [11 · 沙箱与 Browser Use](/blog/posts/agent-fullstack-roadmap-11-code-sandbox-and-computer-use/) · [13 · 长期记忆与 GraphRAG](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/) · [14 · 安全攻防与降本](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/) | [AgentDesk](/blog/agent-desk/) · [AgentStudio](/blog/agent-studio/) · [模型网关](/blog/model-gateway/) |
 
 ---
 
-## 二、全路线 8 篇核心章节导览
+## 二、全路线 5 篇 14 章核心导览
 
 ### 第一篇 · 底层原理与核心工程（01–03）
 1. **[01 · 大语言模型工程原理：Attention、Token、KV Cache 与延迟成本模型](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/)** — 从推理引擎视角看透 Prefill/Decode、Token 计费、Prompt Caching、受限解码与长上下文注意力衰减。
@@ -40,12 +41,20 @@ draft: false
 4. **[04 · 生产级 RAG 与知识检索工程：文档解析、切分、向量索引、混合召回与重排](/blog/posts/agent-fullstack-roadmap-04-production-rag/)** — 复杂 PDF/表格解析、父子块与上下文前缀增强、HNSW/IVF 索引与向量库选型、BM25+Dense 混合检索与 RRF、Cross-Encoder 重排、ACL 权限过滤与分层评测。
 5. **[05 · 主流 Agent 与 LLM 框架实战：LangChain、LangGraph、LlamaIndex、CrewAI 与自研取舍](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/)** — 四大框架源码级心智模型与完整可运行代码对照（含 LangGraph Checkpointer + `interrupt()` 审批恢复、LlamaIndex 混合检索引擎），以及 Python 框架 vs Java Spring AI vs Node 轻量自研的架构选型矩阵。
 
-### 第三篇 · C 端与 B 端行业落地（06–07）
+### 第三篇 · C 端与 B 端行业落地及产品迭代（06–08）
 6. **[06 · C 端 AI Agent 研发实战：AI 助手、智能客服、搜索推荐、AIGC 与增长投放](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/)** — C 端高并发与体验压降（TTFT、意图预判、流式卡片、无缝转人工）、搜索推荐与生成混排、投放物料审核预演与线上 A/B 指标体系。
 7. **[07 · B 端企业级 AI Agent 架构：风控、合规、财务、法务、人力场景与系统集成](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/)** — 法务合同审查、财务报销稽核、风控合规调查与人力问答的确定性架构，ERP/OA/钉钉飞书审批集成、行级 RBAC/ABAC、PII 脱敏与不可篡改审计。
-
-### 第四篇 · 产品 Sense 与数据驱动迭代（08）
 8. **[08 · AI Agent 产品 Sense、ROI 评估与数据驱动迭代闭环](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/)** — 需求诊断四象限、单次任务 Unit Economics 算账模板、建立用户信任的交互设计，以及把线上反馈收敛成 Eval 回归集的完整飞轮。
+
+### 第四篇 · 协议生态、多 Agent 与沙箱执行（09–11）
+9. **[09 · 工具协议生态：远程 MCP、Agent Skills 与 A2A 跨体协作](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/)** — Streamable HTTP 远程 MCP 鉴权与租户隔离、Agent Skills 渐进式披露、A2A 跨团队异步协作与企业统一工具网关。
+10. **[10 · 多 Agent 系统架构设计：Supervisor、Handoff、黑板模式与防通信爆炸](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/)** — 何时该拆多 Agent 的四条判据、四大生产拓扑对比、攻克传话失真、Token 乘法爆炸、Handoff 死循环与黑板并发写冲突。
+11. **[11 · 代码执行沙箱、Browser/Computer Use 与高危工具隔离](/blog/posts/agent-fullstack-roadmap-11-code-sandbox-and-computer-use/)** — AST/WASM/gVisor/Firecracker 四级沙箱选型与加固代码骨架，以及 ARIA 树 vs 视觉定位和不可逆动作人工接管。
+
+### 第五篇 · 评测可观测、记忆演进与安全降本（12–14）
+12. **[12 · Agent 工程评测、Trajectory 评估与全链路可观测性（OpenTelemetry / Langfuse）](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/)** — Step/Trajectory/Outcome 三层评估、`pass@k` vs `pass^k`、防偏见 LLM 裁判、CI 录制回放单测与 OTel GenAI 追踪告警。
+13. **[13 · 长期记忆引擎、个性化与 Agentic RAG / GraphRAG 演进](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/)** — Agentic RAG 自修正、轻量实体图 + 向量折中方案，以及带 ADD/UPDATE/DELETE 冲突合并与时间衰减的长期记忆引擎。
+14. **[14 · Agent 安全攻防红蓝对抗、纵深护栏与多模型路由/微调降本](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)** — OWASP LLM/Agent 攻防防御、防 SSRF 与并行低延迟护栏，以及模型级联路由、安全语义缓存与微调/蒸馏（SFT/LoRA）ROI 决策。
 
 ---
 

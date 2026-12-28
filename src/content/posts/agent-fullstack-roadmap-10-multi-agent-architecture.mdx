@@ -1,0 +1,214 @@
+---
+title: '10 · 多 Agent 系统架构设计：Supervisor、Handoff、黑板模式与防通信爆炸'
+published: 2026-12-28T22:10:00+08:00
+description: '从单 Agent 跃迁到生产级 Multi-Agent 架构：明确拆分判据，深度对比 Supervisor、Handoff、黑板模式与 Critic 审查拓扑，攻克传话失真、Token 乘法爆炸、并发写冲突与预算分摊四大线上事故。'
+tags: [Agent全栈, Multi-Agent, Supervisor, 黑板模式, Handoff, 系统架构]
+category: Agent全栈学习路线
+draft: false
+---
+
+> [!NOTE]
+> **先泼一盆冷水：80% 的场景根本不需要多 Agent！**
+> 很多初学者看框架演示很酷，把本来一个单 Agent + 6 个工具 3 秒就能跑完的任务，硬拆成「需求分析师 + 架构师 + 编码员 + 测试员」四个 Agent 互相聊天，结果**延迟翻 4 倍、账单翻 8 倍、出错率反而更高**。
+> 本章先给清晰的「何时必须拆多 Agent」判据，再系统拆解四大生产拓扑、常见翻车事故与可落地代码骨架（完整前后端端到端工程可对照 [AgentStudio 多 Agent 协同实战](/blog/agent-studio/)）。
+
+---
+
+## 1. 什么时候单 Agent 撑不住、才真正该拆多 Agent？
+
+只有当你的系统命中下面 **四条硬信号中的至少两条**，拆成多 Agent 才产生净收益：
+
+1. **上下文污染不可控**：一个研究或排障任务需要并行查 3–5 个大信息源（日志、代码库、历史工单、监控指标），每个源动辄产生上万 token 中间碎片，全塞进单线程会让模型注意力彻底溃散 → 需要子 Agent 在**独立上下文窗口**里消化细节，只吐浓缩结论。
+2. **工具集与指令严重冲突**：单 Agent 同时挂载 30+ 跨领域工具（财务、法务、运维、客服），Prompt 约束互相打架，选错工具率飙升 → 按领域拆分成窄职责专家 Agent（每个只挂 4–6 个专属工具）。
+3. **任务天然可并行加速**：比如「同时调研 4 家竞品的定价与最新财报」，串行单 Agent 跑 40 秒，4 个并发 Worker 扇出执行 12 秒全部收口。
+4. **需要异构模型或独立权限边界**：规划器用强推理旗舰模型、数据抽取子 Agent 用高性价比轻量模型；或者审查者（Critic）必须与执行者隔离上下文，避免「自己审自己」的确认偏误。
+
+---
+
+## 2. 四大生产级多 Agent 拓扑模式全景对比
+
+| 拓扑模式 | 控制权怎么流转 | 优点 | 典型隐患 | 最佳业务场景 |
+| --- | --- | --- | --- | --- |
+| **1. Supervisor（主管-工人 / Orchestrator-Workers）** | 中央主管拆解任务并分派给多个专业 Worker，收集结果后汇总收口 | 全局视角清晰、易做并行扇出与统一预算控制 | 主管容易变成单点瓶颈，汇总时若只传摘要易发生「传话失真」 | 深度研报、多源故障归因、批量数据加工 |
+| **2. Handoff / Swarm（去中心化接力移交）** | 当前 Agent 发现超出职责，直接把会话控制权移交给下一个专家 Agent（如售前 → 售后 → 人工坐席） | 少一次中央主管中转延迟、贴合多阶段对话流 | 缺乏环路限制时容易在 A、B 两个专家之间来回踢皮球 | C 端综合客服、多科室导诊、销售到交付交接 |
+| **3. Blackboard（共享黑板模式）** | 所有 Agent 不互相私聊，统一读写一块**带版本号的结构化共享状态板（Blackboard）** | **彻底消灭 N×N 传话失真**、支持审计回放与单字段并发冲突检测 | 需要设计清晰的黑板 Schema 与乐观锁写入契约 | 复杂协同研究、文档联合起草、长周期项目工作台（如 [AgentStudio](/blog/agent-studio/)） |
+| **4. Maker-Checker / Critic（生成-审查双环）** | 执行者产出草稿 → 独立审查者（代码规则 + Critic 模型）按 Rubric 挑错 → 定向返工 | 显著抬高 SQL、代码、合规报告的首次交付质量 | 没设最大返工轮次（≤ 2）和「分数未提升即停」规则会陷入无限扯皮 | 自动写代码/单测、法务条款红线复核、Text2SQL 纠错 |
+
+```text
+[Supervisor + Blackboard 混合生产架构]
+                    ┌──────────────────────────┐
+                    │   Planner / Supervisor   │ ◀── 全局预算 & 终止仲裁
+                    └──────┬───────────┬───────┘
+             并发扇出任务   │           │   读取最新快照
+                    ┌──────▼───┐   ┌───▼──────┐
+                    │ Worker A │   │ Worker B │  (各自隔离上下文窗口)
+                    └──────┬───┘   └───┬──────┘
+             乐观锁写回证据 │           │
+                    ┌──────▼───────────▼───────┐
+                    │  Versioned Blackboard DB │ ◀── 唯一真相源（事实/证据/草稿）
+                    └─────────────┬────────────┘
+                                  ▼
+                    ┌──────────────────────────┐
+                    │   Rule + Critic Checker  │ ──▶ 达标交付 / 附缺陷定向返工(≤2轮)
+                    └──────────────────────────┘
+```
+
+---
+
+## 3. 多 Agent 线上四大灾难与工程解药
+
+### 灾难一：传话失真（The Telephone Game）
+Worker A 查出精确数据 `Q3 华东退货率 4.32%（样本 12,480 单）`，用自然语言复述给 Supervisor，Supervisor 转述给撰稿 Worker B 时变成了「华东退货率略高于 4%」，最后报告里数字彻底飘了。
+- **解药**：**事实走共享黑板（结构化 JSON + 不可变证据 ID），对话只传引用指针**。Worker A 把原始查数结果写入 `blackboard.facts["fact_01"]`，只告诉下游「请引用 `fact_01`」；最终渲染层直接按 ID 校验数值一致性。
+
+### 灾难二：Token 通信乘法爆炸
+5 个 Agent 如果采用「群聊广播模式」（每个 Agent 发言都塞进其余 4 个 Agent 的历史消息），跑 6 轮上下文呈平方级暴涨，单次任务轻松烧掉 20 万 Token！
+- **解药**：
+  1. **严禁无约束群聊广播**，采用「点对点委派」或「黑板按区订阅」（每个 Worker 只读与自己任务相关的黑板分区）；
+  2. **全局预算池分摊**：给整次 Multi-Agent Run 设总预算上限（如 `maxTotalTokens = 60_000`, `maxWallClockMs = 90_000`），并给每个子 Agent 分配硬子预算（如单 Worker 最多 4 步、12,000 Token），某一路超时立刻降级跳过而不拖垮全局。
+
+### 灾难三：Handoff 乒乓死循环
+售前 Agent 觉得是退款问题转给售后 Agent，售后 Agent 觉得还没发货又转回售前 Agent，来回移交 10 次把用户逼疯。
+- **解药**：在 Run 状态里记录 `handoffChain: string[]`，强制两条硬约束：① 单轮用户消息内最大移交次数 `maxHandoffs = 2`；② 禁止移交回 `handoffChain` 里已访问过的节点，触顶直接转人工或由兜底节点汇总答复。
+
+### 灾难四：并发子 Agent 写黑板互相覆盖（Lost Update）
+Worker A 和 Worker B 并行完成，同时读取 `blackboard v3` 并在内存中合并再写回，后写者把先写者的成果无声覆盖掉。
+- **解药**：按「**字段级归属分区 + 数据库乐观锁版本号（CAS）**」写黑板——Worker A 只追加 `findings_by_worker["worker_a"]`，写入时校验 `WHERE run_id=? AND version=?`，冲突则自动重新读取最新快照后仅重做合并（无需重跑 LLM）。
+
+---
+
+## 4. 可运行代码骨架：带预算分摊、并行扇出与黑板版本锁的协调器
+
+```ts
+export type Blackboard = {
+  runId: string;
+  version: number;
+  goal: string;
+  facts: Record<string, { source: string; payload: unknown; workerId: string }>;
+  draftReport?: string;
+  criticFeedback?: string;
+};
+
+export type WorkerTask = {
+  workerId: string;
+  instruction: string;
+  tokenBudget: number;
+  timeoutMs: number;
+};
+
+export type WorkerOutput = {
+  workerId: string;
+  summary: string;
+  facts: Array<{ id: string; source: string; payload: unknown }>;
+  tokensUsed: number;
+};
+
+export class MultiAgentCoordinator {
+  constructor(
+    private readonly executeWorker: (task: WorkerTask, goal: string) => Promise<WorkerOutput>,
+    private readonly runCritic: (board: Blackboard) => Promise<{ passed: boolean; feedback: string; tokensUsed: number }>,
+    private readonly synthesize: (board: Blackboard) => Promise<{ report: string; tokensUsed: number }>,
+  ) {}
+
+  async run(params: {
+    runId: string;
+    goal: string;
+    tasks: WorkerTask[];
+    globalTokenBudget: number;
+    maxRevisions?: number;
+  }): Promise<{ board: Blackboard; totalTokens: number; degradedWorkers: string[] }> {
+    const board: Blackboard = {
+      runId: params.runId,
+      version: 1,
+      goal: params.goal,
+      facts: {},
+    };
+    let totalTokens = 0;
+    const degradedWorkers: string[] = [];
+
+    // 1) 并行扇出多个子 Agent（每个拥有独立上下文 + 独立超时隔离）
+    const settled = await Promise.allSettled(
+      params.tasks.map((task) =>
+        withTimeout(this.executeWorker(task, params.goal), task.timeoutMs, `TIMEOUT:${task.workerId}`),
+      ),
+    );
+
+    // 2) 按分区归集结构化证据到黑板，单个 Worker 失败不拖垮全局
+    settled.forEach((res, idx) => {
+      const task = params.tasks[idx];
+      if (res.status === "rejected") {
+        degradedWorkers.push(`${task.workerId}(${String(res.reason)})`);
+        return;
+      }
+      totalTokens += res.value.tokensUsed;
+      for (const f of res.value.facts) {
+        board.facts[f.id] = {
+          source: f.source,
+          payload: f.payload,
+          workerId: res.value.workerId,
+        };
+      }
+      board.version += 1;
+    });
+
+    // 3) 汇总生成 + 受控 Critic 审查闭环（硬限制最大返工轮次与全局预算）
+    const maxRevisions = params.maxRevisions ?? 2;
+    for (let round = 0; round <= maxRevisions; round++) {
+      if (totalTokens >= params.globalTokenBudget) break;
+
+      const synth = await this.synthesize(board);
+      totalTokens += synth.tokensUsed;
+      board.draftReport = synth.report;
+      board.version += 1;
+
+      if (round === maxRevisions || totalTokens >= params.globalTokenBudget) break;
+
+      const review = await this.runCritic(board);
+      totalTokens += review.tokensUsed;
+      if (review.passed) break;
+
+      board.criticFeedback = review.feedback;
+      board.version += 1;
+    }
+
+    return { board, totalTokens, degradedWorkers };
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, tag: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(tag)), ms);
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
+```
+
+---
+
+## 5. 前端如何把多 Agent 并发过程画得清楚不混乱？
+
+多 Agent 前端最忌讳把 4 个子 Agent 的流式文字混穿在同一个气泡里（用户根本看不清谁在说话）。正确交互是 **「计划总览卡 + 可折叠多泳道并发流 + 证据溯源 Diff」**：
+- 顶部固定展示全局执行阶段与每个子 Agent 的状态灯（`进行中 / 已完成 / 已降级` + 耗时与 Token 消耗）；
+- 每个 Worker 独立泳道折叠流式输出，支持用户随时点开查看或单独中断/接管某个节点；
+- 最终汇总报告里点击任意证据标签，直接定位到黑板上的原始 Worker 查数片段（完整前端代码实现见 [AgentStudio 多泳道流与单节点接管](/blog/posts/agent-studio-fe-01-plan-and-multilane-stream/)）。
+
+---
+
+## 6. 本章验收清单
+
+- [ ] 面对一个新需求，能用「4 条硬信号」判断是否真需要拆成多 Agent，而不是先盲目套用多角色框架。
+- [ ] 在本地用 `Promise.allSettled` 模拟 3 个并发子 Agent，刻意让其中 1 个超时报错，验证协调器记录降级信息且其余 2 路事实正常写入黑板完成交付。
+- [ ] 给你的 Critic 审查闭环加上 `maxRevisions = 2` 和全局 `globalTokenBudget` 熔断测试，验证绝不会陷入无限返工。
+
+---
+
+> **路线导航**：[← 上一章：09 · 远程 MCP、Agent Skills 与 A2A 协议](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：11 · 代码执行沙箱、Browser/Computer Use 与高危工具隔离 →](/blog/posts/agent-fullstack-roadmap-11-code-sandbox-and-computer-use/)

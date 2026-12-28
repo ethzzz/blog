@@ -1,0 +1,168 @@
+---
+title: '12 · Agent 工程评测、Trajectory 评估与全链路可观测性（OpenTelemetry / Langfuse）'
+published: 2026-12-28T22:30:00+08:00
+description: '攻克多步 Agent 最难的「看不清、测不准」问题：建立 Step/Tool、Trajectory 轨迹与 Outcome 三层评估体系，规避 LLM-as-a-Judge 常见偏见，落地 CI 确定性回放单测与 OpenTelemetry GenAI 全链路追踪。'
+tags: [Agent全栈, Agent评测, Trajectory, OpenTelemetry, Langfuse, 可观测性]
+category: Agent全栈学习路线
+draft: false
+---
+
+> [!NOTE]
+> **为什么单轮文本评测方法套在多步 Agent 上会彻底失灵？**
+> 假设一个客服 Agent 最终回答对了「您的订单预计明天送达」，但过程里它**先瞎调了 3 次无关接口、触发 1 次参数报错、烧了 18,000 Token、耗时 22 秒**——只看最终文本答案，你会误以为它考了 100 分！
+> 相反，有时用户改了口吻，Agent 走了一条和标准答案略有不同的合法工具序列但同样高效正确——死板比对字符串又会误杀好改版。
+> 本章建立一套面向生产级多步 Agent 的 **三层评测体系 + 确定性回放单测 + 全链路可观测架构**。
+
+---
+
+## 1. Agent 三层评测金字塔：从单步工具到端到端结果
+
+把一次完整的 Agent Run 拆解成三层，每层用不同指标守住质量底线：
+
+| 评测层 | 考察对象 | 核心量化指标 | 自动化方式 |
+| --- | --- | --- | --- |
+| **Layer 1 · Step / Tool 单步层** | 某一轮是否选对工具、参数是否合法 | 工具选择精确率/召回率（Tool F1）、参数 Schema 合规率、无效/重复调用率 | **100% 确定性代码断言**（最快、零随机波动） |
+| **Layer 2 · Trajectory 执行轨迹层** | 整次 Run 走过的工具序列、步数与效率 | 轨迹匹配率（精确 / 子序 / 集合）、平均步数、Token 效率、死循环拦截次数 | **规则匹配器 + 预算阈值断言** |
+| **Layer 3 · Outcome 端到端结果层** | 最终回复是否真正解决业务问题、是否忠实于工具返回与无越权 | 任务完成率（Pass@1 / Pass^k）、事实忠实度、引用准确率、数据库终态校验 | **环境终态断言（最优）+ 校准后的 LLM-as-a-Judge** |
+
+### 1.1 轨迹（Trajectory）评估的三种匹配粒度
+不同任务对步骤顺序的严苛度不同，选对匹配器才能兼顾严谨与灵活：
+1. **Exact Match（严格全等）**：适用于高合规固定流程（如必须依次执行 `verify_identity → check_balance → create_draft`，多一步、少一步或颠倒顺序都算失败）。
+2. **In-Order Subsequence（保序子序列）**：要求关键里程碑工具必须按先后顺序出现（如 `search_order` 必须在 `preview_refund` 之前），允许中间夹杂合理的补充查询。
+3. **Any-Order Subset（无序必需集）**：适用于并行信息搜集（如查日志、查监控、查变更记录，顺序无所谓，但三个都查到才算达标）。
+
+### 1.2 非确定性系统的关键指标：`pass@k` 与 `pass^k`
+因为 LLM 采样天然有随机性，同一个用例跑 1 次通过不代表线上稳如磐石。工业界常用两个互补指标：
+- **`pass@k`**：连续跑 `k` 次里**至少有 1 次成功**的概率（衡量能力上限，如 Coding Agent 多试几次能否解出来）；
+- **`pass^k`**：连续跑 `k` 次里**每一次都稳定成功**的概率（例如单次成功率 85%，连续 3 次全对的 `pass^3` 只有 `0.85³ ≈ 61%`！**面向 B 端/客服的生产稳定性必须盯 `pass^3` 或 `pass^5`**）。
+
+---
+
+## 2. 校准 LLM-as-a-Judge：避开四大隐形偏见
+
+当结果是开放文本（如研报质量、客服安抚语气），必须用裁判模型（LLM-as-a-Judge）做规模化打分。但裸写一句「请给这个回答打 1–5 分」噪声极大，务必规避四个经典偏见：
+
+1. **冗长偏见（Verbosity Bias）**：裁判模型天然偏爱字数长、分点多的废话回答 → **解法**：在 Rubric 中显式扣分「堆砌无关套话或超长冗余」。
+2. **位置偏见（Position Bias）**：做 A/B 成对盲评时，裁判往往更偏爱排在前面的选项 A → **解法**：**双向交换位置各评一次**（A vs B 和 B vs A），两次结论一致才算赢，否则判平局。
+3. **自恋偏见（Self-Preference）**：用同一家族模型给自己打分往往偏高 → **解法**：优先使用更强或异构家族模型当裁判。
+4. **打分漂移（缺乏人工校准）**：绝不能只看裁判自动分自嗨！每月抽 **50 条样本人工盲标**，计算裁判与人类专家的一致性（如二分类准确率 ≥ 85% 或 Cohen's Kappa ≥ 0.7），先校准裁判 Prompt 再信任它的批量分数。
+
+> **黄金原则**：能用**确定性代码断言**验证的（JSON 字段、数据库记录是否落对、金额算得对不对、原文 quote 是否真在文档里），**100% 写代码判，绝不浪费 LLM 裁判**！
+
+---
+
+## 3. CI 门禁利器：Deterministic Record-and-Replay（录制回放单测）
+
+如果 CI 每次提交都真调线上数据库和真实 LLM 跑 50 条多步用例，既慢（几分钟）又贵还不稳定。成熟团队把测试分成两层：
+- **PR 级快门禁（秒级、零费用）**：把线上真实 Trace 的工具输入输出与模型响应录制成 JSON Fixture，在 CI 里回放测试 **Loop 状态机、上下文压缩、权限拦截、审批恢复、死循环熔断、前端 SSE 解析** 这些纯工程逻辑；
+- **Nightly / 发版前真模型回归**：真调模型跑 30–100 条黄金用例（工具层接确定性 Mock/测试库），监控 `Tool F1`、轨迹步数、`Pass^3` 与平均 Token 成本是否回退。
+
+### 可运行轨迹与状态断言评估器骨架（TypeScript）
+
+```ts
+export type RecordedStep = {
+  tool: string;
+  args: Record<string, unknown>;
+  ok: boolean;
+};
+
+export type AgentEvalCase = {
+  id: string;
+  prompt: string;
+  /** 必须按序出现的关键工具（保序子序列） */
+  requiredOrderedTools: string[];
+  /** 严禁调用的越权或危险工具 */
+  forbiddenTools: string[];
+  maxSteps: number;
+  maxTokens: number;
+  mustContainInAnswer?: string[];
+};
+
+export function evaluateTrajectory(
+  c: AgentEvalCase,
+  actual: { steps: RecordedStep[]; totalTokens: number; finalAnswer: string },
+): { passed: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  const calledNames = actual.steps.map((s) => s.tool);
+
+  // 1) 禁用工具零容忍检查（安全/越权红线）
+  for (const bad of c.forbiddenTools) {
+    if (calledNames.includes(bad)) {
+      reasons.push(`调用了禁止工具: ${bad}`);
+    }
+  }
+
+  // 2) 保序子序列检查
+  let cursor = 0;
+  for (const expected of c.requiredOrderedTools) {
+    const foundAt = calledNames.indexOf(expected, cursor);
+    if (foundAt === -1) {
+      reasons.push(`缺失或乱序关键工具: ${expected}`);
+      break;
+    }
+    cursor = foundAt + 1;
+  }
+
+  // 3) 步数与 Token 成本预算门禁
+  if (actual.steps.length > c.maxSteps) {
+    reasons.push(`步数超限: ${actual.steps.length} > ${c.maxSteps}`);
+  }
+  if (actual.totalTokens > c.maxTokens) {
+    reasons.push(`Token 超限: ${actual.totalTokens} > ${c.maxTokens}`);
+  }
+
+  // 4) 终态关键事实检查
+  for (const kw of c.mustContainInAnswer ?? []) {
+    if (!actual.finalAnswer.includes(kw)) {
+      reasons.push(`最终回复缺少关键事实: ${kw}`);
+    }
+  }
+
+  return { passed: reasons.length === 0, reasons };
+}
+```
+
+---
+
+## 4. 全链路可观测性：OpenTelemetry GenAI 规范 + Langfuse / Grafana
+
+传统微服务 APM 只看到「`POST /api/chat` 耗时 11.4s，HTTP 200」，根本看不出这 11 秒里**是向量库慢了、某工具重试超时了、还是模型发疯调了 7 轮**。
+
+生产级 Agent 可观测必须把 **Trace（链路树）、Metrics（指标聚合）、Logs（脱敏载荷）** 三支柱按 **OpenTelemetry GenAI Semantic Conventions** 统一起来：
+
+```text
+Trace: trace_id=9f3a... (由前端/BFF 生成，经 traceparent 全程透传)
+└── Span: agent.run (user=u_42, session=s_9, prompt_ver=v3.4, total_cost=0.042元)
+     ├── Span: retrieval.hybrid (dense_ms=35, bm25_ms=18, rerank_ms=110, top1_score=0.84)
+     ├── Span: gen_ai.chat (step=1, model=qwen-plus, ttft_ms=620, input=3200, cached=2400, output=110)
+     ├── Span: tool.execute (name=query_order, latency_ms=85, status=OK)
+     ├── Span: gen_ai.chat (step=2, model=qwen-plus, ttft_ms=540, input=3560, cached=3100, output=280)
+     └── Span: guardrail.output (pii_redacted=0, policy_pass=true, latency_ms=22)
+```
+
+### 必挂上监控大盘的六条线上告警红线
+
+| 监控指标 | 告警触发条件示例 | 背后隐藏的真实事故 |
+| --- | --- | --- |
+| **Prompt Caching 命中率** | 均值从 75% 骤降到 `< 20%` | 某次发版不小心往 System 开头插了动态变量，账单正在翻倍 |
+| **单 Run 平均工具步数** | 较昨日基线突增 `> 40%` | 模型换版或工具报错导致陷入反复重试循环 |
+| **工具错误率 / 超时率** | 任一核心工具 5 分钟错误率 `> 5%` | 下游 ERP/检索服务抖动，需自动熔断降级 |
+| **TTFT P95 延迟** | 持续 5 分钟 `> 2.5s`（C 端） | 网关上游拥堵或上下文膨胀未触发压缩 |
+| **单日累计 Token 费用** | 触及日预算 70% 预警 / 100% 熔断 | 被恶意刷接口、提示注入或死循环穿透预算 |
+| **RAG 无命中拒答率 / 点踩率** | 较 7 日均值突升 `> 10%` | 知识库索引重建失败、新业务上线未同步文档 |
+
+> **落地方案建议**：
+> - **业务指标与告警**（TTFT、错误率、费用、缓存命中率）走企业已有 **Prometheus + Grafana**；
+> - **多轮 Prompt/Tool 轨迹回放与 Bad Case 标注评测** 接入开源自托管 **Langfuse**（或 Phoenix / Arize），两者共用同一个 `trace_id` 一键跳转排查！
+
+---
+
+## 5. 本章验收清单
+
+- [ ] 为你的 Agent 写至少 10 条自动化轨迹测试用例，覆盖「必需工具顺序」「越权工具禁调」「步数与 Token 上限」三类断言。
+- [ ] 在单次 Agent Run 里把 `retrieval`、`llm.step`、`tool.execute` 按父子 Span 记录耗时、Token、缓存命中与成本，确认能在一个视图里定位最慢瓶颈。
+- [ ] 针对同一份 20 条评测集连续跑 3 轮，分别算出 `pass@3` 与 `pass^3`，找出最不稳定的那条用例并排查根因。
+
+---
+
+> **路线导航**：[← 上一章：11 · 代码执行沙箱与 Browser/Computer Use](/blog/posts/agent-fullstack-roadmap-11-code-sandbox-and-computer-use/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：13 · 长期记忆引擎、个性化与 Agentic RAG / GraphRAG 演进 →](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/)

@@ -1,0 +1,160 @@
+---
+title: '11 · 代码执行沙箱、Browser/Computer Use 与高危工具隔离'
+published: 2026-12-28T22:20:00+08:00
+description: '拆解 Coding Agent、数据分析代码解释器与 Browser/Computer Use 的生产级隔离工程：四级沙箱选型（AST/WASM/gVisor/Firecracker MicroVM）、容器加固参数骨架、ARIA 树 vs 视觉定位选型与高危操作人工接管。'
+tags: [Agent全栈, 代码沙箱, Firecracker, Browser Use, Computer Use, 安全隔离]
+category: Agent全栈学习路线
+draft: false
+---
+
+> [!NOTE]
+> **给 Agent 装上「写代码执行」和「操作浏览器」后，能力直接跨升一个维度——风险也同时拉到顶格。**
+> - 数据分析 Agent 写一段 Python + Pandas 算同比环比、画折线图，比让 LLM 心算准确一万倍；
+> - Browser / Computer Use Agent 能直接操作没有开放 API 的老旧后台与外部网页。
+>
+> 但**永远不要把模型生成的代码直接丢进宿主机 `exec()` 或后端主容器跑**！一条恶意提示注入就能 `cat /proc/1/environ` 把全公司数据库密码和云 AK/SK 打包带走。本章讲透代码沙箱与浏览器执行器的生产级隔离方案。
+
+---
+
+## 1. 四级代码执行沙箱选型对照
+
+根据安全等级、启动延迟和生态需求，把代码沙箱分成四个梯度：
+
+| 隔离等级 | 代表方案 | 隔离原理 | 冷启动延迟 | 能跑什么 | 生产建议与隐患 |
+| --- | --- | --- | --- | --- | --- |
+| **L1 · 进程内 AST / DSL** | 受控表达式引擎（CEL / JEXL / SQL 白名单解析器） | 禁止任意代码，只允许预定义语法树运算 | `< 1ms` | 指标公式、过滤规则、只读计算 | 性能最好；绝对不要手写 Python `eval()` + 黑名单字符串过滤（几秒就能被绕过） |
+| **L2 · WebAssembly 沙箱** | **Pyodide / QuickJS-WASM / Wasmtime** | 线性内存沙箱 + WASI 显式能力授予，默认无文件系统与网络 | `5–50ms` | 纯计算 Python/JS 脚本、轻量数据处理 | 安全度高、极轻；不支持任意 C 扩展或完整 Linux 命令 |
+| **L3 · 加固容器 / 用户态内核** | **Docker + gVisor（`runsc`）/ Kata Containers** | 拦截系统调用（gVisor 在用户态模拟 Linux 内核），配合非 root、只读根文件系统、断网与 cgroups 限额 | `150–600ms`（预热池可压到 `< 50ms`） | 完整 Python/Pandas/Matplotlib、Node、Shell | 自建性价比最高；**原生 runc Docker 共享宿主机内核，面对不可信多租户代码必须叠加 gVisor/Kata** |
+| **L4 · 微虚拟机（MicroVM）** | **Firecracker（E2B / Modal / Fly Machines 底层）** | 每个会话独占轻量独立 Linux 内核 + KVM 硬件虚拟化隔离 | `120–300ms`（快照恢复） | 任意不可信多租户代码、完整开发终端、编译测试 | **多租户对外商业 Coding / Code Interpreter 产品的黄金标准** |
+
+---
+
+## 2. 加固代码沙箱的七道必配红线
+
+无论你用自建 `Docker + gVisor` 还是托管 MicroVM，运行 LLM 生成代码的执行环境必须同时锁死以下七条硬约束：
+
+1. **默认彻底断网（`--network=none`）**：数据分析脚本只需读写挂进来的临时 CSV/Parquet 文件，根本不需要出网；若确需联网（如安装依赖或拉取白名单 API），必须经过**出网代理**（Egress Proxy）屏蔽 `169.254.169.254` 云元数据地址与全部内网 RFC1918 网段（防 SSRF）。
+2. **只读根文件系统 + 小容量临时盘**：`--read-only` + `--tmpfs /tmp:rw,noexec,nosuid,size=64m`，避免磁盘写爆拖死宿主机。
+3. **非 Root 用户 + 剥离全部 Linux Capabilities**：`--user 65534:65534` + `--cap-drop=ALL` + `--security-opt=no-new-privileges`。
+4. **防 Fork 炸弹与内存 OOM 杀手**：硬设 `--pids-limit=64`、`--memory=512m`、`--memory-swap=512m`、`--cpus=1`。
+5. **绝对禁止把业务环境变量和 Secret 挂进沙箱**：密钥只在宿主机代理层使用，沙箱容器内 `env` 必须干干净净。
+6. **硬墙钟超时与输出截断**：例如单次执行 `timeoutMs = 15_000`，超时直接 `SIGKILL` 并销毁容器；`stdout/stderr` 超过 32KB 强制截断防打爆主进程内存和 LLM 上下文。
+7. **会话级预热池 + 用后即焚（Ephemeral）**：用完立即回收，禁止不同租户复用同一个已污染沙箱。
+
+### 可运行骨架：带资源限额、断网与输出截断的沙箱执行器（Node/TS）
+
+```ts
+import { spawn } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+export type SandboxResult = {
+  exitCode: number | null;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  artifacts: string[];
+};
+
+const MAX_OUTPUT_BYTES = 16 * 1024;
+
+export async function runPythonInSandbox(params: {
+  code: string;
+  timeoutMs?: number;
+  runtime?: "runc" | "runsc"; // 生产多租户强烈建议配置 gVisor 的 runsc
+}): Promise<SandboxResult> {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "agent-sbx-"));
+  const outDir = path.join(workDir, "out");
+  await fs.mkdir(outDir, { recursive: true });
+  await fs.writeFile(path.join(workDir, "script.py"), params.code, "utf8");
+
+  const timeoutMs = params.timeoutMs ?? 15_000;
+  const args = [
+    "run",
+    "--rm",
+    "--network=none",
+    "--read-only",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--pids-limit=64",
+    "--memory=512m",
+    "--memory-swap=512m",
+    "--cpus=1",
+    "--user=65534:65534",
+    "--tmpfs=/tmp:rw,noexec,nosuid,size=64m",
+    ...(params.runtime ? [`--runtime=${params.runtime}`] : []),
+    "-v", `${workDir}/script.py:/work/script.py:ro`,
+    "-v", `${outDir}:/work/out:rw`,
+    "-w", "/work",
+    "python:3.12-slim",
+    "python", "-I", "/work/script.py",
+  ];
+
+  try {
+    return await new Promise<SandboxResult>((resolve) => {
+      const child = spawn("docker", args, { stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      let timedOut = false;
+
+      const appendCapped = (curr: string, chunk: Buffer) => {
+        if (Buffer.byteLength(curr) >= MAX_OUTPUT_BYTES) return curr;
+        return curr + chunk.toString("utf8").slice(0, MAX_OUTPUT_BYTES);
+      };
+
+      child.stdout.on("data", (d: Buffer) => { stdout = appendCapped(stdout, d); });
+      child.stderr.on("data", (d: Buffer) => { stderr = appendCapped(stderr, d); });
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGKILL");
+      }, timeoutMs);
+
+      child.on("close", async (exitCode) => {
+        clearTimeout(timer);
+        const artifacts = await fs.readdir(outDir).catch(() => []);
+        resolve({ exitCode, timedOut, stdout, stderr, artifacts });
+      });
+    });
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true });
+  }
+}
+```
+
+---
+
+## 3. Browser Use 与 Computer Use 工程实战
+
+当目标系统是外部网站、无 API 的旧版 ERP 或需要完整 UI 端到端巡检时，Agent 需要像人类一样操控浏览器甚至桌面界面。这里最核心的工程分岔口是：**如何让模型「看懂页面并精确点中目标」？**
+
+### 3.1 两种感知方案的硬核对比
+
+| 维度 | DOM / Accessibility Tree（ARIA 快照 + 短 Ref ID） | 纯视觉截屏 + 坐标点击（Vision Computer Use） |
+| --- | --- | --- |
+| **原理** | 提取页面可访问性树，给每个可交互元素编短号（如 `[e12] button "提交订单"`），模型输出 `click("e12")` | 每步截一张 1280×720 图发给多模态模型，模型输出 `click(x=642, y=380)` |
+| **Token 成本与速度** | **极省、极快**（结构化文本通常 500–2000 token） | 偏慢、偏贵（每步带高清图输入，跑 15 步费用飙升） |
+| **定位精度** | **近 100%**（不受分辨率缩放、轻微偏移影响） | 小按钮、密集表格容易点偏几个像素 |
+| **弱项** | Canvas 画布、自定义非语义化 WebGL、桌面原生客户端无 ARIA 树 | 遇到超长列表或折叠下拉框，视觉信息不完整 |
+
+> **生产黄金实践：ARIA 树优先 + 视觉兜底（Hybrid Grounding）**
+> 90% 的 Web 操作（点按钮、填表单、翻页、抓表）直接用 Playwright 提取 **精简 Accessibility Tree + 稳定 Ref ID**；只在遇到 Canvas/图表、视觉排版验收或定位连续失败时，才附带一张带标注框（Set-of-Mark）的截图让视觉模型兜底。
+
+### 3.2 Browser Agent 线上必防的四个坑
+1. **不要直接塞原始 `document.body.innerHTML`**：现代 SPA 页面原始 HTML 动辄 30 万字符，95% 是 Tailwind class 和 SVG 路径，瞬间撑爆上下文；务必只提取可见、可交互的 ARIA 节点与核心文本。
+2. **页面动作后的「状态稳定性等待」**：点完按钮立刻抓下一步快照，经常抓到骨架屏或旧 DOM。封装统一动作执行器：执行 `click/type` 后等待 `networkidle` 窗口或 DOM 变更稳定（设上限如 3 秒）再拍新快照。
+3. **跨站凭证与隔离**：每个用户任务的浏览器上下文（`browser.newContext()`）必须严格隔离 Cookie / LocalStorage，绝不把系统管理员登录态暴露给普通用户触发的浏览任务；仅放行白名单域名，禁止浏览器访问 `http://127.0.0.1` 或内网管理台。
+4. **不可逆动作与人机验证强制交还人类（HITL Handoff）**：遇到**登录输入密码/二次验证、验证码（CAPTCHA）、确认支付、不可逆删除提交**，Agent 必须**立刻暂停并提示用户在可见浏览器面板亲自操作**，绝不尝试绕过或盲目代点。
+
+---
+
+## 4. 本章验收清单
+
+- [ ] 能对比说明 AST、WASM、Docker+gVisor 与 Firecracker MicroVM 四类沙箱在隔离强度、冷启动速度和适用场景上的差异。
+- [ ] 在本地运行一次加固沙箱实验：尝试在 Python 脚本里执行 `import urllib.request; urllib.request.urlopen("https://example.com")` 和写 `/etc/test`，验证全部被断网和只读根文件系统拦截。
+- [ ] 对比同一个网页的原始 HTML 字节数与精简 ARIA Snapshot 字节数，感受上下文压缩 20 倍以上的效果。
+
+---
+
+> **路线导航**：[← 上一章：10 · 多 Agent 系统架构设计](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：12 · Agent 工程评测、Trajectory 评估与全链路可观测性 →](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/)
