@@ -1,0 +1,163 @@
+---
+title: '第 25 章 · 并发编程精通：JMM 内存模型、AQS、CAS 与 Java 21 虚拟线程'
+published: 2026-12-28T14:25:00+08:00
+description: '从会用线程池迈向并发内核精通：吃透 Java 内存模型（happens-before 与指令重排）、CAS/ABA、AQS 队列同步器、ConcurrentHashMap 并发演进，以及 Java 21 虚拟线程与 synchronized pinning 避坑。'
+tags: [Java, 并发编程, JMM, AQS, 虚拟线程, Java学习路线]
+category: Java学习路线
+draft: false
+---
+
+> [!NOTE]
+> **教材学习卡** · 所属篇目：**第七篇 · Java 精通内核与高并发分布式架构** · 前置要求：[第 11 章 并发编程入门](/blog/posts/java-roadmap-11-thread-basics/)、[第 23 章 JVM 内存模型](/blog/posts/java-roadmap-23-jvm-memory-gc/) · 预计学时：**3–4 小时**
+> **学完产出**：能独立定位可见性/重排序 Bug、手写最小 AQS 独占锁与无锁计数器、用 Java 21 虚拟线程替代阻塞线程池并排查载体线程 pinning 问题。
+
+第 11 章我们解决了「怎么给共享状态加锁、怎么用有界线程池」。但到了高并发生产环境，只知道加 `synchronized` 远远不够——你会遇到「代码明明改了标志位另一个线程死活看不见」「锁竞争把 CPU 打满却没多少业务吞吐」「上了 Java 21 虚拟线程反而比老线程池更慢」这类深水区问题。这一章把 Java 并发的底层地基彻底讲透。
+
+---
+
+## 一、Java 内存模型（JMM）：为什么线程会「看不见」彼此的修改
+
+现代 CPU 为了填补主内存和算术单元之间百倍的速度鸿沟，在每个核心都挂了 L1/L2 缓存和写缓冲区（Store Buffer），同时编译器与 CPU 还会做**指令重排序**优化。JMM（Java Memory Model）定义了线程工作内存与主内存之间的可见性契约，核心靠 **happens-before（先行发生）** 规则保证：
+
+| 核心规则 | 工程含义 | 常见踩坑 |
+| --- | --- | --- |
+| **程序次序规则** | 单线程内按 `as-if-serial` 语义执行，不影响单线程结果的重排被允许 | 多线程下 DCL 单例未加 `volatile` 读到半初始化对象 |
+| **`volatile` 变量规则** | 对一个 `volatile` 变量的写，happens-before 后续任意线程对它的读 | 误以为 `volatile` 能保证 `count++` 原子性（它只保可见与有序，不保复合原子！） |
+| **监视器锁规则** | 释放锁（`unlock`）happens-before 后续线程拿到同一把锁（`lock`） | 只在写方法加锁、读方法不加锁，导致读到过期缓存 |
+| **传递性规则** | 若 A hb B 且 B hb C，则 A hb C | 借助单个 `volatile` 状态位即可安全发布一批普通字段 |
+
+### 复现「死循环不可见」与 `volatile` 修复
+
+```java
+// VisibilityDemo.java — 可直接 java VisibilityDemo.java 运行
+public class VisibilityDemo {
+    // 去掉 volatile，在 JIT 热点编译后 worker 线程可能永远停在循环里
+    private static volatile boolean running = true;
+
+    public static void main(String[] args) throws InterruptedException {
+        Thread worker = new Thread(() -> {
+            long loops = 0;
+            while (running) {
+                loops++;
+            }
+            System.out.println("worker stopped safely, loops=" + loops);
+        });
+        worker.start();
+        Thread.sleep(200);
+        running = false; // 写入立即刷新主内存并使其他核心缓存行失效
+        worker.join(2000);
+        System.out.println("worker alive? " + worker.isAlive());
+    }
+}
+```
+
+---
+
+## 二、CAS、ABA 与 `LongAdder`：无锁并发的边界
+
+加锁意味着阻塞与线程上下文切换；对于计数、状态位切换这类极短操作，JUC 底层使用 CPU 硬件原子指令 **CAS（Compare-And-Swap）** 实现无锁更新（如 `AtomicInteger`、`AtomicReference`）：
+
+1. **自旋开销**：高争用下（例如 64 个线程同时 `AtomicLong.incrementAndGet()`），大量线程 CAS 失败不断重试，CPU 飙升而吞吐暴跌。**高并发计数请优先用 `LongAdder`**——它内部维护 `base` + 分段 `Cell[]` 数组，把写热点分散到不同槽位，只在 `sum()` 时合并。
+2. **ABA 问题**：值从 `A` 被改成 `B` 又改回 `A`，普通 CAS 以为没人动过。涉及链表节点或业务版本控制时，改用带版本号的 `AtomicStampedReference`（对应数据库里的 `version` 乐观锁）。
+3. **伪共享（False Sharing）**：两个高频写入的独立变量碰巧落在同一条 64 字节 CPU 缓存行里，导致两核互相作废对方缓存；JDK 内部用 `@Contended` 填充字节隔开（如 `LongAdder` 的 `Cell`）。
+
+---
+
+## 三、AQS（`AbstractQueuedSynchronizer`）与锁机制全景
+
+`ReentrantLock`、`Semaphore`、`CountDownLatch`、`ReentrantReadWriteLock` 背后共用同一套骨架——**AQS**：
+
+```text
+                ┌──────────────────────────┐
+                │   volatile int state     │  ← 0=空闲 / >=1=重入次数 或 剩余许可数
+                └────────────┬─────────────┘
+                             │ CAS 争抢失败则入队挂起（LockSupport.park）
+                             ▼
+┌──────┐    ┌────────────┐    ┌────────────┐    ┌────────────┐
+│ Head │ ⇄  │ Node(Th-1) │ ⇄  │ Node(Th-2) │ ⇄  │ Tail(Th-3) │  (CLH 双向等待队列)
+└──────┘    └────────────┘    └────────────┘    └────────────┘
+```
+
+### 什么时候选 `ReentrantLock` 而不是 `synchronized`？
+
+在 JDK 17/21 中，非竞争或轻竞争下两者的性能已经非常接近（JVM 已移除过时的偏向锁，保留轻量级自旋锁与重量级锁）。需要以下任一能力时再选 `ReentrantLock`：
+
+- **可中断等待**：`lockInterruptibly()` 防止死等卡死任务取消；
+- **带超时尝试**：`tryLock(200, TimeUnit.MILLISECONDS)` 快速失败做降级；
+- **多条件队列**：通过 `newCondition()` 拆出 `notEmpty` / `notFull` 精准唤醒，避免 `notifyAll()` 惊群；
+- **公平锁选项**：`new ReentrantLock(true)` 防止长尾饥饿（代价是吞吐略降）；
+- **在 Java 21 虚拟线程里保护含 I/O 的临界区**（见下文 pinning 坑！）。
+
+### `ConcurrentHashMap`（JDK 8+）高并发要点
+
+- 彻底取消 JDK 7 的 `Segment` 分段锁，改为 **`CAS` 初始化/空桶插入 + 仅锁当前哈希桶头节点（`synchronized (f)`）**，锁粒度细到单个桶；
+- 读操作 `get()` 全程无锁（依赖 `Node.val` 与 `Node.next` 的 `volatile` 语义）；
+- **常见大坑**：`computeIfAbsent` 内**严禁递归修改同一个 `ConcurrentHashMap`**，也不要在 lambda 里放耗时网络 I/O（它会锁住整个哈希桶，拖死同一桶上的所有读写线程！）。
+
+---
+
+## 四、Java 21 虚拟线程（Virtual Threads）与生产避坑
+
+传统平台线程（Platform Thread）与操作系统内核线程 1:1 绑定，每个栈默认占 1MB 内存，单机跑 5,000 个阻塞等待下游 HTTP/DB 的线程就会把内存和调度器拖垮。
+
+Java 21 正式转正的 **虚拟线程（Project Loom）** 由 JVM 在少量载体平台线程（Carrier Thread，默认等于 CPU 核数）上做 M:N 调度：遇到 Socket 读写、JDBC 等待或 `Thread.sleep()` 时自动卸载（unmount）释放载体线程，轻松支撑十万级并发 I/O 任务：
+
+```java
+// VirtualThreadPoolDemo.java
+import java.time.Duration;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+
+public class VirtualThreadPoolDemo {
+    public static void main(String[] args) throws Exception {
+        // 重要原则：绝不池化虚拟线程！用 Semaphore 限制下游并发上限，而不是限制线程数
+        Semaphore downstreamQuota = new Semaphore(64);
+        long t0 = System.nanoTime();
+
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 1000; i++) {
+                executor.submit(() -> {
+                    downstreamQuota.acquire();
+                    try {
+                        Thread.sleep(Duration.ofMillis(50)); // 模拟 50ms 网络 I/O，自动卸载载体线程
+                    } finally {
+                        downstreamQuota.release();
+                    }
+                    return null;
+                });
+            }
+        }
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000;
+        System.out.println("1000 I/O tasks finished in " + elapsedMs + " ms");
+    }
+}
+```
+
+### 上线虚拟线程前必查的 3 个硬坑
+
+| 坑点 | 现象与原因 | 正确解法 |
+| --- | --- | --- |
+| **1. `synchronized` 内部做阻塞 I/O 导致 Pinning** | 在 JDK 21 里，虚拟线程在 `synchronized` 块中阻塞会「钉死」底层载体线程，并发瞬间退化到等于 CPU 核数 | 启动加 `-Djdk.tracePinnedThreads=short` 扫描；把含 I/O 的锁换成 `ReentrantLock`（或升级 JDK 24+） |
+| **2. 滥用 `ThreadLocal` 缓存大对象** | 十万个虚拟线程各存一份 1MB 缓冲，直接堆 OOM | 改用轻量只读上下文传递（Java 21 预览 / 后续 `ScopedValue`），绝不把虚拟线程当固定线程池复用 `ThreadLocal` |
+| **3. 忘了给下游限流** | 虚拟线程瞬间拉起 10,000 个并发查询，直接把 MySQL 连接池（20 条）打穿 | 用 `Semaphore` 控制单类下游并发配额，Spring Boot 3.2+ 开启 `spring.threads.virtual.enabled=true` 时同步核对 HikariCP 连接上限与超时 |
+
+---
+
+## 验收清单
+
+- [ ] 运行 `VisibilityDemo`，对比去掉与保留 `volatile` 时的停止行为差异
+- [ ] 用 16 线程对比 `AtomicLong` 与 `LongAdder` 各累加 100 万次的耗时差距
+- [ ] 运行 `VirtualThreadPoolDemo`，用 `-Djdk.tracePinnedThreads=short` 验证将 `Thread.sleep` 放进 `synchronized` 块与放进 `ReentrantLock` 块时的差异日志
+
+---
+
+## 练习
+
+1. **手写最小不可重入独占锁**：继承 `AbstractQueuedSynchronizer`，仅重写 `tryAcquire(int)` 与 `tryRelease(int)`，用 10 个线程并发累加共享变量验证互斥性。
+   **自检**：10 线程各加 10,000 次，结果稳定为 `100000`。
+2. **排查一次 `CompletableFuture` 线程池死锁**：构造一个 2 线程的固定线程池，父任务在池内 `supplyAsync` 提交子任务并调用 `.join()`，复现 2 个父任务同时提交导致的永久卡死，再通过「拆分父/子独立线程池」或改用虚拟线程修复。
+   **自检**：修复后并发提交 20 个父任务均在 500ms 内完成。
+
+---
+
+> **教材导航**：[← 上一章：第 24 章 · Spring Boot 接入大模型网关与 Tool Calling Agent](/blog/posts/java-roadmap-24-spring-ai-agent/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 26 章 · 反射、动态代理、注解处理器与类加载机制 →](/blog/posts/java-roadmap-26-reflection-proxy-classloader/)

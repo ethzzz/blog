@@ -1,0 +1,128 @@
+---
+title: '第 28 章 · 分布式消息与事件驱动：Kafka / RocketMQ 削峰、顺序与幂等'
+published: 2026-12-28T14:40:00+08:00
+description: '攻克 Java 分布式异步架构核心组件：对比 Kafka 与 RocketMQ 选型，吃透消息不丢三道防线、消费端状态机幂等去重、局部顺序消息、死信重试与积压应急扩容，以及结合 Outbox 实现可靠事件发布。'
+tags: [Java, Kafka, RocketMQ, 消息队列, 分布式, Java学习路线]
+category: Java学习路线
+draft: false
+---
+
+> [!NOTE]
+> **教材学习卡** · 所属篇目：**第七篇 · Java 精通内核与高并发分布式架构** · 前置要求：[第 16 章 MySQL 索引与事务](/blog/posts/java-roadmap-16-mysql-index-transaction/)、[第 19 章 Redis 缓存与 Outbox](/blog/posts/java-roadmap-19-redis-cache-async/) · 预计学时：**3–4 小时**
+> **学完产出**：能按业务场景选型 Kafka vs RocketMQ，写出「不丢消息、重复投递不出错、局部有序、死信可重放」的 Spring Boot 生产级消费者，并掌握千万级消息积压的应急处理手顺。
+
+在第 19 章，我们用「数据库 Outbox 表 + 定时扫表」做了轻量异步解耦。可一旦系统拆成多个微服务（订单服务、库存服务、积分服务、通知服务、风控审计），或者大促瞬间流量涨到平时的 20 倍，单靠扫库和同步 HTTP 调用会瞬间雪崩——此时必须引入专业消息中间件（MQ）完成**异步解耦、流量削峰与事件广播**。
+
+---
+
+## 一、Kafka vs RocketMQ：工程选型怎么拍板
+
+| 对比维度 | Apache Kafka | Apache RocketMQ |
+| --- | --- | --- |
+| **设计基因** | 极致高吞吐分布式提交日志（单机十万~百万 TPS） | 面向互联网核心交易业务设计（金融/电商/订单） |
+| **延迟消息** | 原生不支持任意级别延迟（需自行封装时间轮/多 Topic） | **原生支持延迟队列与定时消息**（如订单 15 分钟未支付自动关单） |
+| **事务消息** | 偏流处理 `Read-Process-Write` 端到端事务 | **原生支持半消息（Half Message）+ 回查机制**，贴合业务发单场景 |
+| **死信与重试** | 需由 Spring Kafka `DefaultErrorHandler` + DLT 自行配置 | **原生内置阶梯重试队列 + 死信队列（DLQ）+ 按 Key/MsgId 查轨迹** |
+| **最佳主战场** | 日志采集、埋点、CDC（Debezium）、实时数仓、AI 行为流 | 订单状态流转、支付回调、定时关单、核心业务异步通知 |
+
+---
+
+## 二、消息队列的「四大生死难题」与硬解法
+
+几乎所有 MQ 生产事故和高级面试追问，都绕不开下面四件事：**丢消息、重复消费、乱序、积压**。
+
+### 1. 如何保证消息「绝不丢失」（端到端三道防线）
+
+消息链路分三段：**生产者 → Broker → 消费者**，漏掉任何一段都会丢数据：
+
+```text
+[1. 生产者]                  [2. Broker 集群]                [3. 消费者]
+业务落库 + Outbox ────▶  多副本同步 + acks=all  ────▶  业务落库成功后再手动 ACK
+（绝不在事务提交前发MQ）   min.insync.replicas>=2        （严禁自动提交 offset！）
+```
+
+1. **生产端**：核心交易走 [第 19 章 Outbox 表](/blog/posts/java-roadmap-19-redis-cache-async/)（或 RocketMQ 事务半消息），确保「数据库提交了，消息一定能发出去」；Kafka 配置 `acks=all` + `enable.idempotence=true` + 合理重试。
+2. **Broker 端**：Topic 分区副本数 `replication.factor >= 3`、`min.insync.replicas >= 2`、`unclean.leader.election.enable = false`（宁可短暂停写，也不选落后副本上台丢数据）。
+3. **消费端**：**关闭自动提交（`enable.auto.commit=false`）**，等业务 SQL 事务彻底提交成功之后，才手动 `ack.acknowledge()`。
+
+### 2. 如何保证「重复消费不出错」（幂等性）
+
+网络超时重试、消费者 Rebalance 都会导致同一条消息被投递 2 次甚至 5 次——**「至少一次投递（At-Least-Once） + 消费端幂等」才是分布式系统唯一务实的「精确一次」解法**。
+
+两种最稳的 Java 消费端幂等写法：
+- **状态机条件更新（首选，零额外表）**：例如支付成功回调消费，直接执行 `UPDATE orders SET status = 'PAID' WHERE id = ? AND status = 'PENDING'`，受影响行数为 `0` 即跳过并正常 ACK；
+- **独立去重表（通用兜底）**：在业务同一个本地事务里先执行 `INSERT INTO mq_consumed_events(event_id, consumer_group) VALUES (?, ?)`（利用唯一主键防重），撞 `DuplicateKeyException` 说明已消费过，直接回滚并 ACK 放行：
+
+```java
+@Service
+public class OrderPaidConsumer {
+    private final JdbcTemplate jdbc;
+    private final PointsService pointsService;
+
+    @KafkaListener(topics = "order.paid", groupId = "points-service")
+    @Transactional(rollbackFor = Exception.class)
+    public void onMessage(OrderPaidEvent event, Acknowledgment ack) {
+        // 1. 同事务写入消费去重表（eventId + group 联合唯一键）
+        int inserted = jdbc.update(
+                "INSERT IGNORE INTO mq_consumed_events(event_id, consumer_group, created_at) VALUES (?, 'points-service', NOW())",
+                event.eventId());
+        if (inserted == 0) {
+            // 重复投递：幂等忽略并提交位移
+            ack.acknowledge();
+            return;
+        }
+        // 2. 执行真正的加积分业务（与去重表共处同一个本地 MySQL 事务）
+        pointsService.grant(event.userId(), event.orderId(), event.points());
+        // 3. 事务提交无异常后，手动确认位移
+        ack.acknowledge();
+    }
+}
+```
+
+### 3. 如何保证「顺序消费」而不牺牲吞吐？
+
+全局严格有序只能用 1 个分区 + 1 个消费者，吞吐极差。生产 99% 的业务只需要 **局部有序**——比如「同一笔订单的创建 → 支付 → 发货必须有序，不同订单之间完全可以并行」：
+
+- **生产端**：把 `orderId` 作为 Partition Key（Kafka）或 `MessageQueueSelector` 路由键（RocketMQ），确保同一 `orderId` 的所有事件永远落进同一个 Partition/Queue；
+- **消费端**：单个分区由单个线程顺序拉取消费；**千万注意**：一旦把拉到的消息丢进多线程池并发处理，顺序立刻就被打乱！确实需要并发提速时，按 `hash(orderId) % N` 投递进 N 条内存单线程队列。
+
+### 4. 消息大量积压（Lag 飙升到 500 万）怎么应急止血？
+
+不要盲目加机器！**Kafka 单个 Consumer Group 内，活跃消费者数绝不会超过 Partition 数**（8 个分区的 Topic 你扩 30 台消费者实例，有 22 台是在干瞪眼！）。
+
+标准三步应急手顺：
+1. **先查是不是消费代码卡死或下游慢 SQL**：先看日志与慢查询，修掉 bug 往往 5 分钟自己消化完；
+2. **确认逻辑正常但确属流量洪峰**：新建一个**高分区临时 Topic**（如 32 个分区），起一组轻量「转发消费者」把积压老 Topic 的消息原样快速搬运到新 Topic，再拉起 32 个业务消费者并行消费；
+3. **非核心消息降级丢弃/延迟**：如营销推送积压已过时效，直接将位移重置到最新（`reset-offsets --to-latest`）保核心链路。
+
+---
+
+## 三、死信队列（DLQ）与毒丸消息隔离
+
+如果某条消息因为数据格式畸形永远抛 `NullPointerException`，不加限制地原地无限重试会把整个分区彻底卡死（这就是「毒丸消息」）。
+
+生产标准配置（Spring Kafka 示例）：
+- 配置 `DefaultErrorHandler` + `ExponentialBackOff`（如 1s → 5s → 15s 重试 3 次）；
+- 对明确不可恢复的业务异常（如 `IllegalArgumentException`、`JsonProcessingException`）通过 `addNotRetryableExceptions(...)` **跳过重试**；
+- 超过重试次数自动投递进死信主题 `<topic>.DLT`，同时发告警通知值班研发；修复 Bug 后，用管理脚本把 DLT 里的消息重放回主 Topic 即可零丢失恢复。
+
+---
+
+## 验收清单
+
+- [ ] 讲清楚「为什么关闭自动提交后仍要写消费端幂等」（提示：业务提交成功但 `ack` 前进程宕机，重启后会再次拉到同一条消息）
+- [ ] 用 Docker Compose 启动单节点 Kafka（KRaft 模式）或 RocketMQ，复现同一 `eventId` 连续发送 2 次，验证 `mq_consumed_events` 拦截第 2 次且积分只加 1 次
+- [ ] 故意投递一条非法 JSON 毒丸消息，验证重试 3 次后进入 `.DLT` 死信主题，且后续正常消息不受阻塞继续消费
+
+---
+
+## 练习
+
+1. **落地局部顺序压测验证**：创建一个 4 分区的 `order.events` Topic，模拟 100 笔订单各按顺序发出 `CREATED → PAID → SHIPPED`，分别测试「不指定 Key（随机分区）」与「以 `orderId` 为 Key」，统计消费端乱序率。
+   **自检**：指定 `orderId` 为 Key 后，100 笔订单全部严格按状态机顺序消费，乱序率为 `0`。
+2. **结合第 19 章 Outbox 做零丢消息闭环**：把第 21 章工单系统的通知改为「工单状态更新 + 写 `outbox_events` 同事务 → 定时中继发 Kafka → 通知消费者幂等落库」，在发完业务库后刻意停掉 Kafka 容器 10 秒再恢复。
+   **自检**：Kafka 恢复后中继器自动补发，通知 0 丢失、0 重复。
+
+---
+
+> **教材导航**：[← 上一章：第 27 章 · 网络编程与高性能 I/O：BIO/NIO、Reactor 模型与 Netty 实战](/blog/posts/java-roadmap-27-nio-netty-network/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 29 章 · 高并发系统与分布式事务：限流熔断、防超卖、分库分表与 Saga/TCC →](/blog/posts/java-roadmap-29-high-concurrency-distributed/)

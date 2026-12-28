@@ -1,0 +1,149 @@
+---
+title: '第 26 章 · 反射、动态代理、注解处理器与类加载机制'
+published: 2026-12-28T14:30:00+08:00
+description: '彻底拆开 Spring、MyBatis 与 Jackson 的底层黑盒：掌握双亲委派与 SPI 打破机制、ClassLoader 内存泄漏排查、JDK 动态代理与字节码增强原理、自定义注解驱动与反射性能优化。'
+tags: [Java, 反射, 动态代理, 类加载, 注解, Java学习路线]
+category: Java学习路线
+draft: false
+---
+
+> [!NOTE]
+> **教材学习卡** · 所属篇目：**第七篇 · Java 精通内核与高并发分布式架构** · 前置要求：[第 14 章 Spring IoC 与 AOP](/blog/posts/java-roadmap-14-spring-core-ioc-aop/)、[第 23 章 JVM 内存模型](/blog/posts/java-roadmap-23-jvm-memory-gc/) · 预计学时：**3 小时**
+> **学完产出**：看懂 `NoSuchMethodError` / `ClassCastException` 背后的类加载冲突，亲手用反射 + 自定义注解 + JDK 动态代理搭出一个 60 行的「迷你 Spring 声明式事务/审计拦截器」。
+
+第 14 章你学会了用 Spring 的 `@Transactional` 与 AOP，但很多开发者一遇到「同一类名强转却报 `ClassCastException: Foo cannot be cast to Foo`」「自定义注解为什么运行时读不到」「线上插件热更新后 Metaspace 持续暴涨」就束手无策。这些框架黑盒的底层全部建立在三块机制上：**类加载（ClassLoading）、反射（Reflection）与动态代理（Dynamic Proxy）**。
+
+---
+
+## 一、类加载全过程与双亲委派机制
+
+一个 `.class` 字节码文件变成运行时的 `Class<?>` 对象，要经历五个阶段：**加载（Loading） → 验证 → 准备（分配静态变量零值） → 解析 → 初始化（执行 `<clinit>` 静态代码块）**。
+
+### 为什么需要双亲委派（Parent Delegation）？
+
+```text
+Bootstrap ClassLoader (加载 java.base 等核心库)
+        ▲
+Platform ClassLoader  (加载平台扩展模块)
+        ▲
+Application ClassLoader (加载应用 classpath 与依赖 jar)
+        ▲
+Custom ClassLoader    (Tomcat Webapp / 插件隔离 / 热加载)
+```
+
+每当一个类加载器收到加载请求，先向上委托给父加载器尝试加载，只有父加载器找不到时才自己加载。它保障了两件生死攸关的事：
+1. **核心类不被篡改**：你自己写一个 `java.lang.String` 塞进项目里，也绝不可能替代 JDK 核心的 `String`。
+2. **类唯一性**：在 JVM 里，**同一个类的唯一身份 = `ClassLoader 实例 + 全限定类名`**。只要两个 `ClassLoader` 各自加载了同一份 `Foo.class`，在 JVM 眼里它们就是两种互不兼容的类型！
+
+### 什么时候必须「打破」双亲委派？
+
+1. **JDBC / SPI 服务发现**：`java.sql.DriverManager` 由顶层 `Bootstrap` 加载，却需要实例化放在应用 classpath 里的 `com.mysql.cj.jdbc.Driver`。解法是通过 `Thread.currentThread().getContextClassLoader()`（线程上下文类加载器）反向委派给子加载器。
+2. **Tomcat 多应用隔离与插件系统**：同一台容器同时部署两个应用，分别依赖不同版本的 Guava；Webapp 类加载器优先自己加载非 JDK 类，实现依赖隔离。
+3. **排查类加载内存泄漏**：如果自定义 `ClassLoader` 卸载后 Metaspace 不回落，99% 是有全局静态缓存（如 `ThreadLocal`、未注销的 JDBC Driver 或日志钩子）仍强引用着该加载器加载的某个对象，导致整棵类元数据树无法被 GC。
+
+---
+
+## 二、反射（Reflection）与自定义注解驱动
+
+框架之所以不用你手写 `new UserService()`，靠的是运行时读取注解元数据并动态调用构造器与方法。
+
+```java
+// AuditMiniFramework.java — 60 行手写「注解 + 反射 + JDK 动态代理」迷你拦截器
+import java.lang.annotation.*;
+import java.lang.reflect.*;
+
+@Retention(RetentionPolicy.RUNTIME) // 关键！缺了 RUNTIME，运行时反射完全读不到注解
+@Target(ElementType.METHOD)
+@interface AuditLog {
+    String action();
+}
+
+interface OrderService {
+    @AuditLog(action = "CREATE_ORDER")
+    String create(String sku, int qty);
+}
+
+class OrderServiceImpl implements OrderService {
+    @Override
+    public String create(String sku, int qty) {
+        return "ORD-" + sku + "-" + qty;
+    }
+}
+
+public class AuditMiniFramework {
+    @SuppressWarnings("unchecked")
+    public static <T> T wrap(T target, Class<T> iface) {
+        return (T) Proxy.newProxyInstance(
+                iface.getClassLoader(),
+                new Class<?>[]{iface},
+                (proxy, method, args) -> {
+                    AuditLog log = method.getAnnotation(AuditLog.class);
+                    long t0 = System.nanoTime();
+                    Object result = method.invoke(target, args);
+                    if (log != null) {
+                        long us = (System.nanoTime() - t0) / 1_000;
+                        System.out.printf("[AUDIT] action=%s args=%s result=%s cost=%dus%n",
+                                log.action(), java.util.Arrays.toString(args), result, us);
+                    }
+                    return result;
+                });
+    }
+
+    public static void main(String[] args) {
+        OrderService svc = wrap(new OrderServiceImpl(), OrderService.class);
+        svc.create("SKU-99", 2);
+    }
+}
+```
+
+### 反射性能与 Java 17/21 模块封装红线
+
+1. **永远缓存 `Method` / `Field` / `Constructor` 查找结果**：慢的往往不是 `method.invoke()`（JIT 热点调用多次后会自动内联优化），而是每次请求都重复跑 `getDeclaredMethods()` 扫描。
+2. **高频调用场景改用 `MethodHandles` 或字节码生成**：像 Jackson、MapStruct、Spring AOT 都在启动期或编译期生成直接调用字节码，把运行期反射开销归零。
+3. **JDK 17+ 强封装（JEP 403）**：禁止随便 `setAccessible(true)` 暴力反射 JDK 内部包（如 `java.base/java.lang`），否则抛 `InaccessibleObjectException`；业务反射只应操作自己的模块类，确实需要兼容老框架时才按最小范围显式加 `--add-opens`。
+
+---
+
+## 三、JDK 动态代理 vs CGLIB / ByteBuddy vs 编译期 APT
+
+| 增强方式 | 核心原理 | 优点与限制 | 典型代表 |
+| --- | --- | --- | --- |
+| **JDK 动态代理** | 运行期生成实现目标**接口**的代理类 | JDK 原生零依赖、生成极快；要求目标必须有接口 | MyBatis Mapper 接口、Spring 接口代理 |
+| **CGLIB / ByteBuddy** | 运行期生成目标类的**子类**并重写方法 | 无需接口即可代理普通 Bean；**无法拦截 `final` 类、`final` 方法和 `private` 方法** | Spring Boot 默认 AOP、Mockito Mock |
+| **编译期 APT（注解处理器）** | `javac` 编译阶段扫描注解并直接生成 `.java` 源码 | **运行期 0 反射开销、启动快、兼容 GraalVM Native** | MapStruct、Lombok、Spring AOT |
+
+> [!TIP]
+> 回头对照 [第 14 章](/blog/posts/java-roadmap-14-spring-core-ioc-aop/) 的两个经典坑，现在一眼就能从字节码层面讲透：
+> - 为什么 `@Transactional` 加在 `private` 或 `final` 方法上失效？因为 CGLIB 子类根本无法 `override` 它们！
+> - 为什么同类内部 `this.innerMethod()` 不走事务？因为 `this` 指向的是原始目标对象，绕过了外面那层代理对象！
+
+---
+
+## 四、生产常见坑速查
+
+| 报错或现象 | 真正根因 | 排查与修复 |
+| --- | --- | --- |
+| `ClassCastException: A cannot be cast to A` | 同名类被两个不同 `ClassLoader` 加载（如 Spring DevTools 重启类加载器 vs AppClassLoader） | 打印 `obj.getClass().getClassLoader()` 与 `A.class.getClassLoader()` 对照，收口到同一加载器 |
+| `NoSuchMethodError` / `NoClassDefFoundError` | Maven 传递依赖版本冲突（编译期用新版，运行期加载了旧版 jar） | 跑 `mvn dependency:tree -Dincludes=<artifact>` 定位冲突并 `<exclusion>` 统一版本 |
+| `method.getAnnotation(...)` 返回 `null` | ① 注解漏写 `@Retention(RetentionPolicy.RUNTIME)`；② 注解写在实现类上，而 JDK 代理拿到的是接口的 `Method` | 补齐 `RUNTIME`；兼容同时读取接口方法与实现类 `target.getClass().getMethod(...)` |
+
+---
+
+## 验收清单
+
+- [ ] 运行 `AuditMiniFramework.java`，亲眼看到代理输出 `[AUDIT]` 日志与微秒级耗时
+- [ ] 在代理拦截器里把 `AuditLog` 移到 `OrderServiceImpl` 实现类上，复现接口 `method.getAnnotation()` 返回 `null`，并修复为同时兼容实现类注解
+- [ ] 用 `mvn dependency:tree` 检查自己第 21 章工单项目的依赖树，确认无冲突传递依赖
+
+---
+
+## 练习
+
+1. **给迷你拦截器加上异常处理与重试注解 `@Retryable(maxAttempts = 3)`**：在 `InvocationHandler` 中捕获 `InvocationTargetException` 并解包出真实的 `getCause()`（切忌直接把 `InvocationTargetException` 吞掉或原样抛出！），遇 `IOException` 自动重试最多 3 次。
+   **自检**：模拟前 2 次抛 `IOException`、第 3 次成功，拦截器稳定返回成功结果；模拟抛 `IllegalArgumentException` 时不重试并立刻抛出原始业务异常。
+2. **写出自定义类加载器复现同名不兼容**：用自定义 `URLClassLoader` 绕过委派加载同一个 `.class` 文件，验证 `obj instanceof MyClass` 返回 `false` 且打印两者 `ClassLoader` 名称。
+   **自检**：清晰复现并理解 JVM 类唯一性规则。
+
+---
+
+> **教材导航**：[← 上一章：第 25 章 · 并发编程精通：JMM 内存模型、AQS、CAS 与 Java 21 虚拟线程](/blog/posts/java-roadmap-25-juc-jmm-virtual-threads/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 27 章 · 网络编程与高性能 I/O：BIO/NIO、Reactor 模型与 Netty 实战 →](/blog/posts/java-roadmap-27-nio-netty-network/)

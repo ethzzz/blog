@@ -1,15 +1,15 @@
 ---
-title: 'Java 全栈后端教材 · 全书导读与环境配置'
+title: 'Java从入门到精通 · 全书导读与环境配置'
 published: 2026-11-10T08:00:00+08:00
-updated: 2026-12-22
-description: '按 6 篇 24 章 + 附录严格顺排的 Java 系统教材：涵盖零基础环境安装、读懂报错堆栈、从命令行任务板到 Spring Boot 工单服务与独立交付设备借还系统的完整学习路径。'
+updated: 2026-12-28
+description: '按 7 篇 30 章 + 附录严格顺排的 Java 系统教材：涵盖零基础环境安装、面向接口建模、Spring Boot 全套工程实践与独立交付，并延伸至 JUC/JVM 底层、反射代理、Netty、消息队列、高并发分布式与微服务可观测性。'
 tags: [Java, SpringBoot, 学习路线, 教材, 工程实践]
 category: Java学习路线
 draft: false
 ---
 
 > [!NOTE]
-> **全书定位**：这是一本面向**零基础初学者与转栈开发者**的体系化 Java 工程教材。全书严格按「**先能跑通 → 再懂机制 → 再做工程 → 最后独立交付**」的认知顺序编排为 **6 篇 24 章 + 1 份速查附录**，绝不跳号、不前置倒挂。每一章均配齐「学习目标 + 动手实验 + 原理拆解 + 常见坑速查 + 验收清单 + 带自检练习」，只要按章节顺序逐章打勾，就能稳定走到独立开发并上线生产级 Java 后端服务。
+> **全书定位**：这是一本面向**零基础初学者、转栈开发者与进阶级后端工程师**的体系化 Java 工程教材。全书严格按「**先能跑通 → 再懂机制 → 再做工程 → 独立交付 → 高并发与分布式精通**」的认知顺序编排为 **7 篇 30 章 + 1 份速查附录**，绝不跳号、不前置倒挂。每一章均配齐「学习目标 + 动手实验 + 原理拆解 + 常见坑速查 + 验收清单 + 带自检练习」，按序逐章打勾即可从入门稳步走到资深 Java 后端水准。
 
 ---
 
@@ -21,6 +21,7 @@ draft: false
 | **有 JS/TS/Python 等语言基础** | 快速浏览第 01–04 章（重点看类型与溢出）→ 精读 [第 05–12 章](/blog/posts/java-roadmap-05-oop-class-and-object/) | 用接口、集合、异常、Stream、并发与 Maven 跑通完整内存任务板与文件导入 |
 | **会 Java 语法，准备进后端开发** | 先确保通过 [第 12 章 Maven 与 JUnit](/blog/posts/java-roadmap-12-maven-io-junit/) → 从 [第 13 章](/blog/posts/java-roadmap-13-springboot-mybatis/) 起步 | 跑通 Spring Boot + MyBatis、事务、索引、JWT 安全、三层测试、Redis 与容器部署 |
 | **做过 Spring 项目，想查漏与拔高** | 直接验收 [第 21 章工单毕业项目](/blog/posts/java-roadmap-21-graduation-workorder/) → 挑战 [第 22 章设备借还](/blog/posts/java-roadmap-22-independent-project/) + [第 23–24 章选修](/blog/posts/java-roadmap-23-jvm-memory-gc/) | 独立完成需求建模、并发防重、权限隔离、OOM 排查与 AI Agent 网关 |
+| **有 1–3 年后端经验，冲刺高并发与架构精通** | 直入 [第 25–30 章精通篇](/blog/posts/java-roadmap-25-juc-jmm-virtual-threads/)，缺哪补哪 | 吃透 JMM/AQS/虚拟线程、反射代理与类加载、Netty 零拷贝、MQ 幂等削峰、限流熔断分库与可观测性压测闭环 |
 
 ---
 
@@ -69,7 +70,7 @@ draft: false
 
 ---
 
-## 四、全书章节总目录（6 篇 24 章 + 附录）
+## 四、全书章节总目录（7 篇 30 章 + 附录）
 
 ### 第一篇 · Java 语言基础（第 01–04 章，预计 4–5 天）
 > 解决「如何让第一段 Java 代码跑起来，并精确表达数字、逻辑分支与文本」。
@@ -130,6 +131,18 @@ draft: false
 | :-: | --- | --- |
 | 第 23 章 | [JVM 内存模型、G1/ZGC 调优与 OOM 排查](/blog/posts/java-roadmap-23-jvm-memory-gc/) | 复现可控 Heap OOM、读懂 GC 日志与容器内存配额红线、掌握三步排查法 |
 | 第 24 章 | [Spring Boot 接入大模型网关与 Tool Calling Agent](/blog/posts/java-roadmap-24-spring-ai-agent/) | 落地多 Key 冷却网关、ReAct 多步工具循环、人工确认门禁、SSE 与确定性单测 |
+
+### 第七篇 · 高并发、底层精通与分布式架构（第 25–30 章，预计 10–14 天）
+> 从「会写业务服务」跨越到「能看穿框架与虚拟机底层、扛住高并发洪峰并主导分布式治理」。
+
+| 章号 | 章节标题 | 学完产出的硬结果 |
+| :-: | --- | --- |
+| 第 25 章 | [并发编程精通：JMM 内存模型、AQS、CAS 与 Java 21 虚拟线程](/blog/posts/java-roadmap-25-juc-jmm-virtual-threads/) | 复现指令重排与可见性失效、拆解 AQS 与 `ConcurrentHashMap`、规避虚拟线程 Pinning |
+| 第 26 章 | [Java 底层机制：类加载器、反射、自定义注解与动态代理](/blog/posts/java-roadmap-26-reflection-proxy-classloader/) | 手写自定义类加载器与隔离边界、落地注解驱动 JDK/CGLIB 动态代理与零反射思路 |
+| 第 27 章 | [网络编程与高性能 IO：BIO/NIO、Reactor 模型与 Netty 实战](/blog/posts/java-roadmap-27-nio-netty-network/) | 吃透多路复用与主从 Reactor、实现私有定长协议编解码解决半包粘包、防堆外内存泄漏 |
+| 第 28 章 | [消息队列实战：Kafka 与 RocketMQ 的可靠投递、幂等与削峰](/blog/posts/java-roadmap-28-mq-kafka-rocketmq/) | 跑通三段不丢消息配置、基于业务去重表的幂等消费、局部顺序消息与积压死信处置 |
+| 第 29 章 | [高并发与分布式系统设计：限流熔断、秒杀防超卖、分库分表与一致性](/blog/posts/java-roadmap-29-high-concurrency-distributed/) | 落地 Redis Lua 令牌桶、Resilience4j 熔断隔离、防超卖扣减、分布式 ID 与 Outbox/Saga 选型 |
+| 第 30 章 | [微服务治理与全栈可观测性：无损发布、链路追踪与火焰图压测](/blog/posts/java-roadmap-30-microservices-observability/) | 把握模块化单体与拆分边界、配置优雅停机与预热、贯通 Metrics/Logs/Traces 与火焰图调优闭环 |
 
 ### 附录 · 横向速查手册
 | 编号 | 标题 | 定位说明 |

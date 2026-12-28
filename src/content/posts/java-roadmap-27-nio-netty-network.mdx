@@ -1,0 +1,159 @@
+---
+title: '第 27 章 · 网络编程与高性能 I/O：BIO/NIO、Reactor 模型与 Netty 实战'
+published: 2026-12-28T14:35:00+08:00
+description: '掌握高并发网络服务的底层原理与实战：拆解 BIO/NIO 与 epoll 多路复用、主从 Reactor 线程模型、TCP 粘包拆包协议设计、Netty EventLoop/ByteBuf 零拷贝与堆外内存防泄漏，以及心跳保活与优雅停机。'
+tags: [Java, NIO, Netty, 网络编程, Reactor, Java学习路线]
+category: Java学习路线
+draft: false
+---
+
+> [!NOTE]
+> **教材学习卡** · 所属篇目：**第七篇 · Java 精通内核与高并发分布式架构** · 前置要求：[第 11 章 并发入门](/blog/posts/java-roadmap-11-thread-basics/)、[第 25 章 JMM 与虚拟线程](/blog/posts/java-roadmap-25-juc-jmm-virtual-threads/) · 预计学时：**3–4 小时**
+> **学完产出**：讲透 Tomcat / Redis / Dubbo / Gateway 高并发网络底座，写出带长度帧编解码、空闲心跳踢除与优雅停机的 Netty 长连接服务端，并会排查堆外内存泄漏。
+
+平时用 Spring MVC 写 REST 接口，Tomcat 帮你把网络细节全部藏了起来。但只要做到**即时通讯（IM）、推送网关、自研 RPC、IoT 长连接、游戏服务器**，或者排查线上 `Direct buffer memory` OOM 和 `CLOSE_WAIT` 句柄泄露时，不理解 NIO 与 Netty 就会彻底抓瞎。这一章从操作系统内核一路拆到 Netty 生产实战。
+
+---
+
+## 一、从 BIO 到 NIO 多路复用：为什么单机能扛十万长连接
+
+| 模型 | 线程与连接关系 | 瓶颈在哪里 | 适用场景 |
+| --- | --- | --- | --- |
+| **BIO（传统阻塞 I/O）** | 1 连接占 1 平台线程 | 10,000 个空闲长连接就要 10,000 个线程，内存与上下文切换直接崩溃 | 连接数极少的简单内部工具 |
+| **NIO（多路复用 `Selector` / `epoll`）** | 少量 I/O 线程监听成千上万个 `Channel` | 内核只在真正可读/可写时唤醒事件，单核轻松扛数万空闲长连接 | 网关、IM、MQ Broker、RPC |
+| **Java 21 虚拟线程 + 同步写法** | 每连接 1 虚拟线程（底层仍由 JVM 走 `epoll`/`kqueue` 卸载调度） | 代码极简，适合业务请求/响应型服务；超细粒度协议编解码与零拷贝仍靠 Netty | 现代 Spring Boot 业务微服务 |
+
+### 主从 Reactor 多线程模型（Netty 核心骨架）
+
+```text
+                ┌──────────────────────────────┐
+客户端连接 ────▶│ Boss EventLoopGroup (1 线程)  │  只负责 accept 新连接，注册给 Worker
+                └──────────────┬───────────────┘
+                               ▼
+       ┌───────────────────────┴───────────────────────┐
+       ▼                                               ▼
+┌──────────────────────┐                        ┌──────────────────────┐
+│ Worker EventLoop #1  │  ← 绑定一批 Channel     │ Worker EventLoop #N  │
+│ (编解码 + 非阻塞读/写)│    严格单线程串行执行    │ (编解码 + 非阻塞读/写)│
+└──────────┬───────────┘                        └──────────┬───────────┘
+           │ 耗时 DB / HTTP 绝不能堵在 EventLoop！         │
+           ▼                                               ▼
+      ┌────────────────────────────────────────────────────────┐
+      │          独立业务线程池 / Java 21 虚拟线程执行器           │
+      └────────────────────────────────────────────────────────┘
+```
+
+> [!WARNING]
+> **Netty 生产第一铁律：严禁在 `EventLoop` I/O 线程里执行阻塞 DB 查询、慢 HTTP 或 `Thread.sleep`**！一个 Worker EventLoop 上通常挂着几千条连接，堵住它 500ms，这几千条连接的心跳与消息全都会跟着雪崩超时。
+
+---
+
+## 二、TCP 粘包与拆包：为什么网络字节流不是「发一条收一条」
+
+TCP 是面向**字节流**的协议，没有天然的消息边界。客户端连续发送两条消息 `"HELLO"` 和 `"WORLD"`，服务端一次 `read()` 可能读到 `"HELLOWOR"`，下一次读到 `"LD"`——这就是**粘包（合并）**与**拆包（截断）**。
+
+工业界最稳妥的协议格式是 **「魔数 + 版本 + 长度字段 + 载荷（Length-Field Frame）」**：
+
+```text
++----------+--------+---------------+-------------------------+
+| Magic(2B)| Ver(1B)| BodyLen (4B)  |   UTF-8 / Protobuf Body |
+|  0xCAFE  |   1    |   int32 (BE)  |      BodyLen bytes      |
++----------+--------+---------------+-------------------------+
+```
+
+在 Netty 里只需在 `ChannelPipeline` 最前端放一个现成的 `LengthFieldBasedFrameDecoder`，即可自动把乱序到达的碎片精准拼回一帧一帧完整报文，并靠 `maxFrameLength`（例如 1 MiB）直接挡住恶意超大包打爆内存。
+
+---
+
+## 三、生产级 Netty 长连接服务骨架（编解码 + 心跳 + 优雅停机）
+
+```java
+// EchoGatewayServer.java — Netty 4 生产标准装配骨架
+EventLoopGroup boss = new NioEventLoopGroup(1);
+EventLoopGroup worker = new NioEventLoopGroup(); // 默认 CPU 核数 * 2
+ExecutorService bizPool = Executors.newVirtualThreadPerTaskExecutor();
+
+try {
+    ServerBootstrap b = new ServerBootstrap()
+            .group(boss, worker)
+            .channel(NioServerSocketChannel.class)
+            .option(ChannelOption.SO_BACKLOG, 1024)
+            .childOption(ChannelOption.TCP_NODELAY, true)
+            .childOption(ChannelOption.SO_KEEPALIVE, true)
+            .childHandler(new ChannelInitializer<SocketChannel>() {
+                @Override
+                protected void initChannel(SocketChannel ch) {
+                    ch.pipeline()
+                            // 1. 读空闲 60 秒自动触发 IdleStateEvent，踢掉僵尸半开连接
+                            .addLast(new IdleStateHandler(60, 0, 0, TimeUnit.SECONDS))
+                            // 2. 基于长度字段防粘包/拆包，单帧上限 1MB 防 OOM
+                            .addLast(new LengthFieldBasedFrameDecoder(1024 * 1024, 3, 4, 0, 7))
+                            .addLast(new StringDecoder(StandardCharsets.UTF_8))
+                            .addLast(new LengthFieldPrepender(4))
+                            .addLast(new StringEncoder(StandardCharsets.UTF_8))
+                            // 3. 业务处理器：耗时逻辑丢给独立 bizPool，绝不阻塞 EventLoop
+                            .addLast(new SimpleChannelInboundHandler<String>() {
+                                @Override
+                                protected void channelRead0(ChannelHandlerContext ctx, String msg) {
+                                    if ("PING".equals(msg)) {
+                                        ctx.writeAndFlush("PONG");
+                                        return;
+                                    }
+                                    bizPool.submit(() -> {
+                                        String reply = "ACK:" + msg;
+                                        ctx.writeAndFlush(reply);
+                                    });
+                                }
+
+                                @Override
+                                public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
+                                    if (evt instanceof IdleStateEvent) {
+                                        ctx.close(); // 清理超时僵尸连接，防止文件描述符耗尽
+                                    }
+                                }
+                            });
+                }
+            });
+
+    Channel ch = b.bind(9000).sync().channel();
+    ch.closeFuture().sync();
+} finally {
+    // 优雅停机：停止接新连接，等在途帧写完再释放资源
+    boss.shutdownGracefully().sync();
+    worker.shutdownGracefully().sync();
+    bizPool.shutdown();
+}
+```
+
+---
+
+## 四、零拷贝、`ByteBuf` 与堆外内存防泄漏
+
+Netty 高性能的一大秘密在于**零拷贝与池化堆外内存（`PooledDirectByteBuf`）**：
+- **操作系统层零拷贝**：发静态大文件走 `FileRegion`（底层调用 Linux `sendfile`），跳过用户态内存来回拷贝；
+- **应用层零拷贝**：用 `CompositeByteBuf` 逻辑拼接协议头与协议体、`slice()` 切分共享底层数组，不发生 `System.arraycopy`；
+- **堆外内存泄漏排查红线**：
+  1. `ByteBuf` 采用手动引用计数（`retain()` / `release()`），继承 `SimpleChannelInboundHandler` 会自动帮你 `release()`，若直接继承 `ChannelInboundHandlerAdapter` 且没有往下传，**必须在 `finally` 里调用 `ReferenceCountUtil.release(msg)`**；
+  2. 测试/预发环境务必加 JVM 参数 `-Dio.netty.leakDetection.level=PARANOID`（生产用默认 `SIMPLE`），一旦漏释放立刻打印出精确的分配堆栈；
+  3. 容器部署时务必通过 `-XX:MaxDirectMemorySize` 给堆外内存画红线，并把它算进第 23 章讲的容器 RSS 总预算内！
+
+---
+
+## 验收清单
+
+- [ ] 用纯 JDK NIO `ServerSocketChannel + Selector` 跑通一个能同时服务 10 个客户端的回显小实验
+- [ ] 刻意去掉 `LengthFieldBasedFrameDecoder` 连续发送 100 条消息观察粘包现象，再恢复解码器验证帧边界 100% 还原
+- [ ] 在客户端连上后 65 秒不发 `PING`，验证服务端触发 `IdleStateEvent` 自动断开连接并释放句柄
+
+---
+
+## 练习
+
+1. **加上写水位线背压保护（Backpressure）**：当某个慢客户端接收极慢、服务端疯狂 `writeAndFlush` 时，Netty 出站写缓冲队列会无限膨胀直至 OOM。在 `ServerBootstrap` 配置 `WRITE_BUFFER_WATER_MARK`（如低 32KB / 高 64KB），在发送前检查 `ctx.channel().isWritable()`，不可写时丢弃非关键推送或暂停拉流。
+   **自检**：模拟慢消费者不断读，验证服务端内存平稳、不再暴涨。
+2. **自定义二进制协议编解码器**：用 `ByteToMessageDecoder` 与 `MessageToByteEncoder` 实现完整的「2B 魔数 `0xCAFE` + 1B 版本 + 4B 长度 + UTF-8 正文」编解码，遇到非法魔数立即关闭恶意连接。
+   **自检**：发随机垃圾字节流，服务端秒级断开且无异常栈刷屏。
+
+---
+
+> **教材导航**：[← 上一章：第 26 章 · 反射、动态代理、注解处理器与类加载机制](/blog/posts/java-roadmap-26-reflection-proxy-classloader/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 28 章 · 分布式消息与事件驱动：Kafka / RocketMQ 削峰、顺序与幂等 →](/blog/posts/java-roadmap-28-mq-kafka-rocketmq/)

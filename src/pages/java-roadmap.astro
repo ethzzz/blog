@@ -57,10 +57,16 @@ const groups = [
 		chapters: chapters.filter(({ stage }) => stage >= 21 && stage <= 22),
 	},
 	{
-		title: "第六篇 · 进阶选修专题（第 23–24 章）",
+		title: "第六篇 · 进阶专题：JVM 与 AI 工程化（第 23–24 章）",
 		description:
-			"面向中高级后端与 AI 工程化：JVM 内存与 G1/ZGC OOM 排查、Spring Boot 接入大模型网关与 Tool Calling Agent。",
+			"打通 JVM 内存与 G1/ZGC OOM 排查，掌握 Spring Boot 接入大模型网关与 Tool Calling Agent。",
 		chapters: chapters.filter(({ stage }) => stage >= 23 && stage <= 24),
+	},
+	{
+		title: "第七篇 · Java 精通内核与高并发分布式架构（第 25–30 章）",
+		description:
+			"迈向资深 Java 工程师：JMM/AQS/虚拟线程、反射/动态代理/类加载、NIO/Netty、Kafka/RocketMQ、高并发分布式事务与微服务可观测压测。",
+		chapters: chapters.filter(({ stage }) => stage >= 25 && stage <= 30),
 	},
 	{
 		title: "附录 · 全书速查手册",
@@ -71,17 +77,18 @@ const groups = [
 ].filter(({ chapters }) => chapters.length > 0);
 ---
 
-<MainGridLayout title="Java 全栈后端教材 · 学习路线合集">
+<MainGridLayout title="Java从入门到精通">
 	<div class="onload-animation">
 		<!-- 页面标题 -->
 		<div class="mb-8">
-			<h1 class="text-3xl font-bold text-90 mb-2">Java 学习路线（系统教材版）</h1>
-			<p class="text-75 text-lg">按 6 篇 24 章 + 附录严格顺排：从零基础环境与语法到 Spring Boot 工单服务与独立交付 · 共 {allPosts.length} 篇</p>
+			<h1 class="text-3xl font-bold text-90 mb-2">Java从入门到精通</h1>
+			<p class="text-75 text-lg">按 7 篇 30 章 + 附录严格顺排：从零基础环境与语法到 Spring Boot 工单交付、底层并发内核与高并发分布式架构 · 共 {allPosts.length} 篇</p>
 			<nav aria-label="按基础选择起点" class="flex flex-wrap gap-x-5 gap-y-2 mt-4">
-				<a class="link text-[var(--primary)]" href={getPostUrlBySlug("java-roadmap-00-overview")}>零基础 · 先读全书导读与装环境</a>
-				<a class="link text-[var(--primary)]" href={getPostUrlBySlug("java-roadmap-07-interface-abstract")}>会语法 · 做内存任务板（第 07 章）</a>
-				<a class="link text-[var(--primary)]" href={getPostUrlBySlug("java-roadmap-13-springboot-mybatis")}>进后端 · 第一个 Spring Boot 服务（第 13 章）</a>
-				<a class="link text-[var(--primary)]" href={getPostUrlBySlug("java-roadmap-22-independent-project")}>有经验 · 独立实战挑战（第 22 章）</a>
+				<a class="link text-[var(--primary)]" href={getPostUrlBySlug("java-roadmap-00-overview")}>零基础 · 全书导读与装环境</a>
+				<a class="link text-[var(--primary)]" href={getPostUrlBySlug("java-roadmap-07-interface-abstract")}>会语法 · 内存任务板（第 07 章）</a>
+				<a class="link text-[var(--primary)]" href={getPostUrlBySlug("java-roadmap-13-springboot-mybatis")}>进后端 · Spring Boot 实战（第 13 章）</a>
+				<a class="link text-[var(--primary)]" href={getPostUrlBySlug("java-roadmap-22-independent-project")}>练交付 · 独立实战挑战（第 22 章）</a>
+				<a class="link text-[var(--primary)]" href={getPostUrlBySlug("java-roadmap-25-juc-jmm-virtual-threads")}>向精通 · 并发内核与分布式（第 25 章）</a>
 			</nav>
 			<div class="flex flex-wrap gap-4 mt-3 text-sm">
 				<a href={url("/java-roadmap/labs.tar.gz")} download class="link text-[var(--primary)]">下载全套实验源码与验收脚本</a>

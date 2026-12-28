@@ -1,0 +1,138 @@
+---
+title: '第 29 章 · 高并发系统与分布式事务：限流熔断、防超卖、分库分表与 Saga/TCC'
+published: 2026-12-28T14:45:00+08:00
+description: '掌握中高级 Java 架构师核心武器库：Redis Lua 原子限流、Resilience4j 熔断降级、秒杀库存防超卖全链路、分布式 ID 时钟回拨、主从延迟与分库分表路由，以及最终一致/Saga/TCC 分布式事务选型。'
+tags: [Java, 高并发, 分布式事务, 限流熔断, 分库分表, Java学习路线]
+category: Java学习路线
+draft: false
+---
+
+> [!NOTE]
+> **教材学习卡** · 所属篇目：**第七篇 · Java 精通内核与高并发分布式架构** · 前置要求：[第 16 章 MySQL 索引与事务](/blog/posts/java-roadmap-16-mysql-index-transaction/)、[第 19 章 Redis 缓存与分布式锁](/blog/posts/java-roadmap-19-redis-cache-async/)、[第 28 章 分布式消息队列](/blog/posts/java-roadmap-28-mq-kafka-rocketmq/) · 预计学时：**4 小时**
+> **学完产出**：能独立设计万级 QPS 秒杀防超卖架构、写出 Redis Lua 原子限流脚本、解决主从延迟与大表分片痛点，并能按业务成本拍板分布式事务方案。
+
+单机 Spring Boot + 单库 MySQL 可以稳稳扛住绝大多数中小业务。可一旦业务遭遇「大促瞬时 10 倍流量」「单表突破 5,000 万行」「一次下单要同时改订单库、库存库和优惠券库」，单机数据库事务 `@Transactional` 的边界立刻被打破。这一章把高并发与分布式数据一致性里最值钱的五块实战硬骨头一次拆透。
+
+---
+
+## 一、限流与熔断降级：宁可拒绝多余流量，绝不拖垮整站
+
+### 1. 分布式精准限流：Redis Lua 令牌桶 / 滑动窗口
+
+单机 `RateLimiter` 只管得住单个实例，多副本部署后必须靠网关或 Redis 集中计数。下面是一段可直接放进 Spring `StringRedisTemplate` 执行的 **Redis Lua 原子令牌桶脚本**（单次 RTT 完成「补充令牌 + 扣减 + 设过期」，零并发竞态）：
+
+```lua
+-- rate_limit_token_bucket.lua
+-- KEYS[1]: 限流键 (如 rl:api:create_order:u1001)
+-- ARGV[1]: 桶容量 capacity, ARGV[2]: 每秒补充速率 rate, ARGV[3]: 当前毫秒时间戳 nowMs, ARGV[4]: 本次消耗 cost
+local cap   = tonumber(ARGV[1])
+local rate  = tonumber(ARGV[2])
+local nowMs = tonumber(ARGV[3])
+local cost  = tonumber(ARGV[4])
+
+local data = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(data[1])
+local lastTs = tonumber(data[2])
+
+if not tokens then
+  tokens = cap
+  lastTs = nowMs
+else
+  local elapsed = math.max(0, nowMs - lastTs)
+  tokens = math.min(cap, tokens + (elapsed / 1000.0) * rate)
+  lastTs = nowMs
+end
+
+if tokens < cost then
+  redis.call('HMSET', KEYS[1], 'tokens', tokens, 'ts', lastTs)
+  redis.call('PEXPIRE', KEYS[1], math.ceil((cap / rate) * 2000))
+  return 0 -- 触发限流，返回 HTTP 429
+end
+
+tokens = tokens - cost
+redis.call('HMSET', KEYS[1], 'tokens', tokens, 'ts', lastTs)
+redis.call('PEXPIRE', KEYS[1], math.ceil((cap / rate) * 2000))
+return 1 -- 放行
+```
+
+### 2. 熔断器（Circuit Breaker）：防止下游慢接口拖死上游线程池
+
+当下游推荐服务或第三方风控接口 RT 从 30ms 飙到 5s 时，如果不熔断，上游 Tomcat 200 条工作线程 2 秒就会全卡在等待上导致全站雪崩。用 **Resilience4j**（或 Sentinel）维护经典三态机：
+- **CLOSED（正常）**：滑动窗口统计最近 50 次调用；若失败率 >= 50% 或慢调用（> 1s）占比 >= 60%，立刻跳闸；
+- **OPEN（熔断）**：30 秒内直接走降级兜底方法（返回默认推荐或缓存快照），**零请求打向下游**，给下游留出恢复喘息期；
+- **HALF_OPEN（半开探测）**：放行 5 条试探请求，成功则合闸恢复，失败则重新熔断。
+
+---
+
+## 二、高并发库存防超卖全链路（秒杀标准范式）
+
+只靠先 `SELECT stock` 再 `UPDATE stock = stock - 1` 在并发下 100% 超卖；直接把所有抢购流量打进 MySQL 行锁又会把数据库 CPU 打满。工业级防超卖分「**两级防线**」：
+
+1. **中小并发（QPS < 2,000）—— MySQL 单句条件原子扣减**：
+   ```sql
+   UPDATE sku_stock
+   SET available = available - #{qty}, version = version + 1
+   WHERE sku_id = #{skuId} AND available >= #{qty};
+   ```
+   利用 InnoDB 行锁 + `available >= qty` 原子判定，受影响行数为 `0` 即库存不足，零超卖且无需额外组件。
+2. **大促秒杀（QPS 10,000+）—— Redis Lua 预扣 + MQ 异步建单 + 数据库最终兜底**：
+   - 活动开始前将可售库存预热到 Redis；
+   - 用户抢购时执行单个 Lua 脚本原子完成「检查一人一单去重 Set + 判断 `stock >= qty` + `DECRBY` 预扣」，不到 1ms 挡掉 99% 无效请求；
+   - 预扣成功发送带 `orderNo` 幂等键的 MQ 消息，消费端平滑按 MySQL 承载能力落正式订单与扣减库表；
+   - 若消费端建单失败或 15 分钟未支付超时关单，自动执行库存回补（同时回补数据库与 Redis）。
+
+---
+
+## 三、分布式 ID、读写分离与分库分表避坑
+
+### 1. 分布式全局唯一 ID 怎么选？
+
+| 方案 | 原理与特点 | 必防坑点 |
+| --- | --- | --- |
+| **Snowflake（雪花算法）** | `1bit 符号 + 41bit 毫秒时间戳 + 10bit 机器号 + 12bit 序列号` = 64 位趋势递增 `long` | ① **时钟回拨**（NTP 校时倒退导致 ID 重复 → 需检测回拨等待或切备用 workerId）；② **前端 JS 精度丢失**（序列化为 `String`，见第 15 章！） |
+| **数据库号段模式（Leaf-Segment）** | 每次从库批量领 1,000 个号缓存在内存双 Buffer 发号 | 不依赖系统时钟、纯递增、吞吐极高；需防止业务猜出单日真实订单量 |
+| **UUID v7** | 48 位 Unix 毫秒时间戳前缀 + 随机数，天然适合做 InnoDB B+ 树聚集索引 | 占用 16B/36 字符，略大于 8B `BIGINT` |
+
+### 2. 读写分离与分库分表四条血泪经验
+
+1. **读写分离必碰「主从复制延迟」**：用户刚创建完订单，立刻跳详情页查从库却报「订单不存在」。解法：核心「写后立即读」强制路由走主库（如加 `@ForceMaster` 注解或把刚写完的 ID 在 Redis 记 3 秒主库标记）。
+2. **不到万不得已不要分库分表**：先做归档冷热分离（历史订单移归档表）、索引与 SQL 调优、垂直拆表，单表真到 2,000 万~5,000 万行且磁盘/写入成瓶颈再水平分片。
+3. **分片键选不好等于灾难**：订单表按 `user_id` 分片后，买家查自己订单很快，但按 `order_id` 查就会触发全分片广播查询。常用 **基因法**：把 `user_id % 16` 嵌进 `order_id` 的末尾 4 bit，让按 `user_id` 和按 `order_id` 都能精准定位到同一分片！
+4. **后台复杂多条件检索绝不走分库分表 JOIN**：通过 Canal / Debezium 监听 MySQL Binlog 同步进 **Elasticsearch**，后台运营搜索全部查 ES，交易主库只扛简单主键/分片键点查。
+
+---
+
+## 四、分布式事务工程选型矩阵（别上来就上重型 2PC）
+
+跨库/跨服务写数据时，**不存在既绝对强一致、又极高性能、还零开发成本的银弹**。资深 Java 工程师的核心判断力在于按业务容忍度做务实选型：
+
+| 方案 | 一致性模型 | 性能与复杂度 | 适用场景与实践建议 |
+| --- | --- | --- | --- |
+| **本地消息表（Outbox） / RocketMQ 事务消息** | 最终一致（BASE） | **高性能、最稳健、生产 90% 首选** | 订单创建后通知积分/优惠券/物流/通知；配合第 28 章消费端幂等即可闭环 |
+| **Saga 长事务补偿** | 最终一致（正向逐个执行，失败按逆序调用补偿接口） | 高性能，但需编写幂等逆向补偿（如退库存、退余额） | 跨 4~5 个外部服务/第三方支付的长流程（机票+酒店+扣款） |
+| **TCC（Try-Confirm-Cancel）** | 强隔离的最终一致（Try 阶段先冻结资源，绝不直接扣光） | 开发成本最高（每个服务写 3 个接口 + 防空回滚/防悬挂），但并发高 | 金融账务、核心资金冻结/扣减、严格库存预占 |
+| **XA / Seata AT（二阶段提交）** | 近似强一致（业务侵入小） | 持有数据库锁或全局行锁，**高并发下锁争用严重** | 低并发、内部强一致管理后台，**严禁用于高并发秒杀核心链路** |
+
+> [!TIP]
+> 做 TCC 时面试必考的三个异常边界必须张口就来：**幂等**（Confirm/Cancel 被重复调用不重复扣/退）、**空回滚**（Try 超时未到但 Cancel 先到，必须记录状态并允许空回滚）、**防悬挂**（Cancel 已空回滚后，迟到的 Try 绝不能再冻结资源，需查控制表直接拒绝）。
+
+---
+
+## 验收清单
+
+- [ ] 把上面的 `rate_limit_token_bucket.lua` 放进 Redis 验证：容量 5、速率 1/s 时，连续发出 7 次请求前 5 次返回 `1`、第 6–7 次返回 `0`
+- [ ] 用 50 个并发线程压测单句条件更新 `WHERE available >= 1` 扣减初始库存 10 的记录，确认最终库存严格等于 `0` 且成功订单数严格等于 `10`
+- [ ] 画出「下单扣库存 + 发优惠券 + 记积分」的方案选型图，能清晰说明为什么用 Outbox/MQ 最终一致而不是 XA 两阶段提交
+
+---
+
+## 练习
+
+1. **给高并发下单加上防重幂等 Token**：前端打开结算页先领一个一次性 `idempotencyKey`（存 Redis），提交订单时先用 Lua 原子校验并删除该 Key，防止用户弱网连点 3 次产生 3 笔重复订单。
+   **自检**：同一 `idempotencyKey` 并发提交 5 次，有且仅有 1 次进入建单逻辑，其余返回 `409 Conflict` 或首次结果。
+2. **用基因法设计分片订单号**：写一个纯 Java 工具类，把 `userId` 的低 4 位基因编入 64 位雪花 ID 末尾，验证对任意 1,000 个用户生成的订单号满足 `(orderId & 0xF) == (userId & 0xF)`。
+   **自检**：单测 1,000 组随机 `userId` 100% 命中同一分片槽位。
+
+---
+
+> **教材导航**：[← 上一章：第 28 章 · 分布式消息与事件驱动：Kafka / RocketMQ 削峰、顺序与幂等](/blog/posts/java-roadmap-28-mq-kafka-rocketmq/) · [全书目录](/blog/posts/java-roadmap-00-overview/) · [路线合集](/blog/java-roadmap/) · [下一章：第 30 章 · 微服务治理与全栈可观测性：无损发布、链路追踪与火焰图压测 →](/blog/posts/java-roadmap-30-microservices-observability/)

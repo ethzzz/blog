@@ -129,12 +129,12 @@ export const ROADMAP_GROUPS: RoadmapGroup[] = [
 		name: "后端与运维",
 		modules: [
 			{
-				title: "Java 后端学习路线",
+				title: "Java从入门到精通",
 				abbr: "Java",
-				desc: "从 Java 语法、Maven 和 JUnit 到 Spring Boot、MySQL、Redis 与任务工单交付",
+				desc: "7 篇 30 章 + 附录：从 JDK 21 语法、Spring Boot 工程交付到 JUC/虚拟线程、Netty、MQ、分布式事务与全栈可观测",
 				url: "/java-roadmap/",
 				category: "Java学习路线",
-				chips: ["Spring Boot", "MySQL", "Redis", "部署"],
+				chips: ["Java 21", "Spring Boot", "JUC/JVM", "Netty/分布式"],
 			},
 			{
 				title: "Go 从零到独立开发服务",
