@@ -1,0 +1,222 @@
+---
+title: '02 · Prompt 与 Context Engineering：KV Cache 稳定前缀、动态工具加载与记忆分层'
+published: 2026-12-28T15:20:00+08:00
+description: '从 Prompt Engineering 升级到 Context Engineering：系统掌握稳定前缀设计、上下文预算管理器、Tool Output 遮蔽与摘要压缩、动态工具按需挂载、短期/长期记忆分层路由以及子 Agent 上下文隔离。'
+tags: [Agent全栈, Prompt工程, Context Engineering, 记忆系统, KV Cache]
+category: Agent全栈学习路线
+draft: false
+---
+
+> [!NOTE]
+> **核心观念转变**：
+> - **Prompt Engineering** 关注的是「单轮怎么把话说明白」（角色、约束、Few-shot、输出契约）；
+> - **Context Engineering（上下文工程）** 关注的是「在多轮长链路 Agent 运行中，每一轮到底把哪些信息放进有限的上下文窗口，又该把哪些信息移出去、压缩掉或隔离掉」。
+>
+> 把 LLM 想象成 CPU，把 Context Window 想象成**容量昂贵且会随占用率升高而变笨的内存**——Context Engineering 就是 Agent 的操作系统内存管理。
+
+---
+
+## 1. 上下文窗口的分层解剖与 KV Cache 友好布局
+
+一次生产级 Agent 请求的 `messages` 不是一锅大杂烩，而是按「**变更频率从低到高**」严格分层排列的，这样既保证指令权威，又最大化 **Prompt Caching** 命中率：
+
+```text
+┌────────────────────────────────────────────────────────────────┐
+│ Layer 1 · 静态系统契约（极少变化 —— 强命中 KV Cache）            │
+│   角色边界 + 行为红线 + 输出规范 + 核心安全规则                 │
+├────────────────────────────────────────────────────────────────┤
+│ Layer 2 · 稳定工具定义区（按名称字典序固定 —— 强命中 KV Cache）   │
+│   精简版核心工具 Schema + 路由元工具（如 search_tools）          │
+├────────────────────────────────────────────────────────────────┤
+│ Layer 3 · 长期记忆与背景知识（会话级稳定）                       │
+│   用户偏好摘要 / 业务术语表 / 权限范围（ACL Scope）              │
+├────────────────────────────────────────────────────────────────┤
+│ Layer 4 · 对话历史与压缩摘要（按窗口滑动）                       │
+│   早期历史结构化摘要 + 最近 K 轮完整对话                         │
+├────────────────────────────────────────────────────────────────┤
+│ Layer 5 · 当前轮次工作区（高频变动，不指望缓存）                  │
+│   当前时间/环境上下文 + 用户当前提问 + 本轮 Tool Calls & Results  │
+└────────────────────────────────────────────────────────────────┘
+```
+
+### 两条立竿见影的缓存优化铁律
+1. **绝对不要把动态时间、Trace ID、用户当前余额放进 Layer 1 的 System Prompt**：把这些每轮会变的元数据统一封装成一段 `<runtime_context>`，紧贴在最新一条 `user` 消息之前注入。
+2. **工具数组按 `name` 排序且不要随意增删中间项**：哪怕工具集合一样，只要顺序在两次请求间漂移，前缀哈希就会完全不同。
+
+---
+
+## 2. Prompt 工程在 Agent 里的四条铁律（进阶版）
+
+在基础 [Prompt 工程](/blog/posts/ai-app-roadmap-03-prompt-engineering/) 之上，多步 Agent 的提示词必须补齐四条工程规范：
+
+1. **工具描述即 Prompt（Tool Docstring Engineering）**：模型 80% 的工具选错，根因不在 System Prompt，而在 Tool 的 `description` 没写清「**何时该用、何时绝不能用、参数格式举例**」。例如：
+   - 差：`query_order: 查询订单`
+   - 好：`query_order: 按精确订单号（如 ORD-20261201-009）查询单笔订单详情；若用户只给了手机号或商品关键词，必须先调用 search_orders_by_user，禁止凭空猜测订单号。`
+2. **显式写明「信息不足与冲突时的退路」**：给模型清晰的停止与求助条件（如「连续 2 次检索无相关证据时，停止调用并直接向用户说明缺失字段」），否则它会陷入死循环乱猜。
+3. **高风险写操作与只读查询分层声明**：把修改、退款、发通知等工具标记为 `requires_approval`，提示词里要求先给出变更摘要草案，严禁跳过确认直接提交。
+4. **Prompt 版本化与代码同库**：用模板文件 + 版本号管理，任何文案修改必须触发固定评测集回归，拒绝把线上关键 Prompt 裸挂在无审计的后台文本框里随意手改。
+
+---
+
+## 3. 上下文膨胀的四大治理手段
+
+一个自主 Agent 跑上 6 轮，查一次日志返回 8,000 token、读一个文档返回 6,000 token，很快就会冲爆预算并引发「上下文腐烂（Context Rot）」。工程上按代价从低到高使用四层治理：
+
+### 3.1 工具返回先裁剪、再落盘（Tool Output Offloading）
+不要把原始 500 行 JSON 直接塞回 `role: "tool"`！工具执行层应当先做**投影与分页**：
+- 只保留模型决策必需字段（比如 50 条记录只返回 Top 10 摘要 + `total=50, artifact_id="res_01"`）；
+- 完整大结果写入临时存储（Redis / 文件 / 对象存储），若模型确实要细查，再调 `read_artifact(id, offset, limit)` 按片读取。
+
+### 3.2 Observation 遮蔽（Observation Masking）优于过早摘要
+实测中，**把超过 3 轮之前的冗长工具原始返回替换为紧凑占位符**（例如 `[已归档：第 2 轮调用 query_logs 返回 142 行，关键结论已体现在下方 assistant 推理中，完整句柄 artifact://log-2]`），往往比再调一次 LLM 做摘要**更便宜、更快、且保留了完整工具调用轨迹**。
+
+### 3.3 触发式结构化压缩（Compaction）
+当会话总 token 超过窗口预算阈值（例如 **70%**，千万别等到 99% 才压缩！）时，对早期多轮对话做一次**结构化状态压缩**，强约束模型按固定模板输出，避免丢掉关键业务事实：
+
+```markdown
+## 会话压缩快照（Compacted State）
+- 用户目标：...
+- 已确认事实与关键 ID：order_id=ORD-1024, amount=199.00
+- 已执行且生效的写操作：无
+- 已尝试但失败的路径（禁止重复尝试）：...
+- 待完成下一步：...
+```
+
+> **关键细节**：压缩快照必须把「**已尝试失败的路径**」保留下来，否则压缩完成后，失忆的 Agent 会把刚才踩过的坑原封不动再踩一遍！
+
+### 3.4 动态工具按需挂载（防 Tool Bloat）
+当企业接入了 ERP、CRM、工单、文档、数据库共 **60+ 个工具** 时，把所有工具 JSON Schema 全塞进 `tools` 参数，光定义就吃掉 12,000 token，模型还会频繁选错相似工具。
+
+生产级解法是 **两级工具目录（Tool Search / Deferred Loading）**：
+1. 默认只给模型挂载 **5–8 个核心高频工具 + 1 个 `search_tools(intent)` 元工具**；
+2. 遇到长尾业务（如「查法务合同模板」），模型先调 `search_tools("法务 合同")`，后端通过向量/关键词召回最匹配的 3 个工具定义，在下一轮动态并入工作区工具列表；
+3. 既把输入 token 压低 70%+，又把工具选择准确率从 65% 拉回 95% 以上。
+
+---
+
+## 4. 记忆分层架构：Working / Episodic / Semantic Memory
+
+面试问「Agent 的记忆系统怎么设计」，不要只回答「把聊天记录存数据库」。清晰的四层记忆架构如下：
+
+| 记忆类型 | 存什么 | 典型存储引擎 | 读写时机 |
+| --- | --- | --- | --- |
+| **工作记忆（Working）** | 当前会话的 `messages`、中间变量、待审批草案 | 内存 + Redis / DB Checkpoint | 每轮 Loop 实时读写，受 token 预算严格管控 |
+| **短期会话记忆（Session）** | 同一线程的多轮历史与压缩快照 | PostgreSQL / MySQL | 会话恢复、多端同步、审计回放 |
+| **情景记忆（Episodic）** | 过去解决过哪些同类问题、用户纠正过什么 Bad Case（如「上次导出周报时用户要求按大区排序」） | 向量库 + 关系元数据 | 会话开始或规划阶段按相似度召回 Top 2–3 条经验 |
+| **语义与偏好记忆（Semantic）** | 结构化事实（用户角色、常用仓库、默认语言、权限部门） | 关系型 DB / KV（带版本与生效时间） | 每次会话注入 Layer 3，且**必须支持用户查看与一键删除** |
+
+> **工程红线**：长期记忆写入**不要盲目每轮全量抽取**，容易把一次性临时指令（如「今天帮我用英文写这封邮件」）错记成永久偏好。必须区分「一次性任务要求」与「跨会话稳定偏好」，并带时间戳和覆盖策略。
+
+---
+
+## 5. 多任务防污染：Sub-Agent 上下文隔离
+
+当主 Agent 需要并行调研 3 个独立子问题（比如同时查「订单日志」「支付回调」「库存流水」）时，千万不要把三路原始排查过程全堆回主线程上下文。正确做法是 **Sub-Agent 隔离模式**：
+- 每个子 Agent 在**干净的独立上下文窗口**里跑完自己的多轮工具调用（内部可以消耗 20K token 查明细）；
+- 结束后只把一份 **≤ 500 token 的结构化结论 + 证据引用 ID** 回传给主 Agent；
+- 主 Agent 上下文始终保持干净、聚焦全局规划（完整实战见 [AgentStudio 上下文隔离与共享黑板](/blog/posts/agent-studio-be-02-isolation-and-blackboard/)）。
+
+---
+
+## 6. 可运行代码骨架：生产级 Context Budget Manager
+
+下面是一段可直接融入后端 Runtime 的上下文预算与遮蔽管理器骨架（TypeScript，可等价翻译为 Java/Python）：
+
+```ts
+export type Msg = {
+  id: string;
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  toolCallId?: string;
+  artifactId?: string;
+  tokens: number;
+};
+
+export type ContextBudget = {
+  maxInputTokens: number;   // 例如 16_000（按成本/效果设软上限，而非盲目用满 128K）
+  reserveForOutput: number; // 为本次 Decode 预留的输出预算，例如 2_000
+  keepRecentTurns: number;  // 始终保留原文的最近轮数，例如 4
+};
+
+export function assembleContext(params: {
+  staticSystem: Msg;
+  runtimeContext: string;
+  compactedSummary?: string;
+  history: Msg[];
+  budget: ContextBudget;
+}): { messages: Msg[]; needCompaction: boolean; usedTokens: number } {
+  const limit = params.budget.maxInputTokens - params.budget.reserveForOutput;
+  const out: Msg[] = [params.staticSystem]; // 永远首位，锁住 KV Cache 前缀
+  let used = params.staticSystem.tokens;
+
+  if (params.compactedSummary) {
+    const summaryMsg: Msg = {
+      id: "compacted-state",
+      role: "user",
+      content: `[历史会话压缩状态]\n${params.compactedSummary}`,
+      tokens: estimateTokens(params.compactedSummary) + 20,
+    };
+    out.push(summaryMsg);
+    used += summaryMsg.tokens;
+  }
+
+  // 1) 对较早轮次中体积过大的 tool 输出做 Observation 遮蔽
+  const recentCutoff = Math.max(0, params.history.length - params.budget.keepRecentTurns * 2);
+  const processed = params.history.map((m, idx) => {
+    if (idx < recentCutoff && m.role === "tool" && m.tokens > 400) {
+      const masked = `[已折叠早期工具输出，原长约 ${m.tokens} tokens；如需复查请调用 read_artifact("${m.artifactId ?? m.id}")]`;
+      return { ...m, content: masked, tokens: estimateTokens(masked) };
+    }
+    return m;
+  });
+
+  // 2) 从最新消息倒序保留，确保不切断 assistant(tool_calls) 与 tool 的配对
+  const kept: Msg[] = [];
+  for (let i = processed.length - 1; i >= 0; i--) {
+    const item = processed[i];
+    if (used + item.tokens > limit && kept.length >= 2) break;
+    kept.unshift(item);
+    used += item.tokens;
+  }
+
+  // 防孤儿 tool 消息：如果第一条保留的是 tool，往前剔除直到合法边界
+  while (kept.length > 0 && kept[0].role === "tool") {
+    used -= kept.shift()!.tokens;
+  }
+
+  // 3) 动态运行时上下文紧贴最新 user 注入，绝不污染首位 System
+  const runtimeMsg: Msg = {
+    id: "runtime-ctx",
+    role: "user",
+    content: `<runtime_context>\n${params.runtimeContext}\n</runtime_context>`,
+    tokens: estimateTokens(params.runtimeContext) + 24,
+  };
+  const insertAt = Math.max(0, kept.length - 1);
+  kept.splice(insertAt, 0, runtimeMsg);
+  used += runtimeMsg.tokens;
+
+  out.push(...kept);
+  return {
+    messages: out,
+    needCompaction: used > limit * 0.75,
+    usedTokens: used,
+  };
+}
+
+function estimateTokens(text: string): number {
+  // 粗略工程估算：中英文混合按约 2 字符 ≈ 1 token 留余量，生产可替换为 tiktoken
+  return Math.ceil(text.length / 2);
+}
+```
+
+---
+
+## 7. 本章验收清单
+
+- [ ] 检查你现有项目的 System Prompt：是否混入了时间戳、用户动态数据或乱序工具列表？如有，迁出到动态注入区。
+- [ ] 给你的工具执行层加上「超大返回截断 + 落盘句柄」逻辑，并在测试中确认单条 tool 返回不会超过预算上限。
+- [ ] 在裁剪历史消息时写一条单元测试，确保绝不会出现「保留了 `role: tool` 却删掉了配对的 `assistant(tool_calls)`」导致的 400 协议错误。
+
+---
+
+> **路线导航**：[← 上一章：01 · 大语言模型工程原理](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：03 · Loop Engineering 与状态机恢复 →](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/)

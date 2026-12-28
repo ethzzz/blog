@@ -54,10 +54,10 @@ const interviewChildren: NavBarChildGroup[] = INTERVIEW_GROUPS.map((g) => ({
 		})),
 })).filter((g) => g.items.length > 0);
 
-// 分组数 > 3 的面板内容偏宽，限制最大宽度让其换行，避免贴边溢出视口
+// 分组数 > 3 的面板内容偏宽，限制最大宽度让其自动折行排列，避免贴边溢出视口
 const panelMaxWidth = (children: NavBarChildGroup[]) =>
 	children.length > 3
-		? "max-w-[min(calc(100vw-2rem),32rem)]"
+		? "max-w-[min(calc(100vw-2rem),44rem)]"
 		: "max-w-[calc(100vw-2rem)]";
 
 links = links.map((l) =>

@@ -1,5 +1,9 @@
 import { INTERVIEW_RECORD_CATEGORY } from "./constants/constants";
-import { PROJECT_GROUP, ROADMAP_GROUPS } from "./constants/roadmap-modules";
+import {
+	PROJECT_GROUP,
+	PROJECT_GROUPS,
+	ROADMAP_GROUPS,
+} from "./constants/roadmap-modules";
 import type {
 	ExpressiveCodeConfig,
 	LicenseConfig,
@@ -15,25 +19,10 @@ const roadmapChildren = ROADMAP_GROUPS.map((group) => ({
 	items: group.modules.map((m) => ({ name: m.title, url: m.url })),
 }));
 
-const isAiProject = (urlPath: string) =>
-	urlPath.startsWith("/ai-") ||
-	urlPath.startsWith("/agent-") ||
-	urlPath === "/model-gateway/";
-
-const projectChildren = [
-	{
-		title: "AI 与 Agent 项目",
-		items: PROJECT_GROUP.modules
-			.filter((m) => isAiProject(m.url))
-			.map(({ title, url }) => ({ name: title, url })),
-	},
-	{
-		title: "全栈业务与专项",
-		items: PROJECT_GROUP.modules
-			.filter((m) => !isAiProject(m.url))
-			.map(({ title, url }) => ({ name: title, url })),
-	},
-].filter((group) => group.items.length > 0);
+const projectChildren = PROJECT_GROUPS.map((group) => ({
+	title: group.name,
+	items: group.modules.map(({ title, url }) => ({ name: title, url })),
+}));
 
 export const siteConfig: SiteConfig = {
 	title: "我的博客",

@@ -1,7 +1,7 @@
 ---
 import { getCollection } from "astro:content";
 import RoadmapModuleCard from "@components/RoadmapModuleCard.astro";
-import { PROJECT_GROUP } from "@constants/roadmap-modules";
+import { PROJECT_GROUP, PROJECT_GROUPS } from "@constants/roadmap-modules";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import { getPostUrlBySlug, url } from "@utils/url-utils";
 
@@ -57,6 +57,10 @@ const agentFullstackPath = [
 		summary:
 			"先用 AgentDesk 吃透单 Agent 全链路（流式事件、审批续跑、上下文压缩、MCP 沙箱与 Eval），再进阶 AgentStudio 攻克多 Agent 上下文隔离、共享黑板、Critic 熔断与多泳道并发交互。",
 		links: [
+			{
+				label: "Agent 全栈开发路线（9 篇）",
+				href: url("/agent-fullstack-roadmap/"),
+			},
 			{
 				label: "AgentDesk 自主 Agent 工作台（10 篇）",
 				href: url("/agent-desk/"),
@@ -127,22 +131,18 @@ const groupedArticles = singleProjectGroups.map((group) => ({
 	}),
 }));
 
-const projectSeries = PROJECT_GROUP.modules.map((module) => {
-	const { category, slugPrefix } = module;
-	const count = posts.filter(
-		(post) =>
-			post.data.category === category &&
-			(!slugPrefix || post.slug.startsWith(slugPrefix)),
-	).length;
-	return { module, count };
-});
-
-const dualTrackSeries = projectSeries.filter(
-	({ module }) => module.badge === "前后端双系列",
-);
-const specializedSeries = projectSeries.filter(
-	({ module }) => module.badge !== "前后端双系列",
-);
+const groupedProjectSeries = PROJECT_GROUPS.map((group) => ({
+	...group,
+	items: group.modules.map((module) => {
+		const { category, slugPrefix } = module;
+		const count = posts.filter(
+			(post) =>
+				post.data.category === category &&
+				(!slugPrefix || post.slug.startsWith(slugPrefix)),
+		).length;
+		return { module, count };
+	}),
+}));
 ---
 
 <MainGridLayout title={PROJECT_GROUP.name}>
@@ -157,10 +157,10 @@ const specializedSeries = projectSeries.filter(
 				<div>
 					<h2 id="agent-fullstack-map" class="text-lg font-bold text-90 flex items-center gap-2">
 						<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
-						Agent 全栈工程师能力版图（L0 → L3 推荐顺序）
+						Agent 全栈工程师能力版图（L0 → L4 推荐顺序）
 					</h2>
 					<p class="text-xs text-50 mt-0.5">
-						按「底座治理 → 应用与 Copilot → 混合编排与演进 → 自主 Agent 全链路」串起现有项目，讲通做什么、踩什么坑、怎么解和怎么迭代。
+						先读 <a href={url("/agent-fullstack-roadmap/")} class="link text-[var(--primary)] font-medium">Agent 全栈开发路线</a> 补齐原理、框架与产品 Sense，再按「底座治理 → 应用与 Copilot → 混合编排 → 自主/多 Agent」落地项目。
 					</p>
 				</div>
 				<span class="text-xs text-50">4 个进阶层级</span>
@@ -187,31 +187,23 @@ const specializedSeries = projectSeries.filter(
 			</div>
 		</section>
 
-		<section aria-labelledby="dual-track-series" class="mb-8">
-			<div class="flex items-center justify-between mb-3">
-				<h2 id="dual-track-series" class="text-lg font-bold text-90 flex items-center gap-2">
-					<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
-					前后端双系列项目
-				</h2>
-				<span class="text-xs text-50">{dualTrackSeries.length} 套完整项目</span>
-			</div>
-			<div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-				{dualTrackSeries.map(({ module, count }) => <RoadmapModuleCard module={module} count={count} />)}
-			</div>
-		</section>
-
-		<section aria-labelledby="specialized-series" class="mb-10">
-			<div class="flex items-center justify-between mb-3">
-				<h2 id="specialized-series" class="text-lg font-bold text-90 flex items-center gap-2">
-					<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
-					专项实践与架构实录
-				</h2>
-				<span class="text-xs text-50">{specializedSeries.length} 个系列</span>
-			</div>
-			<div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-				{specializedSeries.map(({ module, count }) => <RoadmapModuleCard module={module} count={count} />)}
-			</div>
-		</section>
+		{groupedProjectSeries.map((group, idx) => (
+			<section aria-labelledby={`project-group-${idx}`} class="mb-9">
+				<div class="flex flex-wrap items-baseline justify-between gap-2 mb-3">
+					<div>
+						<h2 id={`project-group-${idx}`} class="text-lg font-bold text-90 flex items-center gap-2">
+							<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+							{group.name}
+						</h2>
+						{group.desc && <p class="text-xs text-50 mt-0.5">{group.desc}</p>}
+					</div>
+					<span class="text-xs text-50">{group.items.length} 套项目</span>
+				</div>
+				<div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+					{group.items.map(({ module, count }) => <RoadmapModuleCard module={module} count={count} />)}
+				</div>
+			</section>
+		))}
 
 		<section aria-labelledby="project-articles" class="space-y-8">
 			<div class="flex items-center justify-between">

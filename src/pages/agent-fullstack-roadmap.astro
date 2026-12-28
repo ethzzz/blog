@@ -1,0 +1,216 @@
+---
+import { getCollection } from "astro:content";
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { getPostUrlBySlug, url } from "@utils/url-utils";
+
+const allPosts = await getCollection("posts", ({ data }) => {
+	return (
+		data.category === "Agent全栈学习路线" &&
+		(import.meta.env.PROD ? data.draft !== true : true)
+	);
+});
+
+const overviewPost = allPosts.find((p) => p.slug.includes("00-overview"));
+
+const chapters = allPosts
+	.filter((p) => p !== overviewPost)
+	.map((post) => {
+		const rawNum =
+			post.slug.match(/agent-fullstack-roadmap-(\d+)/)?.[1] ?? "99";
+		const stage = Number.parseInt(rawNum, 10);
+		const label = rawNum.padStart(2, "0");
+		return { post, stage, label };
+	})
+	.sort((a, b) => a.stage - b.stage);
+
+const pickByStages = (order: number[]) =>
+	order
+		.map((s) => chapters.find((c) => c.stage === s))
+		.filter((item): item is (typeof chapters)[number] => Boolean(item));
+
+const groups = [
+	{
+		title: "第一篇 · 底层原理与核心工程（01–03）",
+		description:
+			"打通大语言模型推理机制（Prefill/Decode/KV Cache/受限解码），并系统掌握 Prompt、Context 与 Loop 三大工程核心。",
+		chapters: pickByStages([1, 2, 3]),
+	},
+	{
+		title: "第二篇 · 生产级知识检索与主流框架（04–05）",
+		description:
+			"攻克文档解析、切分、向量索引、混合召回与重排，并深度对照 LangChain、LangGraph、LlamaIndex、CrewAI 与自研 Runtime 选型。",
+		chapters: pickByStages([4, 5]),
+	},
+	{
+		title: "第三篇 · C 端与 B 端行业落地（06–07）",
+		description:
+			"直击招聘加分项：C 端 AI 助手/智能客服/搜索推荐/AIGC 增长投放，以及 B 端风控/合规/财务/法务/人力高合规系统集成。",
+		chapters: pickByStages([6, 7]),
+	},
+	{
+		title: "第四篇 · 产品 Sense 与数据驱动迭代（08）",
+		description:
+			"建立 AI 需求四象限筛选法、Token 成本与 ROI 算账模型、信任交互设计与线上反馈驱动的 Bad Case 飞轮闭环。",
+		chapters: pickByStages([8]),
+	},
+].filter((g) => g.chapters.length > 0);
+
+const companionLinks = [
+	{
+		label: "AI Agent 前端实战（13 篇）",
+		desc: "SSE 流式、状态机、Tool Cards 与编排画布",
+		href: url("/agent-frontend-roadmap/"),
+	},
+	{
+		label: "AgentDesk 自主 Agent 旗舰（10 篇）",
+		desc: "Spring Boot + React 19 单 Agent 闭环",
+		href: url("/agent-desk/"),
+	},
+	{
+		label: "AgentStudio 多 Agent 协同（8 篇）",
+		desc: "Planner、黑板模式与 Critic 熔断",
+		href: url("/agent-studio/"),
+	},
+	{
+		label: "AI 电商智能客服（25 篇）",
+		desc: "C 端客服 + 人工坐席 + 后台三端联动",
+		href: url("/ai-support/"),
+	},
+	{
+		label: "AI 智能数据分析 BI（21 篇）",
+		desc: "B 端受控 Text2SQL 与证据溯源看板",
+		href: url("/ai-bi/"),
+	},
+	{
+		label: "模型网关实战（9 篇）",
+		desc: "多供应商容灾与 Agent 成本死循环熔断",
+		href: url("/model-gateway/"),
+	},
+];
+---
+
+<MainGridLayout title="Agent 全栈开发路线">
+	<div class="onload-animation">
+		<div class="mb-8">
+			<h1 class="text-3xl font-bold text-90 mb-2">Agent 全栈开发路线</h1>
+			<p class="text-75 text-lg">
+				对标一线 AI Agent 全栈工程师 JD：LLM 底层原理、Prompt/Context/Loop Engineering、生产级 RAG、主流框架实战、C/B 端行业集成与产品 Sense · 共 {allPosts.length} 篇
+			</p>
+			<div class="flex flex-wrap gap-4 mt-3 text-sm">
+				<a href={url("/projects/")} class="link text-[var(--primary)]">配套 L0→L4 实战项目 →</a>
+				<a href={url("/agent-frontend-roadmap/")} class="link text-[var(--primary)]">AI Agent 前端专项 →</a>
+				<a href={getPostUrlBySlug("interview-guide-22-ai-engineering")} class="link text-[var(--primary)]">AI 工程高频面试题 →</a>
+			</div>
+		</div>
+
+		<div class="card-base card-shadow p-5 mb-6 bg-gradient-to-r from-[var(--btn-regular-bg)] to-transparent">
+			<div class="flex items-start gap-4">
+				<div class="shrink-0 w-12 h-12 rounded-lg bg-[var(--primary)] flex items-center justify-center text-white dark:text-black/70 font-bold text-sm">
+					Agent
+				</div>
+				<div class="flex-1">
+					<h2 class="text-lg font-bold text-90 mb-1">从「会调大模型 API」到「独立交付生产级 Agent 产品」</h2>
+					<p class="text-75 text-sm mb-2">
+						本路线按「底层机制 → 核心工程 → 检索与框架 → C/B 端场景落地 → 产品 Sense 与数据闭环」组织，与站内 9 套 AI/Agent 实战项目、前后端核心路线形成完整闭环。
+					</p>
+					<div class="flex flex-wrap gap-2 text-xs">
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">LLM 推理原理</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Context & Loop</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">生产级 RAG</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">LangGraph / LlamaIndex / CrewAI</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">C/B 端集成</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">产品 Sense</span>
+					</div>
+				</div>
+			</div>
+		</div>
+
+		{overviewPost && (
+			<a href={getPostUrlBySlug(overviewPost.slug)}
+			   class="block card-base card-shadow p-6 mb-6 hover:shadow-lg transition-all group">
+				<div class="flex items-start justify-between">
+					<div class="flex-1">
+						<div class="flex items-center gap-2 mb-2">
+							<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--primary)] text-white dark:text-black/70">
+								总览与能力矩阵
+							</span>
+							<span class="text-sm text-50">
+								{overviewPost.data.published.toLocaleDateString("zh-CN")}
+							</span>
+						</div>
+						<h2 class="text-xl font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-2">
+							{overviewPost.data.title}
+						</h2>
+						<p class="text-75 text-sm line-clamp-2">
+							{overviewPost.data.description}
+						</p>
+					</div>
+					<div class="ml-4 text-[var(--primary)] opacity-0 group-hover:opacity-100 transition-opacity">
+						<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+							<path d="M5 12h14M12 5l7 7-7 7"></path>
+						</svg>
+					</div>
+				</div>
+			</a>
+		)}
+
+		{groups.map((group) => (
+			<section class="mt-8">
+				<h2 class="text-xl font-bold text-90 mb-1">{group.title}</h2>
+				<p class="text-75 text-sm mb-4">{group.description}</p>
+				<div class="space-y-4">
+					{group.chapters.map(({ post, label }) => (
+						<a href={getPostUrlBySlug(post.slug)}
+						   class="block card-base card-shadow p-5 hover:shadow-lg transition-all group">
+							<div class="flex items-start gap-4">
+								<div class="shrink-0 w-12 h-12 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-lg group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
+									{label}
+								</div>
+								<div class="flex-1 min-w-0">
+									<h3 class="text-lg font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-1">
+										{post.data.title}
+									</h3>
+									<p class="text-75 text-sm mb-2 line-clamp-2">
+										{post.data.description}
+									</p>
+									<div class="flex flex-wrap items-center gap-3 text-xs text-50">
+										<span>{post.data.published.toLocaleDateString("zh-CN")}</span>
+										{post.data.tags && post.data.tags.length > 0 && (
+											<span class="flex items-center gap-1">
+												{post.data.tags.slice(0, 4).map((tag) => (
+													<span class="px-1.5 py-0.5 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">
+														#{tag}
+													</span>
+												))}
+											</span>
+										)}
+									</div>
+								</div>
+								<div class="shrink-0 text-[var(--primary)] opacity-0 group-hover:opacity-100 transition-opacity self-center">
+									<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+										<path d="M5 12h14M12 5l7 7-7 7"></path>
+									</svg>
+								</div>
+							</div>
+						</a>
+					))}
+				</div>
+			</section>
+		))}
+
+		<section class="mt-10">
+			<h2 class="text-lg font-bold text-90 mb-3 flex items-center gap-2">
+				<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
+				配套端到端项目与专项路线
+			</h2>
+			<div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+				{companionLinks.map((item) => (
+					<a href={item.href} class="card-base card-shadow p-4 hover:shadow-md transition-all group">
+						<div class="text-sm font-bold text-90 group-hover:text-[var(--primary)] mb-0.5">{item.label} →</div>
+						<div class="text-xs text-75">{item.desc}</div>
+					</a>
+				))}
+			</div>
+		</section>
+	</div>
+</MainGridLayout>

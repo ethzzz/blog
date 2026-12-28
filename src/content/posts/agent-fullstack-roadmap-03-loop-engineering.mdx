@@ -1,0 +1,249 @@
+---
+title: '03 · Loop Engineering：Agent 执行循环、状态机收口、自愈与 Checkpoint 恢复'
+published: 2026-12-28T15:30:00+08:00
+description: '吃透 Agent Loop Engineering：五大执行拓扑选型、确定性状态机收口、工具错误分级自愈、重复调用指纹与三预算死循环熔断、持久化 Checkpoint 与 HITL 审批挂起恢复的完整工程实现。'
+tags: [Agent全栈, Loop Engineering, 状态机, Checkpoint, HITL]
+category: Agent全栈学习路线
+draft: false
+---
+
+> [!NOTE]
+> **为什么 JD 专门把「Loop Engineering」和 Prompt/Context 并列？**
+> 一个 `while (true)` 跑通 Demo 只要 30 行代码；但真正上线后，Agent 面临的是**工具超时、参数错填、重复打转烧穿预算、中途需要人工审批、服务重启断流、同一写操作被重试两次**。
+> **Loop Engineering（循环工程）** 解决的就是：**如何把大模型的概率性自主决策，放进一个可观测、可限流、可暂停、可恢复、可确定性收口的工程运行环里。**
+
+---
+
+## 1. 五大 Agent 执行循环拓扑与选型边界
+
+不要拿着 ReAct 一把锤子敲所有需求。根据任务复杂度、确定性要求与延迟预算，从左到右逐步升级：
+
+| 拓扑模式 | 核心运行流 | 优点 | 典型隐患 | 最适合的场景 |
+| --- | --- | --- | --- | --- |
+| **1. 确定性 Workflow（无自主循环）** | 固定节点 DAG，模型只在单节点做分类/抽取/生成 | 延迟稳、成本可预测、极易排障 | 无法处理未预料的动态分支 | 合同字段抽取、固定两轮日志摘要、物料合规初审 |
+| **2. Router + Specialist** | 路由节点判意图 → 分发给各自窄域单步链路或子 Agent | 隔离不同业务的 Prompt 与工具集，准确率高 | 跨领域复合需求容易路由犹豫 | C 端综合客服（查物流 / 退款 / 政策问答分流） |
+| **3. ReAct 单环** | `Reason → Tool Call → Observe` 循环直到模型不再调工具 | 灵活探索未知问题、实现最简单 | 长链路容易偏题、重复调同一工具、步数失控 | 日志调查、代码排障、个人工作台（如 [AgentDesk](/blog/agent-desk/)） |
+| **4. Plan-and-Execute** | 先生成结构化步骤清单 → 逐项执行（可并行）→ 必要时 Replan | 复杂长任务不容易跑偏、支持先给用户确认计划 | 计划过细会导致僵化，每步重规划成本偏高 | 深度研报、多表数据分析、多步审批流 |
+| **5. Reflexion / Critic 双环** | 执行者产出草稿 → 独立审查器（代码规则 + Critic 模型）挑错 → 定向返工 | 显著提升代码、SQL、合规报告的交付质量 | 必须限制最大返工轮次（≤ 2），否则互相杠死循环 | Text2SQL 语法校验自愈、多 Agent 深度研究（如 [AgentStudio](/blog/agent-studio/)） |
+
+> **实战铁律：状态机套小环（Hybrid State Machine）**
+> 生产级系统很少放任一个无约束自由循环从头跑到尾。最佳实践是用**外层确定性状态机**（`INTAKE → PLAN → EXECUTE → APPROVAL_WAIT → VERIFY → DONE/FAILED`）锁定业务阶段，**只在 `EXECUTE` 这类需要探索的子阶段里开放受限的 ReAct 小循环**。
+
+---
+
+## 2. 工具错误分级与模型自愈设计
+
+工具执行失败时，最糟糕的做法有两种：一种是直接 `throw` 导致整个请求 500 崩掉；另一种是把原始 40 行 Java/Python 堆栈原封不动喂给模型，白白烧光上下文。
+
+生产级 Loop Runtime 必须把工具异常分为 **四类处理策略**：
+
+| 错误类型 | 示例 | Runtime 该怎么做 | 喂给模型的受控信号 |
+| --- | --- | --- | --- |
+| **可自愈参数错误** | 日期格式应为 `YYYY-MM-DD`，模型传了 `昨天`；SQL 字段名拼错 | 拦截并计入本步重试计数，返回结构化修正建议让模型下一轮改参 | `{"ok":false,"code":"INVALID_ARG","hint":"startDate 需为 YYYY-MM-DD，可选字段为 [order_id, created_at]"}` |
+| **瞬时基础设施故障** | 下游 HTTP 502 / 429 / 连接超时 | **Runtime 自己做指数退避重试**（例如最多 2 次），无需浪费一轮 LLM 推理；仍失败再告知模型降级 | `{"ok":false,"code":"UPSTREAM_UNAVAILABLE","retryable":false,"hint":"库存服务暂时不可用，请告知用户稍后再试"}` |
+| **业务硬拒绝 / 权限不足** | 订单已过 7 天无理由期限；当前用户无权查看该部门数据 | 禁止模型反复试探绕过，标记 `terminal_for_tool=true` | `{"ok":false,"code":"POLICY_DENIED","hint":"业务规则不允许操作，请向用户解释原因或建议转人工"}` |
+| **需要人工介入（HITL）** | 退款金额 > 500 元、发全员通知、改生产配置 | **立即挂起循环、落盘 Checkpoint**，向前端推送审批卡片，等待人类显式批准或驳回 | 状态切至 `WAITING_APPROVAL`，不继续调 LLM |
+
+---
+
+## 3. 死循环检测与三预算熔断闸门
+
+为什么线上 Agent 会突然烧掉几十美元然后卡死？最常见的死循环长这样：
+1. 模型用相同参数反复调用返回空的搜索工具（`search("退款")` → 空 → 再 `search("退款")`）；
+2. 两个工具互相乒乓（查 A → 查 B → 再查 A）；
+3. 每次微调一个空格，绕过简单的完全相等判断。
+
+因此 Loop Runtime 必须强制装上 **四道硬熔断闸门**：
+
+1. **最大步数闸门（`maxSteps`）**：单次 Run 硬上限（普通问答 6–8 步，复杂调查 12–15 步），倒数第 1 步时**关闭所有工具（`tool_choice: "none"`）**，强制模型基于已有证据输出阶段性总结，而不是冷冰冰吐一句报错。
+2. **累计 Token 与费用闸门（`maxCostCny` / `maxTotalTokens`）**：每轮回调把 `usage` 累加进 Run 账本，触顶立即收口。
+3. **总墙钟超时闸门（`maxWallClockMs`）**：例如 90 秒硬截止，配合客户端 `AbortController` 取消信号即时释放下游连接。
+4. **调用指纹重复检测（Loop Detector）**：对 `(toolName + canonicalSortedArgsJson)` 做哈希；若同一指纹连续出现 2 次（或窗口内出现 3 次），直接阻断执行并注入强提醒：「你已用相同参数调用过该工具且结果未变化，禁止再次调用，请切换策略或直接作答」。
+
+---
+
+## 4. Checkpoint 持久化与 HITL 审批断点续跑
+
+只要 Agent 涉及**耗时超过 30 秒的长任务**、**人工确认写操作（Human-in-the-Loop）**、或**服务端发版重启**，内存里的 `for` 循环就彻底不够用了——必须把每一步的状态做成**持久化 Checkpoint**。
+
+### 4.1 Checkpoint 核心表结构设计
+
+```sql
+CREATE TABLE agent_runs (
+  run_id            VARCHAR(64) PRIMARY KEY,
+  session_id        VARCHAR(64) NOT NULL,
+  user_id           VARCHAR(64) NOT NULL,
+  status            VARCHAR(24) NOT NULL, -- RUNNING | WAITING_APPROVAL | COMPLETED | FAILED | CANCELLED
+  current_step      INT NOT NULL DEFAULT 0,
+  total_tokens      INT NOT NULL DEFAULT 0,
+  pending_action    JSON NULL,            -- 挂起等待审批的 tool_call_id / toolName / args / digest
+  state_snapshot    JSON NOT NULL,        -- 序列化后的 messages / compactedSummary / toolFingerprints
+  version           INT NOT NULL DEFAULT 1, -- 乐观锁版本号，防并发审批双执行
+  updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);
+
+CREATE TABLE agent_tool_executions (
+  idempotency_key   VARCHAR(128) PRIMARY KEY, -- run_id + ":" + tool_call_id
+  run_id            VARCHAR(64) NOT NULL,
+  tool_name         VARCHAR(64) NOT NULL,
+  args_hash         VARCHAR(64) NOT NULL,
+  status            VARCHAR(24) NOT NULL, -- PENDING | SUCCEEDED | FAILED | REJECTED
+  result_payload    JSON NULL,
+  created_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### 4.2 审批恢复的两条致命防线
+1. **防连点 / 并发双执行**：批准接口必须用乐观锁 `UPDATE agent_runs SET status='RUNNING', version=version+1 WHERE run_id=? AND status='WAITING_APPROVAL' AND version=?`，同时写操作工具用 `idempotency_key = run_id + ":" + tool_call_id` 做幂等去重，保证哪怕网络重试三次，退款或改单也**只执行一次**。
+2. **支持「批准 / 修改参数后批准 / 拒绝并给理由」三种人类反馈**：不要只做 Yes/No 按钮——允许运营或用户微调参数（例如把退款金额从 200 改成 180）再继续，并在拒绝时把原因作为 `role: "tool"` 结果回填给模型，让它顺着人类意图自然收尾。
+
+---
+
+## 5. 可运行骨架：带预算熔断、指纹防重与 Checkpoint 挂起的 Loop Runtime
+
+```ts
+export type RunStatus = "RUNNING" | "WAITING_APPROVAL" | "COMPLETED" | "FAILED";
+
+export type ToolCall = {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+};
+
+export type ToolSpec = {
+  name: string;
+  requiresApproval?: boolean;
+  execute: (args: Record<string, unknown>, idempotencyKey: string) => Promise<string>;
+};
+
+export type RunCheckpoint = {
+  runId: string;
+  status: RunStatus;
+  step: number;
+  totalTokens: number;
+  messages: Array<Record<string, unknown>>;
+  callFingerprints: Record<string, number>;
+  pendingCall?: ToolCall;
+};
+
+function fingerprint(call: ToolCall): string {
+  const sortedKeys = Object.keys(call.args).sort();
+  const canonical = JSON.stringify(call.args, sortedKeys);
+  return `${call.name}:${canonical}`;
+}
+
+export async function runAgentLoop(params: {
+  checkpoint: RunCheckpoint;
+  tools: Map<string, ToolSpec>;
+  maxSteps: number;
+  maxTokens: number;
+  callModel: (
+    messages: Array<Record<string, unknown>>,
+    allowTools: boolean,
+  ) => Promise<{ content?: string; toolCalls?: ToolCall[]; tokensUsed: number }>;
+  saveCheckpoint: (cp: RunCheckpoint) => Promise<void>;
+  emit: (event: string, data: unknown) => void;
+}): Promise<RunCheckpoint> {
+  const cp = params.checkpoint;
+
+  while (cp.step < params.maxSteps) {
+    cp.step += 1;
+    const isLastStep = cp.step === params.maxSteps;
+    const budgetExceeded = cp.totalTokens >= params.maxTokens;
+    const allowTools = !isLastStep && !budgetExceeded;
+
+    const llmRes = await params.callModel(cp.messages, allowTools);
+    cp.totalTokens += llmRes.tokensUsed;
+
+    if (!llmRes.toolCalls || llmRes.toolCalls.length === 0) {
+      cp.messages.push({ role: "assistant", content: llmRes.content ?? "" });
+      cp.status = "COMPLETED";
+      await params.saveCheckpoint(cp);
+      params.emit("run.completed", { step: cp.step, content: llmRes.content });
+      return cp;
+    }
+
+    cp.messages.push({
+      role: "assistant",
+      content: llmRes.content ?? "",
+      tool_calls: llmRes.toolCalls,
+    });
+
+    for (const call of llmRes.toolCalls) {
+      const tool = params.tools.get(call.name);
+      if (!tool) {
+        cp.messages.push({
+          role: "tool",
+          tool_call_id: call.id,
+          content: JSON.stringify({ ok: false, code: "UNKNOWN_TOOL" }),
+        });
+        continue;
+      }
+
+      // 1) 死循环重复调用指纹拦截
+      const fp = fingerprint(call);
+      const seen = (cp.callFingerprints[fp] ?? 0) + 1;
+      cp.callFingerprints[fp] = seen;
+      if (seen >= 2) {
+        cp.messages.push({
+          role: "tool",
+          tool_call_id: call.id,
+          content: JSON.stringify({
+            ok: false,
+            code: "DUPLICATE_CALL_BLOCKED",
+            hint: "你已用相同参数调用过该工具，请勿重复调用，直接综合已有信息作答或切换思路。",
+          }),
+        });
+        continue;
+      }
+
+      // 2) 高风险写操作挂起等待人工审批
+      if (tool.requiresApproval) {
+        cp.status = "WAITING_APPROVAL";
+        cp.pendingCall = call;
+        await params.saveCheckpoint(cp);
+        params.emit("run.approval_required", { runId: cp.runId, call });
+        return cp;
+      }
+
+      // 3) 正常只读工具执行（带幂等键）
+      try {
+        const result = await tool.execute(call.args, `${cp.runId}:${call.id}`);
+        cp.messages.push({ role: "tool", tool_call_id: call.id, content: result });
+        params.emit("tool.succeeded", { callId: call.id, name: call.name });
+      } catch (err) {
+        cp.messages.push({
+          role: "tool",
+          tool_call_id: call.id,
+          content: JSON.stringify({
+            ok: false,
+            code: "TOOL_ERROR",
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        });
+        params.emit("tool.failed", { callId: call.id, name: call.name });
+      }
+    }
+
+    await params.saveCheckpoint(cp);
+  }
+
+  cp.status = "FAILED";
+  await params.saveCheckpoint(cp);
+  return cp;
+}
+```
+
+前端如何承接上面的 `run.approval_required` 与流式事件协议？直接对照阅读 [Agent 前端事件协议](/blog/posts/agent-frontend-roadmap-07-agent-event-protocol/) 与 [AgentDesk 后端 Checkpoint 与 HITL 实战](/blog/posts/agent-desk-be-02-checkpoint-and-hitl/)。
+
+---
+
+## 6. 本章验收清单
+
+- [ ] 能对比说明 ReAct、Plan-and-Execute、Critic 与状态机混合循环的适用边界，并解释何时该果断回退为无循环确定性 Workflow。
+- [ ] 在你的 Agent Runtime 里实测触达 `maxSteps` 最后一步：确认系统关闭工具并优雅产出阶段总结，而不是直接 500 报错。
+- [ ] 模拟对同一挂起审批单并发发起两次 `POST /approve` 请求：确认乐观锁 + 幂等键拦截了第二次请求，下游写操作严格只执行 1 次。
+
+---
+
+> **路线导航**：[← 上一章：02 · Prompt 与 Context Engineering](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：04 · 生产级 RAG 与知识检索工程 →](/blog/posts/agent-fullstack-roadmap-04-production-rag/)

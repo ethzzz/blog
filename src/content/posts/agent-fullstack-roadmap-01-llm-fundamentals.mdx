@@ -1,0 +1,234 @@
+---
+title: '01 · 大语言模型工程原理：Attention、Token、KV Cache 与延迟成本模型'
+published: 2026-12-28T15:10:00+08:00
+description: '面向 Agent 全栈工程师的 LLM 底层机制：从 Transformer 自注意力、BPE 分词、Prefill/Decode 两阶段推理、KV Cache 与 Prompt Caching，到采样参数、受限解码与长上下文衰减的工程推演。'
+tags: [Agent全栈, LLM原理, KV Cache, 推理优化, Token]
+category: Agent全栈学习路线
+draft: false
+---
+
+> [!NOTE]
+> **学习目标**：做 Agent 全栈开发不需要自己从零训练千亿模型，但你必须看懂推理引擎的黑盒行为。学完本章，你能用底层原理解释并解决四个高频工程问题：
+> 1. 为什么输入越长首字越慢（TTFT 飙升），而出字速度（TPOT）却相对平稳？
+> 2. 为什么同样的业务流量，有人靠 **Prompt Caching** 把账单砍掉 70%，有人命中率却是 0%？
+> 3. 为什么明明开启了 128K 上下文窗口，把 20 份文档全塞进去后模型反而开始漏指令？
+> 4. JSON Mode / Structured Output 与 Tool Calling 在采样层到底是怎么保证格式合法的？
+
+---
+
+## 1. 自回归生成与 Transformer 推理的最小心智模型
+
+现代大语言模型（GPT、Claude、Qwen、DeepSeek 等 Decoder-only Transformer）本质上只做一件事：**给定前面已经出现的所有 token 序列，预测下一个 token 的概率分布**。
+
+一次完整响应的背后不是「思考完一整段再吐出来」，而是循环执行下面四步：
+
+```text
+文本输入 ──▶ Tokenizer 切分成 token ID 序列 [t_1, t_2, ..., t_n]
+         ──▶ Embedding + 多层 Self-Attention & FFN 计算隐藏状态
+         ──▶ LM Head 输出词表（例如 15 万个词）上的 logits 分布
+         ──▶ 采样器（Temperature / Top-P / 语法掩码）选出 t_{n+1}
+         ──▶ 把 t_{n+1} 拼到序列末尾，重复直到输出 <EOS> 或达到 max_tokens
+```
+
+**为什么全栈工程师必须记住「自回归（Auto-regressive）」？**
+因为每吐出一个新 token 都要完整前向传播一次模型权重，**输出 token 的延迟和成本永远远高于输入 token**（主流 API 输出单价通常是输入的 3–5 倍）。因此设计 Agent 时，**尽量让模型少吐废话、用结构化短输出或 ID 引用替代全文复述**，同时直接优化延迟和账单。
+
+---
+
+## 2. Tokenization（BPE 分词）：为什么成本、截断与幻觉都与它有关
+
+模型看到的不是字符，而是 **BPE（Byte Pair Encoding）** 切分后的子词 ID：
+
+- 常见英文单词往往 1 个词 = 1 token（约 4 个字符）；
+- 常见中文汉字通常 1–1.5 个字 ≈ 1 token（不同词表差异大：Qwen/DeepSeek 对中文压缩率显著优于早期纯英文词表）；
+- **JSON 大量引号、缩进空白、UUID、Base64 字符串** 会极其消耗 token。
+
+### 工程避坑三条
+1. **永远别按 `string.length` 算上下文上限**：在服务端按实际 tokenizer（如 `tiktoken` 或供应商 `/tokenize` 估算）预留安全余量（至少 15%），否则偶发大段代码或表格会直接触发 `context_length_exceeded` 400 报错。
+2. **禁止给模型塞未压缩的 Base64 或 20 位无意义随机 UUID**：工具返回 50 条记录，每条带 3 个 UUID，光 ID 就白烧几百 token 且模型极易抄错一位。**映射成短别名（如 `ORD-1` / `DOC-3`）再回填**，既省 token 又显著降错率。
+3. **注意「字符级任务」天然弱项**：因为模型以子词为单位看世界，直接让它「数字符串里有多少个 r」「严格按字节长度截断」天然不稳定——这类确定性任务永远交给工具函数或代码做。
+
+---
+
+## 3. Prefill 与 Decode 两阶段：看懂 TTFT、TPOT 与 KV Cache
+
+这是决定 Agent 延迟体验和账单结构最核心的底层机制。一次 LLM 请求分为截然不同的两个阶段：
+
+| 推理阶段 | 在做什么 | 硬件瓶颈 | 对应的用户体验指标 | 随输入长度 N 的开销 |
+| --- | --- | --- | --- | --- |
+| **Prefill（预填充）** | 并行计算全部输入 prompt 的 Attention，并把每层的 Key / Value 矩阵算出来存进显存 | **计算受限（Compute-bound）** | **TTFT**（Time To First Token，首字延迟） | 线性到二次方增长（长上下文显著拉高 TTFT） |
+| **Decode（逐词解码）** | 每次只算 1 个新 token，复用之前缓存好的 KV 矩阵，把整个模型权重从显存搬进计算单元一次 | **显存带宽受限（Memory-bandwidth bound）** | **TPOT**（Time Per Output Token，吐字速度） | 主要受模型参数量、并发 batch 与 KV 显存占用影响 |
+
+### 3.1 KV Cache 与 Prompt Caching 为什么是 Agent 的省钱命脉
+
+在多轮 Agent 循环里，第 1 轮传 `[System + Tools + User]`，第 2 轮传 `[System + Tools + User + Assistant_1 + ToolResult_1]`，第 5 轮的前 80% token 其实和第 1–4 轮**完全一字不差**！
+
+如果没有 **Prompt Caching（Prefix Caching）**，推理引擎每轮都要把前面 10,000 个输入 token 重新做一遍 Prefill，算力和钱全白烧；而开启前缀缓存后，只要**从第 0 个 token 开始的字节前缀严格一致**，引擎直接命中显存/内存里已算好的 KV 块：
+- 缓存命中的输入 token 计费通常打 **1 折到 5 折**（不同厂商 50%–90% 折扣）；
+- **TTFT 下降 50%–85%**，多轮 Agent 响应体感从「每步卡 4 秒」变成「秒级流式吐字」。
+
+> [!WARNING]
+> **踩坑重灾区：一处变动，全盘缓存失效！**
+> 前缀缓存是**严格按前缀树（Radix Tree）逐 token 匹配**的。只要你在 System Prompt 第 2 行拼了 `当前时间：2026-12-28 21:30:15`、随机 `request_id`、或每次请求动态乱序排列 `tools` 数组，**从变动点往后的所有 KV Cache 全部作废**！下一章 [Context Engineering](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) 会给出稳定的缓存布局规范。
+
+---
+
+## 4. 采样参数、Logprobs 与受限解码（Structured Output 底层）
+
+模型最后一层输出的是词表维度的原始得分 `logits`，经过 `softmax(logits / T)` 变成概率分布，再经采样器选出下一个 token：
+
+| 参数 | 底层作用 | Agent 全栈工程建议 |
+| --- | --- | --- |
+| `temperature` | 缩放 logits 尖锐度：`0` 近似贪心选最高概率；越大分布越平缓、越发散 | 工具调用、路由分类、Text2SQL、提取任务一律设为 `0`～`0.2`；创意文案/AIGC 可设 `0.7`～`0.9` |
+| `top_p` | 核采样：只保留累计概率达到 `p` 的头部候选词集合 | 与 `temperature` **不要同时大改**；稳定性优先时设 `temperature=0.1, top_p=1` |
+| `max_tokens` | 单次 Decode 的最大输出步数硬上限 | **必须显式设置**！防止模型陷入重复复读打穿预算与超时 |
+| `stop` | 命中指定停止序列时立刻终止 Decode | 自定义 ReAct 文本格式或代码块提取时的硬刹车 |
+| `logprobs` | 返回每个选中 token 及候选词的对数概率 | 可用于低成本置信度评估（如分类任务低于阈值自动转人工） |
+
+### 4.1 为什么 Structured Output 比「Prompt 里求模型输出 JSON」可靠十倍？
+
+早期只在 Prompt 里写「请严格输出合法 JSON，不要带 markdown 围栏」，依然会有 1%–5% 的概率多吐一句「好的，结果如下：」把 `JSON.parse()` 炸掉。
+
+现代 **Structured Output（结构化输出）** 使用的是推理层的 **Constrained Decoding（受限解码 / Grammar FSM）**：
+1. 服务端先把你传入的 JSON Schema 编译成一个**有限状态机（FSM）或上下文无关文法**；
+2. 每生成下一个 token 前，引擎查当前状态允许哪些合法 token，把所有非法 token 的 logit 置为 `-∞`（概率归零）；
+3. 因此模型在数学上**不可能吐出语法非法的 JSON 括号、未知字段或错误枚举值**。
+
+但工程上必须看清它的边界：
+- **它保证语法合法，不保证事实正确**：模型依然可能在必填字段里编造一个看似合法的假数字，因此 Schema 中必须留出允许模型拒答的可空字段或 `status: "insufficient_evidence"` 枚举；
+- **复杂嵌套递归 Schema 会拉高首次编译开销**，保持扁平、字段数克制（≤ 15 个字段）体验最好。
+
+---
+
+## 5. 长上下文的真相：Lost in the Middle 与注意力稀释
+
+很多开发者误以为「模型标称支持 128K / 200K 上下文，那我不用做 RAG，把全库文档塞进去就行」。上线后会立刻遇到三个现实毒打：
+
+1. **Lost in the Middle（中间遗忘效应）**：Transformer 对上下文**最开头（System）**和**最末尾（最新 User / Tool Result）**注意力权重最高，埋在中间第 40%–70% 位置的约束或检索片段极易被忽略。
+2. **噪声干扰大于信息增益（Context Rot）**：无关文档、冗长 HTML、失败的工具报错堆栈会持续稀释有效信号的注意力，让 Agent 工具选型准确率断崖式下跌。
+3. **成本与 TTFT 双爆**：一次 80K 输入的 Agent 跑 6 轮循环，即使不算输出，累计输入也是几十万 token，单次任务成本轻松突破几元钱，彻底丧失商业可行性。
+
+> **架构铁律**：长上下文窗口用来装「**经过筛选的高信噪比材料**」，绝不是拿来替代检索与上下文压缩的垃圾桶。
+
+---
+
+## 6. 动手实验：用一份脚本量化实测 TTFT、TPOT 与单次任务成本
+
+在项目压测或模型选型时，不要凭体感说「这个模型好像快一点」，用下面这段 Node/TypeScript 基准脚手架实测每个候选模型的 **TTFT、TPOT 与折算单笔成本**：
+
+```ts
+type BenchMetrics = {
+  ttftMs: number;
+  totalMs: number;
+  outputTokens: number;
+  tpotMs: number;
+  cachedPromptTokens: number;
+  estimatedCostCny: number;
+};
+
+export async function benchmarkStreamCall(opts: {
+  endpoint: string;
+  apiKey: string;
+  model: string;
+  messages: Array<{ role: string; content: string }>;
+  inputPricePer1M: number;
+  cachedInputPricePer1M: number;
+  outputPricePer1M: number;
+}): Promise<BenchMetrics> {
+  const start = performance.now();
+  let firstTokenAt = 0;
+  let promptTokens = 0;
+  let cachedPromptTokens = 0;
+  let outputTokens = 0;
+
+  const res = await fetch(opts.endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${opts.apiKey}`,
+    },
+    body: JSON.stringify({
+      model: opts.model,
+      messages: opts.messages,
+      temperature: 0.1,
+      stream: true,
+      stream_options: { include_usage: true },
+    }),
+  });
+
+  if (!res.ok || !res.body) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    const lines = buf.split("\n");
+    buf = lines.pop() ?? "";
+
+    for (const line of lines) {
+      if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
+      const chunk = JSON.parse(line.slice(6));
+      const delta = chunk.choices?.[0]?.delta?.content;
+      if (delta && !firstTokenAt) {
+        firstTokenAt = performance.now();
+      }
+      if (chunk.usage) {
+        promptTokens = chunk.usage.prompt_tokens ?? 0;
+        outputTokens = chunk.usage.completion_tokens ?? 0;
+        cachedPromptTokens =
+          chunk.usage.prompt_tokens_details?.cached_tokens ?? 0;
+      }
+    }
+  }
+
+  const end = performance.now();
+  const ttftMs = Math.round((firstTokenAt || end) - start);
+  const totalMs = Math.round(end - start);
+  const decodeMs = Math.max(1, totalMs - ttftMs);
+  const tpotMs = outputTokens > 1 ? +(decodeMs / (outputTokens - 1)).toFixed(1) : 0;
+
+  const uncachedPrompt = Math.max(0, promptTokens - cachedPromptTokens);
+  const estimatedCostCny = +(
+    (uncachedPrompt * opts.inputPricePer1M +
+      cachedPromptTokens * opts.cachedInputPricePer1M +
+      outputTokens * opts.outputPricePer1M) /
+    1_000_000
+  ).toFixed(6);
+
+  return {
+    ttftMs,
+    totalMs,
+    outputTokens,
+    tpotMs,
+    cachedPromptTokens,
+    estimatedCostCny,
+  };
+}
+```
+
+### 常见工程坑速查表
+
+| 现象 | 真实底层原因 | 立刻见效的解法 |
+| --- | --- | --- |
+| 首字要等 5 秒以上，但出字很快 | Prefill 输入太长或未命中 KV Cache | 压缩工具 Schema、固定 System 前缀触发 Prompt Caching、前置流式状态提示 |
+| 相同 Prompt 连续发两次，第二次 `cached_tokens` 仍是 0 | 前缀里混了时间戳/随机 ID 或长度未达厂商最小缓存阈值（通常 1024 token） | 把动态变量移到最新一条 `user` 消息尾部，静态指令与示例集中放前面 |
+| 工具参数偶尔少字段或类型错 | 仅靠 Prompt 描述格式，未开 Strict Schema | 启用 `strict: true` 结构化工具定义 + 服务端 Zod/Bean Validation 二次兜底 |
+| 关键规则放上下文中间总被无视 | Lost in the Middle 注意力衰减 | 硬约束放在 System 开头与最新 User 之前双锚点，切勿淹没在 20 条工具输出中间 |
+
+---
+
+## 7. 本章验收清单
+
+- [ ] 能用 3 句话讲清楚 Prefill 与 Decode 的硬件瓶颈差异，以及它们各自对应 TTFT 和 TPOT。
+- [ ] 能说出至少 3 个导致 Prompt Caching 命中率归零的代码写法，并在本地跑通两次连续请求观察 `cached_tokens` 增长。
+- [ ] 能区分「受限解码保证语法合法」与「事实忠实度校验」，并给自己的业务 Schema 留好拒答枚举出口。
+
+---
+
+> **路线导航**：[← 上一章：00 · 总览与 JD 能力矩阵](/blog/posts/agent-fullstack-roadmap-00-overview/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：02 · Prompt 与 Context Engineering →](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/)

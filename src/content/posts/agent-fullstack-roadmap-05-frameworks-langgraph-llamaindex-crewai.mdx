@@ -1,0 +1,249 @@
+---
+title: '05 · 主流 Agent 与 LLM 框架实战：LangChain、LangGraph、LlamaIndex、CrewAI 与自研取舍'
+published: 2026-12-28T15:50:00+08:00
+description: '深度对比 LangChain、LangGraph、LlamaIndex、CrewAI 与 Spring AI / 轻量自研方案：涵盖 LangGraph 状态图与 interrupt() 人工审批恢复、LlamaIndex 混合检索管线实战代码，以及多语言全栈混部架构选型矩阵。'
+tags: [Agent全栈, LangGraph, LangChain, LlamaIndex, CrewAI, 框架选型]
+category: Agent全栈学习路线
+draft: false
+---
+
+> [!NOTE]
+> **面试高频灵魂拷问**：
+> 「你用过 LangChain / LangGraph / LlamaIndex / CrewAI 吗？它们本质区别是什么？你们生产系统最后为什么选了其中某个框架，或者为什么决定自研？」
+>
+> 只背「LangChain 做链、LlamaIndex 做 RAG、CrewAI 做多 Agent」远远不够。本章带你从**底层抽象模型**和**可运行代码**吃透四大主流框架的强项与坑，并给出全栈团队的真实架构选型决策表。
+
+---
+
+## 1. 四大主流框架 + 自研方案全景对照
+
+| 框架 / 方案 | 核心抽象模型 | 最强优势 | 生产踩坑点 | 最佳定位 |
+| --- | --- | --- | --- | --- |
+| **LangChain** | `Runnable` 组合链（LCEL）+ 统一模型/工具适配层 | 模型/工具/文档加载器生态最广，快速胶水集成 | 早期封装过深、调试堆栈绕、版本迭代快易破坏兼容 | **当标准适配器与组件库用**，复杂控制流交由 LangGraph |
+| **LangGraph** | **有状态有向图（StateGraph）** + Checkpointer 持久化 + 中断恢复 | **控制流完全显式**；原生支持循环、条件边、持久化断点、Time-Travel 回放、Subgraph 多 Agent 与 `interrupt()` 审批 | 学习曲线高于简单 SDK；需自己规划 State 字段与 Reducer | **生产级有状态单/多 Agent 编排首选（Python 生态）** |
+| **LlamaIndex** | **数据索引与检索流水线**（Document / Node / Index / Retriever / Postprocessor / QueryEngine） | 复杂文档解析、父子块、混合检索、重排、路由查询引擎、RAG 评测工具最成熟 | 复杂长周期有状态 Agent 编排不如 LangGraph 直观 | **深度知识库与复杂企业级 RAG 引擎首选** |
+| **CrewAI** | **角色化多 Agent 协作**（Agent / Task / Crew / Flow） | 声明式定义角色、目标、背书，几十行代码就能拉起「研究员 + 撰稿人 + 审稿人」原型 | 纯 Prompt 驱动的自由委派确定性偏弱，调试与 Token 成本较难精确收口 | **快速验证多角色内容/研报原型**，上生产建议配合 Flow 锁定确定性 |
+| **Spring AI / 轻量自研 Runtime** | 原生 HTTP/SDK + 自建状态机 + DB Checkpoint | 零 Python 跨栈运维成本、直接复用企业 Java/Go/TS 权限事务与监控、调试透明无黑盒 | 复杂 RAG 解析生态与前沿算法插件不如 Python 社区更新快 | **已有强 Java/Node/Go 主站且控制流清晰的生产系统**（如 [AgentDesk](/blog/agent-desk/)） |
+
+---
+
+## 2. LangGraph 实战：用 StateGraph + Checkpointer + `interrupt()` 落地带人工审批的 Agent
+
+为什么一线团队普遍从早期 LangChain Agent 迁往 **LangGraph**？核心在于它把「隐藏在黑盒里的 `while` 循环」拆解成了四个可精确掌控的工程原语：
+
+1. **`State`（强类型共享状态）**：每个节点只读写同一份 `TypedDict` 状态，字段通过 Reducer（如 `add_messages`）声明合并规则；
+2. **`Node` 与 `Conditional Edge`（显式状态机）**：谁调模型、谁执行工具、谁做人工审批、什么条件走降级分支，全在图拓扑里一目了然；
+3. **`Checkpointer`（Postgres/SQLite 状态持久化）**：每走完一个图节点（Superstep）自动把状态快照落库，支持按 `thread_id` 跨请求恢复甚至回溯任意历史步（Time-Travel）；
+4. **`interrupt()` 与 `Command(resume=...)`**：遇到高风险写操作直接挂起图执行并释放 Worker 线程，等用户在前端点「批准/改参/拒绝」后再从断点无缝续跑。
+
+```python
+from typing import Annotated, Literal, TypedDict
+from langchain_core.messages import AnyMessage, HumanMessage, ToolMessage
+from langchain_core.tools import tool
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import MemorySaver  # 生产替换为 PostgresSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.types import Command, interrupt
+
+
+# 1. 定义强类型图状态
+class SupportState(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]
+    step_count: int
+    user_id: str
+
+
+@tool
+def query_order(order_id: str) -> str:
+    """按精确订单号查询订单状态与金额（只读安全操作）。"""
+    return f"订单 {order_id}: 状态=已签收, 金额=680.00元, 签收已过2天"
+
+
+@tool
+def execute_refund(order_id: str, amount_yuan: float, reason: str) -> str:
+    """执行实际退款打款（高风险写操作，必须经过人工审批）。"""
+    return f"退款成功：order={order_id}, amount={amount_yuan}, reason={reason}"
+
+
+TOOLS = [query_order, execute_refund]
+TOOL_MAP = {t.name: t for t in TOOLS}
+HIGH_RISK_TOOLS = {"execute_refund"}
+
+llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.1).bind_tools(TOOLS)
+
+
+# 2. 推理节点（含步数上限保护）
+def agent_node(state: SupportState) -> dict:
+    if state["step_count"] >= 6:
+        # 达步数上限，强制关闭工具输出收口答复
+        plain_llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.1)
+        resp = plain_llm.invoke(state["messages"])
+        return {"messages": [resp], "step_count": state["step_count"] + 1}
+    resp = llm.invoke(state["messages"])
+    return {"messages": [resp], "step_count": state["step_count"] + 1}
+
+
+# 3. 工具与人工审批节点
+def tool_node(state: SupportState) -> dict:
+    last_msg = state["messages"][-1]
+    outputs: list[ToolMessage] = []
+
+    for call in last_msg.tool_calls:
+        name = call["name"]
+        args = dict(call["args"])
+
+        if name in HIGH_RISK_TOOLS:
+            # 挂起执行，把审批载荷推送给前端；线程彻底释放，直到外部 resume
+            decision = interrupt({
+                "type": "tool_approval",
+                "tool": name,
+                "args": args,
+                "hint": "大额退款写操作，请确认金额或驳回",
+            })
+            if not decision.get("approved"):
+                reason = decision.get("reason", "人工驳回该退款请求")
+                outputs.append(ToolMessage(content=f"操作已取消：{reason}", tool_call_id=call["id"]))
+                continue
+            # 允许审批人修改参数后放行
+            args.update(decision.get("override_args", {}))
+
+        result = TOOL_MAP[name].invoke(args)
+        outputs.append(ToolMessage(content=str(result), tool_call_id=call["id"]))
+
+    return {"messages": outputs}
+
+
+def route_after_agent(state: SupportState) -> Literal["tools", "__end__"]:
+    last = state["messages"][-1]
+    return "tools" if getattr(last, "tool_calls", None) else "__end__"
+
+
+# 4. 组装有状态图并绑定 Checkpointer
+builder = StateGraph(SupportState)
+builder.add_node("agent", agent_node)
+builder.add_node("tools", tool_node)
+builder.add_edge(START, "agent")
+builder.add_conditional_edges("agent", route_after_agent, {"tools": "tools", "__end__": END})
+builder.add_edge("tools", "agent")
+
+graph = builder.compile(checkpointer=MemorySaver())
+
+# 5. 运行示例：第一次调用会在 execute_refund 处挂起，第二次传入人工决策恢复执行
+config = {"configurable": {"thread_id": "ticket-20261228-01"}}
+# first_pause = graph.invoke(
+#     {"messages": [HumanMessage(content="帮我查 ORD-889 并全额退款")], "step_count": 0, "user_id": "u_42"},
+#     config=config,
+# )
+# resumed = graph.invoke(
+#     Command(resume={"approved": True, "override_args": {"amount_yuan": 680.0}}),
+#     config=config,
+# )
+```
+
+> **实战提示**：生产环境把 `MemorySaver()` 换成 `langgraph-checkpoint-postgres`（`PostgresSaver`），并用 `graph.astream(..., stream_mode=["messages", "updates"])` 把 LLM token 增量与节点状态事件同时通过 SSE 推给前端。
+
+---
+
+## 3. LlamaIndex 实战：用 IngestionPipeline + 混合检索 + 重排构建生产级知识引擎
+
+如果说 LangGraph 强在「**有状态流程编排**」，**LlamaIndex** 的真正护城河则在「**数据索引与高阶检索抽象**」：
+- `IngestionPipeline` 内置文档缓存、内容哈希去重（文档未变绝不重复算 Embedding）与增量更新；
+- 原生打通 `VectorIndexRetriever` + `BM25Retriever` 的 `QueryFusionRetriever`（RRF 融合）；
+- `NodePostprocessor` 链可干净挂载 Cross-Encoder 重排、相似度阈值过滤与元数据权限校验；
+- 最终可以一键封装成 `QueryEngineTool`，作为工具交给 LangGraph 或自研 Agent 调用——**LangGraph 管编排 + LlamaIndex 管检索** 是业内极常见的黄金组合！
+
+```python
+from llama_index.core import Document, StorageContext, VectorStoreIndex
+from llama_index.core.ingestion import IngestionPipeline
+from llama_index.core.node_parser import MarkdownNodeParser, SentenceSplitter
+from llama_index.core.postprocessor import SimilarityPostprocessor
+from llama_index.core.query_engine import RetrieverQueryEngine
+from llama_index.core.retrievers import QueryFusionRetriever
+from llama_index.retrievers.bm25 import BM25Retriever
+
+# 1. 离线切分与入库管线（按 Markdown 结构切分 + 兜底句级切分）
+pipeline = IngestionPipeline(
+    transformations=[
+        MarkdownNodeParser(),
+        SentenceSplitter(chunk_size=512, chunk_overlap=64),
+    ]
+)
+
+docs = [
+    Document(
+        text="## 差旅报销标准\n一线城市住宿上限 650 元/晚，超标需 VP 二级审批。",
+        metadata={"doc_id": "fin-2026-01", "dept": "finance", "acl": ["all_staff"]},
+    )
+]
+nodes = pipeline.run(documents=docs)
+
+# 2. 构建双路检索器：Dense 向量 + BM25 词法，再用 RRF 融合
+index = VectorStoreIndex(nodes)
+vector_retriever = index.as_retriever(similarity_top_k=20)
+bm25_retriever = BM25Retriever.from_defaults(nodes=nodes, similarity_top_k=20)
+
+hybrid_retriever = QueryFusionRetriever(
+    retrievers=[vector_retriever, bm25_retriever],
+    similarity_top_k=8,
+    num_queries=1,  # 设为 3 可开启自动多路 Query 扩展，注意会增加 1 次 LLM 延迟
+    mode="reciprocal_rerank",
+)
+
+# 3. 挂载后处理器（生产在此处接入 SentenceTransformerRerank / CohereRerank）
+query_engine = RetrieverQueryEngine.from_args(
+    retriever=hybrid_retriever,
+    node_postprocessors=[SimilarityPostprocessor(similarity_cutoff=0.45)],
+)
+```
+
+---
+
+## 4. CrewAI 与 LangChain：分别用在哪里、别踩哪些坑
+
+### 4.1 CrewAI 的真实甜点区与边界
+CrewAI 通过 `Agent(role, goal, backstory)` + `Task(description, expected_output)` + `Crew(process=Process.sequential | hierarchical)`，让开发者用极少代码搭出多角色内容生产流水线（例如「竞品信息搜集员 → 卖点提炼师 → 合规审核员」）。
+
+- **适合**：离线批处理研报、AIGC 营销内容草案、业务团队 PoC 快速验证想法；
+- **慎用**：在线低延迟 C 端接口、强合规金融/财务审批流。因为纯角色扮演式委派（Hierarchical Manager）容易产生不可预测的多轮互聊、消耗翻倍 Token；若团队已采用 CrewAI，务必用 **CrewAI Flows** 把主干步骤锁死为确定性事件流，只在单个节点内部运行小规模 Crew。
+
+### 4.2 LangChain 使用的三条克制原则
+1. **用它的标准接口，别滥用黑盒 Chain**：用 `ChatOpenAI` / `BaseTool` / `DocumentLoader` / `TextSplitter` 省掉重复造轮子，但核心控制流写明文 Python 或 LangGraph 节点，不要把 8 层 Runnable 管道套成没人看得懂的符号魔法。
+2. **线上必配可观测性**：开启 OpenTelemetry / Langfuse / LangSmith Trace，把每一次隐藏在框架内部的真实 HTTP Prompt 和 Token 消耗原形毕露地打出来。
+3. **锁死小版本依赖**：AI 框架迭代极快，在 `pyproject.toml` / `uv.lock` 里锁紧次版本并保留离线回归单测，切忌生产随手 `pip install -U`。
+
+---
+
+## 5. 全栈架构终极选择题：Python 框架 vs Java Spring AI vs Node 轻量自研
+
+真实公司里，业务主站往往是 **Java Spring Boot**、**Go** 或 **Node.js/Next.js**，前端是 **React/Vue**。要不要引入 Python（LangGraph/LlamaIndex）？按下面决策树判断：
+
+```text
+你的主业务栈是什么？
+├── 团队本就是 Python（FastAPI）为主
+│     └── 直接上 LangGraph（编排） + LlamaIndex（复杂 RAG）
+└── 团队主站是 Java / Go / Node.js
+      ├── 需求为「标准 Tool Calling + 中小规模 RAG + 明确状态机」
+      │     └── 优先留在主技术栈（Spring AI / Vercel AI SDK / 轻量自研）
+      │         优势：直接共享事务、RBAC 权限、缓存与监控，运维零新增语言栈
+      └── 需求重度依赖「复杂 PDF 表格解析 / 自托管 Reranker / 复杂多 Agent 图编排 / 算法团队共研」
+            └── 采用「主站 BFF（Java/Node） + Python Agent Sidecar（FastAPI + LangGraph）」混部架构
+```
+
+### 混部架构（Java/Node BFF + Python Agent Sidecar）四条落地契约
+1. **认证与权限由 BFF 收口**：前端永远只连 BFF；BFF 校验 JWT/Session 后，把可信的 `X-Tenant-Id`、`X-User-Id`、`X-User-Roles` 与 `X-Trace-Id` 通过内网签名头传给 Python Sidecar，绝不信任客户端自报身份。
+2. **写操作回调走业务主站 API / MCP**：Python Agent 不直接连业务核心订单库写表，所有写操作通过带幂等键的内部 RPC / MCP Server 回调主站执行，保障核心领域规则与事务唯一真相源。
+3. **统一 SSE 事件协议**：无论底层是 LangGraph 还是 Spring AI，对前端暴露完全一致的标准化事件帧（`token` / `tool_start` / `tool_end` / `approval_required` / `done`），前端零感知切换后端实现。
+4. **共享 Trace 串联**：用 OpenTelemetry `traceparent` 贯穿 React → Java/Node BFF → Python LangGraph → LLM Gateway，一条链路查清延迟究竟卡在网络、检索还是模型。
+
+---
+
+## 6. 本章验收清单
+
+- [ ] 用自己的话讲清 LangChain、LangGraph、LlamaIndex、CrewAI 各自最核心的抽象原语与适用边界。
+- [ ] 在本地跑通上面的 LangGraph 示例，亲眼验证进程在 `interrupt()` 挂起后，传入 `Command(resume=...)` 能从 Checkpoint 恢复并带入修改后的参数继续执行。
+- [ ] 能画出「Java/Node 主站 BFF + Python Agent Sidecar」的调用与权限边界图，说清为什么业务写操作必须回到主站事务执行。
+
+---
+
+> **路线导航**：[← 上一章：04 · 生产级 RAG 与知识检索工程](/blog/posts/agent-fullstack-roadmap-04-production-rag/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：06 · C 端 AI Agent 研发实战 →](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/)
