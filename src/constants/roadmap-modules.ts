@@ -298,8 +298,18 @@ export const PROJECT_GROUPS: RoadmapGroup[] = [
 	},
 	{
 		name: "C 端与 B 端 AI 业务实战",
-		desc: "由轻到重对标企业招聘加分场景：先练结构化投放与运维排障，再攻坚高复杂度 B 端智能问数 BI 与 C 端三端联动智能客服。",
+		desc: "由轻到重对标企业招聘加分场景：先跟做真实上线的 C 端伴学 Agent，再练结构化投放与运维排障，最后攻坚 B 端智能问数 BI 与 C 端三端联动智能客服。",
 		modules: [
+			{
+				title: "NoteLab AI 伴学导师实战",
+				abbr: "伴学",
+				desc: "Python FastAPI + React/Vite 真实线上伴学 Agent（543 篇博客 RAG）：前后端双系列按 M0–M6 持续迭代，覆盖父子块增量索引、双通道检索拒答、SSE 流式引用、LangGraph HITL 审批写闪卡与评测闭环。",
+				url: "/study-copilot/",
+				category: "伴学Agent实战",
+				slugPrefix: "study-copilot-",
+				chips: ["FastAPI", "SQLite FTS5", "React/Vite", "RAG/SSE"],
+				badge: "C 端伴学实战",
+			},
 			{
 				title: "AI 运营物料投放",
 				abbr: "运营",
