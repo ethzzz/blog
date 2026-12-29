@@ -10,48 +10,127 @@ const posts = await getCollection(
 		data.category === AI_APP_CATEGORY && (!import.meta.env.PROD || !data.draft),
 );
 
-const sortedPosts = posts.sort(
+const bySlug = new Map(posts.map((p) => [p.slug, p]));
+const sortedPosts = [...posts].sort(
 	(a, b) => aiAppRoadmapOrder(a.slug) - aiAppRoadmapOrder(b.slug),
 );
-const overview = sortedPosts.find((post) => aiAppRoadmapOrder(post.slug) === 0);
-const workshopOverview = sortedPosts.find(
-	(post) => post.slug === "ai-app-workshop-00-overview",
-);
+
+const overview = bySlug.get("ai-app-roadmap-00-overview");
+const workshopOverview = bySlug.get("ai-app-workshop-00-overview");
 const backendStages = sortedPosts.filter((post) =>
 	post.slug.startsWith("ai-app-workshop-be-"),
 );
 const frontendStages = sortedPosts.filter((post) =>
 	post.slug.startsWith("ai-app-workshop-fe-"),
 );
-const graduation = sortedPosts.find(
-	(post) => post.slug === "ai-app-roadmap-13-project-ai-app",
-);
-const topics = sortedPosts.filter(
-	(post) => aiAppRoadmapOrder(post.slug) >= 100,
-);
+const graduation = bySlug.get("ai-app-roadmap-13-project-ai-app");
+
+const pick = (slugs: string[]) =>
+	slugs.flatMap((s) => {
+		const p = bySlug.get(s);
+		return p ? [p] : [];
+	});
+
+const topicGroups = [
+	{
+		title: "第一阶 · 通信与提示基础",
+		desc: "先打通 LLM API、客户端封装、Prompt 工程、SSE 流式与结构化输出/函数调用。",
+		items: pick([
+			"ai-app-roadmap-01-llm-api-basics",
+			"ai-app-roadmap-02-client-engineering",
+			"ai-app-roadmap-03-prompt-engineering",
+			"ai-app-roadmap-04-streaming-sse",
+			"ai-app-roadmap-05-structured-output",
+		]),
+	},
+	{
+		title: "第二阶 · 核心能力：RAG、Agent、MCP 与多模态",
+		desc: "把单轮对话升级为带知识库检索、工具循环、标准化 MCP 扩展与图文语音多模态的应用。",
+		items: pick([
+			"ai-app-roadmap-06-embeddings-and-rag",
+			"ai-app-roadmap-07-agent-basics",
+			"ai-app-roadmap-14-mcp-tools",
+			"ai-app-roadmap-08-multimodal",
+		]),
+	},
+	{
+		title: "第三阶 · 上线治理：产品化、评测、网关与安全",
+		desc: "补齐成本分级、评测回归、网关限流容灾与提示注入安全底线。",
+		items: pick([
+			"ai-app-roadmap-09-product-integration",
+			"ai-app-roadmap-10-eval-and-quality",
+			"ai-app-roadmap-11-gateway-and-infra",
+			"ai-app-roadmap-12-security-and-compliance",
+		]),
+	},
+];
 ---
 
 <MainGridLayout title="AI 应用开发实战">
 	<div class="onload-animation">
+		<div class="card-base card-shadow px-4 py-3 mb-6 flex flex-wrap items-center gap-2 text-xs">
+			<span class="font-bold text-50">AI 与 Agent 三阶路线：</span>
+			<span class="px-2.5 py-1 rounded-full bg-[var(--primary)] text-white dark:text-black/70 font-bold">
+				① 入门基础 · AI 应用开发
+			</span>
+			<span class="text-50">→</span>
+			<a href={url("/agent-frontend-roadmap/")} class="px-2.5 py-1 rounded-full bg-[var(--btn-regular-bg)] text-[var(--btn-content)] hover:text-[var(--primary)] transition">
+				② 交互进阶 · AI Agent 前端实战
+			</a>
+			<span class="text-50">→</span>
+			<a href={url("/agent-fullstack-roadmap/")} class="px-2.5 py-1 rounded-full bg-[var(--btn-regular-bg)] text-[var(--btn-content)] hover:text-[var(--primary)] transition">
+				③ 全栈精通 · Agent 全栈开发路线
+			</a>
+		</div>
+
 		<header class="mb-6">
 			<h1 class="text-3xl font-bold text-90 mb-2">AI 应用开发实战</h1>
-			<p class="text-75 text-lg">按前后端分开双系列做完团队知识库助手，配合右侧专题随时查阅原理。</p>
+			<p class="text-75 text-lg">AI 与 Agent 方向入门第一站：按「通信基础 → RAG/Agent/MCP → 上线治理 → 团队知识库双系列交付」由浅入深推进 · 共 {posts.length} 篇。</p>
 		</header>
 
 		{overview && (
 			<a href={getPostUrlBySlug(overview.slug)} class="block card-base card-shadow p-5 mb-6 group">
-				<h2 class="text-xl font-bold text-90 group-hover:text-[var(--primary)] mb-2">
-					项目总览
+				<div class="flex items-center gap-2 mb-1">
+					<span class="px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--primary)] text-white dark:text-black/70">起步导读</span>
+				</div>
+				<h2 class="text-xl font-bold text-90 group-hover:text-[var(--primary)] mb-1">
+					{overview.data.title}
 				</h2>
 				<p class="text-75 text-sm">{overview.data.description}</p>
 			</a>
 		)}
 
 		<div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+			<section aria-labelledby="topics-heading" class="space-y-5">
+				<div>
+					<h2 id="topics-heading" class="text-lg font-bold text-90">原理专题（由浅入深 3 阶）</h2>
+					<p class="text-xs text-50 mt-0.5">新手建议先按一 → 二 → 三阶顺读，打牢 API、RAG、Agent 与评测地基。</p>
+				</div>
+
+				{topicGroups.map((group) => (
+					<div class="card-base card-shadow p-4">
+						<h3 class="text-sm font-bold text-90 mb-1">{group.title}</h3>
+						<p class="text-xs text-50 mb-3">{group.desc}</p>
+						<ul class="divide-y divide-[var(--line-divider)]">
+							{group.items.map((post) => (
+								<li>
+									<a href={getPostUrlBySlug(post.slug)} class="block py-2.5 text-sm font-medium text-90 hover:text-[var(--primary)] transition">
+										{post.data.title}
+									</a>
+								</li>
+							))}
+						</ul>
+					</div>
+				))}
+			</section>
+
 			<section aria-labelledby="workshop-heading" class="space-y-5">
 				<div class="flex items-center justify-between">
-					<h2 id="workshop-heading" class="text-lg font-bold text-90">按双系列做项目</h2>
-					<a href={url("/ai-app-workshop/")} class="text-xs link text-[var(--primary)]">进入工作坊双栏视图</a>
+					<div>
+						<h2 id="workshop-heading" class="text-lg font-bold text-90">第四阶 · 动手做完团队知识库助手</h2>
+						<p class="text-xs text-50 mt-0.5">按前后端双系列把上面原理落成可运行项目并验收。</p>
+					</div>
+					<a href={url("/ai-app-workshop/")} class="text-xs link text-[var(--primary)] shrink-0">双栏视图 →</a>
 				</div>
 
 				{workshopOverview && (
@@ -98,7 +177,7 @@ const topics = sortedPosts.filter(
 
 				{graduation && (
 					<a href={getPostUrlBySlug(graduation.slug)} class="block card-base card-shadow p-4 group">
-						<p class="text-xs text-50 mb-1">端到端交付</p>
+						<p class="text-xs text-50 mb-1">端到端交付验收</p>
 						<h3 class="text-base font-bold text-90 group-hover:text-[var(--primary)] mb-1">
 							{graduation.data.title}
 						</h3>
@@ -106,19 +185,13 @@ const topics = sortedPosts.filter(
 					</a>
 				)}
 			</section>
+		</div>
 
-			<section aria-labelledby="topics-heading">
-				<h2 id="topics-heading" class="text-lg font-bold text-90 mb-3">专题参考</h2>
-				<ul class="card-base card-shadow px-4 py-2 divide-y divide-[var(--line-divider)]">
-					{topics.map((post) => (
-						<li>
-							<a href={getPostUrlBySlug(post.slug)} class="block py-3 text-sm font-medium text-90 hover:text-[var(--primary)]">
-								{post.data.title}
-							</a>
-						</li>
-					))}
-				</ul>
-			</section>
+		<div class="mt-8 p-4 rounded-lg bg-[var(--btn-regular-bg)] text-75 text-sm">
+			<p class="font-medium mb-1">🚀 学完本路线后的下一站</p>
+			<p>
+				先进入 <a href={url("/agent-frontend-roadmap/")} class="link text-[var(--primary)] font-medium">② AI Agent 前端实战</a> 攻克流式状态机与工具卡片，再进入 <a href={url("/agent-fullstack-roadmap/")} class="link text-[var(--primary)] font-medium">③ Agent 全栈开发路线</a> 吃透底层原理、LangGraph、多 Agent、沙箱与 C/B 端落地。
+			</p>
 		</div>
 	</div>
 </MainGridLayout>

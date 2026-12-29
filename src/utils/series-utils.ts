@@ -1,6 +1,10 @@
 import type { CollectionEntry } from "astro:content";
 import { INTERVIEW_RECORD_CATEGORY } from "../constants/constants";
 import { CONTENT_MODULES } from "../constants/roadmap-modules";
+import {
+	AGENT_FULLSTACK_CATEGORY,
+	agentFullstackOrder,
+} from "./agent-fullstack-roadmap";
 import { AI_APP_CATEGORY, aiAppRoadmapOrder } from "./ai-app-roadmap";
 
 /**
@@ -133,6 +137,9 @@ export function buildSeriesBySlug(
 			if (name === AI_APP_CATEGORY) {
 				return aiAppRoadmapOrder(a.slug) - aiAppRoadmapOrder(b.slug);
 			}
+			if (name === AGENT_FULLSTACK_CATEGORY) {
+				return agentFullstackOrder(a.slug) - agentFullstackOrder(b.slug);
+			}
 			if (hasTrackSplit) {
 				const ta = trackRankOf(a.slug);
 				const tb = trackRankOf(b.slug);
@@ -150,13 +157,19 @@ export function buildSeriesBySlug(
 		});
 
 		const items: SeriesItem[] = sorted.map((e, idx) => {
-			const order = orderOf(e);
+			const order =
+				name === AGENT_FULLSTACK_CATEGORY
+					? agentFullstackOrder(e.slug)
+					: orderOf(e);
 			return {
 				slug: e.slug,
 				title: e.data.title,
 				label: stripTitleOrder(e.data.title),
 				order,
-				badge: badgeOf(e.slug, order, idx),
+				badge:
+					name === AGENT_FULLSTACK_CATEGORY
+						? String(order).padStart(2, "0")
+						: badgeOf(e.slug, order, idx),
 			};
 		});
 

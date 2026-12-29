@@ -1,5 +1,5 @@
 ---
-title: '09 · 工具协议生态：远程 MCP、Agent Skills 与 A2A 跨体协作'
+title: '06 · 工具协议生态：远程 MCP、Agent Skills 与 A2A 跨体协作'
 published: 2026-12-28T22:00:00+08:00
 description: '吃透现代 Agent 协议与能力封装体系：Streamable HTTP 远程 MCP 鉴权与租户隔离、Agent Skills 渐进式能力披露机制、A2A 跨组织智能体协作协议，以及企业统一工具网关的工程落地。'
 tags: [Agent全栈, MCP, Agent Skills, A2A, 工具协议, 系统架构]
@@ -191,7 +191,7 @@ export class McpToolGateway {
 3. **黑盒隔离交付（Artifact）**：法务 Agent 内部调用了多少次私有库、换了什么底层框架（LangGraph 还是 Spring AI）对调用方完全透明，最终只交付带版本和签名的结构化 `Artifact`（审查报告 + 修订条款列表）。
 
 ### 什么时候该用 A2A，什么时候用进程内子 Agent？
-- **同一团队、同一代码仓、共享数据库且追求亚秒级联动**：用进程内 Subgraph / Sub-Agent（见 [第 10 章](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/)），省掉网络序列化与跨服务排障开销；
+- **同一团队、同一代码仓、共享数据库且追求亚秒级联动**：用进程内 Subgraph / Sub-Agent（见 [第 08 章](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/)），省掉网络序列化与跨服务排障开销；
 - **跨团队/跨组织、权限与模型栈异构、或任务耗时分钟级以上**：用 A2A（或标准异步事件 + 回调契约），守住清晰的组织与安全边界。
 
 ---
@@ -214,4 +214,4 @@ export class McpToolGateway {
 
 ---
 
-> **路线导航**：[← 上一章：08 · 产品 Sense、ROI 与数据驱动迭代](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：10 · 多 Agent 系统架构设计 →](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/)
+> **路线导航**：[← 上一章：05 · 主流 Agent 与 LLM 框架实战](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：07 · 长期记忆引擎、个性化与 Agentic RAG / GraphRAG 演进 →](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/)

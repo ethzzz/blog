@@ -1,110 +1,93 @@
 ---
 import { getCollection } from "astro:content";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
+import {
+	AGENT_FULLSTACK_CATEGORY,
+	AGENT_FULLSTACK_PARTS,
+	agentFullstackOrder,
+} from "@utils/agent-fullstack-roadmap";
 import { getPostUrlBySlug, url } from "@utils/url-utils";
 
 const allPosts = await getCollection("posts", ({ data }) => {
 	return (
-		data.category === "Agent全栈学习路线" &&
+		data.category === AGENT_FULLSTACK_CATEGORY &&
 		(import.meta.env.PROD ? data.draft !== true : true)
 	);
 });
 
-const overviewPost = allPosts.find((p) => p.slug.includes("00-overview"));
+const bySlug = new Map(allPosts.map((p) => [p.slug, p]));
+const overviewPost = bySlug.get("agent-fullstack-roadmap-00-overview");
 
-const chapters = allPosts
-	.filter((p) => p !== overviewPost)
-	.map((post) => {
-		const rawNum =
-			post.slug.match(/agent-fullstack-roadmap-(\d+)/)?.[1] ?? "99";
-		const stage = Number.parseInt(rawNum, 10);
-		const label = rawNum.padStart(2, "0");
-		return { post, stage, label };
-	})
-	.sort((a, b) => a.stage - b.stage);
-
-const pickByStages = (order: number[]) =>
-	order
-		.map((s) => chapters.find((c) => c.stage === s))
-		.filter((item): item is (typeof chapters)[number] => Boolean(item));
-
-const groups = [
-	{
-		title: "第一篇 · 底层原理与核心工程（01–03）",
-		description:
-			"打通大语言模型推理机制（Prefill/Decode/KV Cache/受限解码），并系统掌握 Prompt、Context 与 Loop 三大工程核心。",
-		chapters: pickByStages([1, 2, 3]),
-	},
-	{
-		title: "第二篇 · 生产级知识检索与主流框架（04–05）",
-		description:
-			"攻克文档解析、切分、向量索引、混合召回与重排，并深度对照 LangChain、LangGraph、LlamaIndex、CrewAI 与自研 Runtime 选型。",
-		chapters: pickByStages([4, 5]),
-	},
-	{
-		title: "第三篇 · C 端与 B 端行业落地及产品迭代（06–08）",
-		description:
-			"直击招聘加分项：C 端 AI 助手/智能客服/搜索推荐/AIGC 增长投放、B 端风控/合规/财务/法务/人力高合规系统集成，以及产品 Sense、ROI 算账与数据驱动迭代飞轮。",
-		chapters: pickByStages([6, 7, 8]),
-	},
-	{
-		title: "第四篇 · 协议生态、多 Agent 与沙箱执行（09–11）",
-		description:
-			"掌握远程 MCP / Agent Skills / A2A 跨体协作协议、Supervisor/Handoff/黑板多 Agent 架构模式，以及代码执行沙箱（gVisor/Firecracker）与 Browser/Computer Use 隔离工程。",
-		chapters: pickByStages([9, 10, 11]),
-	},
-	{
-		title: "第五篇 · 评测可观测、记忆演进与安全降本（12–14）",
-		description:
-			"补齐规模化生产护城河：Trajectory 轨迹评测与 OpenTelemetry/Langfuse 全链路追踪、长期记忆冲突合并与 Agentic/GraphRAG，以及红蓝攻防护栏与模型级联路由/微调降本。",
-		chapters: pickByStages([12, 13, 14]),
-	},
-].filter((g) => g.chapters.length > 0);
+const groups = AGENT_FULLSTACK_PARTS.map((part) => ({
+	title: part.title,
+	description: part.description,
+	chapters: part.slugs.flatMap((slug) => {
+		const post = bySlug.get(slug);
+		if (!post) return [];
+		const seq = agentFullstackOrder(slug);
+		return [{ post, label: String(seq).padStart(2, "0") }];
+	}),
+})).filter((g) => g.chapters.length > 0);
 
 const companionLinks = [
 	{
-		label: "AI Agent 前端实战（13 篇）",
-		desc: "SSE 流式、状态机、Tool Cards 与编排画布",
-		href: url("/agent-frontend-roadmap/"),
+		label: "L0 模型网关实战（9 篇）",
+		desc: "多供应商容灾、配额成本审计与 Agent 死循环熔断",
+		href: url("/model-gateway/"),
 	},
 	{
-		label: "AgentDesk 自主 Agent 旗舰（10 篇）",
+		label: "L1 AI 应用工作坊（6 篇）",
+		desc: "前后端双系列做完团队知识库、RAG 与 MCP",
+		href: url("/ai-app-workshop/"),
+	},
+	{
+		label: "L2 AI 工作流自动化平台（12 篇）",
+		desc: "DAG 确定性调度 + 嵌套 Agent 与审批挂起",
+		href: url("/ai-workflow/"),
+	},
+	{
+		label: "L3 AgentDesk 自主 Agent 旗舰（10 篇）",
 		desc: "Spring Boot + React 19 单 Agent 闭环",
 		href: url("/agent-desk/"),
 	},
 	{
-		label: "AgentStudio 多 Agent 协同（8 篇）",
-		desc: "Planner、黑板模式与 Critic 熔断",
+		label: "L4 AgentStudio 多 Agent 协同（8 篇）",
+		desc: "Planner、上下文隔离、黑板模式与 Critic 熔断",
 		href: url("/agent-studio/"),
 	},
 	{
-		label: "AI 电商智能客服（25 篇）",
-		desc: "C 端客服 + 人工坐席 + 后台三端联动",
-		href: url("/ai-support/"),
-	},
-	{
-		label: "AI 智能数据分析 BI（21 篇）",
-		desc: "B 端受控 Text2SQL 与证据溯源看板",
-		href: url("/ai-bi/"),
-	},
-	{
-		label: "模型网关实战（9 篇）",
-		desc: "多供应商容灾与 Agent 成本死循环熔断",
-		href: url("/model-gateway/"),
+		label: "C/B 端行业实战：智能客服 & BI 问数",
+		desc: "AI 电商智能客服（25 篇）与 AI 智能数据分析（21 篇）",
+		href: url("/projects/"),
 	},
 ];
 ---
 
 <MainGridLayout title="Agent 全栈开发路线">
 	<div class="onload-animation">
+		<div class="card-base card-shadow px-4 py-3 mb-6 flex flex-wrap items-center gap-2 text-xs">
+			<span class="font-bold text-50">AI 与 Agent 三阶路线：</span>
+			<a href={url("/ai-app-roadmap/")} class="px-2.5 py-1 rounded-full bg-[var(--btn-regular-bg)] text-[var(--btn-content)] hover:text-[var(--primary)] transition">
+				① 入门基础 · AI 应用开发
+			</a>
+			<span class="text-50">→</span>
+			<a href={url("/agent-frontend-roadmap/")} class="px-2.5 py-1 rounded-full bg-[var(--btn-regular-bg)] text-[var(--btn-content)] hover:text-[var(--primary)] transition">
+				② 交互进阶 · AI Agent 前端实战
+			</a>
+			<span class="text-50">→</span>
+			<span class="px-2.5 py-1 rounded-full bg-[var(--primary)] text-white dark:text-black/70 font-bold">
+				③ 全栈精通 · Agent 全栈开发路线
+			</span>
+		</div>
+
 		<div class="mb-8">
 			<h1 class="text-3xl font-bold text-90 mb-2">Agent 全栈开发路线</h1>
 			<p class="text-75 text-lg">
-				对标一线 AI Agent 全栈工程师 JD（5 篇 15 章）：LLM 底层原理、Prompt/Context/Loop、生产级 RAG、主流框架、C/B 端集成、MCP/Skills/A2A、多 Agent、沙箱/Browser Use、评测可观测、长期记忆与安全降本 · 共 {allPosts.length} 篇
+				由浅入深 5 篇 15 章（底盘原理 → 核心工程 → 检索框架与协议 → 记忆/多 Agent/沙箱 → 评测安全与 C/B 端产品闭环）· 共 {allPosts.length} 篇
 			</p>
 			<div class="flex flex-wrap gap-4 mt-3 text-sm">
+				<a href={url("/ai-app-roadmap/")} class="link text-[var(--primary)]">← 零基础先读 ① AI 应用开发</a>
 				<a href={url("/projects/")} class="link text-[var(--primary)]">配套 L0→L4 实战项目 →</a>
-				<a href={url("/agent-frontend-roadmap/")} class="link text-[var(--primary)]">AI Agent 前端专项 →</a>
 				<a href={getPostUrlBySlug("interview-guide-22-ai-engineering")} class="link text-[var(--primary)]">AI 工程高频面试题 →</a>
 			</div>
 		</div>
@@ -115,18 +98,18 @@ const companionLinks = [
 					Agent
 				</div>
 				<div class="flex-1">
-					<h2 class="text-lg font-bold text-90 mb-1">从「会调大模型 API」到「独立交付生产级 Agent 产品」</h2>
+					<h2 class="text-lg font-bold text-90 mb-1">从「模型推理物理学」到「生产级 C/B 端 Agent 架构与产品闭环」</h2>
 					<p class="text-75 text-sm mb-2">
-						本路线按「底层机制 → 核心工程 → 检索与框架 → C/B 端场景落地 → 产品 Sense 与数据闭环」组织，与站内 9 套 AI/Agent 实战项目、前后端核心路线形成完整闭环。
+						严格按「先夯实单 Agent 与检索框架 → 再攻克长期记忆、多 Agent 与沙箱 → 再配齐评测可观测与安全降本 → 最后收口到 C/B 端行业落地与产品 Sense」的递进顺序编排，绝不前置倒挂。
 					</p>
 					<div class="flex flex-wrap gap-2 text-xs">
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">LLM 推理原理</span>
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Context & Loop</span>
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">生产级 RAG / GraphRAG</span>
-						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">LangGraph / LlamaIndex / CrewAI</span>
-						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">MCP / Skills / A2A</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">LangGraph / MCP / A2A</span>
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Multi-Agent / 沙箱</span>
-						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Eval / OTel / 安全降本</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Eval / 安全降本</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">C/B 端 & 产品 Sense</span>
 					</div>
 				</div>
 			</div>
@@ -139,7 +122,7 @@ const companionLinks = [
 					<div class="flex-1">
 						<div class="flex items-center gap-2 mb-2">
 							<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--primary)] text-white dark:text-black/70">
-								总览与能力矩阵
+								00 · 总览与能力矩阵
 							</span>
 							<span class="text-sm text-50">
 								{overviewPost.data.published.toLocaleDateString("zh-CN")}
@@ -208,7 +191,7 @@ const companionLinks = [
 		<section class="mt-10">
 			<h2 class="text-lg font-bold text-90 mb-3 flex items-center gap-2">
 				<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
-				配套端到端项目与专项路线
+				配套 L0 → L4 循序渐进实战项目
 			</h2>
 			<div class="grid grid-cols-1 md:grid-cols-2 gap-3">
 				{companionLinks.map((item) => (
