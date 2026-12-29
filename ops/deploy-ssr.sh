@@ -53,11 +53,41 @@ echo "==> 3/6 构建（static + SSR）"
 # ⚠️ 全量文章迁为 MDX 后编译内存明显上升：1536MB 会在静态页生成阶段
 #    「Reached heap limit」直接崩（2026-10-21 实测，堆顶 1530MB）。
 #    服务器 3.8G 内存 + 4G swap，调到 2560 留余量；再遇 OOM 先看 free -h 再调。
-NODE_OPTIONS=--max-old-space-size=2560 npm run build
+# ⚠️ 防护①（清陈旧缓存）：Astro 5 的 node_modules/.astro/data-store.json 在仅新增 .md 文件时
+#    偶发不刷新，导致新文章明明已 pull 进仓库却被静默跳过、线上 404（2026-12-29 实测命中）。
+#    改用 `astro build --force` 每次构建前自动清理内容层缓存再全量扫描，随后独立执行 pagefind。
+NODE_OPTIONS=--max-old-space-size=2560 npx --no-install astro build --force
+npx --no-install pagefind --site dist/client
 # ⚠️ 两个产物都要在：只有 client 说明 adapter 没生效（那么 solutions 会 404），
 #    只有 server 说明静态站没生成（整站挂）。
 [ -f dist/client/index.html ] || { echo "❌ 缺 dist/client/index.html（静态站没生成）"; exit 1; }
 [ -f dist/server/entry.mjs ] || { echo "❌ 缺 dist/server/entry.mjs（Node adapter 没生效）"; exit 1; }
+# ⚠️ 防护②（漏篇硬门禁）：在 rsync 覆盖线上前逐篇核对所有非草稿文章均已产出静态 HTML，
+#    只要漏掉哪怕 1 篇就立刻中断发布，绝不把缺页半成品推上 /var/www/blog。
+node --input-type=module <<'NODE'
+import fs from "node:fs";
+import path from "node:path";
+
+const postsDir = path.join(process.cwd(), "src/content/posts");
+const outDir = path.join(process.cwd(), "dist/client/posts");
+let expected = 0;
+const missing = [];
+for (const file of fs.readdirSync(postsDir).sort()) {
+  if (!/\.(md|mdx)$/i.test(file)) continue;
+  const raw = fs.readFileSync(path.join(postsDir, file), "utf8");
+  const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? "";
+  if (/^draft:\s*true\s*$/m.test(fm)) continue;
+  expected++;
+  const customSlug = fm.match(/^slug:\s*["']?([^"'\r\n]+)["']?\s*$/m)?.[1]?.trim();
+  const slug = (customSlug || file.replace(/\.(md|mdx)$/i, "")).toLowerCase();
+  if (!fs.existsSync(path.join(outDir, slug, "index.html"))) missing.push(slug);
+}
+if (missing.length > 0) {
+  console.error(`❌ 漏篇门禁阻断：共 ${expected} 篇已发布文章，缺失 ${missing.length} 篇静态页 → ${missing.slice(0, 10).join(", ")}`);
+  process.exit(1);
+}
+console.log(`  ✅ 漏篇门禁通过：${expected}/${expected} 篇已发布文章全部生成静态页`);
+NODE
 echo "  ✅ dist/client + dist/server 就绪"
 
 echo "==> 4/6 发布静态产物到 $WEB"
