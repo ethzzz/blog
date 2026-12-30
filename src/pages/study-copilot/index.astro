@@ -51,13 +51,13 @@ const milestones = [
 	{
 		id: "M3",
 		name: "LangGraph + HITL 写闪卡",
-		status: "next",
-		desc: "AsyncSqliteSaver 续跑、审批卡编辑、LWW 幂等写入速查卡",
+		status: "done",
+		desc: "LangGraph 1.3 + AsyncSqliteSaver 续跑、审批卡编辑、CAS 幂等与 LWW 零覆盖写速查卡",
 	},
 	{
 		id: "M4",
 		name: "Context 与长期记忆",
-		status: "planned",
+		status: "next",
 		desc: "KV Cache 前缀治理、Observation 遮蔽、薄弱点冲突合并",
 	},
 	{
@@ -96,7 +96,7 @@ const milestones = [
 				<div class="flex-1">
 					<h2 class="text-lg font-bold text-90 mb-1">从 0 到 1 跟完真上线的 Agent 全栈项目 · 拒绝玩具 Demo</h2>
 					<p class="text-75 text-sm mb-2">
-						直接运行在 NoteLab 线上生产环境（<code>https://haolo.cloud/ailab/#/study</code>）：在可用内存仅 2.2 GiB、不新增 pm2 进程的真实约束下，用 <code>FastAPI + SQLite FTS5 + React/Vite</code> 把本站 543 篇博客教材装进双库隔离的 RAG 与 Agent 闭环，每个里程碑验收上线后再基于真实代码与踩坑记录沉淀为前后端双系列文章。
+						直接运行在 NoteLab 线上生产环境（<code>https://haolo.cloud/ailab/#/study</code>）：在可用内存仅 2.2 GiB、不新增 pm2 进程的真实约束下，用 <code>FastAPI + SQLite FTS5 + LangGraph + React/Vite</code> 把本站 550 篇博客教材装进三库隔离的 RAG 与 Agent 闭环，每个里程碑验收上线后再基于真实代码与踩坑记录沉淀为前后端双系列文章。
 					</p>
 					<div class="flex flex-wrap gap-2 text-xs">
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Python 3.12 / FastAPI</span>
@@ -215,7 +215,7 @@ const milestones = [
 					<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
 					M0 → M6 演进里程碑进度
 				</h2>
-				<span class="text-xs text-50">已完成 M0–M2 · 持续跟进中</span>
+				<span class="text-xs text-50">已完成 M0–M3 · 持续跟进中</span>
 			</div>
 			<div class="grid grid-cols-1 md:grid-cols-2 gap-3">
 				{milestones.map((m) => (
@@ -249,7 +249,7 @@ const milestones = [
 		<div class="card-base card-shadow p-5 text-sm text-75">
 			<p class="font-bold text-90 mb-2">建议学习顺序与前置衔接</p>
 			<p>
-				先读 <a class="link text-[var(--primary)]" href={url("/posts/study-copilot-00-overview/")}>00 项目总览</a> 理解 2.2 GiB 生产约束下的架构取舍与统一 SSE 契约，再按里程碑并行跟读：<strong>M1（后端 01 + 前端 01）</strong>跑通 543 篇父子块 RAG 与排版排障，<strong>M2（后端 02 + 前端 02）</strong>落地多轮改写、Multi-RRF 精排、30 题黄金评测与 429 容灾。上游模型路由见 <a class="link text-[var(--primary)]" href={url("/model-gateway/")}>模型网关实战</a>，系统原理可对照 <a class="link text-[var(--primary)]" href={url("/agent-fullstack-roadmap/")}>Agent 全栈开发路线</a>。
+				先读 <a class="link text-[var(--primary)]" href={url("/posts/study-copilot-00-overview/")}>00 项目总览</a> 理解 2.2 GiB 生产约束下的架构取舍与统一 SSE 契约，再按里程碑并行跟读：<strong>M1（后端 01 + 前端 01）</strong>跑通父子块 RAG 与排版排障，<strong>M2（后端 02 + 前端 02）</strong>落地多轮改写、Multi-RRF 精排、30 题黄金评测与 429 容灾，<strong>M3（后端 03 + 前端 03）</strong>攻克 LangGraph 1.3 状态图、SQLite Checkpoint 重启续跑、可编辑 HITL 审批与 LWW 跨端速查卡同步。上游模型路由见 <a class="link text-[var(--primary)]" href={url("/model-gateway/")}>模型网关实战</a>，系统原理可对照 <a class="link text-[var(--primary)]" href={url("/agent-fullstack-roadmap/")}>Agent 全栈开发路线</a>。
 			</p>
 		</div>
 	</div>
