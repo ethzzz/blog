@@ -119,7 +119,7 @@ draft: false
 | --- | --- | --- | --- |
 | **M0** | 环境审计、双库隔离、REST/SSE 契约定型 | 6 项生产约束核验完毕 | 本篇（`00 项目总览`） |
 | **M1** | 543 篇博客父子块增量入库、双通道检索拒答、SSE 流式工作台与 UI 调优 | 5/5 单测绿、二次增量 `< 200ms`、库外拒答 `< 50ms`、线上流式与 UI 回归通过 | [后端 01](/blog/posts/study-copilot-be-01-rag-ingest-and-sse/) · [前端 01](/blog/posts/study-copilot-fe-01-workbench-and-typography/) |
-| **M2** | BM25 + Embedding + RRF + 重排、多轮改写与 30 题黄金评测集 | 四组配置 `Recall@5` / `MRR` / 耗时量化对比表，拒答率 100% | 规划中（M2 上线后补齐） |
+| **M2** | Multi-RRF、规则/LLM 双精排、多轮改写、429 容灾与 30 题黄金评测 | 四组配置实测（`R@5` 96% / `MRR` 0.94 / 拒答率 100% / 误拒率 0%），9/9 单测绿 | [后端 02](/blog/posts/study-copilot-be-02-hybrid-rrf-and-eval/) · [前端 02](/blog/posts/study-copilot-fe-02-multiturn-and-eval-panel/) |
 | **M3** | LangGraph 状态图、SQLite Checkpoint 续跑与 HITL 跨端幂等写闪卡 | 重启进程后可续跑、并发连点审批不双写且 0 覆盖老闪卡 | 规划中（M3 上线后补齐） |
 | **M4** | KV Cache 稳定前缀、Observation 遮蔽与异步长期记忆冲突合并 | 多轮 `cached_tokens` 实测、薄弱点软覆盖（`superseded_at`） | 规划中（M4 上线后补齐） |
 | **M5** | 多会话交互打磨与 NoteLab 学习中心 `/learn` 无缝联动 | 150ms 内阶段反馈、携带当前章节上下文一键伴学 | 规划中（M5 上线后补齐） |

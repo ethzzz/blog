@@ -45,13 +45,13 @@ const milestones = [
 	{
 		id: "M2",
 		name: "混合检索与 30 题评测",
-		status: "next",
-		desc: "Vector + BM25 + RRF 重排、多轮改写、Recall@5/MRR 基线",
+		status: "done",
+		desc: "Multi-RRF + 规则/LLM 双精排 + 多轮改写（R@5 96%、MRR 0.94、拒答 100%）",
 	},
 	{
 		id: "M3",
 		name: "LangGraph + HITL 写闪卡",
-		status: "planned",
+		status: "next",
 		desc: "AsyncSqliteSaver 续跑、审批卡编辑、LWW 幂等写入速查卡",
 	},
 	{
@@ -215,7 +215,7 @@ const milestones = [
 					<span class="inline-block w-1 h-4 rounded-md bg-[var(--primary)]"></span>
 					M0 → M6 演进里程碑进度
 				</h2>
-				<span class="text-xs text-50">已完成 M0–M1 · 持续跟进中</span>
+				<span class="text-xs text-50">已完成 M0–M2 · 持续跟进中</span>
 			</div>
 			<div class="grid grid-cols-1 md:grid-cols-2 gap-3">
 				{milestones.map((m) => (
@@ -249,7 +249,7 @@ const milestones = [
 		<div class="card-base card-shadow p-5 text-sm text-75">
 			<p class="font-bold text-90 mb-2">建议学习顺序与前置衔接</p>
 			<p>
-				先读 <a class="link text-[var(--primary)]" href={url("/posts/study-copilot-00-overview/")}>00 项目总览</a> 理解 2.2 GiB 生产约束下的架构取舍与统一 SSE 契约，再依次对照 <strong>后端 01</strong>（MDX 父子块入库、BM25 拒答与 SSE 路由）与 <strong>前端 01</strong>（流式状态机、角标引用与真实排版排障）。上游模型路由与计费机制见 <a class="link text-[var(--primary)]" href={url("/model-gateway/")}>模型网关实战</a>，系统原理可同步对照 <a class="link text-[var(--primary)]" href={url("/agent-fullstack-roadmap/")}>Agent 全栈开发路线</a>。
+				先读 <a class="link text-[var(--primary)]" href={url("/posts/study-copilot-00-overview/")}>00 项目总览</a> 理解 2.2 GiB 生产约束下的架构取舍与统一 SSE 契约，再按里程碑并行跟读：<strong>M1（后端 01 + 前端 01）</strong>跑通 543 篇父子块 RAG 与排版排障，<strong>M2（后端 02 + 前端 02）</strong>落地多轮改写、Multi-RRF 精排、30 题黄金评测与 429 容灾。上游模型路由见 <a class="link text-[var(--primary)]" href={url("/model-gateway/")}>模型网关实战</a>，系统原理可对照 <a class="link text-[var(--primary)]" href={url("/agent-fullstack-roadmap/")}>Agent 全栈开发路线</a>。
 			</p>
 		</div>
 	</div>
