@@ -68,10 +68,10 @@ links = links.map((l) =>
     <div class="absolute h-8 left-0 right-0 -top-8 bg-[var(--card-bg)] transition"></div> <!-- used for onload animation -->
     <div class:list={[
         className,
-        "card-base !overflow-visible max-w-[var(--page-width)] h-[4.5rem] !rounded-t-none mx-auto flex items-center gap-2 md:gap-4 px-4"]}>
+        "card-base !overflow-visible max-w-[var(--page-width)] h-[4.5rem] !rounded-t-none mx-auto flex items-center gap-1.5 md:gap-2.5 xl:gap-3 px-3 md:px-4"]}>
         <!-- 站点标题：空间不足时省略号收尾，绝不换行（换行会把导航挤成一列） -->
-        <a href={url('/')} class="btn-plain scale-animation rounded-lg h-[3.25rem] px-4 md:px-5 font-bold active:scale-95
-            shrink-0 min-w-0 max-w-[45vw] md:max-w-[32%] xl:max-w-[22rem] 2xl:max-w-none">
+        <a href={url('/')} class="btn-plain scale-animation rounded-lg h-[3.25rem] px-2.5 md:px-3.5 xl:px-4 font-bold active:scale-95
+            shrink-0 min-w-0 max-w-[45vw] md:max-w-[28%] xl:max-w-[16rem] 2xl:max-w-none">
             <div class="flex flex-row text-[var(--primary)] items-center text-md min-w-0">
                 <Icon name="material-symbols:home-outline-rounded" class="text-[1.75rem] mb-1 mr-2 shrink-0" />
                 <span class="truncate">{siteConfig.title}</span>
@@ -86,7 +86,7 @@ links = links.map((l) =>
                     if (menu) {
                         return <div class="nav-dropdown-wrap relative shrink-0">
                             <a aria-label={l.name} href={l.external ? l.url : url(l.url)} target={l.external ? "_blank" : null}
-                               class="btn-plain scale-animation whitespace-nowrap rounded-lg h-11 font-bold px-2.5 md:px-3.5 xl:px-5 active:scale-95"
+                               class="btn-plain scale-animation whitespace-nowrap rounded-lg h-11 text-sm xl:text-[15px] font-bold px-2 md:px-2.5 xl:px-3 2xl:px-4 active:scale-95"
                             >
                                 <div class="flex items-center">
                                     {l.shortName ?? l.name}
@@ -121,7 +121,7 @@ links = links.map((l) =>
                         </div>;
                     }
                     return <a aria-label={l.name} href={l.external ? l.url : url(l.url)} target={l.external ? "_blank" : null}
-                              class="btn-plain scale-animation shrink-0 whitespace-nowrap rounded-lg h-11 font-bold px-2.5 md:px-3.5 xl:px-5 active:scale-95"
+                              class="btn-plain scale-animation shrink-0 whitespace-nowrap rounded-lg h-11 text-sm xl:text-[15px] font-bold px-2 md:px-2.5 xl:px-3 2xl:px-4 active:scale-95"
                     >
                         <div class="flex items-center">
                             {l.shortName ?? l.name}
