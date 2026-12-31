@@ -8,7 +8,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：后端 03 LangGraph 1.3 状态图与 HITL 审批](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) · [并行前端篇：前端 04 长期记忆抽屉与缓存监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [上一篇：后端 03 LangGraph 1.3 状态图与 HITL 审批](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) · [下一篇：后端 05 多会话线程与章节上下文注入](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/) · [并行前端篇：前端 04 长期记忆抽屉与缓存监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
 
 M3 上线后，伴学导师已经具备「查博客 + 查学习进度 + 出随堂测验 + 审批后无损写速查卡」的完整 Agent 工具闭环。但只要把这样一个多步工具型 Agent 真正放到线上连续跑上几天，三个在 Demo 阶段几乎看不见的生产级问题就会立刻冒头：
 
@@ -251,6 +251,7 @@ cd /root/ai-lab && .venv/bin/python -m unittest discover -s tests/study -v
 ## 路线导航
 
 - 上一篇（后端）：[后端 03 · M3 实战：LangGraph 1.3 状态图、SQLite Checkpoint 重启续跑、HITL 审批与 LWW 幂等写闪卡](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/)
+- 下一篇（后端）：[后端 05 · M5 实战：多会话线程与历史无损迁回、章节上下文零漂移尾部注入及指代补全](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/)
 - 并行前端篇：[前端 04 · M4 工作台：学习者长期记忆抽屉、冲突历史审计、延迟无感刷新与缓存命中监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/)
 - 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
 - 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
