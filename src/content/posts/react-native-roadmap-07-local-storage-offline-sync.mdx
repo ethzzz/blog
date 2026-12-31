@@ -1,0 +1,502 @@
+---
+title: '第 07 章 · 本地存储与离线优先架构：MMKV、SecureStore 与 SQLite'
+published: 2026-12-31T15:00:00+08:00
+updated: 2026-12-31
+description: '第二篇离线存储章：建立 MMKV、SecureStore 与 SQLite 三层存储选型矩阵，跨过 Expo Go 到 Development Build 的关键分水岭，亲手实现「Token 加密存 + 草稿秒恢复 + SQLite 断网写队列与 LWW 冲突合并同步引擎」。'
+tags: [React Native, MMKV, SQLite, SecureStore, 离线优先, 同步引擎]
+category: React Native学习路线
+draft: false
+---
+
+> **教材学习卡 · 第二篇：导航架构、数据流与本地优先存储（3/4）**
+> - **先修要求**：已完成 [第 06 章](/blog/posts/react-native-roadmap-06-state-network-auth/)，掌握 Zustand、`NetInfo` 与网络请求封装。
+> - **预计学时**：2.5 小时。
+> - **本章目标**：① 彻底吃透移动端四类本地存储（AsyncStorage / MMKV / SecureStore / SQLite）的选型红线；② 理解并跨过从 **Expo Go** 到 **Development Build** 的关键分水岭；③ 搭建「机密层 + 热配置草稿层 + SQLite 业务数据层」三层持久化架构；④ 手写一套生产级 **离线写队列（Outbox）+ LWW 冲突合并 + 软删除墓碑（Tombstone）** 同步引擎。
+> - **本章功能例子与过关**：在「拾刻」中落地 **「Token 硬件级加密存储 + 编辑器打字实时草稿防丢 + 开飞行模式增改删随记落 SQLite，联网自动按 LWW 增量合并同步」**。
+
+---
+
+## 一、选型红线：为什么老教程里的 `AsyncStorage` 早已不够用？
+
+你在搜索引擎里搜“React Native 本地存储”，排前五的旧文章几乎全在教 `AsyncStorage`。但在 2026 年的生产工程中，**绝不能一把 `AsyncStorage` 走天下**——按数据的**安全敏感度、读写频率和结构复杂度**，移动端存储严格分为三层：
+
+| 存储方案 | 底层机制 | 读写模式 | 加密 | 正确用途 | 千万别拿它干什么 |
+| --- | --- | --- | :-: | --- | --- |
+| **`expo-secure-store`** | iOS Keychain / Android Keystore | 异步 | ✅ 硬件级 | **Access/Refresh Token、PIN、密钥** | 严禁存长列表或图片（单键值上限约 2KB，超大直接报错） |
+| **`react-native-mmkv`** | C++ `mmap` 内存映射 + JSI | **完全同步（极快）** | 可选 | **深浅色主题、筛选配置、草稿自动保存、Zustand 持久化** | 不适合做多条件排序、聚合与上万条关系查询 |
+| **`expo-sqlite`** | 原生嵌入式 SQLite 3 | 同步/异步均支持 | 可选 | **随记正文、打卡流水、离线同步队列、全文检索** | 不必为读一个布尔主题开关大动干戈开表 |
+| `AsyncStorage`（旧） | 异步序列化读写 | 异步（慢） | ❌ | 仅作 Expo Go 无原生编译时的轻量临时兼容层 | 严禁存 Token；读取深浅色易导致首帧白屏闪烁 |
+
+### 本书重要分水岭：从 Expo Go 升级到 Development Build
+
+到这里，你会第一次碰到**自定义原生 C++ 库**（例如 `react-native-mmkv`）：
+- `expo-sqlite` 和 `expo-secure-store` 属于 Expo 官方核心套件，**在 Expo Go 里直接可用**；
+- 而 `react-native-mmkv` 包含第三方 C++ 原生代码，不在通用版 Expo Go 壳子里。此时只需两步就能升级为专属 **Development Build**（保留 Fast Refresh，同时解锁 100% 原生生态）：
+
+```bash
+# 1. 安装开发客户端模块
+npx expo install expo-dev-client
+
+# 2. 本地直接编出包含项目全部原生依赖的调试包（任选其一，或用第 15 章的 EAS 云端构建）
+npx expo run:android
+npx expo run:ios
+```
+
+> [!TIP]
+> **还没装 Android Studio / Xcode 的同学也能无缝跑通本章！**
+> 下面的存储层代码我们对 KV 做了**面向接口的适配器设计**：SQLite 与 SecureStore 在 Expo Go 直接全功能运行；热配置层给出完整 MMKV 实现的同时提供一键无缝降级接口，你随时可以在切换 Development Build 后 1 行切入真 MMKV 引擎。
+
+---
+
+## 二、离线优先架构设计：为什么删除笔记不能直接 `DELETE`？
+
+做「断网可写、联网自动同步」的 App，90% 的初学者都会写出一套**“已删除笔记隔天神秘复活”**的诡异 Bug。原因极其经典：
+
+```text
+【反例：物理 DELETE 导致的“僵尸复活”】
+1. 手机 A 断网，把笔记 #42 直接从本地 SQLite 执行 DELETE FROM notes WHERE id = '42'
+2. 手机 A 重新联网，向云端同步：拉取云端列表，发现云端还有 #42，而本地没有
+3. 同步逻辑以为「这是其他设备新建的笔记」──▶ 把 #42 重新插回手机 A！用户当场崩溃！
+```
+
+### 生产级标准解法：Outbox 写队列 + LWW（最后写入胜出）+ Tombstone（软删除墓碑）
+
+只需要在本地表增加 3 个元字段，就能彻底根治断网冲突与删除复活：
+1. **`updated_at`（毫秒时间戳）**：每次编辑或删除都刷新它；合并本地与远端同一条笔记时，谁的 `updated_at` 更新谁胜出（**Last-Write-Wins**）；
+2. **`deleted_at`（软删除墓碑）**：删除笔记时绝不物理抹掉行，而是打上 `deleted_at = Date.now()` 并推进 `updated_at`；列表查询过滤 `WHERE deleted_at IS NULL`，而同步引擎把墓碑发给云端后，双方都知道「这条在某时刻被明确删掉了」；
+3. **`sync_outbox`（独立待同步写队列）**：每一次本地写入都在**同一个 SQLite 事务**里同时更新 `notes` 表和插入一条带幂等 `op_id` 的 `sync_outbox` 记录——界面 **0ms 瞬间响应**，后台同步 Worker 在网络恢复时按顺序消费队列，绝不丢数据、不怕中途闪退！
+
+---
+
+## 三、配套功能例子实战：「拾刻三层存储与断网同步引擎」
+
+### 1. 安装核心存储库
+
+```bash
+npx expo install expo-sqlite expo-secure-store
+# 若已切换 Development Build，再补装 MMKV：
+# npx expo install react-native-mmkv
+```
+
+### 2. 第一层：硬件级加密存取 Token `src/storage/secureTokens.ts`
+
+```ts title="src/storage/secureTokens.ts"
+import * as SecureStore from "expo-secure-store";
+import type { TokenPair } from "../services/apiClient";
+
+const ACCESS_TOKEN_KEY = "pocketlog.auth.access_token";
+const REFRESH_TOKEN_KEY = "pocketlog.auth.refresh_token";
+
+export async function saveSecureTokens(pair: TokenPair): Promise<void> {
+  // SecureStore 底层走 iOS Keychain / Android Keystore，注意分键存储防超单值 2KB 限制
+  await Promise.all([
+    SecureStore.setItemAsync(ACCESS_TOKEN_KEY, pair.accessToken),
+    SecureStore.setItemAsync(REFRESH_TOKEN_KEY, pair.refreshToken),
+  ]);
+}
+
+export async function loadSecureTokens(): Promise<TokenPair | null> {
+  const [accessToken, refreshToken] = await Promise.all([
+    SecureStore.getItemAsync(ACCESS_TOKEN_KEY),
+    SecureStore.getItemAsync(REFRESH_TOKEN_KEY),
+  ]);
+  if (!accessToken || !refreshToken) return null;
+  return { accessToken, refreshToken };
+}
+
+export async function clearSecureTokens(): Promise<void> {
+  await Promise.all([
+    SecureStore.deleteItemAsync(ACCESS_TOKEN_KEY),
+    SecureStore.deleteItemAsync(REFRESH_TOKEN_KEY),
+  ]);
+}
+```
+
+### 3. 第二层：MMKV 同步热存储 + Zustand 草稿秒存 `src/storage/kvStorage.ts`
+
+利用 JSI 同步读写特性，把用户编辑到一半的随记草稿和深浅色偏好毫秒级落盘，重启 App 首帧即可同步恢复、零闪屏：
+
+```ts title="src/storage/kvStorage.ts"
+import type { StateStorage } from "zustand/middleware";
+
+/**
+ * 生产环境（Development Build）接入真实 react-native-mmkv 的标准写法：
+ *
+ *   import { MMKV } from "react-native-mmkv";
+ *   const mmkv = new MMKV({ id: "pocketlog-kv" });
+ *   export const kvStorage: StateStorage = {
+ *     getItem: (name) => mmkv.getString(name) ?? null,
+ *     setItem: (name, value) => mmkv.set(name, value),
+ *     removeItem: (name) => mmkv.delete(name),
+ *   };
+ *
+ * 下面附带 SQLite KV 兜底实现，保证你在 Expo Go 阶段也能零报错真机持久化草稿与主题！
+ */
+import * as SQLite from "expo-sqlite";
+
+const kvDb = SQLite.openDatabaseSync("pocketlog-kv.db");
+kvDb.execSync(`
+  CREATE TABLE IF NOT EXISTS kv_store (
+    k TEXT PRIMARY KEY NOT NULL,
+    v TEXT NOT NULL
+  );
+`);
+
+export const syncKvStorage: StateStorage = {
+  getItem: (name: string): string | null => {
+    const row = kvDb.getFirstSync<{ v: string }>(
+      "SELECT v FROM kv_store WHERE k = ?",
+      [name],
+    );
+    return row?.v ?? null;
+  },
+  setItem: (name: string, value: string): void => {
+    kvDb.runSync(
+      "INSERT OR REPLACE INTO kv_store (k, v) VALUES (?, ?)",
+      [name, value],
+    );
+  },
+  removeItem: (name: string): void => {
+    kvDb.runSync("DELETE FROM kv_store WHERE k = ?", [name]);
+  },
+};
+```
+
+现在只需给第 06 章的 Zustand Store 套上 `persist` 中间件，就能做到**打字时草稿毫秒级自动落盘，强杀 App 重进一字不丢**：
+
+```ts title="src/stores/useDraftStore.ts"
+import { create } from "zustand";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { syncKvStorage } from "../storage/kvStorage";
+
+type DraftState = {
+  draftTitle: string;
+  draftContent: string;
+  draftTag: string;
+  setDraft: (patch: Partial<Pick<DraftState, "draftTitle" | "draftContent" | "draftTag">>) => void;
+  clearDraft: () => void;
+};
+
+export const useDraftStore = create<DraftState>()(
+  persist(
+    (set) => ({
+      draftTitle: "",
+      draftContent: "",
+      draftTag: "灵感",
+      setDraft: (patch) => set((state) => ({ ...state, ...patch })),
+      clearDraft: () =>
+        set({ draftTitle: "", draftContent: "", draftTag: "灵感" }),
+    }),
+    {
+      name: "pocketlog.editor.draft.v1",
+      storage: createJSONStorage(() => syncKvStorage),
+    },
+  ),
+);
+```
+
+### 4. 第三层：SQLite 业务表、版本迁移与事务 Outbox `src/storage/notesDb.ts`
+
+```ts title="src/storage/notesDb.ts"
+import * as SQLite from "expo-sqlite";
+
+export type LocalNoteRecord = {
+  id: string;
+  tag: string;
+  title: string;
+  content: string;
+  pinned: number; // SQLite 布尔用 0 / 1
+  updated_at: number;
+  deleted_at: number | null; // 软删除墓碑，非 null 表示已删
+  sync_status: "synced" | "pending";
+};
+
+export type OutboxEntry = {
+  op_id: string;
+  note_id: string;
+  op_type: "upsert" | "delete";
+  payload_json: string;
+  created_at: number;
+  retry_count: number;
+};
+
+let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+
+/** 单例打开数据库并按 PRAGMA user_version 执行幂等建表与版本迁移 */
+export async function getNotesDb(): Promise<SQLite.SQLiteDatabase> {
+  if (!dbPromise) {
+    dbPromise = (async () => {
+      const db = await SQLite.openDatabaseAsync("pocketlog-notes.db");
+      await db.execAsync("PRAGMA journal_mode = WAL;");
+
+      const versionRow = await db.getFirstAsync<{ user_version: number }>(
+        "PRAGMA user_version;",
+      );
+      const currentVersion = versionRow?.user_version ?? 0;
+
+      if (currentVersion < 1) {
+        await db.execAsync(`
+          CREATE TABLE IF NOT EXISTS notes (
+            id TEXT PRIMARY KEY NOT NULL,
+            tag TEXT NOT NULL,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            deleted_at INTEGER,
+            sync_status TEXT NOT NULL DEFAULT 'pending'
+          );
+          CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
+
+          CREATE TABLE IF NOT EXISTS sync_outbox (
+            op_id TEXT PRIMARY KEY NOT NULL,
+            note_id TEXT NOT NULL,
+            op_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            retry_count INTEGER NOT NULL DEFAULT 0
+          );
+          PRAGMA user_version = 1;
+        `);
+      }
+
+      return db;
+    })();
+  }
+  return dbPromise;
+}
+
+/** 原子写入随记 + 入队 Outbox：断网 0ms 生效且绝不丢失同步意图 */
+export async function saveNoteOffline(input: {
+  id: string;
+  tag: string;
+  title: string;
+  content: string;
+  pinned?: boolean;
+}): Promise<LocalNoteRecord> {
+  const db = await getNotesDb();
+  const now = Date.now();
+  const record: LocalNoteRecord = {
+    id: input.id,
+    tag: input.tag,
+    title: input.title,
+    content: input.content,
+    pinned: input.pinned ? 1 : 0,
+    updated_at: now,
+    deleted_at: null,
+    sync_status: "pending",
+  };
+  const opId = `op-${now}-${Math.random().toString(36).slice(2, 8)}`;
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT OR REPLACE INTO notes
+        (id, tag, title, content, pinned, updated_at, deleted_at, sync_status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        record.id,
+        record.tag,
+        record.title,
+        record.content,
+        record.pinned,
+        record.updated_at,
+        record.deleted_at,
+        record.sync_status,
+      ],
+    );
+    await db.runAsync(
+      `INSERT INTO sync_outbox (op_id, note_id, op_type, payload_json, created_at)
+       VALUES (?, ?, 'upsert', ?, ?)`,
+      [opId, record.id, JSON.stringify(record), now],
+    );
+  });
+
+  return record;
+}
+
+/** 软删除（墓碑标记）：禁止物理 DELETE，防止云端同步时把已删笔记复活！ */
+export async function softDeleteNoteOffline(noteId: string): Promise<void> {
+  const db = await getNotesDb();
+  const now = Date.now();
+  const opId = `op-del-${now}-${Math.random().toString(36).slice(2, 8)}`;
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `UPDATE notes
+       SET deleted_at = ?, updated_at = ?, sync_status = 'pending'
+       WHERE id = ?`,
+      [now, now, noteId],
+    );
+    await db.runAsync(
+      `INSERT INTO sync_outbox (op_id, note_id, op_type, payload_json, created_at)
+       VALUES (?, ?, 'delete', ?, ?)`,
+      [opId, noteId, JSON.stringify({ id: noteId, deleted_at: now, updated_at: now }), now],
+    );
+  });
+}
+
+export async function listActiveLocalNotes(): Promise<LocalNoteRecord[]> {
+  const db = await getNotesDb();
+  return db.getAllAsync<LocalNoteRecord>(
+    `SELECT * FROM notes
+     WHERE deleted_at IS NULL
+     ORDER BY pinned DESC, updated_at DESC`,
+  );
+}
+
+export async function getPendingOutboxCount(): Promise<number> {
+  const db = await getNotesDb();
+  const row = await db.getFirstAsync<{ cnt: number }>(
+    "SELECT COUNT(*) AS cnt FROM sync_outbox",
+  );
+  return row?.cnt ?? 0;
+}
+```
+
+### 5. LWW 冲突合并与断网自动同步引擎 `src/storage/syncEngine.ts`
+
+```ts title="src/storage/syncEngine.ts"
+import NetInfo from "@react-native-community/netinfo";
+import {
+  getNotesDb,
+  type LocalNoteRecord,
+  type OutboxEntry,
+} from "./notesDb";
+
+/**
+ * 纯函数：按 updated_at 执行 Last-Write-Wins（含 Tombstone 软删除墓碑）合并。
+ * 无论手机 A 离线改文案还是手机 B 离线删除，时间更新的那一次操作确定性胜出。
+ */
+export function mergeNotesByLww(
+  localRows: LocalNoteRecord[],
+  remoteRows: LocalNoteRecord[],
+): LocalNoteRecord[] {
+  const merged = new Map<string, LocalNoteRecord>();
+
+  for (const row of localRows) {
+    merged.set(row.id, row);
+  }
+  for (const remote of remoteRows) {
+    const existing = merged.get(remote.id);
+    if (!existing || remote.updated_at >= existing.updated_at) {
+      merged.set(remote.id, { ...remote, sync_status: "synced" });
+    }
+  }
+
+  return Array.from(merged.values());
+}
+
+/**
+ * 冲刷本地离线 Outbox 队列。
+ * 真实项目中把 pushToServer 替换成你的 POST /api/notes/sync 批量幂等接口即可。
+ */
+export async function flushOfflineOutbox(
+  pushToServer: (ops: OutboxEntry[]) => Promise<LocalNoteRecord[]>,
+): Promise<{ pushed: number; mergedCount: number }> {
+  const net = await NetInfo.fetch();
+  if (!net.isConnected) {
+    return { pushed: 0, mergedCount: 0 };
+  }
+
+  const db = await getNotesDb();
+  const pendingOps = await db.getAllAsync<OutboxEntry>(
+    "SELECT * FROM sync_outbox ORDER BY created_at ASC LIMIT 50",
+  );
+  if (pendingOps.length === 0) {
+    return { pushed: 0, mergedCount: 0 };
+  }
+
+  // ① 把待同步操作批量发给远端（携带 op_id 保证服务端幂等防重复）
+  const remoteSnapshot = await pushToServer(pendingOps);
+
+  // ② 读出本地全量（含墓碑）与远端执行确定性 LWW 合并并清空已提交队列
+  const localAll = await db.getAllAsync<LocalNoteRecord>("SELECT * FROM notes");
+  const finalRows = mergeNotesByLww(localAll, remoteSnapshot);
+  const doneOpIds = pendingOps.map((op) => op.op_id);
+
+  await db.withTransactionAsync(async () => {
+    for (const row of finalRows) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO notes
+          (id, tag, title, content, pinned, updated_at, deleted_at, sync_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'synced')`,
+        [
+          row.id,
+          row.tag,
+          row.title,
+          row.content,
+          row.pinned,
+          row.updated_at,
+          row.deleted_at,
+        ],
+      );
+    }
+    for (const opId of doneOpIds) {
+      await db.runAsync("DELETE FROM sync_outbox WHERE op_id = ?", [opId]);
+    }
+  });
+
+  return { pushed: pendingOps.length, mergedCount: finalRows.length };
+}
+
+/** 启动全局联网监听：电梯出来连上网的瞬间自动冲刷离线队列 */
+export function startAutoSyncListener(
+  pushToServer: (ops: OutboxEntry[]) => Promise<LocalNoteRecord[]>,
+  onSynced?: (result: { pushed: number; mergedCount: number }) => void,
+): () => void {
+  let syncing = false;
+  return NetInfo.addEventListener(async (state) => {
+    if (!state.isConnected || syncing) return;
+    syncing = true;
+    try {
+      const res = await flushOfflineOutbox(pushToServer);
+      if (res.pushed > 0) onSynced?.(res);
+    } catch (err) {
+      console.warn("[SyncEngine] 自动同步稍后重试:", err);
+    } finally {
+      syncing = false;
+    }
+  });
+}
+```
+
+---
+
+## 四、必做「反例踩坑实验」
+
+1. **强杀 App 不丢草稿实验**：
+   - 把 `NoteEditorModal.tsx` 的 `title` / `content` 接到 `useDraftStore`；
+   - 在手机输入半句灵感后，**直接从手机后台强杀划掉 Expo Go**，再重新点开 → 编辑器里的草稿一字不落原地恢复！
+2. **飞行模式写随记 + 联网自动同步实验**：
+   - 开启手机飞行模式，连续新建 2 条随记并软删除 1 条旧随记 → 界面 0ms 更新，顶部同步徽章显示「待同步 3 条」；
+   - 关闭飞行模式等待 2 秒 → `startAutoSyncListener` 自动触发冲刷队列，徽章变为「已全部同步（0 待发）」。
+3. **验证 `PRAGMA user_version` 迁移安全**：
+   - 关闭再重开 App 3 次，确认 `getNotesDb()` 不会重复重建表或报错，之前离线存的随记依然稳稳躺在数据库里。
+
+---
+
+## 五、常见坑速查
+
+| 现象 | 原因 | 解法 |
+| --- | --- | --- |
+| 启动首帧先白屏闪一下，100ms 后才变暗黑模式 | 用异步 `AsyncStorage` 读主题，首帧渲染时还没读回来 | 改用同步 KV（MMKV 或 `openDatabaseSync`）在首帧前同步水合 |
+| 把整个用户大 JSON 塞进 `expo-secure-store` 报错 | SecureStore 单值上限约 2KB | 只存短 Token；用户资料存 MMKV / SQLite |
+| 删掉的笔记重新联网后又回来了 | 执行了物理 `DELETE` 而非软删除墓碑 | 用 `deleted_at` 墓碑 + `updated_at` LWW 合并 |
+| 安装 `react-native-mmkv` 后在 Expo Go 报错找不到原生模块 | MMKV 含自定义 C++ 代码，Expo Go 未内置 | 运行 `npx expo install expo-dev-client` 切换至 Development Build |
+
+---
+
+## 六、本章验收清单与巩固改造练习
+
+### 过关验收清单
+- [ ] 能说出 `SecureStore`、`MMKV`、`SQLite` 各自适合存什么、各自红线是什么。
+- [ ] 编辑器已接通 `useDraftStore`，强杀 App 重启草稿不丢失。
+- [ ] 飞行模式下新增、编辑与软删除随记均可 0ms 落 SQLite 并累计 `sync_outbox` 条数；恢复网络后自动完成同步清零。
+- [ ] 理解软删除墓碑（Tombstone）防复活机制与 `PRAGMA user_version` 迁移机制。
+
+### 动手巩固改造
+1. **给数据库升级到 Schema v2**：利用 `PRAGMA user_version`，在 `notesDb.ts` 中新增 `if (currentVersion < 2)` 分支，为 `notes` 表无缝追加 `mood TEXT DEFAULT 'spark'` 列，确保老数据不丢。
+2. **墓碑定期清理器**：为避免 `deleted_at` 软删除记录在本地无限堆积，写一个 `pruneOldTombstones(days = 30)` 方法，只清理「已同步（`sync_status = 'synced'`）且删除超过 30 天」的过期墓碑。
+3. **接入真实 `react-native-mmkv`**：如果你电脑已配好 Android Studio 或 Xcode，尝试按本章命令打出一个 Development Build，把 `kvStorage.ts` 切换为真实 MMKV 引擎体验毫秒级同步读写。
+
+数据层彻底稳固了！接下来是移动端相对 Web 最具魅力的杀手锏——直接调动手机硬件！下一章 [第 08 章 · 系统能力与硬件接口：权限闭环、相机相册、定位与本地推送](/blog/posts/react-native-roadmap-08-device-hardware-permissions/)，我们给「拾刻」装上**拍照压缩、一键定位和每日定时打卡推送**！

@@ -116,6 +116,14 @@ const quickJumps = [
 		slug: "react-native-roadmap-11-new-architecture-jsi-fabric",
 		label: "向精通 · 新架构、原生模块与调优（第 11 章）",
 	},
+	{
+		slug: "react-native-roadmap-16-capstone-and-challenge",
+		label: "验交付 · 毕业总装与独立实战挑战（第 16 章）",
+	},
+	{
+		slug: "react-native-roadmap-appendix-quick-reference",
+		label: "查速表 · 排雷 TOP 25 与面试索引（附录）",
+	},
 ].filter((item) => publishedSlugs.has(item.slug));
 ---
 
@@ -125,7 +133,7 @@ const quickJumps = [
 		<div class="mb-8">
 			<h1 class="text-3xl font-bold text-90 mb-2">React Native 从入门到精通</h1>
 			<p class="text-75 text-lg">
-				按 5 篇 16 章 + 附录严格顺排：以 Expo + RN 新架构为主线，每章配套可落地的移动端功能例子，从零基础走到原生模块、性能调优与双端上架 · 已发布 {allPosts.length} / 18 篇
+				按 5 篇 16 章 + 附录严格顺排：以 Expo + RN 新架构为主线，每章配套可落地的移动端功能例子，从零基础走到原生模块、性能调优与双端上架 · 共 {allPosts.length} 篇
 			</p>
 			{quickJumps.length > 0 && (
 				<nav aria-label="按基础选择起点" class="flex flex-wrap gap-x-5 gap-y-2 mt-4">

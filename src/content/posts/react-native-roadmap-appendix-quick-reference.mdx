@@ -1,0 +1,160 @@
+---
+title: '附录 · React Native 全书速查手册与高频排雷清单'
+published: 2026-12-31T23:55:00+08:00
+updated: 2026-12-31
+description: '全书案头速查手册：收录 Web vs RN 终极对照表、Yoga Flexbox 与样式属性速查、Expo/EAS/ADB/Maestro 高频命令、Metro/CocoaPods/Gradle/新架构排雷 TOP 25 与移动端面试题索引。'
+tags: [React Native, 速查手册, 排雷清单, 面试索引, Expo]
+category: React Native学习路线
+draft: false
+---
+
+> **使用说明**：本附录专供你在日常开发、线上排障与面试冲刺时**随手翻查**，无需从头背诵。遇到陌生概念可直接点击对应章节链接回看完整原理与功能例子。
+
+---
+
+## 一、Web / React vs React Native 终极速查对照表
+
+| 场景 | Web / React | React Native（新架构 + Expo） | 精读章节 |
+| --- | --- | --- | :-: |
+| 块容器 / 文本 | `<div>` / `<span>` / `<p>` | `<View>` / `<Text>`（文字必包 `<Text>`） | [第 01 章](/blog/posts/react-native-roadmap-01-env-and-first-screen/) |
+| 按钮交互 | `<button onClick>` + `:active` | `<Pressable onPress style={({ pressed }) => ...}>` + `hitSlop` | [第 03 章](/blog/posts/react-native-roadmap-03-touch-forms-keyboard/) |
+| 默认 Flex 主轴 | `flex-direction: row` | **`flexDirection: "column"`** | [第 02 章](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/) |
+| 样式继承 | CSS 级联向下继承 | **无继承**（仅 `<Text>` 嵌套 `<Text>` 例外） | [第 02 章](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/) |
+| 尺寸与细线 | `16px` / `1px` | 纯数字 `16`（dp/pt） / `StyleSheet.hairlineWidth` | [第 02 章](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/) |
+| 阴影 | `box-shadow` | iOS `shadow*` / Android `elevation`（实色底+拆层防裁切） | [第 02 章](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/) |
+| 图片加载 | `<img>` | `<Image>`（网络图必写宽高） / 生产首选 **`expo-image`** | [第 02](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/)、[13 章](/blog/posts/react-native-roadmap-13-performance-memory-startup/) |
+| 长列表 | 虚拟滚动库 | `FlatList` / `SectionList` / **`FlashList`**（禁止嵌在 `ScrollView` 内） | [第 04 章](/blog/posts/react-native-roadmap-04-lists-flatlist-flashlist/) |
+| 路由与页面栈 | React Router / Next.js（切换卸载） | **Expo Router**（压栈不卸载，用 `useFocusEffect`） | [第 05 章](/blog/posts/react-native-roadmap-05-navigation-expo-router-deeplink/) |
+| 本地持久化 | `localStorage` / `IndexedDB` | **SecureStore**（Token）+ **MMKV**（热配置）+ **SQLite**（业务/队列） | [第 07 章](/blog/posts/react-native-roadmap-07-local-storage-offline-sync/) |
+| 流畅手势动画 | CSS Transition / WAAPI | **Reanimated**（UI 线程 Worklet）+ **Gesture Handler** | [第 09 章](/blog/posts/react-native-roadmap-09-gestures-reanimated-animations/) |
+| 平台分支 | UA 判断 / 媒体查询 | `Platform.select` / **`.ios.tsx` & `.android.tsx`** / `useWindowDimensions` | [第 10 章](/blog/posts/react-native-roadmap-10-platform-adaptive-a11y-i18n/) |
+
+---
+
+## 二、Yoga Flexbox 与高频样式属性一页速查
+
+```tsx
+const cheatSheet = StyleSheet.create({
+  // 1. 满屏根容器（必写，否则子滚动区与底部悬浮按钮塌陷）
+  screen: { flex: 1 },
+
+  // 2. 横排居中 + 现代间距（RN 0.71+ 直接用 gap）
+  rowCenter: { flexDirection: "row", alignItems: "center", gap: 10 },
+
+  // 3. 左右贴边分布
+  rowBetween: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+
+  // 4. 铺满父容器绝对定位遮罩
+  overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.4)" },
+
+  // 5. 1 物理像素精致分割线（RTL 兼容优先 Start/End）
+  hairlineBorder: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderEndWidth: StyleSheet.hairlineWidth,
+  },
+
+  // 6. 多行文本框防止 Android 垂直居中与中文裁切
+  multilineFix: { textAlignVertical: "top", includeFontPadding: false },
+});
+```
+
+---
+
+## 三、开发、调试与发布高频 CLI 命令速查
+
+```bash
+# ── 开发与清理缓存 ────────────────────────────────────
+npx expo start                          # 启动 Metro（终端快捷键：r 重载 / j DevTools / m 菜单 / i / a）
+npx expo start --clear                  # 改完 babel/路由/依赖必清 Metro 缓存
+npx expo start --tunnel                 # 局域网隔离扫码连不上时的穿透通道
+npx expo install <pkg>                  # 安装官方/社区库并自动锁定与当前 Expo SDK 兼容的版本
+npx expo-doctor                         # 一键体检项目依赖冲突、配置错误与原生插件缺失
+
+# ── 原生工程与 Development Build ─────────────────────
+npx expo prebuild --clean               # 按 app.config.ts 重新干净生成 ios/ 与 android/ 目录
+npx expo run:ios                        # 本地 Xcode 编译运行 Development Build
+npx expo run:android                    # 本地 Gradle 编译运行 Development Build
+npx create-expo-module@latest --local my-mod  # 创建纯 Swift + Kotlin 本地原生模块
+
+# ── Deep Link & 模拟器联调 ───────────────────────────
+npx uri-scheme open "pocketlog://note/tl-998" --ios
+npx uri-scheme open "pocketlog://note/tl-998" --android
+adb devices                             # 查看已连接 Android 真机/模拟器
+adb reverse tcp:8001 tcp:8001           # 把 Android 真机 localhost:8001 反向映射到电脑本机后端！
+
+# ── 自动化测试 ────────────────────────────────────────
+npm test                                # 运行 Jest + RNTL 单测与组件测试
+maestro test e2e/pocketlog-smoke.yaml   # 真机/模拟器回放 Maestro E2E 冒烟测试
+
+# ── EAS 构建、热更新与商店提交 ────────────────────────
+eas build --platform android --profile preview       # 打内部测试 APK
+eas build --platform all --profile production        # 打双端商店正式包（IPA + AAB）
+eas submit --platform all --latest                   # 提交至 App Store Connect & Google Play
+eas update --branch production --message "fix: ..."  # 推送 OTA 热更新
+eas update:rollback --branch production              # 一键秒级回滚 OTA
+```
+
+---
+
+## 四、高频红屏、白屏与构建失败排雷 TOP 25
+
+### A. JS / React 渲染层（1–7）
+| # | 报错现象 | 根因 | 一步解法 |
+| :-: | --- | --- | --- |
+| 1 | `Text strings must be rendered within a <Text> component` | `<View>` 里裸写了字符串或 `0 && <Text>` 逃逸出数字 `0` | 全部文本包 `<Text>`；条件一律写 `count > 0 && ...` |
+| 2 | 网络 `<Image source={{ uri }} />` 完全看不见 | 未指定明确宽高 | 必写 `width` + `height`（或 `aspectRatio`） |
+| 3 | 键盘弹着时点按钮无反应，连点两下才生效 | `ScrollView` / `FlatList` 默认 `keyboardShouldPersistTaps="never"` | 改为 `keyboardShouldPersistTaps="handled"` |
+| 4 | Android 多行 `TextInput` 文字从框中间开始打 | Android 默认垂直居中 | 加 `textAlignVertical="top"` |
+| 5 | 从详情页返回列表，列表数据没刷新 | 移动端导航压栈不卸载，`useEffect(..., [])` 不会再跑 | 改用 `useFocusEffect(useCallback(...))` |
+| 6 | 登录成功后左滑/按返回键又回到登录页 | 用了 `router.push` 而非 `router.replace` | 认证跳转一律 `router.replace` |
+| 7 | `VirtualizedLists should never be nested inside plain ScrollViews` | 同方向 `ScrollView` 里嵌了 `FlatList` | 拆掉外层 `ScrollView`，顶部内容放 `ListHeaderComponent` |
+
+### B. 布局、列表与手势动画层（8–13）
+| # | 报错现象 | 根因 | 一步解法 |
+| :-: | --- | --- | --- |
+| 8 | iOS 上圆角卡片的阴影神秘消失 | `overflow: "hidden"` 与 `shadow*` 写在同一层 `<View>` | 外层放阴影，内层放 `overflow: "hidden"` 裁圆角 |
+| 9 | Android 上 `elevation` 阴影无效或出现怪异灰框 | 容器没有非透明 `backgroundColor` | 给带 `elevation` 的 `<View>` 设明确实色背景 |
+| 10 | FlashList 滑动时第 18 行自动复用了第 1 行的展开态/旧图片 | 单元格复用池未重置局部状态或旧图 | 展开态提至父级 `Set`；`expo-image` 必传 `recyclingKey={item.id}` |
+| 11 | Android 上所有 Gesture Handler 手势无反应 | 根部漏包 `<GestureHandlerRootView style={{ flex: 1 }}>` | 在 `app/_layout.tsx` 最外层包裹（Modal 内亦需注意） |
+| 12 | `Tried to synchronously call a non-worklet function on the UI thread` | 在 Reanimated Worklet 回调里直接调用了 JS 的 `setState` 或普通函数 | 改用 `runOnJS(fn)(args)` 切回 JS 线程 |
+| 13 | 列表项横向左滑时把 `FlatList` 上下滑卡死 | 横向 `Gesture.Pan()` 未让权给纵向滚动 | 加 `.activeOffsetX([-14, 14]).failOffsetY([-10, 10])` |
+
+### C. 网络、存储与硬件权限层（14–18）
+| # | 报错现象 | 根因 | 一步解法 |
+| :-: | --- | --- | --- |
+| 14 | Android 模拟器请求 `http://localhost:8001` 报 `Network request failed` | 模拟器内 `localhost` 指向模拟器自身 | 改用 `http://10.0.2.2:8001`（或真机用 `adb reverse` / 局域网 IP） |
+| 15 | 首页并发 3 个接口同时 401 把用户踢下线 | 重复调用 Refresh Token 触发后端 Rotation 作废 | 使用第 06 章单飞 Promise 锁合并为唯一刷新请求 |
+| 16 | 手机点权限按钮彻底没反应、不弹系统窗 | 用户已永久拒绝（`canAskAgain === false`） | 检测 `canAskAgain === false` 后弹业务引导框调 `Linking.openSettings()` |
+| 17 | App 在前台时本地通知完全不弹窗 | 未配置 `Notifications.setNotificationHandler`（或 Android 缺 `HIGH` 渠道） | 顶层设 `shouldShowBanner: true` + 建 `AndroidImportance.HIGH` 渠道 |
+| 18 | 离线删掉的笔记联网后又神秘复活 | 本地直接物理 `DELETE` 而不是软删除墓碑 | 改用 `deleted_at` 墓碑 + `updated_at` LWW 合并 |
+
+### D. Metro、原生编译（CocoaPods / Gradle）与上架层（19–25）
+| # | 报错现象 | 根因 | 一步解法 |
+| :-: | --- | --- | --- |
+| 19 | `TurboModuleRegistry.getEnforcing(...) could not be found` | 在 **Expo Go** 中调用了未内置的第三方原生库（如 MMKV） | 切换至 Development Build（`npx expo install expo-dev-client` + 重编） |
+| 20 | 改了 `babel.config.js` 或刚装包报 `Unable to resolve module` | Metro 依赖缓存陈旧 | 执行 `npx expo start --clear`（或删 `node_modules` 重装） |
+| 21 | iOS `pod install` 失败或报 Ruby/Specs 冲突 | CocoaPods 缓存或版本陈旧 | `cd ios && pod repo update && pod install`；CNG 项目可直接 `npx expo prebuild --clean` |
+| 22 | Android Gradle 报 JDK 版本不兼容或 `Unsupported class file major version` | 本机 `JAVA_HOME` 指向了过老（JDK 8/11）或过新未支持的 JDK | 对齐官方推荐 **JDK 17**，执行 `cd android && ./gradlew --stop && ./gradlew clean` |
+| 23 | 手机端测出只有 25 FPS，怀疑 RN 性能不行 | 在 `__DEV__` 开发模式下测帧率 | 必须打 Release / Profile 包并在关闭远程调试下测量 |
+| 24 | 推完 OTA 热更新后老版本客户端直接闪退 | 新增了原生库却未升级 `runtimeVersion`，新 JS 发给了老原生壳 | 严守 `runtimeVersion` 与原生二进制一致，含原生变更必须走商店发新包 |
+| 25 | App Store 提审吃 5.1.1 / 2.1 / 4.8 拒审 | 缺应用内账号注销、缺测试账号、装了第三方登录却没接 Sign in with Apple | 每次提审严格过一遍第 15 章提审避坑 TOP 10 |
+
+---
+
+## 五、React Native 进阶面试高频题索引
+
+如果你正在冲刺前端 / 移动端 / 跨端全栈岗位，可以把本路线核心章节与本博客的 [面试宝典 · 跨端开发专题](/blog/posts/interview-guide-06-cross-platform/) 搭配复习：
+
+| 面试高频问题 | 必答核心要点 | 对应回看章节 |
+| --- | --- | :-: |
+| **React Native 新架构相比老 Bridge 解决了什么？** | 拆掉异步 JSON 序列化队列 → **JSI** C++ 指针零拷贝同步调用 + **Fabric** C++ 不可变三棵树同步布局/并发渲染 + **TurboModules** 懒加载与 **Codegen** 编译期强类型 + **Hermes** HBC 预编译 | [第 11 章](/blog/posts/react-native-roadmap-11-new-architecture-jsi-fabric/) |
+| **FlatList 为什么猛滑会白屏？FlashList 怎么解决的？有什么副作用？** | FlatList 滚出销毁、滚入新建视图；FlashList 借鉴原生回收池原地复用壳子；副作用是复用 Cell 内部 `useState` 会产生**幽灵状态串台**，需状态上移 + `getItemType` + `recyclingKey` | [第 04 章](/blog/posts/react-native-roadmap-04-lists-flatlist-flashlist/) |
+| **为什么 Reanimated 能比传统 Animated 更流畅？** | 把手势与动画逻辑通过 Babel Worklet 直接搬上 UI 线程，经 JSI 修改原生视图属性，哪怕 JS 线程忙或卡顿仍稳跑 60/120fps | [第 09 章](/blog/posts/react-native-roadmap-09-gestures-reanimated-animations/) |
+| **移动端离线优先数据同步怎么设计防冲突和防删除复活？** | SQLite 单事务落库 + 独立幂等 `sync_outbox` + `deleted_at` 软删除墓碑 + `updated_at` LWW 合并 + `NetInfo` 自动冲刷 | [第 07 章](/blog/posts/react-native-roadmap-07-local-storage-offline-sync/) |
+| **Expo 在大型生产项目里能不能用？受不受限？** | 完全可用且是 RN 官方推荐基线：CNG Prebuild + Development Build + Expo Modules API 支持任意第三方库与纯 Swift/Kotlin 原生模块，同时不锁定云端、随时可本地 Xcode/Gradle 构建 | [00 总览](/blog/posts/react-native-roadmap-00-overview/)、[第 12](/blog/posts/react-native-roadmap-12-native-modules-brownfield/)、[15 章](/blog/posts/react-native-roadmap-15-build-ota-store-release/) |
+| **如何系统排查一个 RN 页面的卡顿、内存泄漏和冷启动慢？** | 先切 Release 模式区分 JS FPS vs UI FPS；Profiler 抓重渲染、UI 线程化高频滚动、`expo-image` 下采样、查监听器/导航栈泄漏、拆解冷启动 T0–TTI 配合本地缓存首屏与按需加载 | [第 13 章](/blog/posts/react-native-roadmap-13-performance-memory-startup/) |
+| **OTA 热更新如何避免发崩老客户端？苹果红线是什么？** | 靠 `runtimeVersion`（appVersion / fingerprint）严格隔离原生二进制版本 + 看门狗启动失败自动回滚；严禁越过苹果 2.5.2 更改核心功能或绕过 IAP 支付 | [第 15 章](/blog/posts/react-native-roadmap-15-build-ota-store-release/) |

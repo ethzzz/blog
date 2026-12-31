@@ -1,0 +1,470 @@
+---
+title: '第 10 章 · 平台差异治理、多屏适配、无障碍与国际化'
+published: 2026-12-31T18:00:00+08:00
+updated: 2026-12-31
+description: '第三篇收官章：告别“一套粗糙界面硬塞两台手机”，掌握平台后缀文件自动分支、iOS HIG vs Android Material 3 交互差异、平板/折叠屏双栏主从布局、系统大字号防爆版、无障碍语义与中英国际化。'
+tags: [React Native, 跨端适配, 折叠屏, 无障碍, i18n, Platform]
+category: React Native学习路线
+draft: false
+---
+
+> **教材学习卡 · 第三篇：原生级交互体验与跨端精雕（2/2）**
+> - **先修要求**：已完成 [第 09 章](/blog/posts/react-native-roadmap-09-gestures-reanimated-animations/)，熟悉 `useWindowDimensions` 与 `StyleSheet`。
+> - **预计学时**：2 小时。
+> - **本章目标**：① 掌握 3 级平台差异治理策略（`Platform.select` → `.ios.tsx`/`.android.tsx` 后缀文件 → 适配层封装）；② 实现响应手机竖屏、平板横屏与折叠屏展开态的**主从双栏布局（Master-Detail）**；③ 攻克真实线上高频投诉——**系统 200% 大字号把按钮撑爆截断**；④ 补齐 VoiceOver / TalkBack 无障碍属性与中英国际化（含 RTL 方向安全写法）。
+> - **本章功能例子与过关**：为「拾刻」实现 **① 平台分支操作菜单（iOS 调用系统原生 `ActionSheetIOS` / Android 渲染 Material 3 底部面板）；② 宽屏自动切换左侧列表 + 右侧详情双栏视图；③ 开启系统最大字体仍不乱版；④ 一键中英双语即时切换**。
+
+---
+
+## 一、跨端开发的分水岭：“能跑” vs “像原生”
+
+很多跨端 App 一眼就被用户认出来“做工粗糙”，往往不是功能少，而是把 **iOS 的交互套在 Android 上**，或者**把 Android 的习惯硬塞给 iPhone 用户**：
+
+| 交互细节 | iOS（Human Interface Guidelines） | Android（Material 3） | 治理建议 |
+| --- | --- | --- | --- |
+| 列表单项更多操作 | 系统原生毛玻璃 **`ActionSheetIOS`** | 底部圆角 **Modal Bottom Sheet** | **按 `.ios.tsx` / `.android.tsx` 拆文件！** |
+| 按压反馈 | 轻度透明度衰减或轻微缩放 | **水波纹 `android_ripple`** | 封装统一 `<AppPressable>` |
+| 顶部导航标题对齐 | 居中对齐（或大标题左对齐折叠） | 靠左对齐 | Expo Router 默认已遵循双端习惯，勿盲目硬改 |
+| 字体与字重 | 系统默认 San Francisco，支持细粒度 `fontWeight` | 系统默认 Roboto，`lineHeight` 与中文字形略高 | 显式设置合理的 `lineHeight`，防 Android 中文底部轻微裁切（`includeFontPadding: false`） |
+
+### 3 级平台代码组织策略（什么时候该拆文件？）
+
+1. **微小样式差异（1–5 行）**：直接用 `Platform.select({ ios: ..., android: ... })`（如第 02 章的 `createCardShadow`）；
+2. **中等逻辑分支**：用 `if (Platform.OS === "ios")`；
+3. **截然不同的交互或原生 API（超过 20 行）**：**用 Metro 原生支持的平台文件后缀自动解析！**
+   新建同名文件 `NoteActionSheet.ios.tsx` 与 `NoteActionSheet.android.tsx`，业务方只需统一 `import { NoteActionSheet } from "./NoteActionSheet"`——Metro 打 iOS 包时**只打包 `.ios.tsx`**，打 Android 包时**只打包 `.android.tsx`**，零多余代码、零 `if/else` 意大利面条！
+
+---
+
+## 二、配套功能例子实战 1：`.ios.tsx` / `.android.tsx` 平台分支操作菜单
+
+点随记卡片右上角「⋯ 更多」时：
+- iPhone 弹出原汁原味的系统 **`ActionSheetIOS`**（毛玻璃质感、红色破坏性删除按钮、独立取消按钮）；
+- Android 弹出符合 Material 3 规范的圆角底部菜单面板（带点击水波纹与清晰分隔线）。
+
+### 1. 公共类型契约 `src/components/NoteActionSheet.types.ts`
+
+```ts title="src/components/NoteActionSheet.types.ts"
+export type NoteActionSheetProps = {
+  visible: boolean;
+  noteTitle: string;
+  pinned: boolean;
+  onClose: () => void;
+  onTogglePin: () => void;
+  onShare: () => void;
+  onDelete: () => void;
+};
+```
+
+### 2. iOS 专属实现 `src/components/NoteActionSheet.ios.tsx`
+
+```tsx title="src/components/NoteActionSheet.ios.tsx"
+import { useEffect } from "react";
+import { ActionSheetIOS } from "react-native";
+import type { NoteActionSheetProps } from "./NoteActionSheet.types";
+
+/**
+ * Metro 打 iOS 包时自动命中此文件：调用系统原生 UIAlertController ActionSheet
+ */
+export function NoteActionSheet({
+  visible,
+  noteTitle,
+  pinned,
+  onClose,
+  onTogglePin,
+  onShare,
+  onDelete,
+}: NoteActionSheetProps) {
+  useEffect(() => {
+    if (!visible) return;
+
+    const pinLabel = pinned ? "取消置顶" : "置顶随记";
+    ActionSheetIOS.showActionSheetWithOptions(
+      {
+        title: noteTitle,
+        options: ["取消", pinLabel, "分享给好友", "删除随记"],
+        cancelButtonIndex: 0,
+        destructiveButtonIndex: 3,
+      },
+      (buttonIndex) => {
+        onClose();
+        if (buttonIndex === 1) onTogglePin();
+        else if (buttonIndex === 2) onShare();
+        else if (buttonIndex === 3) onDelete();
+      },
+    );
+  }, [visible, noteTitle, pinned, onClose, onTogglePin, onShare, onDelete]);
+
+  return null;
+}
+```
+
+### 3. Android 专属实现 `src/components/NoteActionSheet.android.tsx`
+
+```tsx title="src/components/NoteActionSheet.android.tsx"
+import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import type { NoteActionSheetProps } from "./NoteActionSheet.types";
+
+/**
+ * Metro 打 Android 包时自动命中此文件：符合 Material 3 的底部圆角菜单 + 水波纹
+ */
+export function NoteActionSheet({
+  visible,
+  noteTitle,
+  pinned,
+  onClose,
+  onTogglePin,
+  onShare,
+  onDelete,
+}: NoteActionSheetProps) {
+  const insets = useSafeAreaInsets();
+
+  const items = [
+    {
+      label: pinned ? "取消置顶" : "置顶随记",
+      destructive: false,
+      action: onTogglePin,
+    },
+    { label: "分享给好友", destructive: false, action: onShare },
+    { label: "删除随记", destructive: true, action: onDelete },
+  ];
+
+  return (
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      onRequestClose={onClose}
+    >
+      <Pressable style={styles.backdrop} onPress={onClose}>
+        <View
+          style={[
+            styles.sheet,
+            { paddingBottom: Math.max(16, insets.bottom + 8) },
+          ]}
+        >
+          <View style={styles.dragPill} />
+          <Text numberOfLines={1} style={styles.title}>
+            {noteTitle}
+          </Text>
+
+          {items.map((item) => (
+            <Pressable
+              key={item.label}
+              onPress={() => {
+                onClose();
+                item.action();
+              }}
+              android_ripple={{ color: "rgba(0,0,0,0.08)" }}
+              style={styles.row}
+            >
+              <Text
+                style={[
+                  styles.rowText,
+                  item.destructive && styles.destructiveText,
+                ]}
+              >
+                {item.label}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      </Pressable>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  backdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.4)",
+    justifyContent: "flex-end",
+  },
+  sheet: {
+    backgroundColor: "#FFFFFF",
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingTop: 10,
+  },
+  dragPill: {
+    alignSelf: "center",
+    width: 36,
+    height: 4,
+    borderRadius: 999,
+    backgroundColor: "#CBD5E1",
+    marginBottom: 10,
+  },
+  title: {
+    fontSize: 13,
+    fontWeight: "600",
+    color: "#64748B",
+    paddingHorizontal: 20,
+    paddingBottom: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "#E2E8F0",
+  },
+  row: {
+    paddingHorizontal: 20,
+    paddingVertical: 15,
+  },
+  rowText: {
+    fontSize: 15,
+    fontWeight: "500",
+    color: "#0F172A",
+  },
+  destructiveText: {
+    color: "#DC2626",
+    fontWeight: "700",
+  },
+});
+```
+
+调用方完全不用关心自己在 iOS 还是 Android，直接统一引入即可：
+
+```tsx
+import { NoteActionSheet } from "../components/NoteActionSheet";
+```
+
+---
+
+## 三、配套功能例子实战 2：平板与折叠屏双栏主从布局（Master-Detail）
+
+如今 iPad、华为/三星折叠屏与 Android 分屏越来越普及。**绝不要用模块顶层的 `Dimensions.get("window")` 写死屏幕宽度！** 当折叠屏从合盖展开、或 iPad 从 1/3 分屏拉成全屏时，静态 `Dimensions.get` 根本不会重渲染；必须始终使用 **`useWindowDimensions()`**！
+
+```tsx title="src/components/AdaptiveNotesWorkspace.tsx"
+import { useState } from "react";
+import {
+  FlatList,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from "react-native";
+import type { TimelineNote } from "../features/timeline/mockTimelineData";
+
+const TABLET_BREAKPOINT = 720;
+
+type AdaptiveNotesWorkspaceProps = {
+  notes: TimelineNote[];
+  onOpenDetailMobile: (noteId: string) => void;
+};
+
+export function AdaptiveNotesWorkspace({
+  notes,
+  onOpenDetailMobile,
+}: AdaptiveNotesWorkspaceProps) {
+  const { width } = useWindowDimensions();
+  const isWideScreen = width >= TABLET_BREAKPOINT;
+
+  const [selectedId, setSelectedId] = useState<string>(notes[0]?.id ?? "");
+  const activeNote = notes.find((n) => n.id === selectedId) ?? notes[0];
+
+  const handleSelect = (item: TimelineNote) => {
+    if (isWideScreen) {
+      // 平板/折叠屏展开态：右侧直接刷新详情，零跳转打断
+      setSelectedId(item.id);
+    } else {
+      // 手机竖屏：推入独立详情路由页
+      onOpenDetailMobile(item.id);
+    }
+  };
+
+  return (
+    <View style={[styles.container, isWideScreen && styles.wideRow]}>
+      {/* 左栏（手机下占全宽，宽屏下固定 320dp） */}
+      <View style={isWideScreen ? styles.masterPane : styles.fullPane}>
+        <FlatList
+          data={notes.slice(0, 30)}
+          keyExtractor={(item) => item.id}
+          renderItem={({ item }) => {
+            const active = isWideScreen && item.id === activeNote?.id;
+            return (
+              <Pressable
+                onPress={() => handleSelect(item)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                style={[styles.listItem, active && styles.listItemActive]}
+              >
+                <Text
+                  numberOfLines={1}
+                  maxFontSizeMultiplier={1.4}
+                  style={styles.itemTitle}
+                >
+                  {item.title}
+                </Text>
+                <Text
+                  numberOfLines={2}
+                  maxFontSizeMultiplier={1.4}
+                  style={styles.itemExcerpt}
+                >
+                  {item.content}
+                </Text>
+              </Pressable>
+            );
+          }}
+        />
+      </View>
+
+      {/* 右栏详情（仅在宽屏 >= 720dp 时显示） */}
+      {isWideScreen && activeNote ? (
+        <ScrollView style={styles.detailPane} contentContainerStyle={styles.detailInner}>
+          <Text style={styles.detailTag}>#{activeNote.tag}</Text>
+          <Text style={styles.detailTitle}>{activeNote.title}</Text>
+          <Text style={styles.detailMeta}>
+            {activeNote.dayBucket} · {activeNote.timeText}
+          </Text>
+          <Text style={styles.detailBody}>{activeNote.content}</Text>
+        </ScrollView>
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: "#F8FAFC" },
+  wideRow: { flexDirection: "row" },
+  fullPane: { flex: 1 },
+  masterPane: {
+    width: 320,
+    borderEndWidth: StyleSheet.hairlineWidth, // 用 End 替代 Right，天然兼容 RTL 语言！
+    borderEndColor: "#E2E8F0",
+    backgroundColor: "#FFFFFF",
+  },
+  listItem: {
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "#E2E8F0",
+  },
+  listItemActive: { backgroundColor: "#EFF6FF" },
+  itemTitle: { fontSize: 15, fontWeight: "700", color: "#0F172A" },
+  itemExcerpt: { fontSize: 12, color: "#64748B", marginTop: 4, lineHeight: 18 },
+  detailPane: { flex: 1, backgroundColor: "#F8FAFC" },
+  detailInner: { padding: 28, maxWidth: 680 },
+  detailTag: { fontSize: 12, fontWeight: "700", color: "#2563EB" },
+  detailTitle: { fontSize: 24, fontWeight: "800", color: "#0F172A", marginTop: 8 },
+  detailMeta: { fontSize: 12, color: "#64748B", marginTop: 6 },
+  detailBody: { fontSize: 16, color: "#334155", lineHeight: 26, marginTop: 18 },
+});
+```
+
+---
+
+## 四、系统大字号防爆版、无障碍（a11y）与中英国际化
+
+### 1. 真实用户投诉第一名：把手机系统字号调最大后，App 界面全炸了！
+
+很多长辈或视力敏感用户会在手机系统设置里把字体调到 **180%–200%**。React Native 的 `<Text>` 默认 `allowFontScaling={true}`，字号会自动按系统倍率放大：
+- **错误做法**：一刀切全站写 `allowFontScaling={false}`（剥夺视障和老年用户放大权利，还可能过不了企业/海外无障碍合规审核）；
+- **正确做法**：
+  1. 按钮/卡片容器用 **`minHeight`** 而不是写死 `height`（字体放大时容器能自然撑高，绝不把字腰斩！）；
+  2. 对空间极度紧凑的顶部标题、底部 Tab 标签、徽章胶囊设置合理的放大上限 **`maxFontSizeMultiplier={1.35}`**，正文区域允许放大到 `1.8`～`2.0`！
+
+### 2. 无障碍语义（VoiceOver / TalkBack）4 个核心属性
+
+给纯图标按钮和自定义卡片加上下面 4 个属性，既让视障用户能流畅朗读，还能让第 14 章的 RNTL 与 Maestro 自动化测试精准定位元素：
+
+```tsx
+<Pressable
+  onPress={onToggleStar}
+  accessible
+  accessibilityRole="button"
+  accessibilityLabel={starred ? "取消收藏这条随记" : "收藏这条随记"}
+  accessibilityState={{ selected: starred }}
+  accessibilityHint="双击可切换收藏状态"
+>
+  <Text>{starred ? "★" : "☆"}</Text>
+</Pressable>
+```
+
+### 3. 轻量类型安全中英国际化（兼容 RTL 镜像）`src/i18n/index.ts`
+
+结合 `expo-localization` 读取手机系统语言，并允许在「我的」设置页即时切换语言（中大型项目可接 `i18next` + `react-i18next`，下面这套轻量强类型模块零额外开销且能直接运行）：
+
+```bash
+npx expo install expo-localization
+```
+
+```ts title="src/i18n/index.ts"
+import { getLocales } from "expo-localization";
+import { create } from "zustand";
+
+export type Locale = "zh" | "en";
+
+const MESSAGES = {
+  zh: {
+    brand: "拾刻 PocketLog",
+    tabHome: "灵感",
+    tabTimeline: "时间轴",
+    tabCheckIn: "打卡",
+    tabProfile: "我的",
+    notesCount: (n: number) => `已记录 ${n} 条灵感`,
+    switchLang: "切换为 English",
+  },
+  en: {
+    brand: "PocketLog",
+    tabHome: "Notes",
+    tabTimeline: "Timeline",
+    tabCheckIn: "Focus",
+    tabProfile: "Profile",
+    notesCount: (n: number) => (n === 1 ? "1 note saved" : `${n} notes saved`),
+    switchLang: "切换到中文",
+  },
+} as const;
+
+function detectDeviceLocale(): Locale {
+  const code = getLocales()[0]?.languageCode?.toLowerCase();
+  return code === "zh" ? "zh" : "en";
+}
+
+type I18nState = {
+  locale: Locale;
+  setLocale: (locale: Locale) => void;
+  toggleLocale: () => void;
+};
+
+export const useI18nStore = create<I18nState>((set) => ({
+  locale: detectDeviceLocale(),
+  setLocale: (locale) => set({ locale }),
+  toggleLocale: () =>
+    set((s) => ({ locale: s.locale === "zh" ? "en" : "zh" })),
+}));
+
+export function useT() {
+  const locale = useI18nStore((s) => s.locale);
+  return MESSAGES[locale];
+}
+```
+
+> [!TIP]
+> **面向出海 App 的 RTL（阿拉伯语/希伯来语从右到左）习惯**：写间距和边框时，优先写 **`marginStart` / `marginEnd`、`paddingStart` / `paddingEnd`、`borderEndWidth`**，而不是写死 `Left` / `Right`。在中文/英文下 `Start = Left`，一旦系统切到 RTL 语言，整套界面自动完美镜像！
+
+---
+
+## 五、必做「反例踩坑实验」
+
+1. **大字号爆版自检实验**：打开自己手机的「系统设置 → 显示与亮度 → 字体大小」，把字号直接拉到最大，切回「拾刻」检查每个按钮、Tab 标签与卡片——看看哪几个地方因为写了死 `height` 而把文字截断了，全部改成 `minHeight` + `maxFontSizeMultiplier` 修复！
+2. **平台后缀实证**：在 iPhone 与 Android 手机（或双模拟器）上同时点击「⋯ 更多」，亲眼对比原生毛玻璃 `ActionSheetIOS` 与 Material 3 底部圆角面板的质感差异。
+
+---
+
+## 六、本章验收清单与巩固改造练习
+
+### 过关验收清单
+- [ ] 已使用 `.ios.tsx` / `.android.tsx` 实现双端差异化操作菜单，业务方无需 `Platform.OS` 判断即可引入。
+- [ ] 旋转平板或拉宽窗口至 `>= 720dp` 时，列表页自动变为左侧列表 + 右侧详情双栏视图。
+- [ ] 手机调到系统大字号后，主要按钮与卡片文字无重叠、无腰斩截断。
+- [ ] 在「我的」页可一键切换中英双语，顶部标题与 Tab 文案实时响应。
+
+### 动手巩固改造
+1. **接入语言持久化**：将 `useI18nStore` 接入第 07 章的 `syncKvStorage` + Zustand `persist`，确保用户手动切为英文后重启 App 仍记住选择。
+2. **补全全站图标按钮的无障碍标签**：排查第 01–04 章的所有图标按钮（`🌙`、`✕`、`★`、`＋`），逐一补齐 `accessibilityRole="button"` 与清晰的 `accessibilityLabel`，并打开 iPhone 旁白（VoiceOver）或 Android TalkBack 闭眼盲测一遍！
+
+---
+
+> **第三篇结语**：到这里，你写出的 React Native App 无论架构、功能、手感还是双端细节，都已经达到了商业产品的水准。
+>
+> 从下一篇 **第四篇（第 11–13 章）** 开始，我们正式迈向**“精通”分水岭**：拆开 React Native 新架构黑盒（Hermes / JSI / Fabric / TurboModules），亲手写自己的 Swift + Kotlin 双端原生模块，并用 Profiler 工具量化消灭性能与内存隐患！先进入 [第 11 章 · 深度剖析新架构：Hermes、JSI、Fabric、TurboModules 与 Bridgeless](/blog/posts/react-native-roadmap-11-new-architecture-jsi-fabric/)。

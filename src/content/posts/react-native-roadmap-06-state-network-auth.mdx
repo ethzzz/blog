@@ -1,0 +1,590 @@
+---
+title: '第 06 章 · 状态分层与网络请求：Zustand、TanStack Query 与鉴权闭环'
+published: 2026-12-31T14:00:00+08:00
+updated: 2026-12-31
+description: '第二篇数据流核心章：用黄金二分法拆解 Zustand 与 TanStack Query 职责，补齐 AppState 切前后台与 NetInfo 断网重连，亲手实现「并发 401 无感刷新单飞锁」与「0ms 点赞乐观更新自动回滚」。'
+tags: [React Native, Zustand, TanStack Query, 网络请求, Token刷新, 乐观更新]
+category: React Native学习路线
+draft: false
+---
+
+> **教材学习卡 · 第二篇：导航架构、数据流与本地优先存储（2/4）**
+> - **先修要求**：已完成 [第 05 章](/blog/posts/react-native-roadmap-05-navigation-expo-router-deeplink/)，掌握 Expo Router 根布局与 React Hooks。
+> - **预计学时**：2.5 小时。
+> - **本章目标**：① 建立清晰的状态分层心智（绝不把服务端接口缓存乱塞进 Zustand/Redux）；② 补齐移动端网络层的 3 块拼图（`AppState` 前后台聚焦、`NetInfo` 弱网感知、真机/模拟器 `localhost` 联调差异）；③ 手写经得起并发考验的 **Access/Refresh Token 无感刷新单飞锁**；④ 实现 0ms 点赞乐观更新与失败精准回滚。
+> - **本章功能例子与过关**：在「拾刻」中跑通 **「跨 Tab 主题/筛选共享（Zustand）+ 点赞 0ms 乐观更新（带模拟失败自动回滚）+ 并发 3 请求同时 401 仅触发 1 次 Token 续期压测面板」**。
+
+---
+
+## 一、状态管理第一原则：把 80% 不该进 Store 的数据请出去
+
+几乎所有初学者做中大型 React Native 项目，都会把应用越写越卡，根因通常只有一条：**把所有数据无脑塞进全局 Store（Redux / Zustand / Context）**——接口列表塞进去、分页游标塞进去、`isLoading` 塞进去、下拉刷新塞进去，最后发现自己一直在手写一个漏洞百出的缓存框架。
+
+现代 React / React Native 社区早已达成高度共识——**严格二分状态**：
+
+| 状态类型 | 典型例子（以「拾刻」为例） | 正确归宿 | 为什么这样分 |
+| --- | --- | --- | --- |
+| **客户端 UI 状态** | 深浅色模式、筛选标签、仅看收藏开关、当前登录态 | **Zustand** | 数据真源在本机内存，需要**细粒度 selector 订阅**（改主题绝不触发列表行重渲染） |
+| **服务端缓存状态** | 随记列表、随记详情、点赞数、习惯统计 | **TanStack Query** | 数据真源在远端服务器，天然需要**缓存去重、切回前台静默重拉、乐观更新回滚、断网暂停与恢复重连** |
+
+> [!TIP]
+> **为什么客户端状态优先选 Zustand 而不是全用 React Context？**
+> React Context 只要 `value` 对象里任意一个字段变了，**所有 `useContext` 的后代组件都会重渲染**；而 Zustand 通过 `useFilterStore((s) => s.selectedTag)` 订阅单个切片，切暗黑模式时只重渲染订阅了 `themeMode` 的组件，在手机端低功耗芯片上省电又流畅。
+
+---
+
+## 二、移动端网络层必须补齐的 3 块拼图（Web 有，RN 没有！）
+
+如果直接照搬网页端写法装上 TanStack Query，在手机上你会立刻发现两大功能不工作，以及一个连不上本地后端的经典惨剧：
+
+### 拼图 1：`focusManager` 绑定手机前后台切换（`AppState`）
+浏览器窗口切回来时会自动派发 `window.focus`，TanStack Query 借此自动静默刷新过期数据。**React Native 没有 `window` 对象**，必须显式桥接到 RN 的 `AppState`（当用户从微信切回「拾刻」，状态变为 `"active"` 时自动刷新）。
+
+### 拼图 2：`onlineManager` 绑定系统网络状态（`NetInfo`）
+手机进电梯断网、坐地铁切 5G/Wi-Fi 是常态。把 `onlineManager` 接到 `@react-native-community/netinfo` 后，断网时 Query 自动挂起、不会疯狂报错轰炸；网络恢复的瞬间自动重发等待中的请求。
+
+### 拼图 3：本地联调后端时 `localhost` 的致命差异！
+这是每个联调本地 Spring Boot / Node / FastAPI 后端的 RN 新手必撞的墙：
+
+| 运行目标 | 访问电脑本机 `:8001` 后端应该填什么地址？ | 原因 |
+| --- | --- | --- |
+| **iOS Simulator（Mac）** | `http://localhost:8001` | iOS 模拟器直接共享宿主机回环网络 |
+| **Android Emulator** | **`http://10.0.2.2:8001`** | Android 模拟器内部有独立 Linux 网络栈，`localhost` 指向模拟器自己！`10.0.2.2` 才是宿主机别名 |
+| **iOS / Android 真机** | **`http://<电脑局域网IP>:8001`**（如 `http://192.168.1.25:8001`） | 手机和电脑是两台独立设备；同时后端要监听 `0.0.0.0` 而非仅 `127.0.0.1` |
+
+---
+
+## 三、生产级硬核设计：并发 401 无感刷新 Token 的“单飞锁”
+
+想象一个真实上线场景：用户隔了一夜再次打开「拾刻」，短效 `accessToken` 已经过期。此时首页瞬间并发发出 **3 个接口请求**：
+1. `GET /api/notes`（拉随记）
+2. `GET /api/habits/today`（拉打卡）
+3. `GET /api/me/stats`（拉统计）
+
+如果拦截器写法天真，3 个请求几乎同时收到 `401 Unauthorized`，于是同时拿同一个 `refreshToken` 发了 3 次 `POST /api/auth/refresh`：
+- 后端出于安全启用了 **Refresh Token Rotation（用一次即作废）**；
+- 第 1 个请求换新成功；第 2、3 个请求拿旧 Refresh Token 撞墙返回 `401` → **直接触发强制退出登录，把正常用户踢回登录页！**
+
+### 正确架构：Single-Flight Promise Lock（单飞刷新锁）
+
+```text
+请求 A ──▶ 401 ──▶ 发现 refreshPromise 为空 ──▶ 创建唯一 POST /auth/refresh ──▶ 拿到新 Token ──▶ 重放请求 A ✅
+请求 B ──▶ 401 ──▶ 发现 refreshPromise 正在飞 ──▶ 直接 await 同一个 Promise  ──▶ 拿到新 Token ──▶ 重放请求 B ✅
+请求 C ──▶ 401 ──▶ 发现 refreshPromise 正在飞 ──▶ 直接 await 同一个 Promise  ──▶ 拿到新 Token ──▶ 重放请求 C ✅
+                                                       ▲
+                                        全过程仅发 1 次刷新请求！
+```
+
+---
+
+## 四、配套功能例子实战：状态分层 + 单飞鉴权锁 + 0ms 点赞乐观更新
+
+### 1. 安装核心依赖
+
+```bash
+npx expo install zustand @tanstack/react-query @react-native-community/netinfo
+```
+
+### 2. 客户端 UI 状态 Store `src/stores/useAppStore.ts`
+
+只放纯粹的客户端 UI 与会话控制状态，简洁到不足 50 行，每个页面都按需精准订阅单个切片：
+
+```ts title="src/stores/useAppStore.ts"
+import { create } from "zustand";
+import type { ThemeMode } from "../theme/tokens";
+
+type AppStoreState = {
+  themeMode: ThemeMode;
+  selectedTag: string | null;
+  onlyStarred: boolean;
+  simulateNetworkFailure: boolean; // 教学演示开关：一键模拟点赞弱网失败回滚
+  toggleTheme: () => void;
+  setSelectedTag: (tag: string | null) => void;
+  toggleOnlyStarred: () => void;
+  toggleSimulateFailure: () => void;
+};
+
+export const useAppStore = create<AppStoreState>((set) => ({
+  themeMode: "light",
+  selectedTag: null,
+  onlyStarred: false,
+  simulateNetworkFailure: false,
+  toggleTheme: () =>
+    set((s) => ({ themeMode: s.themeMode === "light" ? "dark" : "light" })),
+  setSelectedTag: (tag) => set({ selectedTag: tag }),
+  toggleOnlyStarred: () => set((s) => ({ onlyStarred: !s.onlyStarred })),
+  toggleSimulateFailure: () =>
+    set((s) => ({ simulateNetworkFailure: !s.simulateNetworkFailure })),
+}));
+```
+
+### 3. 移动端 QueryProvider（绑定 `AppState` + `NetInfo`）`src/services/QueryProvider.tsx`
+
+```tsx title="src/services/QueryProvider.tsx"
+import NetInfo from "@react-native-community/netinfo";
+import {
+  focusManager,
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
+import { type ReactNode, useEffect } from "react";
+import { AppState, type AppStateStatus, Platform } from "react-native";
+
+// 1) 把断网/连网监听接到系统 NetInfo（应用生命周期仅注册一次）
+onlineManager.setEventListener((setOnline) => {
+  return NetInfo.addEventListener((state) => {
+    setOnline(Boolean(state.isConnected && state.isInternetReachable !== false));
+  });
+});
+
+export const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 30 * 1000, // 30 秒内认为新鲜，切 Tab 不重复打接口
+      gcTime: 5 * 60 * 1000, // 缓存保留 5 分钟
+      retry: 2,
+      refetchOnReconnect: true,
+    },
+  },
+});
+
+export function AppQueryProvider({ children }: { children: ReactNode }) {
+  // 2) 把前后台切换接到 TanStack Query focusManager
+  useEffect(() => {
+    const subscription = AppState.addEventListener(
+      "change",
+      (status: AppStateStatus) => {
+        if (Platform.OS !== "web") {
+          focusManager.setFocused(status === "active");
+        }
+      },
+    );
+    return () => subscription.remove();
+  }, []);
+
+  return (
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  );
+}
+```
+
+> 记得在 `app/_layout.tsx` 根组件中用 `<AppQueryProvider>` 包裹 `<RootNavigator />`。
+
+### 4. 带并发 401 单飞刷新锁的请求客户端 `src/services/apiClient.ts`
+
+```ts title="src/services/apiClient.ts"
+import { Platform } from "react-native";
+
+export type TokenPair = {
+  accessToken: string;
+  refreshToken: string;
+};
+
+type ApiClientConfig = {
+  baseUrl: string;
+  getTokens: () => TokenPair | null;
+  saveTokens: (pair: TokenPair) => Promise<void> | void;
+  onAuthExpired: () => void;
+  refreshRequest: (refreshToken: string) => Promise<TokenPair>;
+};
+
+export function resolveLocalBaseUrl(port = 8001, lanIp?: string): string {
+  if (lanIp) return `http://${lanIp}:${port}`;
+  return Platform.OS === "android"
+    ? `http://10.0.2.2:${port}`
+    : `http://localhost:${port}`;
+}
+
+export function createApiClient(config: ApiClientConfig) {
+  // 核心：单飞并发锁，确保同一时刻最多只有一个 refresh 请求在途
+  let inflightRefresh: Promise<string> | null = null;
+
+  async function ensureFreshAccessToken(): Promise<string> {
+    if (inflightRefresh) {
+      return inflightRefresh;
+    }
+
+    const current = config.getTokens();
+    if (!current?.refreshToken) {
+      config.onAuthExpired();
+      throw new Error("缺少 Refresh Token，请重新登录");
+    }
+
+    inflightRefresh = (async () => {
+      try {
+        const nextPair = await config.refreshRequest(current.refreshToken);
+        await config.saveTokens(nextPair);
+        return nextPair.accessToken;
+      } catch (err) {
+        config.onAuthExpired();
+        throw err;
+      } finally {
+        inflightRefresh = null;
+      }
+    })();
+
+    return inflightRefresh;
+  }
+
+  async function request<T>(
+    path: string,
+    init: RequestInit & { timeoutMs?: number; _retried?: boolean } = {},
+  ): Promise<T> {
+    const { timeoutMs = 10_000, _retried = false, headers, ...rest } = init;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const tokens = config.getTokens();
+      const res = await fetch(`${config.baseUrl}${path}`, {
+        ...rest,
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          ...(tokens?.accessToken
+            ? { Authorization: `Bearer ${tokens.accessToken}` }
+            : {}),
+          ...headers,
+        },
+      });
+
+      // 命中 401 且尚未重试过：走单飞锁换新 Token，然后无感重放原请求
+      if (res.status === 401 && !_retried) {
+        const freshToken = await ensureFreshAccessToken();
+        return request<T>(path, {
+          ...init,
+          _retried: true,
+          headers: {
+            ...headers,
+            Authorization: `Bearer ${freshToken}`,
+          },
+        });
+      }
+
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+      }
+      return (await res.json()) as T;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { request, ensureFreshAccessToken };
+}
+```
+
+### 5. 0ms 点赞乐观更新 + 失败自动回滚 `src/features/notes/useNotesQuery.ts`
+
+为了让读者不需要先起一个后端也能立刻在真机体验 **0ms 乐观更新 + 弱网失败自动回弹**，下面内置了一层模拟远端服务（换真实接口只需把 `fakeRemote*` 换成 `apiClient.request` 即可）：
+
+```ts title="src/features/notes/useNotesQuery.ts"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Alert } from "react-native";
+import { useAppStore } from "../../stores/useAppStore";
+
+export type FeedNote = {
+  id: string;
+  tag: string;
+  title: string;
+  excerpt: string;
+  liked: boolean;
+  likeCount: number;
+};
+
+// 模拟远端数据库，方便零后端直接体验完整 TanStack Query 生命周期
+let mockServerNotes: FeedNote[] = [
+  {
+    id: "n-1",
+    tag: "架构",
+    title: "服务端状态交 TanStack Query，UI 状态交 Zustand",
+    excerpt: "拆开两类状态后，缓存过期、切前后台重拉和乐观回滚全都省心了。",
+    liked: false,
+    likeCount: 18,
+  },
+  {
+    id: "n-2",
+    tag: "鉴权",
+    title: "并发 401 刷新 Token 必须上单飞锁",
+    excerpt: "3 个接口同时过期时只发 1 次 /auth/refresh，防止被 Rotation 误踢下线。",
+    liked: true,
+    likeCount: 42,
+  },
+  {
+    id: "n-3",
+    tag: "网络",
+    title: "Android 模拟器访问宿主机要写 10.0.2.2",
+    excerpt: "别再用 localhost 怀疑后端没启动了，模拟器里 localhost 是它自己。",
+    liked: false,
+    likeCount: 27,
+  },
+];
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export const NOTES_QUERY_KEY = ["pocket-notes"] as const;
+
+export function useNotesQuery() {
+  return useQuery({
+    queryKey: NOTES_QUERY_KEY,
+    queryFn: async (): Promise<FeedNote[]> => {
+      await sleep(300);
+      return mockServerNotes.map((item) => ({ ...item }));
+    },
+  });
+}
+
+export function useToggleLikeMutation() {
+  const qc = useQueryClient();
+
+  return useMutation({
+    mutationFn: async (noteId: string) => {
+      const shouldFail = useAppStore.getState().simulateNetworkFailure;
+      await sleep(600); // 故意模拟 600ms 弱网延迟，凸显 0ms 乐观响应体感
+      if (shouldFail) {
+        throw new Error("模拟弱网抖动：服务器超时");
+      }
+      mockServerNotes = mockServerNotes.map((n) =>
+        n.id === noteId
+          ? {
+              ...n,
+              liked: !n.liked,
+              likeCount: n.liked ? n.likeCount - 1 : n.likeCount + 1,
+            }
+          : n,
+      );
+      return noteId;
+    },
+
+    // ① 0ms 乐观更新：发请求前立刻改缓存，手指一戳心形立刻变红
+    onMutate: async (noteId: string) => {
+      await qc.cancelQueries({ queryKey: NOTES_QUERY_KEY });
+      const previous = qc.getQueryData<FeedNote[]>(NOTES_QUERY_KEY);
+
+      qc.setQueryData<FeedNote[]>(NOTES_QUERY_KEY, (old) =>
+        (old ?? []).map((n) =>
+          n.id === noteId
+            ? {
+                ...n,
+                liked: !n.liked,
+                likeCount: n.liked ? n.likeCount - 1 : n.likeCount + 1,
+              }
+            : n,
+        ),
+      );
+
+      return { previous };
+    },
+
+    // ② 请求真失败了：精准回滚到快照，绝不让界面和服务器撒谎
+    onError: (err, _noteId, context) => {
+      if (context?.previous) {
+        qc.setQueryData(NOTES_QUERY_KEY, context.previous);
+      }
+      Alert.alert(
+        "点赞未能同步",
+        `${err instanceof Error ? err.message : "网络异常"}，已自动撤销点赞。`,
+      );
+    },
+
+    // ③ 无论成败，最终与服务端真源对齐
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: NOTES_QUERY_KEY });
+    },
+  });
+}
+```
+
+### 6. 配套可视化交互面板 `src/features/notes/OptimisticDemoCard.tsx`
+
+把这个小组件挂进首页或个人页，既能体验「点赞 0ms 响应 + 打开弱网失败开关看自动回弹」，还能一键点击压测 **3 个并发请求同时触发单飞锁只刷 1 次 Token**：
+
+```tsx title="src/features/notes/OptimisticDemoCard.tsx"
+import { useState } from "react";
+import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
+import { useAppStore } from "../../stores/useAppStore";
+import { useNotesQuery, useToggleLikeMutation } from "./useNotesQuery";
+
+export function OptimisticDemoCard() {
+  // 细粒度 selector：仅在 simulateNetworkFailure 变化时重渲染
+  const simulateFailure = useAppStore((s) => s.simulateNetworkFailure);
+  const toggleSimulateFailure = useAppStore((s) => s.toggleSimulateFailure);
+
+  const { data: notes = [], isFetching, refetch } = useNotesQuery();
+  const likeMutation = useToggleLikeMutation();
+  const [lockLog, setLockLog] = useState<string>("");
+
+  // 一键验证单飞锁：同时发出 3 次 Token 刷新请求，观察实际网络调用次数严格等于 1
+  const runSingleFlightTest = async () => {
+    let realRefreshCalls = 0;
+    let inflight: Promise<string> | null = null;
+
+    const refreshWithLock = () => {
+      if (!inflight) {
+        inflight = new Promise<string>((resolve) => {
+          realRefreshCalls += 1;
+          setTimeout(() => resolve(`token-v${realRefreshCalls}`), 400);
+        }).finally(() => {
+          inflight = null;
+        });
+      }
+      return inflight;
+    };
+
+    const results = await Promise.all([
+      refreshWithLock(),
+      refreshWithLock(),
+      refreshWithLock(),
+    ]);
+    setLockLog(
+      `3 个并发 401 拿到一致新令牌 [${results.join(", ")}]，实际调用 /refresh 仅 ${realRefreshCalls} 次！`,
+    );
+  };
+
+  return (
+    <View style={styles.wrap}>
+      <View style={styles.switchBar}>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.switchTitle}>模拟弱网失败（测试乐观回滚）</Text>
+          <Text style={styles.switchSub}>
+            打开后点赞会先变红，600ms 超时后自动弹回灰色
+          </Text>
+        </View>
+        <Switch
+          value={simulateFailure}
+          onValueChange={toggleSimulateFailure}
+        />
+      </View>
+
+      {notes.map((item) => (
+        <View key={item.id} style={styles.noteCard}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.noteTitle}>{item.title}</Text>
+            <Text style={styles.noteDesc}>{item.excerpt}</Text>
+          </View>
+          <Pressable
+            onPress={() => likeMutation.mutate(item.id)}
+            hitSlop={10}
+            style={[styles.likeBtn, item.liked && styles.likeBtnActive]}
+          >
+            <Text style={[styles.likeText, item.liked && styles.likeTextActive]}>
+              {item.liked ? "♥" : "♡"} {item.likeCount}
+            </Text>
+          </Pressable>
+        </View>
+      ))}
+
+      <View style={styles.actionRow}>
+        <Pressable onPress={() => refetch()} style={styles.secBtn}>
+          <Text style={styles.secBtnText}>
+            {isFetching ? "同步中..." : "手动重拉"}
+          </Text>
+        </Pressable>
+        <Pressable onPress={runSingleFlightTest} style={styles.priBtn}>
+          <Text style={styles.priBtnText}>压测 3 并发单飞刷新锁</Text>
+        </Pressable>
+      </View>
+
+      {lockLog ? <Text style={styles.logText}>{lockLog}</Text> : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  wrap: { padding: 16, gap: 12 },
+  switchBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: "#FFFFFF",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "#E2E8F0",
+  },
+  switchTitle: { fontSize: 14, fontWeight: "700", color: "#0F172A" },
+  switchSub: { fontSize: 12, color: "#64748B", marginTop: 2 },
+  noteCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    padding: 14,
+    borderRadius: 14,
+    backgroundColor: "#FFFFFF",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "#E2E8F0",
+  },
+  noteTitle: { fontSize: 14, fontWeight: "700", color: "#0F172A" },
+  noteDesc: { fontSize: 12, color: "#475569", marginTop: 4, lineHeight: 17 },
+  likeBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 999,
+    backgroundColor: "#F1F5F9",
+  },
+  likeBtnActive: { backgroundColor: "#FEE2E2" },
+  likeText: { fontSize: 13, fontWeight: "700", color: "#475569" },
+  likeTextActive: { color: "#DC2626" },
+  actionRow: { flexDirection: "row", gap: 10 },
+  secBtn: {
+    flex: 1,
+    paddingVertical: 11,
+    borderRadius: 10,
+    backgroundColor: "#E2E8F0",
+    alignItems: "center",
+  },
+  secBtnText: { fontSize: 13, fontWeight: "700", color: "#0F172A" },
+  priBtn: {
+    flex: 2,
+    paddingVertical: 11,
+    borderRadius: 10,
+    backgroundColor: "#2563EB",
+    alignItems: "center",
+  },
+  priBtnText: { fontSize: 13, fontWeight: "700", color: "#FFFFFF" },
+  logText: {
+    fontSize: 12,
+    color: "#047857",
+    backgroundColor: "#ECFDF5",
+    padding: 10,
+    borderRadius: 10,
+    lineHeight: 18,
+  },
+});
+```
+
+---
+
+## 五、必做「反例踩坑实验」
+
+1. **亲眼看乐观更新的丝滑回滚**：打开“模拟弱网失败”开关，点击任意一条笔记的点赞按钮 → 爱心瞬间变红、计数 +1；600ms 后弹出失败提示，爱心与数字自动回滚原样。这就是为什么用户用小红书/微信点赞觉得“跟手得像本地程序”。
+2. **验证前后台自动刷新**：把 `staleTime` 临时改成 `0`，先切到手机桌面停 2 秒再切回 Expo Go → 观察 `isFetching` 闪烁一次并静默拉取最新数据（证明 `AppState` 与 `focusManager` 已接通）。
+3. **验证 Zustand 细粒度订阅**：不要写 `const store = useAppStore()` 整包解构（任何字段变动都会触发重渲染），始终写 `useAppStore((s) => s.selectedTag)` 精确切片。
+
+---
+
+## 六、常见坑速查
+
+| 现象 | 原因 | 解法 |
+| --- | --- | --- |
+| Android 模拟器请求 `http://localhost:8001` 报 `Network request failed` | 模拟器内 `localhost` 指向模拟器本身 | 改用 `http://10.0.2.2:8001`（或统一走 `resolveLocalBaseUrl`） |
+| 弱网连点两次点赞，最终状态错乱 | `onMutate` 没调用 `cancelQueries`，旧的在途列表响应覆盖了乐观更新 | 在 `onMutate` 第一行先 `await qc.cancelQueries(...)` |
+| 并发 401 时把用户踢回登录页 | 多个 401 同时调用刷新接口，撞上 Refresh Token Rotation | 用本章单飞锁 `inflightRefresh` 合并为唯一一次刷新 |
+| 切去后台再回来数据一直过期不更新 | 漏接 `AppState` 到 `focusManager` | 在根部挂载 `<AppQueryProvider>` 绑定 `AppState` 监听 |
+
+---
+
+## 七、本章验收清单与巩固改造练习
+
+### 过关验收清单
+- [ ] 能清晰区分「客户端状态（Zustand）」与「服务端缓存（TanStack Query）」的归属边界。
+- [ ] 点赞按钮在正常模式下 0ms 变红；开启模拟失败后能在 600ms 后精准回滚且不丢失原始计数。
+- [ ] 点击并发压测按钮，3 个并发刷新严格只触发 1 次底层 `/refresh`。
+- [ ] 知道 iOS 模拟器、Android 模拟器、真机联调本地后端各自应填写的地址。
+
+### 动手巩固改造
+1. **接入真实主题同步**：把第 02 章与第 04 章组件里的本地 `useState<ThemeMode>` 全部替换成 `useAppStore((s) => s.themeMode)`，实现在「我的」Tab 切换深浅色，其他 3 个 Tab 瞬间同步生效。
+2. **断网横幅提示**：利用 `@react-native-community/netinfo` 的 `useNetInfo()` Hook，在根布局顶部增加一条淡橙色横幅——手机开飞行模式后自动滑出「当前处于离线状态，已展示缓存内容」，关闭飞行模式自动消失。
+3. **写一个“发布新随记”的 `useMutation`**：支持离线失败提示与发布成功后自动 `qc.invalidateQueries({ queryKey: NOTES_QUERY_KEY })` 刷新列表。
+
+现在联网体验已经很丝滑，但如果用户坐高铁进隧道彻底断网了，关掉 App 再重新打开，内存里的 TanStack Query 缓存和 Token 都会清空！下一章 [第 07 章 · 本地存储与离线优先架构：MMKV、SecureStore 与 SQLite](/blog/posts/react-native-roadmap-07-local-storage-offline-sync/)，我们让「拾刻」真正拥有**断网也能写、重启不丢稿、联网自动合并同步**的本地优先能力！

@@ -1,0 +1,584 @@
+---
+title: '第 09 章 · 手势系统与 UI 线程动画：Reanimated 与 Gesture Handler'
+published: 2026-12-31T17:00:00+08:00
+updated: 2026-12-31
+description: '第三篇开篇：彻底讲清双线程帧率模型与 Reanimated Worklet 为何能让手势稳跑 60/120fps，攻克横向左滑与纵向滚动的手势冲突，亲手实现移动端三大王牌交互「列表左滑归档 + 三档吸附底部抽屉 + 下拉放大头图」。'
+tags: [React Native, Reanimated, Gesture Handler, 动画, 手势, 60fps]
+category: React Native学习路线
+draft: false
+---
+
+> **教材学习卡 · 第三篇：原生级交互体验与跨端精雕（1/2）**
+> - **先修要求**：已完成第二篇（[第 05–08 章](/blog/posts/react-native-roadmap-08-device-hardware-permissions/)），理解 React 组件生命周期与基础样式 `transform`。
+> - **预计学时**：2.5–3 小时（强烈建议在真机上用手指亲自拖一拖左滑和底部抽屉）。
+> - **本章目标**：① 彻底理解为什么 JS 线程繁忙会导致传统动画掉帧，而 **Reanimated Worklet** 能稳跑 60/120fps；② 掌握 `useSharedValue`、`useAnimatedStyle`、`withSpring`/`withTiming`、`interpolate` 与 `runOnJS`；③ 掌握 `react-native-gesture-handler` 的手势组合与**横向/纵向冲突仲裁**；④ 亲手实现三大高频原生级手势交互。
+> - **本章功能例子与过关**：在真机跑通三大经典交互——**① 列表项左滑归档/删除（不干扰列表上下滑）；② 可跟手拖拽并按速度惯性吸附三档高度的底部抽屉（Bottom Sheet）；③ 下拉放大头图 + 吸顶导航栏渐变**。
+
+---
+
+## 一、底层直觉：为什么移动端手势动画必须搬上 UI 线程？
+
+为什么有些跨端 App 一滑起来就显得“发涩、掉帧、不跟手”，而微信、Instagram、小红书的抽屉和左滑却像丝绸一样粘着手指走？
+
+核心答案只有一句话：**每一帧只有 16.6ms（60Hz）甚至 8.3ms（120Hz ProMotion）预算，而 JS 线程随时可能被业务逻辑占满！**
+
+```text
+【传统 Animated（无原生驱动）或用 useState 做拖拽】
+  手指移动 1px ─▶ 原生发事件到 JS 线程 ─▶ 排队等 React 重渲染 / 列表 diff（卡 40ms!）
+                                                   │
+                                                   ▼
+                                        错过 2~3 帧刷新信号 ─▶ 肉眼可见掉帧断层 ❌
+
+【Reanimated + Gesture Handler（全链路跑在 UI 线程）】
+  手指移动 1px ─▶ 原生手势直接触发 UI 线程上的 Worklet 函数 ─▶ 同帧直接修改原生视图属性
+                  （完全绕过 JS 线程与 React 重渲染！）─▶ 稳跑 60/120fps 丝滑跟手 ✅
+```
+
+### 4 个核心原语，10 分钟建立 Reanimated 心智模型
+
+| 原语 | 一句话理解 | 常见禁忌 |
+| --- | --- | --- |
+| **`useSharedValue(init)`** | 同时被 JS 线程和 UI 线程共享的可变响应式值（`.value` 读写），**修改它绝不触发 React 重渲染** | 不要在 JSX 渲染体里直接写 `{offset.value}`（UI 线程改它不会驱动 React 文本重绘） |
+| **`useAnimatedStyle(() => ...)`** | 标记为 Worklet 的样式计算函数：自动追踪内部读到的 `SharedValue`，值一变立刻在 UI 线程算新样式 | 内部只改 GPU 友好的 `transform`、`opacity`、`backgroundColor` 等，尽量少高频改 `height`/`width` 触发全树重新排版 |
+| **`withSpring` / `withTiming`** | 弹簧物理动画（自然回弹，适合手势松手吸附）与缓动时间动画（适合显隐/渐变） | 交互回弹优先 `withSpring`（把松手初速度 `velocity` 传进去，手感瞬间原生化！） |
+| **`runOnJS(fn)(args)`** | Worklet 跑在 UI 线程，不能直接调 React 的 `setState` 或 `Alert`——必须经 `runOnJS` 切回 JS 线程 | 只在手势结束（`onEnd`）等离散节点切回 JS，**绝不要在每帧 `onUpdate` 里调 `runOnJS(setState)`！** |
+
+---
+
+## 二、安装与根部唯一必做配置
+
+```bash
+npx expo install react-native-reanimated react-native-gesture-handler
+```
+
+然后记住一条铁律：**全应用最外层（`app/_layout.tsx`）必须包一层 `<GestureHandlerRootView style={{ flex: 1 }}>`**，否则 Android 上所有手势（特别是 Modal 内部的手势）都会静默失效！
+
+```tsx title="app/_layout.tsx（根部手势容器包裹）"
+import { GestureHandlerRootView } from "react-native-gesture-handler";
+
+export default function RootLayout() {
+  return (
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      {/* SafeAreaProvider / AuthProvider / AppQueryProvider / Stack ... */}
+    </GestureHandlerRootView>
+  );
+}
+```
+
+> [!TIP]
+> 在现代 Expo（SDK 52+）中，`babel-preset-expo` 已自动识别并接入 `react-native-reanimated/plugin`。如果你自定义了 `babel.config.js`，务必确认 `'react-native-reanimated/plugin'` 位于 `plugins` 数组的**最后一项**，改完后执行 `npx expo start --clear`。
+
+---
+
+## 三、配套功能例子实战 1：列表项左滑归档 / 删除（攻克手势冲突）
+
+移动端左滑删除最大的技术难点不是平移本身，而是**手势冲突仲裁**：
+- 手指**左右横划**：应该触发当前行的左滑抽屉，同时锁住外层 `FlatList` 不让它上下乱晃；
+- 手指**上下竖划**：应该立刻把控制权交还给 `FlatList` 正常滚动，绝不能把列表卡死！
+
+秘诀在于给 `Gesture.Pan()` 加上这两行黄金阈值：
+- **`.activeOffsetX([-14, 14])`**：横向移动超过 `14dp` 才激活左滑；
+- **`.failOffsetY([-10, 10])`**：一旦纵向移动先超过 `10dp`，立即宣告横向手势失败，顺滑把事件交给外层列表滚动！
+
+```tsx title="src/components/SwipeableNoteRow.tsx"
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import Animated, {
+  interpolate,
+  runOnJS,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  withTiming,
+} from "react-native-reanimated";
+
+const ACTION_WIDTH = 88;
+const DELETE_THRESHOLD = -170;
+
+type SwipeableNoteRowProps = {
+  id: string;
+  title: string;
+  excerpt: string;
+  tag: string;
+  onArchive: (id: string) => void;
+};
+
+export function SwipeableNoteRow({
+  id,
+  title,
+  excerpt,
+  tag,
+  onArchive,
+}: SwipeableNoteRowProps) {
+  const translateX = useSharedValue(0);
+  const startX = useSharedValue(0);
+  const rowHeight = useSharedValue(88);
+  const rowOpacity = useSharedValue(1);
+
+  const triggerArchive = () => {
+    onArchive(id);
+  };
+
+  const panGesture = Gesture.Pan()
+    // 黄金防冲突配置：横向 14dp 激活，纵向 10dp 立刻让权给外层 FlatList
+    .activeOffsetX([-14, 14])
+    .failOffsetY([-10, 10])
+    .onStart(() => {
+      startX.value = translateX.value;
+    })
+    .onUpdate((e) => {
+      const next = startX.value + e.translationX;
+      // 禁止向右拖出边界，向左最多允许拉到 -210dp（带越界阻力）
+      translateX.value = Math.max(-210, Math.min(0, next));
+    })
+    .onEnd((e) => {
+      // 猛向左划超过阈值，直接飞出并收起行高，动画完毕切回 JS 通知删除
+      if (translateX.value < DELETE_THRESHOLD || e.velocityX < -900) {
+        translateX.value = withTiming(-360, { duration: 180 });
+        rowOpacity.value = withTiming(0, { duration: 180 });
+        rowHeight.value = withTiming(0, { duration: 200 }, (finished) => {
+          if (finished) runOnJS(triggerArchive)();
+        });
+        return;
+      }
+
+      // 超过一半按钮宽度则吸附停在展开态，否则弹簧回弹关闭
+      const shouldOpen = translateX.value < -ACTION_WIDTH / 2;
+      translateX.value = withSpring(shouldOpen ? -ACTION_WIDTH : 0, {
+        damping: 18,
+        stiffness: 220,
+        velocity: e.velocityX,
+      });
+    });
+
+  const cardAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: translateX.value }],
+  }));
+
+  const actionAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(translateX.value, [0, -ACTION_WIDTH], [0.25, 1]),
+    transform: [
+      {
+        scale: interpolate(
+          translateX.value,
+          [0, -ACTION_WIDTH, DELETE_THRESHOLD],
+          [0.85, 1, 1.12],
+        ),
+      },
+    ],
+  }));
+
+  const containerStyle = useAnimatedStyle(() => ({
+    height: rowHeight.value,
+    opacity: rowOpacity.value,
+    marginBottom: rowHeight.value > 4 ? 10 : 0,
+  }));
+
+  return (
+    <Animated.View style={[styles.outer, containerStyle]}>
+      {/* 底层红色归档动作区 */}
+      <View style={styles.backdrop}>
+        <Pressable
+          onPress={() => {
+            rowOpacity.value = withTiming(0, { duration: 160 });
+            rowHeight.value = withTiming(0, { duration: 180 }, (done) => {
+              if (done) runOnJS(triggerArchive)();
+            });
+          }}
+          style={styles.actionBtn}
+        >
+          <Animated.Text style={[styles.actionText, actionAnimatedStyle]}>
+            归档
+          </Animated.Text>
+        </Pressable>
+      </View>
+
+      {/* 上层可左滑卡片 */}
+      <GestureDetector gesture={panGesture}>
+        <Animated.View style={[styles.card, cardAnimatedStyle]}>
+          <View style={styles.rowHeader}>
+            <Text style={styles.tag}>#{tag}</Text>
+            <Text style={styles.hint}>← 左滑归档</Text>
+          </View>
+          <Text numberOfLines={1} style={styles.title}>
+            {title}
+          </Text>
+          <Text numberOfLines={1} style={styles.excerpt}>
+            {excerpt}
+          </Text>
+        </Animated.View>
+      </GestureDetector>
+    </Animated.View>
+  );
+}
+
+const styles = StyleSheet.create({
+  outer: {
+    marginHorizontal: 16,
+    borderRadius: 16,
+    overflow: "hidden",
+  },
+  backdrop: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "#EF4444",
+    alignItems: "flex-end",
+    justifyContent: "center",
+  },
+  actionBtn: {
+    width: ACTION_WIDTH,
+    height: "100%",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  actionText: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "800",
+  },
+  card: {
+    height: 88,
+    backgroundColor: "#FFFFFF",
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "#E2E8F0",
+    justifyContent: "center",
+  },
+  rowHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    marginBottom: 4,
+  },
+  tag: { fontSize: 11, fontWeight: "700", color: "#2563EB" },
+  hint: { fontSize: 11, color: "#94A3B8" },
+  title: { fontSize: 15, fontWeight: "700", color: "#0F172A" },
+  excerpt: { fontSize: 12, color: "#64748B", marginTop: 3 },
+});
+```
+
+---
+
+## 四、配套功能例子实战 2：三档惯性吸附底部抽屉（Bottom Sheet）
+
+高德地图、小红书评论区、Apple Music 的底部抽屉之所以手感极佳，核心秘诀在于**投射松手惯性（Projected Position）**：
+哪怕手指只轻轻往下拨了 `30dp`，只要松手瞬间向下的速度 `velocityY` 够快（比如 `> 600`），抽屉就应该顺着惯性直接吸到下一档，而不是傻傻弹回原位！
+
+```tsx title="src/components/DraggableBottomSheet.tsx"
+import { type ReactNode, useEffect } from "react";
+import {
+  Pressable,
+  StyleSheet,
+  useWindowDimensions,
+  View,
+} from "react-native";
+import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import Animated, {
+  Extrapolation,
+  interpolate,
+  runOnJS,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+} from "react-native-reanimated";
+
+type DraggableBottomSheetProps = {
+  open: boolean;
+  onClose: () => void;
+  children: ReactNode;
+};
+
+export function DraggableBottomSheet({
+  open,
+  onClose,
+  children,
+}: DraggableBottomSheetProps) {
+  const { height: screenH } = useWindowDimensions();
+
+  // 三档目标 Y（相对屏幕底部的偏移：0 表示全隐藏，负值表示向上伸出）
+  const SNAP_CLOSED = 0;
+  const SNAP_HALF = -Math.round(screenH * 0.45);
+  const SNAP_FULL = -Math.round(screenH * 0.82);
+
+  const translateY = useSharedValue(SNAP_CLOSED);
+  const contextY = useSharedValue(SNAP_CLOSED);
+
+  useEffect(() => {
+    translateY.value = withSpring(open ? SNAP_HALF : SNAP_CLOSED, {
+      damping: 22,
+      stiffness: 240,
+    });
+  }, [open, SNAP_HALF, translateY]);
+
+  const pan = Gesture.Pan()
+    .onStart(() => {
+      contextY.value = translateY.value;
+    })
+    .onUpdate((e) => {
+      const next = contextY.value + e.translationY;
+      // 向上越过最高档时加入橡皮筋阻尼，向下不超过关闭位
+      if (next < SNAP_FULL) {
+        translateY.value = SNAP_FULL + (next - SNAP_FULL) * 0.25;
+      } else {
+        translateY.value = Math.min(SNAP_CLOSED, next);
+      }
+    })
+    .onEnd((e) => {
+      // 核心手感秘诀：结合松手速度预测 180ms 后的目标落点
+      const projected = translateY.value + e.velocityY * 0.18;
+      const points = [SNAP_FULL, SNAP_HALF, SNAP_CLOSED];
+      let nearest = SNAP_HALF;
+      let minDist = Number.POSITIVE_INFINITY;
+
+      for (const p of points) {
+        const d = Math.abs(projected - p);
+        if (d < minDist) {
+          minDist = d;
+          nearest = p;
+        }
+      }
+
+      translateY.value = withSpring(nearest, {
+        damping: 22,
+        stiffness: 240,
+        velocity: e.velocityY,
+      });
+
+      if (nearest === SNAP_CLOSED) {
+        runOnJS(onClose)();
+      }
+    });
+
+  const sheetStyle = useAnimatedStyle(() => ({
+    transform: [{ translateY: translateY.value }],
+  }));
+
+  const backdropStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(
+      translateY.value,
+      [SNAP_CLOSED, SNAP_HALF],
+      [0, 0.45],
+      Extrapolation.CLAMP,
+    ),
+  }));
+
+  return (
+    <View
+      pointerEvents={open ? "box-none" : "none"}
+      style={StyleSheet.absoluteFill}
+    >
+      {/* 随抽屉高度实时渐变的半透明黑色遮罩 */}
+      <Animated.View style={[styles.backdrop, backdropStyle]}>
+        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
+      </Animated.View>
+
+      <GestureDetector gesture={pan}>
+        <Animated.View
+          style={[
+            styles.sheet,
+            { top: screenH, height: Math.round(screenH * 0.86) },
+            sheetStyle,
+          ]}
+        >
+          <View style={styles.handleBar} />
+          <View style={styles.content}>{children}</View>
+        </Animated.View>
+      </GestureDetector>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  backdrop: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "#000000",
+  },
+  sheet: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    backgroundColor: "#FFFFFF",
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingTop: 10,
+    shadowColor: "#000",
+    shadowOpacity: 0.16,
+    shadowRadius: 16,
+    elevation: 14,
+  },
+  handleBar: {
+    alignSelf: "center",
+    width: 40,
+    height: 5,
+    borderRadius: 999,
+    backgroundColor: "#CBD5E1",
+    marginBottom: 12,
+  },
+  content: {
+    flex: 1,
+    paddingHorizontal: 18,
+  },
+});
+```
+
+---
+
+## 五、配套功能例子实战 3：下拉放大头图 + 吸顶导航栏渐变
+
+在个人中心或随记专栏页中，向下拖拽时顶部封面图弹性放大、向上滚动时顶部导航栏渐变显现——用 `useAnimatedScrollHandler` 全程在 UI 线程读取 `event.contentOffset.y`，绝不触发一次 JS 重渲染：
+
+```tsx title="src/components/ParallaxHeaderDemo.tsx"
+import { StyleSheet, Text, View } from "react-native";
+import Animated, {
+  Extrapolation,
+  interpolate,
+  useAnimatedScrollHandler,
+  useAnimatedStyle,
+  useSharedValue,
+} from "react-native-reanimated";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+const HEADER_HEIGHT = 220;
+
+export function ParallaxHeaderDemo() {
+  const insets = useSafeAreaInsets();
+  const scrollY = useSharedValue(0);
+
+  const onScroll = useAnimatedScrollHandler({
+    onScroll: (event) => {
+      scrollY.value = event.contentOffset.y;
+    },
+  });
+
+  // 下拉（scrollY < 0）弹性放大；上滑产生视差位移
+  const heroStyle = useAnimatedStyle(() => {
+    const scale = interpolate(
+      scrollY.value,
+      [-120, 0],
+      [1.45, 1],
+      Extrapolation.CLAMP,
+    );
+    const translateY = interpolate(
+      scrollY.value,
+      [-120, 0, HEADER_HEIGHT],
+      [-60, 0, -HEADER_HEIGHT * 0.45],
+      Extrapolation.CLAMP,
+    );
+    return { transform: [{ translateY }, { scale }] };
+  });
+
+  // 上滑超过 110dp 时顶部吸顶导航栏平滑渐显
+  const stickyBarStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(
+      scrollY.value,
+      [90, 155],
+      [0, 1],
+      Extrapolation.CLAMP,
+    ),
+  }));
+
+  return (
+    <View style={styles.root}>
+      {/* 吸顶渐变导航栏 */}
+      <Animated.View
+        style={[
+          styles.stickyBar,
+          { paddingTop: insets.top + 10 },
+          stickyBarStyle,
+        ]}
+      >
+        <Text style={styles.stickyTitle}>拾刻 · 个人成长档案</Text>
+      </Animated.View>
+
+      <Animated.ScrollView
+        onScroll={onScroll}
+        scrollEventThrottle={16}
+        showsVerticalScrollIndicator={false}
+      >
+        <Animated.Image
+          source={{
+            uri: "https://images.unsplash.com/photo-1506744038136-46273834b3fb?w=900&q=80",
+          }}
+          style={[styles.hero, heroStyle]}
+          resizeMode="cover"
+        />
+
+        <View style={styles.body}>
+          <Text style={styles.heading}>下滑拉伸头图 · 上滑看导航栏渐显</Text>
+          {Array.from({ length: 16 }, (_, i) => (
+            <View key={i} style={styles.block}>
+              <Text style={styles.blockText}>
+                UI 线程视差演示区块 #{i + 1}（滚动全程 0 次 React 重渲染）
+              </Text>
+            </View>
+          ))}
+        </View>
+      </Animated.ScrollView>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: "#F8FAFC" },
+  stickyBar: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 10,
+    paddingBottom: 12,
+    paddingHorizontal: 16,
+    backgroundColor: "#FFFFFF",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "#E2E8F0",
+  },
+  stickyTitle: { fontSize: 16, fontWeight: "800", color: "#0F172A" },
+  hero: { width: "100%", height: HEADER_HEIGHT },
+  body: {
+    backgroundColor: "#F8FAFC",
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    marginTop: -20,
+    padding: 18,
+    gap: 10,
+  },
+  heading: { fontSize: 18, fontWeight: "800", color: "#0F172A", marginBottom: 6 },
+  block: {
+    backgroundColor: "#FFFFFF",
+    padding: 16,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "#E2E8F0",
+  },
+  blockText: { fontSize: 13, color: "#475569" },
+});
+```
+
+---
+
+## 六、必做「反例踩坑实验」
+
+1. **JS 线程卡死压力实验（最震撼的 Reanimated 体感！）**：
+   - 在底部抽屉页面加一个「卡死 JS 线程 2 秒」按钮：`const end = Date.now() + 2000; while (Date.now() < end) {}`；
+   - 点击按钮后立刻用手指上下狂拖 `DraggableBottomSheet` → **JS 线程已经完全冻死了，但抽屉依然以 60/120fps 死死粘着你的手指流畅滑动！** 一瞬间彻底悟透什么叫 UI 线程动画。
+2. **体验丢失 `.failOffsetY([-10, 10])` 的列表冲突**：
+   - 临时把 `SwipeableNoteRow.tsx` 中的 `.activeOffsetX` 与 `.failOffsetY` 注释掉，放进 `FlatList` 里斜着向上滑 → 列表频繁被横向手势拦截卡住！加回这两行后立刻顺滑如原生。
+3. **验证忘记 `runOnJS` 的红屏提示**：
+   - 在 `onEnd` 里故意直接写 `onArchive(id)` 而不包 `runOnJS` → 亲眼看一次 `Tried to synchronously call a non-worklet function on the UI thread` 报错，以后再也不混 UI/JS 线程边界。
+
+---
+
+## 七、本章验收清单与巩固改造练习
+
+### 过关验收清单
+- [ ] 能向面试官清晰讲清 JS 线程与 UI 线程分离原理、Worklet、SharedValue 和 `runOnJS`。
+- [ ] 左滑归档行放在 `FlatList` 内时，纵向滚动零卡顿、横向左滑跟手、猛滑超阈值流畅收起行高并移除。
+- [ ] 底部抽屉支持半屏/全屏/关闭三档吸附，且对快速轻拨具备惯性响应，遮罩随高度实时渐变。
+- [ ] 个人页头图下拉弹性放大、上滑吸顶导航栏平滑渐显。
+
+### 动手巩固改造
+1. **左滑归档加“3 秒撤销条（Snackbar）”**：归档后不立即永久删除，在底部滑出一条带动画的 `「已归档 · 撤销」` 提示条，3 秒内点撤销把随记带 `FadeInDown` 布局动画插回列表。
+2. **接入列表布局进出场动画**：给卡片加上 Reanimated 内置的 `entering={FadeInDown.duration(260)}` 与 `layout={LinearTransition.springify()}`，体验删除一条随记后下方卡片丝滑自动补位上浮。
+3. **成熟生产库选型补充**：在超复杂项目（如抽屉里还要嵌长列表与键盘输入框）中，记住社区标杆库 `@gorhom/bottom-sheet`（底层正是本章所学的 Reanimated + Gesture Handler），理解原理后用它调参数会极其得心应手。
+
+手感媲美原生之后，还有一个决定 App 能否扛住真实用户千奇百怪手机的关键功课——**双端设计规范差异、平板/折叠屏多形态适配、老人机 200% 大字体防爆版与中英国际化**！下一章 [第 10 章 · 平台差异治理、多屏适配、无障碍与国际化](/blog/posts/react-native-roadmap-10-platform-adaptive-a11y-i18n/)，我们一次性把跨端精雕细琢到位！

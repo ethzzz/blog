@@ -1,0 +1,648 @@
+---
+title: '第 05 章 · 路由与导航体系：Expo Router、堆栈模型与 Deep Link'
+published: 2026-12-31T13:00:00+08:00
+updated: 2026-12-31
+description: '第二篇开篇：彻底厘清移动端「页面压栈不卸载」与 Web 路由的本质差异，将拾刻平滑升级至 Expo Router 文件路由，亲手搭出「4 Tab + 详情堆栈 + 原生模态页 + Deep Link 直达与登录回跳」完整导航骨架。'
+tags: [React Native, Expo Router, React Navigation, 路由, Deep Link, 学习路线]
+category: React Native学习路线
+draft: false
+---
+
+> **教材学习卡 · 第二篇：导航架构、数据流与本地优先存储（1/4）**
+> - **先修要求**：已完成第一篇（[第 01–04 章](/blog/posts/react-native-roadmap-04-lists-flatlist-flashlist/)），熟悉 React `useEffect`、`useCallback` 与 Context。
+> - **预计学时**：2.5 小时（含真机深链拉起测试）。
+> - **本章目标**：① 彻底吃透移动端「堆栈不卸载」机制与 `useFocusEffect`；② 理解 Expo Router 与底层 React Navigation 的关系并完成平滑升级；③ 搭建生产级 **Tabs + Stack + Modal** 混合导航与鉴权路由守卫；④ 打通 URL Scheme Deep Link，实现外部链接直达某条随记。
+> - **本章功能例子与过关**：搭建 **「拾刻完整四 Tab 导航骨架 + 动态详情页 `/note/[id]` + 原生模态新建页 + 未登录拦截并自动回跳 Deep Link 目标页」**。
+
+---
+
+## 一、先破除最大心智误区：手机跳转页面为什么“不卸载上一页”？
+
+很多 Web 前端写 React Native 导航时，第一周一定会踩一个极隐蔽的坑：**从列表页点进详情页修改了标题，点返回回到列表页，结果列表数据根本没刷新！明明在列表页写了 `useEffect(..., [])` 啊？**
+
+原因在于 Web 路由与移动端原生导航栈的底层模型完全不同：
+
+```text
+【Web 浏览器路由】
+  /notes  ──点击详情──▶  卸载 NotesPage，挂载 NoteDetailPage
+  /detail ──点返回──▶   卸载 NoteDetailPage，重新挂载 NotesPage（useEffect 再次执行）
+
+【移动端 Native Stack（压栈模型）】
+  栈底: [ NotesScreen ]
+           │  router.push('/note/42')
+           ▼
+  栈顶: [ NotesScreen (仍在内存！未卸载！) , NoteDetailScreen ]
+           │  router.back() / 右滑返回
+           ▼
+  栈顶: [ NotesScreen (重新获得焦点，不会触发 mount！) ]
+```
+
+**为什么移动端必须压栈而不卸载？**
+因为用户在 iPhone 上按住屏幕左边缘往右缓慢拖拽返回时，手指滑到一半就能实时看到底下上一页的画面和原来的滚动位置——如果上一页被卸载了，原生手势交互和秒级返回根本无从谈起！
+
+### 由此引出的 2 条黄金法则
+
+1. **想在“每次回到这个页面时”执行逻辑，必须用 `useFocusEffect`（而不是 `useEffect(..., [])`）**；
+2. **如果页面里有轮询定时器、定位监听或视频播放，必须在 `useFocusEffect` 返回的清理函数里暂停**，否则你跳去下一页后，被盖在栈底的页面依然在后台默默烧电和发请求！
+
+### 4 个常用跳转 API 怎么选（别再乱用 `push`）
+
+| 方法 | 栈行为 | 正确使用场景 |
+| --- | --- | --- |
+| `router.push("/note/1")` | 强制往栈顶压入一个新页面（同一路由可重复压入多份） | 从列表进详情、从详情推荐跳另一篇详情 |
+| `router.navigate("/note/1")` | 若目标已在栈中则切过去/回退，否则压入 | Tab 切换、防止连点两次打开两个重复页 |
+| `router.replace("/(tabs)")` | **替换**当前栈顶页面（不留返回记录） | **登录成功进首页、退出登录回登录页**（防点返回键倒退） |
+| `router.back()` / `router.dismiss()` | 弹出栈顶页面或关闭整个 Modal 栈 | 返回上一页、关闭半屏弹窗 |
+
+---
+
+## 二、平滑升级 `pocket-log` 到 Expo Router
+
+在第一篇（第 01–04 章），我们用 `App.tsx` 单入口聚焦掌握了核心 UI。现在进入第二篇，我们给项目装上官方现代路由方案 **Expo Router**。
+
+> [!TIP]
+> **Expo Router 和 React Navigation 是竞争关系吗？**
+> 不是！Expo Router 的 `<Stack>`、`<Tabs>` 底层**完全跑在 React Navigation（原生 `react-native-screens`）之上**。它只是帮你把繁琐的手写路由配置表升级成了像 Next.js 一样的**文件系统路由**，同时天生自带 **URL 深链映射**（每个屏幕自动对应一条可直达的 URL）和完整的 TypeScript 路由类型提示。
+
+### 1. 安装依赖与三处配置
+
+```bash
+npx expo install expo-router expo-linking expo-constants react-native-screens react-native-safe-area-context @expo/vector-icons
+```
+
+1. 修改 `package.json` 的入口字段：
+   ```json title="package.json（关键改动）"
+   {
+     "main": "expo-router/entry"
+   }
+   ```
+2. 修改 `app.json`，配置 App 专属 Deep Link 协议头 `scheme` 与插件：
+   ```json title="app.json（关键改动）"
+   {
+     "expo": {
+       "name": "pocket-log",
+       "slug": "pocket-log",
+       "scheme": "pocketlog",
+       "newArchEnabled": true,
+       "plugins": ["expo-router"]
+     }
+   }
+   ```
+3. 在项目根目录新建 `app/` 文件夹，按下面的结构规划全站路由（注意：**圆括号目录 `(tabs)`、`(auth)` 只用来逻辑分组和共享布局，不会出现在 URL 路径里**）：
+
+```text
+app/
+├── _layout.tsx            # 根布局：SafeAreaProvider + 鉴权守卫 + 根 Stack
+├── (auth)/
+│   └── login.tsx          # 登录页（URL: /login）
+├── (tabs)/
+│   ├── _layout.tsx        # 底部 4 Tab 导航器
+│   ├── index.tsx          # Tab 1：首页灵感墙（URL: /）
+│   ├── timeline.tsx       # Tab 2：千条时间轴（URL: /timeline）
+│   ├── checkin.tsx        # Tab 3：习惯打卡（URL: /checkin）
+│   └── profile.tsx        # Tab 4：我的设置（URL: /profile）
+├── note/
+│   └── [id].tsx           # 动态随记详情页（URL: /note/tl-998）
+└── modal/
+    └── new-note.tsx       # 模态新建页（URL: /modal/new-note，以原生弹窗呈现）
+```
+
+升级完成后，执行 `npx expo start --clear` 让 Metro 切换到 `app/` 文件路由入口（原有根目录 `App.tsx` 可移除或归档，不再作为入口）。
+
+---
+
+## 三、配套功能例子实战：「拾刻四 Tab + 详情页 + 模态页 + Deep Link 登录回跳」
+
+下面我们亲手搭通一整套生产级导航骨架，并实现一个真实业务高频需求：**用户从微信或通知栏点了一条深链 `pocketlog://note/tl-998?highlight=memo`——如果尚未登录，先拦到登录页并记住目标地址；点完登录后，自动精准直达 `tl-998` 随记详情页并高亮关键词！**
+
+### 1. 轻量会话与回跳上下文 `src/context/AuthContext.tsx`
+
+（本章先用内存会话跑通导航守卫与深链回跳逻辑；第 06–07 章我们会无缝替换为真实 JWT 并发刷新锁 + SecureStore 持久化。）
+
+```tsx title="src/context/AuthContext.tsx"
+import { createContext, type ReactNode, useContext, useState } from "react";
+
+type AuthUser = {
+  id: string;
+  nickname: string;
+};
+
+type AuthContextValue = {
+  user: AuthUser | null;
+  pendingRedirect: string | null;
+  setPendingRedirect: (path: string | null) => void;
+  signIn: (nickname: string) => void;
+  signOut: () => void;
+};
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [pendingRedirect, setPendingRedirect] = useState<string | null>(null);
+
+  const signIn = (nickname: string) => {
+    setUser({ id: "u-demo-1", nickname: nickname.trim() || "拾刻旅人" });
+  };
+
+  const signOut = () => {
+    setUser(null);
+  };
+
+  return (
+    <AuthContext.Provider
+      value={{ user, pendingRedirect, setPendingRedirect, signIn, signOut }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error("useAuth 必须在 AuthProvider 内部使用");
+  return ctx;
+}
+```
+
+### 2. 根布局、堆栈编排与鉴权深链守卫 `app/_layout.tsx`
+
+重点留意两处工程设计：
+1. 用 `useSegments()` + `usePathname()` 监听当前所在路由组：未登录且不在 `(auth)` 组时，先把用户原本想访问的路径（如 `/note/tl-998`）暂存到 `pendingRedirect`，再用 **`router.replace("/login")`** 拦截；
+2. 登录态变更为有效用户后，若存在 `pendingRedirect`，优先 `router.replace(target)` 直达原深链目标！
+
+```tsx title="app/_layout.tsx"
+import { Stack, usePathname, useRouter, useSegments } from "expo-router";
+import { StatusBar } from "expo-status-bar";
+import { useEffect } from "react";
+import { SafeAreaProvider } from "react-native-safe-area-context";
+import { AuthProvider, useAuth } from "../src/context/AuthContext";
+
+function RootNavigator() {
+  const { user, pendingRedirect, setPendingRedirect } = useAuth();
+  const segments = useSegments();
+  const pathname = usePathname();
+  const router = useRouter();
+
+  useEffect(() => {
+    const inAuthGroup = segments[0] === "(auth)";
+
+    if (!user && !inAuthGroup) {
+      // 记住用户从外部 Deep Link 原本想去的页面，登录后自动回跳
+      if (pathname && pathname !== "/" && pathname !== "/login") {
+        setPendingRedirect(pathname);
+      }
+      router.replace("/login");
+      return;
+    }
+
+    if (user && inAuthGroup) {
+      if (pendingRedirect) {
+        const target = pendingRedirect;
+        setPendingRedirect(null);
+        router.replace(target as never);
+      } else {
+        router.replace("/(tabs)");
+      }
+    }
+  }, [user, segments, pathname, pendingRedirect, router, setPendingRedirect]);
+
+  return (
+    <Stack
+      screenOptions={{
+        headerBackTitle: "返回",
+        headerTintColor: "#2563EB",
+        headerTitleStyle: { fontWeight: "700" },
+      }}
+    >
+      {/* 底部四 Tab 主框架：隐藏外层 Stack 标题栏，由各 Tab 自行管理 */}
+      <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+
+      {/* 登录页：禁止手势右滑离开 */}
+      <Stack.Screen
+        name="(auth)/login"
+        options={{ headerShown: false, gestureEnabled: false }}
+      />
+
+      {/* 随记详情页：推入根 Stack，自动盖住底部 TabBar！ */}
+      <Stack.Screen
+        name="note/[id]"
+        options={{ title: "随记详情" }}
+      />
+
+      {/* 模态新建页：原生从底部弹出卡片 */}
+      <Stack.Screen
+        name="modal/new-note"
+        options={{
+          presentation: "modal",
+          title: "新建随记",
+        }}
+      />
+    </Stack>
+  );
+}
+
+export default function RootLayout() {
+  return (
+    <SafeAreaProvider>
+      <AuthProvider>
+        <StatusBar style="dark" />
+        <RootNavigator />
+      </AuthProvider>
+    </SafeAreaProvider>
+  );
+}
+```
+
+> [!NOTE]
+> **新手最常问：为什么详情页 `note/[id].tsx` 放在 `app/` 根目录下，而不是放在 `app/(tabs)/` 里面？**
+> 因为微信、小红书、拾刻这类主流 App 进入二级详情页时，**底部 TabBar 应该自然隐藏**！把详情页放在根 `Stack` 里（与 `(tabs)` 平级），`push` 进详情页时会自动以原生推入动画盖住整个底部 Tab 栏，根本不需要写脆弱的 `tabBarStyle: { display: "none" }` 黑魔法！
+
+### 3. 底部四 Tab 布局 `app/(tabs)/_layout.tsx`
+
+```tsx title="app/(tabs)/_layout.tsx"
+import { Ionicons } from "@expo/vector-icons";
+import { Tabs } from "expo-router";
+import { Platform, StyleSheet } from "react-native";
+
+export default function TabsLayout() {
+  return (
+    <Tabs
+      screenOptions={{
+        headerShown: false,
+        tabBarActiveTintColor: "#2563EB",
+        tabBarInactiveTintColor: "#64748B",
+        tabBarStyle: {
+          borderTopWidth: StyleSheet.hairlineWidth,
+          borderTopColor: "#E2E8F0",
+          backgroundColor: "#FFFFFF",
+          height: Platform.OS === "ios" ? 84 : 62,
+          paddingBottom: Platform.OS === "ios" ? 26 : 8,
+          paddingTop: 6,
+        },
+        tabBarLabelStyle: {
+          fontSize: 11,
+          fontWeight: "600",
+        },
+      }}
+    >
+      <Tabs.Screen
+        name="index"
+        options={{
+          title: "灵感",
+          tabBarIcon: ({ color, focused }) => (
+            <Ionicons
+              name={focused ? "sparkles" : "sparkles-outline"}
+              size={22}
+              color={color}
+            />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="timeline"
+        options={{
+          title: "时间轴",
+          tabBarBadge: 3, // 原生小红点角标示例
+          tabBarIcon: ({ color, focused }) => (
+            <Ionicons
+              name={focused ? "list-circle" : "list-circle-outline"}
+              size={22}
+              color={color}
+            />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="checkin"
+        options={{
+          title: "打卡",
+          tabBarIcon: ({ color, focused }) => (
+            <Ionicons
+              name={focused ? "checkmark-circle" : "checkmark-circle-outline"}
+              size={22}
+              color={color}
+            />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="profile"
+        options={{
+          title: "我的",
+          tabBarIcon: ({ color, focused }) => (
+            <Ionicons
+              name={focused ? "person" : "person-outline"}
+              size={22}
+              color={color}
+            />
+          ),
+        }}
+      />
+    </Tabs>
+  );
+}
+```
+
+### 4. 动态详情页 `app/note/[id].tsx`（参数接收 + 动态标题 + `useFocusEffect`）
+
+```tsx title="app/note/[id].tsx"
+import {
+  Stack,
+  useFocusEffect,
+  useLocalSearchParams,
+  useRouter,
+} from "expo-router";
+import { useCallback, useState } from "react";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ALL_TIMELINE_NOTES } from "../../src/features/timeline/mockTimelineData";
+
+export default function NoteDetailScreen() {
+  const { id, highlight } = useLocalSearchParams<{
+    id: string;
+    highlight?: string;
+  }>();
+  const router = useRouter();
+  const [focusCount, setFocusCount] = useState(0);
+
+  const note = ALL_TIMELINE_NOTES.find((item) => item.id === id);
+
+  // 演示：即使被盖在栈下再返回，每次聚焦都会精确触发一次
+  useFocusEffect(
+    useCallback(() => {
+      setFocusCount((prev) => prev + 1);
+      return () => {
+        // 页面失焦时的清理入口（暂停轮询 / 音频 / 埋点计时结束）
+      };
+    }, []),
+  );
+
+  if (!note) {
+    return (
+      <View style={styles.centerBox}>
+        <Stack.Screen options={{ title: "随记不存在" }} />
+        <Text style={styles.emptyTitle}>找不到编号为 {id} 的随记</Text>
+        <Pressable
+          onPress={() => router.replace("/(tabs)")}
+          style={styles.backBtn}
+        >
+          <Text style={styles.backBtnText}>返回拾刻首页</Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  return (
+    <ScrollView style={styles.root} contentContainerStyle={styles.content}>
+      {/* 动态修改顶部原生导航栏标题与右侧按钮 */}
+      <Stack.Screen
+        options={{
+          title: `#${note.tag} · 随记详情`,
+          headerRight: () => (
+            <Pressable
+              onPress={() => router.push("/modal/new-note")}
+              hitSlop={10}
+            >
+              <Text style={styles.headerAction}>再记一条</Text>
+            </Pressable>
+          ),
+        }}
+      />
+
+      {highlight ? (
+        <View style={styles.deepLinkBanner}>
+          <Text style={styles.deepLinkText}>
+            🔗 Deep Link 直达成功 · 携带高亮参数：{highlight}
+          </Text>
+        </View>
+      ) : null}
+
+      <View style={styles.metaRow}>
+        <View style={styles.tagPill}>
+          <Text style={styles.tagText}>#{note.tag}</Text>
+        </View>
+        <Text style={styles.metaText}>
+          {note.dayBucket} · {note.timeText}
+        </Text>
+      </View>
+
+      <Text style={styles.title}>{note.title}</Text>
+      <Text style={styles.body}>{note.content}</Text>
+
+      <View style={styles.focusCard}>
+        <Text style={styles.focusTitle}>堆栈聚焦探针（useFocusEffect）</Text>
+        <Text style={styles.focusDesc}>
+          当前页面已获得焦点 {focusCount} 次。点右上角「再记一条」弹出模态页再关闭，观察这个数字是否 +1。
+        </Text>
+      </View>
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: "#F8FAFC" },
+  content: { padding: 20 },
+  centerBox: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 24,
+  },
+  emptyTitle: { fontSize: 16, fontWeight: "700", color: "#0F172A" },
+  backBtn: {
+    marginTop: 16,
+    backgroundColor: "#2563EB",
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 10,
+  },
+  backBtnText: { color: "#FFFFFF", fontWeight: "700" },
+  headerAction: { color: "#2563EB", fontSize: 15, fontWeight: "600" },
+  deepLinkBanner: {
+    backgroundColor: "#EFF6FF",
+    borderColor: "#BFDBFE",
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 16,
+  },
+  deepLinkText: { color: "#1D4ED8", fontSize: 13, fontWeight: "600" },
+  metaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    marginBottom: 12,
+  },
+  tagPill: {
+    backgroundColor: "#DBEAFE",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  tagText: { color: "#1D4ED8", fontSize: 12, fontWeight: "700" },
+  metaText: { fontSize: 12, color: "#64748B" },
+  title: { fontSize: 22, fontWeight: "800", color: "#0F172A", lineHeight: 30 },
+  body: { fontSize: 15, color: "#334155", lineHeight: 24, marginTop: 14 },
+  focusCard: {
+    marginTop: 28,
+    padding: 16,
+    borderRadius: 14,
+    backgroundColor: "#FFFFFF",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "#E2E8F0",
+  },
+  focusTitle: { fontSize: 13, fontWeight: "700", color: "#0F172A" },
+  focusDesc: { fontSize: 12, color: "#64748B", marginTop: 6, lineHeight: 18 },
+});
+```
+
+### 5. 登录页与四个 Tab 页面快速装配
+
+新建 `app/(auth)/login.tsx`、`app/(tabs)/index.tsx`、`app/(tabs)/timeline.tsx`、`app/(tabs)/checkin.tsx`、`app/(tabs)/profile.tsx` 和 `app/modal/new-note.tsx`：
+
+```tsx title="app/(auth)/login.tsx"
+import { useState } from "react";
+import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { useAuth } from "../../src/context/AuthContext";
+
+export default function LoginScreen() {
+  const { signIn, pendingRedirect } = useAuth();
+  const [nickname, setNickname] = useState("Ethan");
+
+  return (
+    <View style={styles.root}>
+      <Text style={styles.brand}>拾刻 PocketLog</Text>
+      <Text style={styles.sub}>登录后同步你的随记与专注习惯</Text>
+
+      {pendingRedirect ? (
+        <View style={styles.redirectTip}>
+          <Text style={styles.redirectTipText}>
+            登录后将自动前往：{pendingRedirect}
+          </Text>
+        </View>
+      ) : null}
+
+      <TextInput
+        value={nickname}
+        onChangeText={setNickname}
+        placeholder="输入你的昵称"
+        style={styles.input}
+      />
+
+      <Pressable
+        onPress={() => signIn(nickname)}
+        style={({ pressed }) => [styles.btn, pressed && { opacity: 0.85 }]}
+      >
+        <Text style={styles.btnText}>立即进入拾刻</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    justifyContent: "center",
+    padding: 24,
+    backgroundColor: "#F8FAFC",
+  },
+  brand: { fontSize: 30, fontWeight: "800", color: "#0F172A" },
+  sub: { fontSize: 14, color: "#64748B", marginTop: 6, marginBottom: 24 },
+  redirectTip: {
+    backgroundColor: "#FEF3C7",
+    borderRadius: 10,
+    padding: 10,
+    marginBottom: 14,
+  },
+  redirectTipText: { color: "#92400E", fontSize: 12, fontWeight: "600" },
+  input: {
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    fontSize: 15,
+    marginBottom: 16,
+  },
+  btn: {
+    backgroundColor: "#2563EB",
+    paddingVertical: 14,
+    borderRadius: 12,
+    alignItems: "center",
+  },
+  btnText: { color: "#FFFFFF", fontSize: 15, fontWeight: "700" },
+});
+```
+
+在 `app/(tabs)/index.tsx` 中，你可以把第 02 章的卡片点击事件从 `Alert.alert` 升级为真正的页面跳转：
+
+```tsx title="app/(tabs)/index.tsx（核心跳转片段）"
+import { useRouter } from "expo-router";
+// ...
+const router = useRouter();
+
+// 点击随记卡片直接推入详情页
+const handleOpenNote = (noteId: string) => {
+  router.push({
+    pathname: "/note/[id]",
+    params: { id: noteId },
+  });
+};
+
+// 点击悬浮新建按钮弹出原生 Modal 路由
+const handleOpenCreate = () => {
+  router.push("/modal/new-note");
+};
+```
+
+其他 Tab 页直接复用第一篇写好的组件：`checkin.tsx` 挂载第 01 章的 `<DailyCheckInCard />`，`timeline.tsx` 挂载第 04 章的 `<TimelineFeedScreen />`，`profile.tsx` 放当前登录昵称与「退出登录（调用 `signOut()` 自动回到登录页）」按钮。
+
+---
+
+## 四、真机实测 Deep Link：一行命令把 App 从外部拉起到指定页面
+
+配好 `scheme: "pocketlog"` 后，无需写任何额外 URL 解析代码，Expo Router 自动把路径映射到对应页面！
+
+- **在模拟器上测试（Development Build）**：
+  ```bash
+  # iOS 模拟器直达第 998 号随记，并附带 highlight 查询参数
+  npx uri-scheme open "pocketlog://note/tl-998?highlight=memo" --ios
+
+  # Android 模拟器直达
+  npx uri-scheme open "pocketlog://note/tl-998?highlight=memo" --android
+  ```
+- **在 Expo Go 真机上测试**：
+  打开手机系统浏览器（Safari / Chrome），在地址栏直接输入 Expo 终端显示的局域网前缀拼接路径：
+  `exp://<你的电脑局域网IP>:8081/--/note/tl-998?highlight=memo`
+  点前往，系统立刻弹出「在 Expo Go 中打开」，松手瞬间直达详情页！（如果此时尚未登录，会先落到登录页并显示黄色提示条「登录后将自动前往：/note/tl-998」，点登录瞬间精准跳入！）
+
+> [!TIP]
+> **自定义 Scheme（`pocketlog://`）和线上通用链接（`https://...`）的区别**：
+> 自定义 Scheme 开发测试极快，但在微信或未安装 App 的浏览器里会被拦截。上线前（第 15 章）我们会在服务器根目录放 `apple-app-site-association`（iOS Universal Links）和 `assetlinks.json`（Android App Links），把普通 HTTPS 网址无缝升级为系统级深链，用户装了 App 就直接唤起、没装就顺滑打开网页。
+
+---
+
+## 五、必做「反例踩坑实验」
+
+1. **体验登录页用 `push` 替代 `replace` 的事故**：
+   把 `app/_layout.tsx` 里的 `router.replace("/(tabs)")` 临时改成 `router.push("/(tabs)")`。登录成功后，在 iPhone 上从左边缘向右滑动（或在 Android 上按系统返回键）→ 你竟然一滑回到了登录页！**记住：认证流转（登录/登出/引导页结束）一律用 `replace`。**
+2. **亲眼验证 `useFocusEffect` vs `useEffect`**：
+   进到 `note/tl-998` 详情页，记住页面上的“已获得焦点 1 次”。点右上角「再记一条」弹出模态页，再把模态页关掉 → 数字精准跳到 `2`！如果换成 `useEffect(..., [])`，这个数字永远卡在 `1`。
+
+---
+
+## 六、本章验收清单与巩固改造练习
+
+### 过关验收清单
+- [ ] `pocket-log` 已切换至 Expo Router 文件路由，底部 4 个 Tab 自由切换且保留各自滚动位置。
+- [ ] 点击列表卡片推入 `/note/[id]` 详情页时底部 TabBar 自动隐藏，支持 iOS 原生边缘右滑与 Android 硬件返回键。
+- [ ] 在未登录状态下通过 Deep Link 打开 `/note/tl-998`，会被拦到登录页并在登录成功后自动回跳到该详情页。
+- [ ] 退出登录后无法通过返回手势退回首页。
+
+### 动手巩固改造
+1. **给 `timeline.tsx` 接通详情页**：修改第 04 章 `TimelineNoteRow`，给整张卡片包一层 `<Pressable>`（避开右上角收藏星星和展开按钮），点击后用 `router.push({ pathname: "/note/[id]", params: { id: item.id } })` 直达真实详情页。
+2. **为 TabBar 加上动态未打卡红点**：当第 01 章的「今日专注」尚未打卡时，`打卡` Tab 上显示红点角标 `tabBarBadge: "1"`，打卡后自动消失（预告：如果觉得跨 Tab 共享状态用 Context 写起来太繁琐，第 06 章的 Zustand 就是专治这个的！）。
+3. **404 兜底路由**：在 `app/` 根目录新建 `+not-found.tsx`，故意打开一条不存在的 Deep Link（如 `pocketlog://unknown/page`），展示友好的兜底页面并一键回到首页。
+
+骨架搭稳了，但现在的随记数据还在本地假数组里，跨 Tab 共享状态也还没解耦。下一章 [第 06 章 · 状态分层与网络请求：Zustand、TanStack Query 与鉴权闭环](/blog/posts/react-native-roadmap-06-state-network-auth/)，我们把服务端数据流、0ms 乐观更新和并发 401 Token 无感刷新锁全部建起来！

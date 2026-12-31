@@ -1,0 +1,322 @@
+---
+title: '第 15 章 · 构建、热更新与双端上架全流程（Prebuild、EAS、OTA 与审核避坑）'
+published: 2026-12-31T23:00:00+08:00
+updated: 2026-12-31
+description: '第五篇交付发布章：掌握 CNG Prebuild 与三环境同机共存配置（app.config.ts）、iOS/Android 签名保命红线、EAS Build 与本地离线打包、OTA 热更新 runtimeVersion 与合规红线，以及双端提审避坑清单。'
+tags: [React Native, EAS Build, OTA热更新, App Store, Google Play, 上架发布]
+category: React Native学习路线
+draft: false
+---
+
+> **教材学习卡 · 第五篇：测试体系、工程发布与毕业实战（2/3）**
+> - **先修要求**：已完成 [第 14 章](/blog/posts/react-native-roadmap-14-testing-crash-monitoring/)，理解原生配置与版本号概念。
+> - **预计学时**：2.5 小时。
+> - **本章目标**：① 用 `app.config.ts` 实现 `development` / `preview` / `production` **三环境同机共存**（互不覆盖包名与数据）；② 彻底搞懂 iOS 证书/描述文件与 Android Keystore 签名体系及密钥防丢红线；③ 掌握 **EAS Build 云端构建** 与 **本地离线原生构建（Gradle/Xcode）** 两条出包路径；④ 掌握 **OTA 热更新（`expo-updates`）** 的 `runtimeVersion` 防闪退隔离、静默更新与苹果审核红线；⑤ 掌握 App Store & Google Play 提审避坑 TOP 10。
+> - **本章功能例子与过关**：配齐「拾刻」完整的 **`app.config.ts` 三环境配置 + `eas.json` 发布流水线 + 启动期安全 OTA 更新 Hook（`useOtaUpdater.ts`）+ 提审自检清单**。
+
+---
+
+## 一、多环境同机共存：把 `app.json` 升级为动态 `app.config.ts`
+
+团队进入测试阶段，测试同学和产品经理最常见的吐槽是：“我刚装了测试版，正式版就被覆盖掉了！而且分不清桌面上两个图标哪个连测试库、哪个连线上库！”
+
+**生产级标配做法**：用动态的 **`app.config.ts`** 替换静态 `app.json`，根据环境变量 `APP_VARIANT` 动态生成不同的 **包名（Bundle ID / Package Name）、桌面名称、图标与接口地址**——让三个环境像三个独立 App 一样和平共存在同一部手机上：
+
+```ts title="app.config.ts"
+import type { ConfigContext, ExpoConfig } from "expo/config";
+
+type AppVariant = "development" | "preview" | "production";
+
+const VARIANT = (process.env.APP_VARIANT ?? "development") as AppVariant;
+
+const VARIANT_META: Record<
+  AppVariant,
+  { name: string; idSuffix: string; apiBase: string }
+> = {
+  development: {
+    name: "拾刻 Dev",
+    idSuffix: ".dev",
+    apiBase: "http://10.0.2.2:8001",
+  },
+  preview: {
+    name: "拾刻 Preview",
+    idSuffix: ".preview",
+    apiBase: "https://staging.haolo.cloud/api",
+  },
+  production: {
+    name: "拾刻 PocketLog",
+    idSuffix: "",
+    apiBase: "https://haolo.cloud/api",
+  },
+};
+
+export default ({ config }: ConfigContext): ExpoConfig => {
+  const meta = VARIANT_META[VARIANT] ?? VARIANT_META.development;
+  const bundleId = `cloud.haolo.pocketlog${meta.idSuffix}`;
+
+  return {
+    ...config,
+    name: meta.name,
+    slug: "pocket-log",
+    version: "1.0.0",
+    scheme: VARIANT === "production" ? "pocketlog" : `pocketlog-${VARIANT}`,
+    newArchEnabled: true,
+    orientation: "default",
+
+    // OTA 热更新保命字段：用 appVersion 或 fingerprint 锁死原生二进制兼容边界！
+    runtimeVersion: {
+      policy: "appVersion",
+    },
+
+    ios: {
+      bundleIdentifier: bundleId,
+      supportsTablet: true,
+      infoPlist: {
+        ITSAppUsesNonExemptEncryption: false, // 声明仅用标准 HTTPS，省去每次提审填出口合规问卷
+      },
+    },
+    android: {
+      package: bundleId,
+      softwareKeyboardLayoutMode: "resize",
+      permissions: ["android.permission.VIBRATE"],
+    },
+    extra: {
+      variant: VARIANT,
+      apiBase: process.env.EXPO_PUBLIC_API_BASE ?? meta.apiBase,
+    },
+    plugins: [
+      "expo-router",
+      [
+        "expo-image-picker",
+        {
+          photosPermission: "拾刻需要访问你的相册，以便为随记添加图文配图。",
+          cameraPermission: "拾刻需要使用你的相机，以便现场拍摄灵感配图。",
+        },
+      ],
+      [
+        "expo-location",
+        {
+          locationWhenInUsePermission:
+            "拾刻仅在你主动点击定位按钮时获取当前城市位置，用于标记随记地点。",
+        },
+      ],
+      "expo-notifications",
+    ],
+  };
+};
+```
+
+---
+
+## 二、双端签名体系拆解与密钥防丢红线
+
+很多前端工程师第一次发版最怵的就是“证书、描述文件、Keystore”这几个词。其实本质全都是非对称加密防篡改——记住这张对照表就全通了：
+
+| 维度 | Apple iOS | Google Android |
+| --- | --- | --- |
+| **开发者账号** | Apple Developer Program（\$99/年） | Google Play Console（\$25 一次性） |
+| **打包产物格式** | `.ipa`（上传到 App Store Connect / TestFlight） | **`.aab`**（Android App Bundle，Play 商店强制）或 **`.apk`**（内部直接安装） |
+| **签名核心凭据** | **Distribution Certificate**（代表你是谁）+ **Provisioning Profile**（授权给哪个 Bundle ID / 哪些测试设备） | **Keystore（`.jks` / `.keystore`）**（含 `storePassword`、`keyAlias`、`keyPassword`） |
+| **最高风险红线** | 证书过期只需重签（不影响存量用户升级）；**千万别乱删 App ID** | **Keystore 严禁提交进公开 Git 仓库，且必须加密双备份！** 若未开 Google Play App Signing 或投国内商店，丢了 Keystore 就永远无法覆盖更新老版本 App！ |
+
+---
+
+## 三、双轨构建：EAS Build 云端构建 vs 本地离线原生构建
+
+### 方案 A：EAS Build（团队协作首选，Windows 也能云端打 iOS 正式包）
+
+```bash
+npm install -g eas-cli
+eas login
+eas build:configure
+```
+
+配置完整的 `eas.json`（打通开发包、内测包、正式包与商店自动提交）：
+
+```json title="eas.json"
+{
+  "cli": {
+    "version": ">= 14.0.0",
+    "appVersionSource": "remote"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal",
+      "channel": "development",
+      "env": { "APP_VARIANT": "development" }
+    },
+    "preview": {
+      "distribution": "internal",
+      "channel": "preview",
+      "env": { "APP_VARIANT": "preview" },
+      "android": { "buildType": "apk" }
+    },
+    "production": {
+      "autoIncrement": true,
+      "channel": "production",
+      "env": { "APP_VARIANT": "production" },
+      "android": { "buildType": "app-bundle" }
+    }
+  },
+  "submit": {
+    "production": {}
+  }
+}
+```
+
+常用发布指令一目了然：
+
+```bash
+# 1. 打内部测试 APK 发给产品/测试同学直接扫码安装
+eas build --platform android --profile preview
+
+# 2. 打双端正式包（自动托管签名 + 自增 buildNumber/versionCode）
+eas build --platform all --profile production
+
+# 3. 一键提交至 App Store Connect (TestFlight) 与 Google Play Internal Track
+eas submit --platform all --latest
+```
+
+### 方案 B：100% 本地离线构建（不花云端额度 / 私有内网 CI 必备）
+
+你可以随时脱离 EAS 云端，用 **CNG Prebuild** 生成干净的原生工程直接本地出包：
+
+```bash
+# 1. 按生产环境生成干净的 ios/ 与 android/ 原生工程
+APP_VARIANT=production npx expo prebuild --clean
+
+# 2. Android 本地打正式签名 AAB / APK（需配好 gradle.properties 签名）
+cd android && ./gradlew bundleRelease
+# 产物位于 android/app/build/outputs/bundle/release/app-release.aab
+
+# 3. iOS 本地出包（macOS）
+# 用 Xcode 打开 ios/pocketlog.xcworkspace → 顶部选 Any iOS Device (arm64) → Product → Archive → Distribute App
+```
+
+---
+
+## 四、OTA 热更新（`expo-updates`）核心机制与苹果审核红线
+
+应用发上商店后，发现一个纯 JS 业务逻辑 Bug（比如日期少算了 1 天，或者接口字段名拼错），等苹果重新审核 1–3 天黄花菜都凉了——这时就靠 **OTA（Over-The-Air）热更新**，分钟级向存量用户推送新 JS Bundle！
+
+### 1. 防止线上全量闪退的保命核心：`runtimeVersion`
+
+假设 1.0.0 版本的安装包里**没有**你今天新装的 `PocketDeviceModule` 原生代码；如果你发了一条调用 `PocketDeviceModule` 的 OTA JS 包，推送给了还停留在 1.0.0 的老用户手机——**老用户打开 App 瞬间就会全量崩溃！**
+
+- **`runtimeVersion` 就是原生二进制底座的“门禁锁”**：客户端只会拉取与自身 `runtimeVersion` **完全一致**的 OTA 更新包！
+- 只要新增或升级了任何带原生代码的库、改了 `Info.plist`/`AndroidManifest` 权限，就必须提升原生版本号（或采用 `policy: "fingerprint"` 自动根据原生文件哈希计算 `runtimeVersion`），走商店发新包；
+- 纯 TS/JS/样式/图片改动则保持 `runtimeVersion` 不变，直接秒推 OTA！
+
+### 2. 安全静默热更新与失败自动回滚 Hook `src/hooks/useOtaUpdater.ts`
+
+```bash
+npx expo install expo-updates
+```
+
+```ts title="src/hooks/useOtaUpdater.ts"
+import * as Updates from "expo-updates";
+import { useEffect } from "react";
+import { Alert, AppState } from "react-native";
+
+/**
+ * 生产级 OTA 更新策略：
+ * 1) 启动或切回前台时静默检查并后台下载新包，绝不阻塞首屏启动；
+ * 2) 下载完成后温和提示用户“立即重启生效”或等下次冷启动自动切换；
+ * 3) 若新包启动即崩溃，expo-updates 内置看门狗会自动回滚到上一个健康版本！
+ */
+export function useOtaUpdater() {
+  useEffect(() => {
+    if (__DEV__ || !Updates.isEnabled) return;
+
+    let checking = false;
+
+    const checkAndFetch = async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const update = await Updates.checkForUpdateAsync();
+        if (!update.isAvailable) return;
+
+        const fetched = await Updates.fetchUpdateAsync();
+        if (!fetched.isNew) return;
+
+        Alert.alert(
+          "发现新版本优化",
+          "修复与体验优化已准备就绪，重启拾刻即可立即生效。",
+          [
+            { text: "稍后再说", style: "cancel" },
+            {
+              text: "立即更新",
+              onPress: () => {
+                Updates.reloadAsync();
+              },
+            },
+          ],
+        );
+      } catch (err) {
+        // 弱网下检查失败静默吞掉，绝不打扰正常使用
+        console.warn("[OTA] 更新检查跳过:", err);
+      } finally {
+        checking = false;
+      }
+    };
+
+    checkAndFetch();
+
+    const sub = AppState.addEventListener("change", (state) => {
+      if (state === "active") {
+        checkAndFetch();
+      }
+    });
+
+    return () => sub.remove();
+  }, []);
+}
+```
+
+灰度发布与秒级回滚命令：
+
+```bash
+# 先推到 preview 内部渠道自测 24 小时
+eas update --branch preview --message "fix: 修复时间轴搜索空状态闪烁"
+
+# 确认无崩溃后，推向生产渠道（支持按百分比渐进放量）
+eas update --branch production --message "fix: 修复时间轴搜索空状态闪烁"
+
+# 若发现线上指标异常，一行秒级回滚到上一版健康 JS Bundle
+eas update:rollback --branch production
+```
+
+### 3. 苹果 App Store 热更新绝对红线（Guideline 2.5.2）
+
+- ✅ **安全合规**：修复 JS Bug、调整页面布局与文案、优化列表性能、微调现有业务流程；
+- ❌ **严禁触碰（轻则拒审，重则封开发者账号！）**：通过 OTA 动态改变 App 核心用途（马甲包）、热更开启绕过 Apple IAP 内购的数字商品支付、或从不可信第三方远程拉取执行任意脚本。
+
+---
+
+## 五、App Store & Google Play 提审避坑 TOP 10 自检清单
+
+每次提审前花 10 分钟逐条打勾，能避开 90% 的“打回重审 3 天”惨剧：
+
+- [ ] **1. 应用内账号注销入口（双端强制红线）**：只要支持注册账号，必须在「我的 → 账号安全」里提供**一键永久注销账号并清除个人数据**入口，严禁写“请联系客服邮件注销”。
+- [ ] **2. 审核专属免验证码测试账号**：提审备注中提供可直接登录的演示账号和密码（若用手机短信登录，给测试号开固定万能验证码），确保审核员 10 秒进得了主界面。
+- [ ] **3. 隐私政策 URL 与权限用途一致性**：所有在 `Info.plist` / `AndroidManifest` 声明的权限，在审核录屏或操作路径里必须看得到真实使用场景，拒绝“先申着以后用”。
+- [ ] **4. iOS 隐私清单（`PrivacyInfo.xcprivacy`）**：检查项目依赖是否已声明必要原因 API（如 `UserDefaults`、磁盘空间查询等，现代 Expo SDK 52+ 已内置主框架清单，自写原生模块查询磁盘空间需按苹果规范在模块内声明 `NSPrivacyAccessedAPICategoryDiskSpace`）。
+- [ ] **5. 消灭占位符与残缺功能**：严禁出现「敬请期待」「Coming Soon」「测试按钮」或死链接按钮（直接吃 Guideline 2.1 拒审）。
+- [ ] **6. 双端素材不可串台**：iOS 商店截图里绝不能出现 Android 导航栏三键、Android 状态栏图标或“安卓”字样；反之亦然。
+- [ ] **7. 弱网与无网容错**：审核员经常在飞行模式或 IPv6-only 环境下打开你的 App，首页绝不能死循环转圈或闪退（我们在第 07 章的本地优先 SQLite 天生立大功！）。
+- [ ] **8. 第三方登录规范（Sign in with Apple）**：在 iOS 端，只要你接入了微信、Google 等任意第三方登录，苹果**强制要求同时提供 Sign in with Apple** 按钮。
+- [ ] **9. 虚拟数字商品支付规范**：会员订阅、虚拟金币等数字权益必须走 App Store IAP / Google Play Billing（实体商品与线下服务除外）。
+- [ ] **10. 发布节奏建议**：先发 **TestFlight / Google Play Internal Testing** 跑满 48 小时并盯紧 Sentry 崩溃率（目标 Crash-Free Sessions `>= 99.8%`），再开 **分阶段发布（Phased Release，7 天渐进放量）**，发现异常随时一键暂停全量推送！
+
+---
+
+## 六、本章验收清单
+
+- [ ] 成功配置 `app.config.ts`，能够通过 `APP_VARIANT=development|preview|production` 输出三套互不冲突的包名与名称。
+- [ ] 熟悉 `eas.json` 三套 profile 与本地 `expo prebuild --clean` 离线构建流程。
+- [ ] 理解 `runtimeVersion` 如何守住 OTA 热更新不闪退，并明确苹果 2.5.2 合规边界。
+- [ ] 完整通读并保存双端提审避坑 TOP 10 清单，作为以后发版的固定检查项。
+
+全书的所有技术模块、底层原理与工程发布链路都已经贯通！最后一章 [第 16 章 · 毕业综合项目与独立实战挑战](/blog/posts/react-native-roadmap-16-capstone-and-challenge/)，我们把「拾刻 PocketLog」做一次全栈收官总验收，并向你发起一场**脱手独立实战挑战**，彻底检验你的 React Native 精通成色！

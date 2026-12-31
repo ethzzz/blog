@@ -1,0 +1,363 @@
+---
+title: '第 14 章 · 自动化测试、崩溃监控与线上排障体系'
+published: 2026-12-31T22:00:00+08:00
+updated: 2026-12-31
+description: '第五篇质量防线章：按移动端高 ROI 策略落地 Jest 单测、RNTL 组件测试与 Maestro 真机 E2E 自动化，补齐全局 ErrorBoundary 与 Sentry 双层崩溃捕获（含 Hermes SourceMap 与 dSYM 符号化还原）。'
+tags: [React Native, Jest, RNTL, Maestro, Sentry, 崩溃监控, 测试]
+category: React Native学习路线
+draft: false
+---
+
+> **教材学习卡 · 第五篇：测试体系、工程发布与毕业实战（1/3）**
+> - **先修要求**：已完成 [第 01–13 章](/blog/posts/react-native-roadmap-13-performance-memory-startup/)，工程内已有打卡卡片、随记编辑器与离线同步引擎。
+> - **预计学时**：2 小时。
+> - **本章目标**：① 掌握移动端高 ROI 的三层测试金字塔（不盲卷覆盖率，专守核心资金/数据/主流程）；② 写出可长期维护的 **Jest + RNTL** 单测与组件测试；③ 掌握现代移动端 E2E 首选工具 **Maestro**（声明式 YAML，告别脆弱难配的旧工具）；④ 落地 **AppErrorBoundary + Sentry** 双层（JS + 原生）崩溃监控与 SourceMap/dSYM 堆栈符号化还原。
+> - **本章功能例子与过关**：为「拾刻」配齐 **① 离线 LWW 冲突引擎单测；② 打卡卡片 RNTL 交互测试；③ 登录→新建→打卡完整 Maestro E2E 冒烟脚本；④ 全局错误边界 + Sentry 崩溃上报与还原闭环**。
+
+---
+
+## 一、移动端测试怎么落地才不沦为摆设？
+
+Web 网站出了严重 Bug，2 分钟回滚发布就止血了；但手机 App 一旦发出带致命闪退的版本到 App Store / Google Play，**老版本用户可能滞留几周都不升级**，差评会直接砸烂评分！
+
+但团队精力有限，绝对不要盲目追求“100% 单元测试覆盖率”（去测按钮背景色是不是 `#2563EB` 毫无意义）。按最高性价比（ROI）分三层防守：
+
+| 层级 | 工具 | 专测什么（高 ROI 目标） | 执行速度 |
+| --- | --- | --- | --- |
+| **L1 纯逻辑单测** | **Jest（`jest-expo`）** | 离线 LWW 冲突合并、并发 401 单飞刷新锁、格式化与金额/时间计算 | 毫秒级（每次 PR 必跑） |
+| **L2 组件交互测试** | **React Native Testing Library（RNTL）** | 打卡切换、表单空校验拦截、弹窗二次确认、无障碍可交互性 | 秒级（每次 PR 必跑） |
+| **L3 真机/模拟器 E2E** | **Maestro** | 3–5 条绝对不能挂的黄金主路径（登录 → 新建随记 → 进详情 → 退出） | 分钟级（发版前 / 每日 CI 跑） |
+
+> [!TIP]
+> **为什么现代 React Native 团队优先用 Maestro 做 E2E？**
+> 过去的 Detox 需要深度侵入 Xcode/Gradle 原生编译配置、极易因动画未停导致假失败；而 **Maestro** 把 App 当作黑盒从系统无障碍层直接操作真机或模拟器，**零原生代码侵入**，用极简 YAML 描述用户操作，自带智能元素等待，半小时就能跑起第一条稳定的端到端回归脚本！
+
+---
+
+## 二、配套功能例子实战 1：Jest 单测 + RNTL 组件测试
+
+### 1. 安装测试套件
+
+```bash
+npx expo install -- --save-dev jest jest-expo @testing-library/react-native @types/jest
+```
+
+在 `package.json` 补齐测试脚本与预设：
+
+```json title="package.json（测试配置片段）"
+{
+  "scripts": {
+    "test": "jest",
+    "test:watch": "jest --watch"
+  },
+  "jest": {
+    "preset": "jest-expo"
+  }
+}
+```
+
+### 2. L1 纯逻辑单测：锁死离线 LWW 墓碑合并引擎 `src/storage/__tests__/syncEngine.test.ts`
+
+离线数据合并一旦写错就会丢用户辛辛苦苦写的笔记，这是测试金字塔里**投资回报率最高**的一类测试：
+
+```ts title="src/storage/__tests__/syncEngine.test.ts"
+import type { LocalNoteRecord } from "../notesDb";
+import { mergeNotesByLww } from "../syncEngine";
+
+function makeNote(patch: Partial<LocalNoteRecord>): LocalNoteRecord {
+  return {
+    id: "n-1",
+    tag: "灵感",
+    title: "默认标题",
+    content: "默认正文",
+    pinned: 0,
+    updated_at: 1000,
+    deleted_at: null,
+    sync_status: "pending",
+    ...patch,
+  };
+}
+
+describe("mergeNotesByLww 离线冲突合并", () => {
+  it("当远端版本更新时，应以远端内容胜出并标记 synced", () => {
+    const local = [makeNote({ title: "本地旧稿", updated_at: 1000 })];
+    const remote = [makeNote({ title: "云端新稿", updated_at: 2000 })];
+
+    const merged = mergeNotesByLww(local, remote);
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0].title).toBe("云端新稿");
+    expect(merged[0].sync_status).toBe("synced");
+  });
+
+  it("当本地断网修改时间更新时，绝不能被远端老数据覆盖", () => {
+    const local = [makeNote({ title: "地铁离线新改", updated_at: 3000 })];
+    const remote = [makeNote({ title: "云端昨晚旧稿", updated_at: 2000 })];
+
+    const merged = mergeNotesByLww(local, remote);
+
+    expect(merged[0].title).toBe("地铁离线新改");
+  });
+
+  it("当某台设备在更新的时间点做了软删除墓碑，合并后必须保持已删除防止复活", () => {
+    const local = [makeNote({ title: "还活着", updated_at: 1000, deleted_at: null })];
+    const remote = [makeNote({ title: "已删除", updated_at: 2500, deleted_at: 2500 })];
+
+    const merged = mergeNotesByLww(local, remote);
+
+    expect(merged[0].deleted_at).toBe(2500);
+  });
+});
+```
+
+### 3. L2 组件交互测试：站在用户视角测打卡卡片 `src/components/__tests__/DailyCheckInCard.test.tsx`
+
+记住 RNTL 的第一信条：**测用户看得见、点得着的行为，不测内部 `useState` 变量名！**
+
+```tsx title="src/components/__tests__/DailyCheckInCard.test.tsx"
+import { fireEvent, render, screen } from "@testing-library/react-native";
+import { Alert } from "react-native";
+import { DailyCheckInCard } from "../DailyCheckInCard";
+
+describe("DailyCheckInCard 交互闭环", () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("点击打卡按钮应将连续天数从 6 递增到 7 并更新完成态文案", () => {
+    render(<DailyCheckInCard />);
+
+    expect(screen.getByText("连续 6 天")).toBeTruthy();
+
+    fireEvent.press(screen.getByText("立即打卡 +1 天"));
+
+    expect(screen.getByText("连续 7 天")).toBeTruthy();
+    expect(screen.getByText("今天已稳稳打卡")).toBeTruthy();
+  });
+
+  it("已打卡状态再次点击应弹出原生确认弹窗，确认后回退天数", () => {
+    const alertSpy = jest.spyOn(Alert, "alert").mockImplementation(() => {});
+    render(<DailyCheckInCard />);
+
+    // 首次打卡
+    fireEvent.press(screen.getByText("立即打卡 +1 天"));
+    // 再次点击触发撤销确认
+    fireEvent.press(screen.getByText("已完成今日打卡（点击可撤销）"));
+
+    expect(alertSpy).toHaveBeenCalledTimes(1);
+    const buttons = alertSpy.mock.calls[0][2];
+    const confirmBtn = buttons?.find((b) => b.text === "确认撤销");
+
+    // 模拟用户在原生系统弹窗中点了「确认撤销」
+    confirmBtn?.onPress?.();
+
+    expect(screen.getByText("连续 6 天")).toBeTruthy();
+  });
+});
+```
+
+终端运行 `npm test`，两套测试在 2 秒内全绿通过！
+
+---
+
+## 三、配套功能例子实战 2：Maestro 端到端真机/模拟器冒烟脚本
+
+安装 Maestro CLI（macOS / Linux / Windows WSL 均可）：
+
+```bash
+curl -Ls "https://get.maestro.mobile.dev" | bash
+```
+
+在项目根目录创建 `e2e/pocketlog-smoke.yaml`，完整覆盖一条核心业务冒烟链路（注意提前在关键输入框和按钮上补齐 `testID` 或清晰的可见文字）：
+
+```yaml title="e2e/pocketlog-smoke.yaml"
+appId: cloud.haolo.pocketlog.dev
+---
+# 1. 冷启动应用并清空旧状态
+- launchApp:
+    clearState: true
+
+# 2. 登录进入首页
+- assertVisible: "拾刻 PocketLog"
+- tapOn: "立即进入拾刻"
+- assertVisible: "灵感墙"
+
+# 3. 打开新建随记页，先故意空提交检验错误拦截
+- tapOn: "＋ 记一条"
+- assertVisible: "新建随记"
+- tapOn: "发布"
+- assertVisible: "请先写一句标题"
+
+# 4. 填写完整标题与正文并发布
+- tapOn: "用一句话概括这条灵感..."
+- inputText: "Maestro 自动化冒烟随记"
+- tapOn: "写下你的观察、踩坑记录或明日计划..."
+- inputText: "这条随记由 Maestro 端到端自动化脚本写入并验收通过。"
+- tapOn: "发布"
+
+# 5. 验证新随记立即出现在首页列表
+- assertVisible: "Maestro 自动化冒烟随记"
+
+# 6. 切换到打卡 Tab 并完成今日打卡
+- tapOn: "打卡"
+- tapOn: "立即打卡 +1 天"
+- assertVisible: "今天已稳稳打卡"
+```
+
+启动模拟器（安装好 Development Build 后），一行命令看着手机自己全自动点完登录、空校验、打字发随记和打卡：
+
+```bash
+maestro test e2e/pocketlog-smoke.yaml
+```
+
+---
+
+## 四、线上可观测与崩溃排查：ErrorBoundary + Sentry 符号化闭环
+
+测试能拦住 90% 的已知 Bug，但线上仍有数千种奇葩国产 ROM、弱网异常与脏缓存。上线前必须补齐两层安全网：
+
+### 1. 全局 React `AppErrorBoundary`（消灭绝望白屏）
+
+原生组件树一旦在某个页面抛出未捕获的 JS 渲染异常，没有错误边界就会瞬间白屏或直接闪退。用 ErrorBoundary 接住它、悄悄上报 Sentry，并给用户一个体面的「重试恢复」按钮：
+
+```tsx title="src/components/AppErrorBoundary.tsx"
+import * as Sentry from "@sentry/react-native";
+import { Component, type ErrorInfo, type ReactNode } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+
+type Props = { children: ReactNode };
+type State = { hasError: boolean; message: string };
+
+export class AppErrorBoundary extends Component<Props, State> {
+  state: State = { hasError: false, message: "" };
+
+  static getDerivedStateFromError(error: Error): State {
+    return { hasError: true, message: error.message || "页面渲染遇到意外中断" };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    // 同步把 React 组件调用栈上报给 Sentry
+    Sentry.captureException(error, {
+      extra: { componentStack: info.componentStack },
+    });
+  }
+
+  handleRecover = () => {
+    this.setState({ hasError: false, message: "" });
+  };
+
+  render() {
+    if (!this.state.hasError) {
+      return this.props.children;
+    }
+
+    return (
+      <View style={styles.root}>
+        <Text style={styles.emoji}>🧭</Text>
+        <Text style={styles.title}>拾刻刚刚开了个小差</Text>
+        <Text style={styles.desc}>
+          异常现场已自动记录，你的本地随记和草稿都安然无恙。
+        </Text>
+        <Text style={styles.detail} numberOfLines={3}>
+          {this.state.message}
+        </Text>
+        <Pressable onPress={this.handleRecover} style={styles.btn}>
+          <Text style={styles.btnText}>重新加载界面</Text>
+        </Pressable>
+      </View>
+    );
+  }
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 28,
+    backgroundColor: "#F8FAFC",
+  },
+  emoji: { fontSize: 42, marginBottom: 12 },
+  title: { fontSize: 20, fontWeight: "800", color: "#0F172A" },
+  desc: {
+    fontSize: 14,
+    color: "#64748B",
+    textAlign: "center",
+    marginTop: 8,
+    lineHeight: 21,
+  },
+  detail: {
+    fontSize: 12,
+    color: "#94A3B8",
+    marginTop: 12,
+    textAlign: "center",
+  },
+  btn: {
+    marginTop: 22,
+    backgroundColor: "#2563EB",
+    paddingHorizontal: 22,
+    paddingVertical: 12,
+    borderRadius: 12,
+  },
+  btnText: { color: "#FFFFFF", fontSize: 15, fontWeight: "700" },
+});
+```
+
+### 2. 接入 `@sentry/react-native` 与堆栈符号化（SourceMap + dSYM）
+
+```bash
+npx expo install @sentry/react-native
+```
+
+在 `app/_layout.tsx` 顶层初始化监控，记录用户行为面包屑（Breadcrumb）但不采集隐私明文：
+
+```ts title="src/services/monitoring.ts"
+import * as Sentry from "@sentry/react-native";
+
+export function initMonitoring() {
+  Sentry.init({
+    dsn: process.env.EXPO_PUBLIC_SENTRY_DSN ?? "",
+    enabled: !__DEV__, // 开发期关掉上报，避免污染线上告警看板
+    tracesSampleRate: 0.2, // 采样 20% 性能链路追踪（含冷启动耗时监控）
+    enableNativeFramesTracking: true, // 监控真实线上慢帧/卡顿帧比例
+    beforeSend(event) {
+      // 安全红线：上报前剔除任何潜在的 Authorization 请求头与敏感 Token
+      if (event.request?.headers) {
+        delete event.request.headers.Authorization;
+      }
+      return event;
+    },
+  });
+}
+
+export function recordBreadcrumb(category: string, message: string) {
+  Sentry.addBreadcrumb({ category, message, level: "info" });
+}
+```
+
+### 看懂线上堆栈还原（为什么没配符号表监控就白接了？）
+
+正式发版包经过 Hermes 字节码编译、代码压缩以及原生编译后，线上上报的原始报错往往长得像天书：
+- JS 层：`at anonymous (index.android.bundle:1:492817)`
+- 原生层：`0x0000000104a8f12c PocketLog + 182404`
+
+在 `app.json` / `app.config.ts` 中配好 `@sentry/react-native/expo` 插件并在 CI/EAS 构建环境注入 `SENTRY_AUTH_TOKEN` 后，每次打正式包会自动完成三件事：
+1. **上传 Hermes SourceMap** → 自动把 `index.android.bundle:1:492817` 还原成 `src/storage/syncEngine.ts:48`；
+2. **上传 iOS `dSYM` 符号表** → 还原 Swift / C++ 原生闪退精准方法名；
+3. **上传 Android `mapping.txt`（R8/ProGuard）** → 还原混淆后的 Kotlin 堆栈，同时定位 Android 5 秒未响应（ANR）主线程阻塞点！
+
+---
+
+## 五、本章验收清单与巩固改造练习
+
+### 过关验收清单
+- [ ] `npm test` 一键跑通 `syncEngine.test.ts` 与 `DailyCheckInCard.test.tsx`，全部用例通过。
+- [ ] 看懂并能编写 Maestro YAML E2E 脚本，在模拟器上完整回放一次登录到发随记的冒烟流程。
+- [ ] 根布局已接入 `<AppErrorBoundary>`，触发测试渲染异常时优雅展示恢复页面而不是直接白屏。
+- [ ] 理解为什么正式构建必须同步上传 Hermes SourceMap、iOS dSYM 与 Android R8 Mapping。
+
+### 动手巩固改造
+1. **为第 06 章的单飞 Token 刷新锁补写 Jest 单元测试**：Mock `fetch` 返回 `401`，并发调用 3 次 `apiClient.request("/notes")`，断言 `refreshRequest` 的调用次数严格等于 `1` 且 3 个请求全部成功返回。
+2. **演练 ErrorBoundary 兜底**：在「我的」设置页放一个仅 `__DEV__` 可见的「模拟渲染崩溃」测试按钮，点击后渲染期 `throw new Error("模拟异常")`，亲眼检验 ErrorBoundary 接管界面并点击「重新加载界面」丝滑恢复。
+
+测试与监控护城河已经修好，现在只差最后一步——**把代码变成多环境共存的测试包、配齐双端签名、跑通灰度热更新、顺利通过苹果 App Store 与 Google Play 审核正式上架！** 进入 [第 15 章 · 构建、热更新与双端上架全流程](/blog/posts/react-native-roadmap-15-build-ota-store-release/)！

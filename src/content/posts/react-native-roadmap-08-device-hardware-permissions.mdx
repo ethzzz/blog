@@ -1,0 +1,622 @@
+---
+title: '第 08 章 · 系统能力与硬件接口：权限闭环、相机相册、定位与本地推送'
+published: 2026-12-31T16:00:00+08:00
+updated: 2026-12-31
+description: '第二篇收官章：吃透双端动态权限三态机与永久拒绝跳转设置页闭环，配置合规隐私声明，亲手为拾刻接通「拍照/选图端侧压缩防 OOM + 一键逆地理编码定位标签 + 每日定时打卡推送直达路由」。'
+tags: [React Native, 权限管理, 相机相册, 定位, 本地通知, Expo]
+category: React Native学习路线
+draft: false
+---
+
+> **教材学习卡 · 第二篇：导航架构、数据流与本地优先存储（4/4）**
+> - **先修要求**：已完成 [第 05–07 章](/blog/posts/react-native-roadmap-07-local-storage-offline-sync/)，理解 `app.json` 与 Expo Router 跳转。
+> - **预计学时**：2.5 小时（强烈建议在真实手机上测试相机、定位与推送横幅）。
+> - **本章目标**：① 掌握 iOS / Android 动态权限三态机与「永久拒绝 → 引导跳系统设置」通用封装；② 在 `app.json` 写对合规的隐私权限描述文案，避免提审驳回与原生闪退；③ 掌握拍照/选图后的**端侧尺寸与质量压缩**（防止 4K 原图撑爆内存）；④ 实现地理逆编码定位标签与每日定时本地推送（点击通知直达 `/checkin`）。
+> - **本章功能例子与过关**：在真机跑通 **「拾刻硬件工具箱」**（拍照/相册选图自动压到 1200px 展示压缩前后尺寸对比 + 一键获取「城市 · 街道」定位标签 + 触发 5 秒测试推送与每日 21:00 打卡提醒，点通知横幅自动跳转到打卡页）。
+
+---
+
+## 一、权限设计第一铁律：三态状态机 + 绝不在首屏乱弹窗
+
+很多初学者一打开 App 就在 `useEffect` 里一口气申请相机、相册、定位和推送 4 个权限——**结果就是两重惨剧**：用户本能全部点“拒绝”；交到苹果 App Store 审核还会直接吃到 **Guideline 5.1.1 拒审**。
+
+正确做法只有两条：**① Just-in-Time（用到哪个功能时再申请对应权限）；② 完整处理权限三态机**。
+
+```text
+用户点击「拍照」
+       │
+       ▼
+  检查当前权限状态
+   ├── granted（已授权） ──────────────────▶ 直接拉起系统相机 ✅
+   ├── undetermined（从未问过） ───────────▶ 发起系统授权弹窗
+   └── denied（曾被拒绝）
+         ├── canAskAgain === true  ───────▶ 可再次发起系统弹窗
+         └── canAskAgain === false ───────▶ 系统已屏蔽弹窗！
+              （永久拒绝 / iOS 拒绝一次后）  必须弹业务引导框 + Linking.openSettings() 跳系统设置页！
+```
+
+> [!WARNING]
+> **新手最容易遗漏的死胡同**：在 iOS 上只要用户点过一次「不允许」，或者在 Android 上连续拒绝两次，系统就会把 `canAskAgain` 置为 `false`。之后你再怎么调 `requestPermissionsAsync()`，**系统不会弹任何窗，直接静默返回 `denied`**——如果不做引导跳转 `Linking.openSettings()`，用户会以为你的按钮彻底坏死了！
+
+### 在 `app.json` 补齐原生隐私描述（Expo Config Plugins）
+
+iOS 如果调用相机、相册或定位却没在 `Info.plist` 里声明用途文案，**调用瞬间 App 会被操作系统直接强杀闪退**！用 Expo Config Plugins 写在 `app.json` 中，构建时自动同步进 `Info.plist` 与 `AndroidManifest.xml`：
+
+```json title="app.json（plugins 隐私声明配置）"
+{
+  "expo": {
+    "plugins": [
+      "expo-router",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "拾刻需要访问你的相册，以便为随记添加图文配图。",
+          "cameraPermission": "拾刻需要使用你的相机，以便现场拍摄灵感配图。"
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "拾刻仅在你主动点击定位按钮时获取当前城市位置，用于标记随记地点。"
+        }
+      ],
+      "expo-notifications"
+    ]
+  }
+}
+```
+
+---
+
+## 二、图片处理红线：为什么 4MB 原图能瞬间吃掉 48MB 内存？
+
+现代手机随手拍一张 1200 万像素照片（`4032 × 3024`），虽然保存为 JPEG 在磁盘上只有 3–4 MB，但**手机渲染到屏幕前必须先解压成未压缩的 RGBA 像素位图**：
+
+$$
+4032 \times 3024 \times 4\text{ bytes} \approx 48.7\text{ MB}
+$$
+
+如果用户随记列表里滚过 8 张没压缩的实拍原图，应用瞬间就会吃掉近 400MB 显存/内存，在旧款手机上直接 OOM 闪退！
+
+**铁律**：凡是用户拍照或相册选中的图片，在存入本地或上传服务器前，一律用 **`expo-image-manipulator`** 缩放到最长边 `≤ 1200px`、JPEG 质量 `0.78`——清晰度肉眼几乎无损，文件体积和内存占用直降 **85%–90%**！
+
+---
+
+## 三、配套功能例子实战：「拍照压缩 + 定位标签 + 每日打卡推送闭环」
+
+### 1. 安装四个官方硬件模块
+
+```bash
+npx expo install expo-image-picker expo-image-manipulator expo-location expo-notifications
+```
+
+### 2. 通用权限三态守卫 `src/services/permissionGuard.ts`
+
+写好这一份通用封装，相机、相册、定位、通知全部复用同一套“永久拒绝 → 跳转系统设置页”体验：
+
+```ts title="src/services/permissionGuard.ts"
+import { Alert, Linking } from "react-native";
+
+type PermissionResponseLike = {
+  granted: boolean;
+  canAskAgain?: boolean;
+};
+
+type EnsurePermissionOptions = {
+  featureName: string;
+  rationale: string;
+  getStatus: () => Promise<PermissionResponseLike>;
+  requestStatus: () => Promise<PermissionResponseLike>;
+};
+
+/**
+ * 统一权限闭环：
+ * 1) 已授权 → 返回 true；
+ * 2) 可询问 → 发起系统授权弹窗；
+ * 3) 被永久拒绝 → 弹出友好说明并一键跳转系统设置页。
+ */
+export async function ensurePermissionWithFallback(
+  opts: EnsurePermissionOptions,
+): Promise<boolean> {
+  const current = await opts.getStatus();
+  if (current.granted) return true;
+
+  if (current.canAskAgain !== false) {
+    const requested = await opts.requestStatus();
+    if (requested.granted) return true;
+    if (requested.canAskAgain !== false) {
+      // 用户本次拒绝但仍允许下次询问，不必强硬跳设置
+      return false;
+    }
+  }
+
+  Alert.alert(
+    `需要开启「${opts.featureName}」权限`,
+    `${opts.rationale}\n\n你之前关闭了该权限，请在系统设置中重新打开。`,
+    [
+      { text: "暂不开启", style: "cancel" },
+      {
+        text: "去系统设置",
+        onPress: () => {
+          Linking.openSettings();
+        },
+      },
+    ],
+  );
+  return false;
+}
+```
+
+### 3. 拍照/选图与端侧压缩服务 `src/services/mediaService.ts`
+
+```ts title="src/services/mediaService.ts"
+import { ImageManipulator, SaveFormat } from "expo-image-manipulator";
+import * as ImagePicker from "expo-image-picker";
+import { ensurePermissionWithFallback } from "./permissionGuard";
+
+export type CompressedPhotoResult = {
+  uri: string;
+  originalWidth: number;
+  originalHeight: number;
+  compressedWidth: number;
+  compressedHeight: number;
+};
+
+const MAX_EDGE = 1200;
+
+async function compressPhoto(
+  asset: ImagePicker.ImagePickerAsset,
+): Promise<CompressedPhotoResult> {
+  const origW = asset.width || MAX_EDGE;
+  const origH = asset.height || MAX_EDGE;
+
+  const context = ImageManipulator.manipulate(asset.uri);
+  // 仅当宽或高超过 1200px 时等比缩放，避免把小图反向拉糊
+  if (origW > MAX_EDGE || origH > MAX_EDGE) {
+    if (origW >= origH) {
+      context.resize({ width: MAX_EDGE });
+    } else {
+      context.resize({ height: MAX_EDGE });
+    }
+  }
+
+  const rendered = await context.renderAsync();
+  const saved = await rendered.saveAsync({
+    compress: 0.78,
+    format: SaveFormat.JPEG,
+  });
+
+  return {
+    uri: saved.uri,
+    originalWidth: origW,
+    originalHeight: origH,
+    compressedWidth: saved.width,
+    compressedHeight: saved.height,
+  };
+}
+
+export async function pickAndCompressImage(
+  source: "camera" | "library",
+): Promise<CompressedPhotoResult | null> {
+  const ok = await ensurePermissionWithFallback({
+    featureName: source === "camera" ? "相机" : "相册",
+    rationale: "用于为随记添加图文配图，不会在后台收集照片。",
+    getStatus:
+      source === "camera"
+        ? ImagePicker.getCameraPermissionsAsync
+        : ImagePicker.getMediaLibraryPermissionsAsync,
+    requestStatus:
+      source === "camera"
+        ? ImagePicker.requestCameraPermissionsAsync
+        : ImagePicker.requestMediaLibraryPermissionsAsync,
+  });
+  if (!ok) return null;
+
+  const pickerResult =
+    source === "camera"
+      ? await ImagePicker.launchCameraAsync({
+          mediaTypes: ["images"],
+          quality: 1,
+        })
+      : await ImagePicker.launchImageLibraryAsync({
+          mediaTypes: ["images"],
+          quality: 1,
+        });
+
+  if (pickerResult.canceled || pickerResult.assets.length === 0) {
+    return null;
+  }
+
+  return compressPhoto(pickerResult.assets[0]);
+}
+```
+
+### 4. 一键定位与逆地理编码服务 `src/services/locationService.ts`
+
+重点注意精度选择：不要一上来就开 `Accuracy.BestForNavigation`（GPS 芯片满载非常耗电且室内半天不出结果），随记打卡标签选用 **`Accuracy.Balanced`（百米级，快且省电）** 刚刚好！
+
+```ts title="src/services/locationService.ts"
+import * as Location from "expo-location";
+import { ensurePermissionWithFallback } from "./permissionGuard";
+
+export type LocationTagResult = {
+  label: string;
+  latitude: number;
+  longitude: number;
+};
+
+export async function fetchCurrentLocationTag(): Promise<LocationTagResult | null> {
+  const ok = await ensurePermissionWithFallback({
+    featureName: "定位",
+    rationale: "仅在你主动点击定位标签时获取当前城市与街区名。",
+    getStatus: Location.getForegroundPermissionsAsync,
+    requestStatus: Location.requestForegroundPermissionsAsync,
+  });
+  if (!ok) return null;
+
+  // Balanced（约 100m 精度）：比高精度 GPS 快数倍且省电，非常适合打卡标签
+  const pos = await Location.getCurrentPositionAsync({
+    accuracy: Location.Accuracy.Balanced,
+  });
+
+  const { latitude, longitude } = pos.coords;
+  let label = `${latitude.toFixed(3)}, ${longitude.toFixed(3)}`;
+
+  try {
+    const places = await Location.reverseGeocodeAsync({ latitude, longitude });
+    if (places.length > 0) {
+      const p = places[0];
+      const parts = [p.city || p.region, p.district, p.street].filter(Boolean);
+      if (parts.length > 0) {
+        label = parts.join(" · ");
+      }
+    }
+  } catch {
+    // 离线或系统逆地理服务不可用时优雅降级为经纬度
+  }
+
+  return { label, latitude, longitude };
+}
+```
+
+### 5. 本地定时通知与点击直达路由 `src/services/reminderService.ts`
+
+```ts title="src/services/reminderService.ts"
+import * as Notifications from "expo-notifications";
+import { Platform } from "react-native";
+import { ensurePermissionWithFallback } from "./permissionGuard";
+
+const DAILY_REMINDER_CHANNEL_ID = "pocketlog-daily-checkin";
+
+// 关键配置：允许 App 处于前台时依然在顶部弹出通知横幅与声音！
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldShowBanner: true,
+    shouldShowList: true,
+    shouldPlaySound: true,
+    shouldSetBadge: false,
+  }),
+});
+
+async function ensureNotificationReady(): Promise<boolean> {
+  if (Platform.OS === "android") {
+    // Android 8+ 必须先创建 NotificationChannel，否则无法弹出高优先级横幅
+    await Notifications.setNotificationChannelAsync(DAILY_REMINDER_CHANNEL_ID, {
+      name: "每日专注打卡提醒",
+      importance: Notifications.AndroidImportance.HIGH,
+      vibrationPattern: [0, 200, 120, 200],
+    });
+  }
+
+  return ensurePermissionWithFallback({
+    featureName: "通知推送",
+    rationale: "用于每天在你设定的时间发送专注打卡提醒。",
+    getStatus: Notifications.getPermissionsAsync,
+    requestStatus: Notifications.requestPermissionsAsync,
+  });
+}
+
+/** 立刻安排一条 5 秒后的测试推送，方便真机当场验收横幅与点击跳转 */
+export async function scheduleTestReminder(): Promise<boolean> {
+  const ok = await ensureNotificationReady();
+  if (!ok) return false;
+
+  await Notifications.scheduleNotificationAsync({
+    content: {
+      title: "拾刻 · 5 秒测试提醒",
+      body: "点我立刻跳转到今日打卡页！",
+      data: { targetUrl: "/(tabs)/checkin" },
+    },
+    trigger: {
+      type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL,
+      seconds: 5,
+      channelId: DAILY_REMINDER_CHANNEL_ID,
+    },
+  });
+  return true;
+}
+
+/** 安排每天固定时间（如 21:00）的重复打卡提醒（幂等：先清旧任务再建新任务） */
+export async function scheduleDailyCheckInReminder(
+  hour = 21,
+  minute = 0,
+): Promise<boolean> {
+  const ok = await ensureNotificationReady();
+  if (!ok) return false;
+
+  await Notifications.cancelAllScheduledNotificationsAsync();
+
+  await Notifications.scheduleNotificationAsync({
+    content: {
+      title: "今日拾刻打卡时间到 ✨",
+      body: "花 3 分钟记下今天最值得留住的一条灵光吧。",
+      data: { targetUrl: "/(tabs)/checkin" },
+    },
+    trigger: {
+      type: Notifications.SchedulableTriggerInputTypes.DAILY,
+      hour,
+      minute,
+      channelId: DAILY_REMINDER_CHANNEL_ID,
+    },
+  });
+  return true;
+}
+
+export async function cancelAllReminders(): Promise<void> {
+  await Notifications.cancelAllScheduledNotificationsAsync();
+}
+```
+
+最后，在根布局 `app/_layout.tsx` 补上 10 行监听代码——无论 App 是在前台、后台还是被杀掉冷启动，只要用户点了那条通知横幅，立刻跳进指定路由：
+
+```tsx title="app/_layout.tsx（通知点击直达路由片段）"
+import * as Notifications from "expo-notifications";
+import { useRouter } from "expo-router";
+import { useEffect } from "react";
+
+export function useNotificationRouter() {
+  const router = useRouter();
+
+  useEffect(() => {
+    const handleResponse = (
+      response: Notifications.NotificationResponse | null,
+    ) => {
+      const targetUrl = response?.notification.request.content.data?.targetUrl;
+      if (typeof targetUrl === "string" && targetUrl.startsWith("/")) {
+        router.push(targetUrl as never);
+      }
+    };
+
+    // 1) App 被杀掉时点击通知冷启动唤醒
+    Notifications.getLastNotificationResponseAsync().then(handleResponse);
+
+    // 2) App 在前台或后台时点击通知横幅
+    const sub = Notifications.addNotificationResponseReceivedListener(
+      handleResponse,
+    );
+    return () => sub.remove();
+  }, [router]);
+}
+```
+
+### 6. 硬件能力综合体验面板 `src/features/hardware/HardwareToolkitDemo.tsx`
+
+把这个组件挂到「我的」或「随记编辑器」中，真机一键实测三大硬件闭环：
+
+```tsx title="src/features/hardware/HardwareToolkitDemo.tsx"
+import { useState } from "react";
+import {
+  ActivityIndicator,
+  Alert,
+  Image,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
+import {
+  fetchCurrentLocationTag,
+  type LocationTagResult,
+} from "../../services/locationService";
+import {
+  type CompressedPhotoResult,
+  pickAndCompressImage,
+} from "../../services/mediaService";
+import {
+  cancelAllReminders,
+  scheduleDailyCheckInReminder,
+  scheduleTestReminder,
+} from "../../services/reminderService";
+
+export function HardwareToolkitDemo() {
+  const [photo, setPhoto] = useState<CompressedPhotoResult | null>(null);
+  const [location, setLocation] = useState<LocationTagResult | null>(null);
+  const [locLoading, setLocLoading] = useState(false);
+  const [reminderStatus, setReminderStatus] = useState("尚未开启每日提醒");
+
+  const handlePhoto = async (source: "camera" | "library") => {
+    const result = await pickAndCompressImage(source);
+    if (result) setPhoto(result);
+  };
+
+  const handleLocate = async () => {
+    setLocLoading(true);
+    try {
+      const res = await fetchCurrentLocationTag();
+      if (res) setLocation(res);
+    } finally {
+      setLocLoading(false);
+    }
+  };
+
+  const handleTestPush = async () => {
+    const ok = await scheduleTestReminder();
+    if (ok) {
+      Alert.alert("已排期", "5 秒后会弹出本地通知横幅，点通知可直达打卡页！");
+    }
+  };
+
+  const handleDailyPush = async () => {
+    const ok = await scheduleDailyCheckInReminder(21, 0);
+    if (ok) setReminderStatus("已开启：每天 21:00 定时提醒");
+  };
+
+  return (
+    <View style={styles.container}>
+      {/* 1. 相机/相册 + 端侧压缩 */}
+      <View style={styles.card}>
+        <Text style={styles.cardTitle}>1. 拍照 / 选图与端侧防 OOM 压缩</Text>
+        <View style={styles.row}>
+          <Pressable
+            onPress={() => handlePhoto("camera")}
+            style={styles.btnPrimary}
+          >
+            <Text style={styles.btnPrimaryText}>📷 现场拍照</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => handlePhoto("library")}
+            style={styles.btnSecondary}
+          >
+            <Text style={styles.btnSecondaryText}>🖼️ 从相册选图</Text>
+          </Pressable>
+        </View>
+        {photo ? (
+          <View style={styles.photoBox}>
+            <Image
+              source={{ uri: photo.uri }}
+              style={styles.preview}
+              resizeMode="cover"
+            />
+            <Text style={styles.caption}>
+              压缩前：{photo.originalWidth} × {photo.originalHeight} → 压缩后：
+              {photo.compressedWidth} × {photo.compressedHeight}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+
+      {/* 2. 地理定位标签 */}
+      <View style={styles.card}>
+        <Text style={styles.cardTitle}>2. 一键定位打卡标签</Text>
+        <Pressable
+          onPress={handleLocate}
+          disabled={locLoading}
+          style={styles.btnSecondary}
+        >
+          {locLoading ? (
+            <ActivityIndicator size="small" color="#2563EB" />
+          ) : (
+            <Text style={styles.btnSecondaryText}>📍 获取当前位置标签</Text>
+          )}
+        </Pressable>
+        {location ? (
+          <Text style={styles.caption}>
+            当前地点：{location.label}（{location.latitude.toFixed(4)},{" "}
+            {location.longitude.toFixed(4)}）
+          </Text>
+        ) : null}
+      </View>
+
+      {/* 3. 本地定时通知 */}
+      <View style={styles.card}>
+        <Text style={styles.cardTitle}>3. 每日打卡本地推送</Text>
+        <Text style={styles.subText}>{reminderStatus}</Text>
+        <View style={styles.row}>
+          <Pressable onPress={handleTestPush} style={styles.btnPrimary}>
+            <Text style={styles.btnPrimaryText}>⏱️ 5 秒后测试推送</Text>
+          </Pressable>
+          <Pressable onPress={handleDailyPush} style={styles.btnSecondary}>
+            <Text style={styles.btnSecondaryText}>🌙 每天 21:00</Text>
+          </Pressable>
+        </View>
+        <Pressable
+          onPress={async () => {
+            await cancelAllReminders();
+            setReminderStatus("已关闭全部定时提醒");
+          }}
+          style={styles.linkBtn}
+        >
+          <Text style={styles.linkBtnText}>取消全部已排期提醒</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { padding: 16, gap: 14 },
+  card: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: 16,
+    padding: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "#E2E8F0",
+    gap: 10,
+  },
+  cardTitle: { fontSize: 15, fontWeight: "700", color: "#0F172A" },
+  subText: { fontSize: 12, color: "#64748B" },
+  row: { flexDirection: "row", gap: 10 },
+  btnPrimary: {
+    flex: 1,
+    backgroundColor: "#2563EB",
+    paddingVertical: 11,
+    borderRadius: 10,
+    alignItems: "center",
+  },
+  btnPrimaryText: { color: "#FFFFFF", fontSize: 13, fontWeight: "700" },
+  btnSecondary: {
+    flex: 1,
+    backgroundColor: "#EFF6FF",
+    paddingVertical: 11,
+    borderRadius: 10,
+    alignItems: "center",
+  },
+  btnSecondaryText: { color: "#1D4ED8", fontSize: 13, fontWeight: "700" },
+  photoBox: { gap: 6 },
+  preview: { width: "100%", height: 180, borderRadius: 12 },
+  caption: { fontSize: 12, color: "#475569", lineHeight: 18 },
+  linkBtn: { alignSelf: "flex-start", paddingTop: 2 },
+  linkBtnText: { fontSize: 12, color: "#DC2626", fontWeight: "600" },
+});
+```
+
+---
+
+## 四、必做「反例踩坑实验」
+
+1. **故意拒绝对话框，测试永久拒绝闭环**：第一次点「📍 获取当前位置标签」时故意点**「不允许」**；再点一次按钮 → 验证是否自动弹出友好引导框，点「去系统设置」直达系统权限开关页。
+2. **验证前台通知处理器必要性**：临时把 `reminderService.ts` 里的 `Notifications.setNotificationHandler(...)` 注释掉，点「5 秒后测试推送」并停留在 App 内 → 5 秒后悄无声息！恢复后再试，顶部立刻弹出横幅，点击横幅瞬间跳进打卡页！
+3. **验证图片压缩收益**：用真机拍一张照片，直接看卡片下方打印的 `压缩前：4032 × 3024 → 压缩后：1200 × 900`，感受超过 10 倍像素面积的瘦身效果。
+
+---
+
+## 五、常见坑速查
+
+| 现象 | 原因 | 解法 |
+| --- | --- | --- |
+| iOS 模拟器点「现场拍照」直接报错或黑屏 | iOS 模拟器没有物理摄像头硬件 | 拍照功能必须在真机测，模拟器改测「从相册选图」 |
+| Android 8+ 收到本地推送没有顶部悬浮横幅 | 没配置 `NotificationChannel` 或重要性不是 `HIGH` | 调用 `setNotificationChannelAsync` 并设为 `AndroidImportance.HIGH` |
+| App 处于前台时本地通知不弹窗 | 漏调 `Notifications.setNotificationHandler` | 在模块顶层设置 `shouldShowBanner: true` |
+| iOS 打包后一点相机立刻闪退 | `app.json` 未通过插件注入 `NSCameraUsageDescription` | 在 `app.json` 配置 `expo-image-picker` 插件文案并重新 Prebuild |
+| 服务端远端推送（APNs / FCM）和本地推送有何区别？ | 本地推送由手机本地定时触发（断网也能响）；远端推送需经 Expo Push Service → APNs / FCM 下发（需 Development Build / 正式签名） | 闹钟/习惯打卡用本地推送；评论/订单/客服消息用远端 Push Token |
+
+---
+
+## 六、本章验收清单与巩固改造练习
+
+### 过关验收清单
+- [ ] 在真机完成选图/拍照并看到压缩前后的分辨率对比（长边严格 `≤ 1200px`）。
+- [ ] 成功获取当前位置标签，且拒绝权限后能弹出「去系统设置」引导。
+- [ ] 点击「5 秒后测试推送」收到横幅，点击横幅自动跳转到打卡 Tab。
+- [ ] 已在 `app.json` 配齐清晰的中文隐私声明文案。
+
+### 动手巩固改造
+1. **把拍照与定位整合进第 03 章的「新建随记编辑器」**：在编辑器底部工具条新增 `📷 配图` 与 `📍 位置` 两个图标按钮，发布时将压缩后的本地图片 URI 与地点标签一并存入第 07 章的 SQLite 数据库。
+2. **自定义提醒时间选择器**：在「我的」页允许用户自由选择提醒小时与分钟（如 `20:30`、`22:00`），通过 `useDraftStore` 或 KV 记住偏好并重新调用 `scheduleDailyCheckInReminder`。
+3. **支持多图九宫格（最多 3 张）**：给 `launchImageLibraryAsync` 开启 `allowsMultipleSelection: true, selectionLimit: 3`，依次压缩后以横向小缩略图预览并支持点击右上角 `✕` 移除单张。
+
+---
+
+> **第二篇结语**：到这里，你的「拾刻 PocketLog」已经拥有了真正意义上的移动端完整架构——四 Tab + 深链导航、状态二分与并发鉴权锁、断网可写联网 LWW 同步、以及相机定位推送全套硬件闭环！
+>
+> 下一阶段进入 [第 09 章 · 手势系统与 UI 线程动画：Reanimated 与 Gesture Handler](/blog/posts/react-native-roadmap-09-gestures-reanimated-animations/)，我们将消除跨端应用的“塑料感”——把动画搬上 UI 线程实现丝滑的 60/120fps「左滑归档 + 三档底部抽屉 + 下拉放大头图」，并系统治理双端规范差异、平板折叠屏与无障碍国际化！

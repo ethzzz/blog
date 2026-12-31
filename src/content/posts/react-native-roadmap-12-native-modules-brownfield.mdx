@@ -1,0 +1,400 @@
+---
+title: '第 12 章 · 原生模块开发、自定义原生视图与混合栈（Brownfield）'
+published: 2026-12-31T20:00:00+08:00
+updated: 2026-12-31
+description: '第四篇原生桥接实战章：掌握何时必须下沉写原生代码，亲手用 Expo Modules API（纯 Swift + 纯 Kotlin）编写双端原生模块 PocketDeviceModule（同步查存储 + 精准触觉 + 省电模式事件推送），并拆解存量原生 App 嵌入 RN 的 Brownfield 混合栈架构。'
+tags: [React Native, 原生模块, Swift, Kotlin, Expo Modules, Brownfield]
+category: React Native学习路线
+draft: false
+---
+
+> **教材学习卡 · 第四篇：底层原理精通、原生桥接与性能调优（2/3）**
+> - **先修要求**：已完成 [第 11 章](/blog/posts/react-native-roadmap-11-new-architecture-jsi-fabric/)，理解 JSI、TurboModules 与 Development Build。
+> - **预计学时**：3 小时（编写与编译原生代码需配置第 2 批环境中的 Android Studio 或 Xcode）。
+> - **本章目标**：① 掌握判断“何时必须写原生代码”的工程标准；② 掌握现代最优原生桥接方案 **Expo Modules API（纯 Swift + 纯 Kotlin，底层直走 JSI，免手撕 ObjC++/JNI！）**；③ 亲手实现同步函数、异步函数与原生向 JS 派发事件（`sendEvent`）的完整双端模块；④ 掌握大厂存量原生 App 集成 RN 页面的 **Brownfield 混合栈**核心架构。
+> - **本章功能例子与过关**：亲手编写双端原生模块 **`PocketDeviceModule`**（iOS Swift + Android Kotlin 实现「同步读取可用磁盘 MB + 三档精准系统触觉反馈 + 实时监听系统低电量/省电模式变化推送给 JS」），并在「拾刻」设置页实时联调展示！
+
+---
+
+## 一、什么时候必须自己写原生代码？两种路线怎么选？
+
+用 React Native + Expo 生态已经能覆盖 95% 的日常需求，但高级工程师一定会遇到最后那 5% 的硬骨头：
+1. **接入厂商或企业私有原生 SDK**：如蓝牙硬件固件升级 SDK、国密加密芯片 SDK、特定金融活体检测 SDK；
+2. **调用系统最新发布的操作系统 API**：如 iOS Live Activities（灵动岛实时活动）、Android 桌面小组件、精细系统触觉引擎；
+3. **CPU 极端密集的音视频编解码、图像滤镜或底层自定义原生 UI 视图**。
+
+### 现代双端原生开发两条路线对比
+
+| 维度 | **Expo Modules API（推荐主线）** | 裸写 TurboModule / Fabric Component |
+| --- | --- | --- |
+| **编程语言** | **纯 Swift（iOS）+ 纯 Kotlin（Android）** | ObjC++（`.mm`）+ C++ + Java/Kotlin + JNI |
+| **底层通信机制** | **底层直走 JSI 零拷贝同步/异步调用** | 直接基于 JSI + Codegen 胶水层 |
+| **能否在 Bare RN 项目使用** | ✅ 装一个轻量 `expo` 包即可在任意 RN 项目使用 | ✅ 原生内置 |
+| **适用场景** | **90% 的原生模块与原生视图开发**（开发效率高 3 倍、极易维护） | 跨双端共享同一套 C++ 核心算法（如数据库引擎、C++ 音视频库） |
+
+> [!TIP]
+> 很多资深原生工程师写完第一个 Expo Module 都会感叹：“居然不用碰一行 Objective-C++ `.mm` 和 JNI 指针，写起来就像写现代 Swift/Kotlin DSL 一样干净，而且跑的还是 JSI！”
+
+---
+
+## 二、配套功能例子实战：手写双端原生模块 `PocketDeviceModule`
+
+下面我们为「拾刻 PocketLog」手写一个真实可用的本地双端原生模块 `modules/pocket-device`，一次性演练原生桥接的 **三大核心通信模式**：
+1. **同步函数 `getDeviceStorageSync()`**：JSI 零延迟同步返回手机剩余磁盘空间（MB）与当前是否开启省电模式；
+2. **原生动作函数 `triggerHaptic(level)`**：调用 iOS `UIImpactFeedbackGenerator` / Android `VibrationEffect` 产生轻、中、重三档精细硬件马达震动；
+3. **原生 → JS 事件流 `onLowPowerModeChange`**：监听操作系统省电模式开关，一旦用户在控制中心切换省电模式，原生立刻 `sendEvent` 推送到 React 界面！
+
+### 1. 一键生成本地模块骨架
+
+在 `pocket-log` 项目根目录执行：
+
+```bash
+npx create-expo-module@latest --local pocket-device
+```
+
+它会生成干净的 `modules/pocket-device/` 目录，并在下次 `npx expo prebuild` / `npx expo run:ios` / `npx expo run:android` 时被 **Expo Autolinking 自动发现并编译进原生工程**，无需你手工去改 `Podfile` 或 `settings.gradle`！
+
+确认模块清单 `modules/pocket-device/expo-module.config.json`：
+
+```json title="modules/pocket-device/expo-module.config.json"
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["PocketDeviceModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.pocketdevice.PocketDeviceModule"]
+  }
+}
+```
+
+### 2. iOS 原生实现（纯 Swift）`modules/pocket-device/ios/PocketDeviceModule.swift`
+
+```swift title="modules/pocket-device/ios/PocketDeviceModule.swift"
+import ExpoModulesCore
+import Foundation
+import UIKit
+
+public class PocketDeviceModule: Module {
+  private var powerObserver: NSObjectProtocol?
+
+  public func definition() -> ModuleDefinition {
+    // 模块名称，JS 端通过 requireNativeModule("PocketDevice") 获取
+    Name("PocketDevice")
+
+    // 声明允许向 JS 派发的事件名
+    Events("onLowPowerModeChange")
+
+    // 1. 同步函数：通过 JSI 零拷贝直接返回字典给 JS
+    Function("getDeviceStorageSync") { () -> [String: Any] in
+      let freeBytes = Self.queryAvailableBytes()
+      let freeMB = Int(freeBytes / (1024 * 1024))
+      return [
+        "freeStorageMB": freeMB,
+        "isLowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled,
+        "platform": "ios"
+      ]
+    }
+
+    // 2. 调用系统精准线性马达触觉反馈（需切回主线程操作 UIKit）
+    Function("triggerHaptic") { (level: String) in
+      DispatchQueue.main.async {
+        let style: UIImpactFeedbackGenerator.FeedbackStyle
+        switch level {
+        case "light":
+          style = .light
+        case "heavy":
+          style = .heavy
+        default:
+          style = .medium
+        }
+        let generator = UIImpactFeedbackGenerator(style: style)
+        generator.prepare()
+        generator.impactOccurred()
+      }
+    }
+
+    // 3. 当 JS 端开始订阅事件时再注册系统广播（懒注册 + 防泄漏）
+    OnStartObserving {
+      self.powerObserver = NotificationCenter.default.addObserver(
+        forName: .NSProcessInfoPowerStateDidChange,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        self?.sendEvent("onLowPowerModeChange", [
+          "enabled": ProcessInfo.processInfo.isLowPowerModeEnabled
+        ])
+      }
+    }
+
+    // JS 端取消全部订阅或模块销毁时务必释放观察者！
+    OnStopObserving {
+      if let observer = self.powerObserver {
+        NotificationCenter.default.removeObserver(observer)
+        self.powerObserver = nil
+      }
+    }
+  }
+
+  private static func queryAvailableBytes() -> Int64 {
+    let url = URL(fileURLWithPath: NSHomeDirectory())
+    let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+    return values?.volumeAvailableCapacityForImportantUsage ?? 0
+  }
+}
+```
+
+### 3. Android 原生实现（纯 Kotlin）`modules/pocket-device/android/src/main/java/expo/modules/pocketdevice/PocketDeviceModule.kt`
+
+```kotlin title="modules/pocket-device/android/src/main/java/expo/modules/pocketdevice/PocketDeviceModule.kt"
+package expo.modules.pocketdevice
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
+import android.os.Environment
+import android.os.PowerManager
+import android.os.StatFs
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+
+class PocketDeviceModule : Module() {
+  private var powerReceiver: BroadcastReceiver? = null
+
+  private val reactContext: Context
+    get() = appContext.reactContext ?: throw IllegalStateException("React Context 尚未就绪")
+
+  override fun definition() = ModuleDefinition {
+    Name("PocketDevice")
+
+    Events("onLowPowerModeChange")
+
+    // 1. 同步查询可用磁盘 MB 与当前省电模式状态
+    Function("getDeviceStorageSync") {
+      val stat = StatFs(Environment.getDataDirectory().path)
+      val freeMB = (stat.availableBytes / (1024L * 1024L)).toInt()
+      val pm = reactContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+      mapOf(
+        "freeStorageMB" to freeMB,
+        "isLowPowerMode" to pm.isPowerSaveMode,
+        "platform" to "android"
+      )
+    }
+
+    // 2. 分级硬件震动反馈（兼容 Android 12+ VibratorManager 与老版本 Vibrator）
+    Function("triggerHaptic") { level: String ->
+      val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val manager = reactContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+        manager.defaultVibrator
+      } else {
+        @Suppress("DEPRECATION")
+        reactContext.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+      }
+
+      val (durationMs, amplitude) = when (level) {
+        "light" -> 18L to 70
+        "heavy" -> 42L to 220
+        else -> 28L to 140
+      }
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        vibrator.vibrate(VibrationEffect.createOneShot(durationMs, amplitude))
+      } else {
+        @Suppress("DEPRECATION")
+        vibrator.vibrate(durationMs)
+      }
+    }
+
+    // 3. 监听系统省电模式变化广播并推送给 JS
+    OnStartObserving {
+      val filter = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+      powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+          val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+          sendEvent("onLowPowerModeChange", mapOf("enabled" to pm.isPowerSaveMode))
+        }
+      }
+      reactContext.registerReceiver(powerReceiver, filter)
+    }
+
+    OnStopObserving {
+      powerReceiver?.let {
+        runCatching { reactContext.unregisterReceiver(it) }
+      }
+      powerReceiver = null
+    }
+  }
+}
+```
+
+> [!WARNING]
+> **Android 震动权限别忘了！** 在 `app.json` 的 `expo.android.permissions` 数组里补上 `"android.permission.VIBRATE"`（普通权限，无需用户动态弹窗授权），然后重新执行 `npx expo run:android` 或 `npx expo run:ios` 编译进开发客户端。
+
+### 4. TypeScript 强类型导出与业务侧联调
+
+```ts title="modules/pocket-device/index.ts"
+import { EventEmitter, requireNativeModule } from "expo-modules-core";
+
+export type HapticLevel = "light" | "medium" | "heavy";
+
+export type DeviceStorageSnapshot = {
+  freeStorageMB: number;
+  isLowPowerMode: boolean;
+  platform: "ios" | "android";
+};
+
+type PocketDeviceNativeModule = {
+  getDeviceStorageSync(): DeviceStorageSnapshot;
+  triggerHaptic(level: HapticLevel): void;
+  addListener(eventName: string): void;
+  removeListeners(count: number): void;
+};
+
+const NativePocketDevice =
+  requireNativeModule<PocketDeviceNativeModule>("PocketDevice");
+
+const emitter = new EventEmitter(NativePocketDevice as never);
+
+export function getDeviceStorageSync(): DeviceStorageSnapshot {
+  return NativePocketDevice.getDeviceStorageSync();
+}
+
+export function triggerHaptic(level: HapticLevel): void {
+  NativePocketDevice.triggerHaptic(level);
+}
+
+export function subscribeLowPowerMode(
+  listener: (enabled: boolean) => void,
+): { remove: () => void } {
+  return emitter.addListener(
+    "onLowPowerModeChange",
+    (event: { enabled: boolean }) => listener(Boolean(event.enabled)),
+  );
+}
+```
+
+现在在「拾刻」的「我的 → 设备诊断」面板中调用它们：
+
+```tsx title="src/features/hardware/NativeDevicePanel.tsx"
+import { useEffect, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  type DeviceStorageSnapshot,
+  getDeviceStorageSync,
+  type HapticLevel,
+  subscribeLowPowerMode,
+  triggerHaptic,
+} from "../../../modules/pocket-device";
+
+export function NativeDevicePanel() {
+  // 首帧渲染直接同步读出原生数据，无需 useEffect 等待与 Loading 骨架屏！
+  const [snapshot, setSnapshot] = useState<DeviceStorageSnapshot>(() =>
+    getDeviceStorageSync(),
+  );
+
+  useEffect(() => {
+    const sub = subscribeLowPowerMode((enabled) => {
+      setSnapshot((prev) => ({ ...prev, isLowPowerMode: enabled }));
+    });
+    return () => sub.remove();
+  }, []);
+
+  const handleHaptic = (level: HapticLevel) => {
+    triggerHaptic(level);
+  };
+
+  return (
+    <View style={styles.card}>
+      <Text style={styles.title}>自研原生模块（PocketDeviceModule）</Text>
+      <Text style={styles.row}>运行平台：{snapshot.platform}</Text>
+      <Text style={styles.row}>
+        手机剩余存储：{(snapshot.freeStorageMB / 1024).toFixed(2)} GB（
+        {snapshot.freeStorageMB} MB）
+      </Text>
+      <Text style={styles.row}>
+        系统省电模式：{snapshot.isLowPowerMode ? "已开启（建议降频后台同步）" : "未开启"}
+      </Text>
+
+      <View style={styles.btnRow}>
+        {(["light", "medium", "heavy"] as const).map((lv) => (
+          <Pressable
+            key={lv}
+            onPress={() => handleHaptic(lv)}
+            style={styles.btn}
+          >
+            <Text style={styles.btnText}>触觉 · {lv}</Text>
+          </Pressable>
+        ))}
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: {
+    margin: 16,
+    padding: 16,
+    borderRadius: 16,
+    backgroundColor: "#FFFFFF",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "#E2E8F0",
+    gap: 8,
+  },
+  title: { fontSize: 15, fontWeight: "800", color: "#0F172A" },
+  row: { fontSize: 13, color: "#334155" },
+  btnRow: { flexDirection: "row", gap: 8, marginTop: 6 },
+  btn: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 10,
+    backgroundColor: "#EFF6FF",
+    alignItems: "center",
+  },
+  btnText: { fontSize: 12, fontWeight: "700", color: "#1D4ED8" },
+});
+```
+
+在真机上依次点 `light / medium / heavy` 感受三档马达震动，然后下拉手机控制中心打开「低电量/省电模式」——切回 App 一瞬间，「系统省电模式」文字立刻自动更新为“已开启”！
+
+> [!NOTE]
+> **自定义原生视图（Native View）同理**：在 Expo Modules API 中只需在 `definition()` 里增加 `View(MyNativeCanvasView.self) { Prop("strokeColor") { ... } Events("onDrawEnd") }`，即可把原生 Swift UIKit 控件或 Kotlin Android View 封装成标准 React 组件直接写进 JSX！
+
+---
+
+## 三、大厂高频架构：存量原生 App 混合接入（Brownfield）
+
+在美团、字节、Shopify、Discord 等大型团队里，React Native 往往不是从零写一个纯 RN App，而是**把一个或多个高频迭代的业务频道嵌入已有的庞大原生 iOS / Android 宿主 App（即 Brownfield 混合栈）**。
+
+动手接入前必须吃透这 **5 条生死架构原则**：
+
+1. **单引擎预热复用，绝不每开一个页面就新建一次 ReactHost**：
+   一个 Hermes + React Native 运行时大约占用 `30–50MB` 内存，冷启动初始化耗时约 `150–300ms`。宿主 App 启动空闲期应只预热维护**唯一单例 `ReactHost`**，不同原生 `UIViewController` / `Fragment` 挂载不同 `moduleName` 根组件即可做到秒开！
+2. **明确主路由归属（谁当总管）**：
+   混合栈最怕“原生推 RN，RN 内部栈再推原生，原生再推 RN”导致返回栈错乱和内存泄漏。最佳实践：**原生路由当总管**，RN 内部页面向原生发跳转指令（如 `NativeRouter.open("native://order/123")` 或 `NativeRouter.closeCurrent()`），由宿主统一进出栈。
+3. **登录态与基础能力单向由宿主下发**：
+   不要在 RN 里另起一套独立登录逻辑！通过初始化 `initialProperties` 或一个轻量 `HostBridgeModule` 暴露 `getAuthToken()`、`trackAnalytics(event)`、`getNetworkHeaders()` 给 RN 消费，确保原生页和 RN 页共享同一会话与埋点口径。
+4. **独立产物交付（XCFramework / AAR）解耦团队研发**：
+   原生工程师不需要在自己电脑配 Node.js 和 Metro——RN 团队通过 CI 把 JS Bundle + Hermes 字节码 + RN 依赖打包成预编译的 **iOS `.xcframework`（CocoaPods / SPM）** 与 **Android `.aar`（私有 Maven）**，原生团队像引入普通 SDK 一样按版本号升级即可。
+5. **降级兜底开关**：
+   每个嵌入式 RN 频道都保留一个远程配置降级开关（必要时可一键切回 H5 或原生兜底页），线上极端崩溃时分钟级止血。
+
+---
+
+## 四、本章验收清单与巩固改造练习
+
+### 过关验收清单
+- [ ] 能向团队说清 Expo Modules API 与裸写 TurboModule 的选型权衡。
+- [ ] 在真机或模拟器（Development Build）成功编译并运行 `PocketDeviceModule`，验证同步存储读数与三档触觉反馈。
+- [ ] 切换系统省电模式，确认原生事件 `onLowPowerModeChange` 实时推送到 JS，且组件卸载时 `OnStopObserving` 正确反注册防内存泄漏。
+- [ ] 能讲清 Brownfield 混合栈的 5 条核心设计原则（单例预热、主路由归属、会话下发、AAR/XCFramework 产物解耦、降级开关）。
+
+### 动手巩固改造
+1. **给第 07 章的同步引擎接入省电模式感知**：订阅 `subscribeLowPowerMode`，当检测到手机开启省电模式时，自动暂停后台定时增量轮询，只保留用户手动下拉刷新触发同步。
+2. **新增异步原生方法 `clearAppCacheAsync()`**：在 `PocketDeviceModule` 中用 `AsyncFunction("clearAppCacheAsync")` 在后台线程清理系统临时缓存目录并返回清理释放的字节数（练习同步 `Function` 与异步 `AsyncFunction` 的写法差异）。
+
+写完原生模块，我们离真正的 React Native 资深工程师只差一块硬核拼图——**当线上真出现 25fps 卡顿、滚动发烫、内存涨到 600MB 闪退、冷启动 4 秒时，你怎么像外科医生一样拿工具量化拆解？** 下一章 [第 13 章 · 性能诊断、内存治理与冷启动优化实战](/blog/posts/react-native-roadmap-13-performance-memory-startup/)，直接上真实六毒案例开刀！
