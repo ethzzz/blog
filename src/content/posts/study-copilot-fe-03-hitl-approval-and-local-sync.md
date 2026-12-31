@@ -8,7 +8,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：前端 02 多轮追问与评测基线面板](/blog/posts/study-copilot-fe-02-multiturn-and-eval-panel/) · [对应后端篇：后端 03 LangGraph 1.3 状态图与 HITL 审批](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [上一篇：前端 02 多轮追问与评测基线面板](/blog/posts/study-copilot-fe-02-multiturn-and-eval-panel/) · [下一篇：前端 04 长期记忆抽屉与缓存监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/) · [对应后端篇：后端 03 LangGraph 1.3 状态图与 HITL 审批](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
 
 很多 Agent 项目做到「接工具 + 人工审批（HITL）」这一步时，前端往往会迎来一次惨烈重写：原先按普通 Chat 写的流式状态机根本塞不下「挂起中」「审批表单」「恢复流式输出」「跨页刷新继续审批」这些新状态。
 
@@ -134,6 +134,7 @@ window.dispatchEvent(new Event('notelab:memory-changed'))
 ## 路线导航
 
 - 上一篇（前端）：[前端 02 · M2 工作台：多轮追问线程、改写过程透出、双精排切换与评测基线面板](/blog/posts/study-copilot-fe-02-multiturn-and-eval-panel/)
+- 下一篇（前端）：[前端 04 · M4 工作台：学习者长期记忆抽屉、冲突历史审计、延迟无感刷新与缓存命中监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/)
 - 对应后端篇：[后端 03 · M3 实战：LangGraph 1.3 状态图、SQLite Checkpoint 重启续跑、HITL 审批与 LWW 幂等写闪卡](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/)
 - 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
 - 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)

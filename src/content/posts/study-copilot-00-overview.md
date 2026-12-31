@@ -92,7 +92,7 @@ draft: false
 | `api/study/history` | `GET` | M1 | 查询当前 `uid` 的最近 80 条伴学记录摘要（不含他人数据） |
 | `api/study/history/:id` | `GET` / `DELETE` | M1 | 读取单条完整回放（含步骤、引用卡片、耗时与用量）或删除本人记录 |
 | `api/study/runs/:id/resume` | `POST` | M3 | HITL 审批恢复接口（`decision`、`edited_cards`、乐观锁 `version`、`idempotency_key`） |
-| `api/study/memories` | `GET` / `DELETE` | M4 | 查看或一键遗忘系统沉淀的学习者薄弱点与偏好记忆 |
+| `api/study/memories` | `GET` / `POST` / `DELETE` | M4 | 查看（含已覆盖历史）、手动添加或一键软遗忘学习者薄弱点/掌握状态与偏好记忆 |
 
 ### 3.2 统一 SSE 事件帧协议
 
@@ -121,7 +121,7 @@ draft: false
 | **M1** | 543 篇博客父子块增量入库、双通道检索拒答、SSE 流式工作台与 UI 调优 | 5/5 单测绿、二次增量 `< 200ms`、库外拒答 `< 50ms`、线上流式与 UI 回归通过 | [后端 01](/blog/posts/study-copilot-be-01-rag-ingest-and-sse/) · [前端 01](/blog/posts/study-copilot-fe-01-workbench-and-typography/) |
 | **M2** | Multi-RRF、规则/LLM 双精排、多轮改写、429 容灾与 30 题黄金评测 | 四组配置实测（`R@5` 96% / `MRR` 0.94 / 拒答率 100% / 误拒率 0%），9/9 单测绿 | [后端 02](/blog/posts/study-copilot-be-02-hybrid-rrf-and-eval/) · [前端 02](/blog/posts/study-copilot-fe-02-multiturn-and-eval-panel/) |
 | **M3** | LangGraph 1.3 状态图、SQLite Checkpoint 续跑与 HITL 跨端幂等写闪卡 | 15/15 服务端真实单测绿、重启进程后可续跑、并发连点审批不双写且 0 覆盖老闪卡 | [后端 03](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) · [前端 03](/blog/posts/study-copilot-fe-03-hitl-approval-and-local-sync/) |
-| **M4** | KV Cache 稳定前缀、Observation 遮蔽与异步长期记忆冲突合并 | 多轮 `cached_tokens` 实测、薄弱点软覆盖（`superseded_at`） | 规划中（M4 上线后补齐） |
+| **M4** | KV Cache 稳定前缀、Observation 遮蔽、零孤儿原子块压缩与长期记忆软覆盖 | 23/23 服务端真实单测绿、OpenAI/DeepSeek `cached_tokens` 计量、软覆盖审计链与记忆抽屉上线 | [后端 04](/blog/posts/study-copilot-be-04-context-governance-and-memory/) · [前端 04](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/) |
 | **M5** | 多会话交互打磨与 NoteLab 学习中心 `/learn` 无缝联动 | 150ms 内阶段反馈、携带当前章节上下文一键伴学 | 规划中（M5 上线后补齐） |
 | **M6** | Trajectory 评测、Trace 成本诊断台与 5 项红蓝安全防护 | 5 条对抗用例代码层拦截、全链路复盘指标 | 规划中（M6 上线后补齐） |
 

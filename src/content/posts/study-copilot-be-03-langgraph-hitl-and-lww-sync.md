@@ -8,7 +8,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：后端 02 多轮改写、Multi-RRF 与黄金评测](/blog/posts/study-copilot-be-02-hybrid-rrf-and-eval/) · [并行前端篇：前端 03 HITL 审批面板与同源同步](/blog/posts/study-copilot-fe-03-hitl-approval-and-local-sync/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [上一篇：后端 02 多轮改写、Multi-RRF 与黄金评测](/blog/posts/study-copilot-be-02-hybrid-rrf-and-eval/) · [下一篇：后端 04 KV Cache 前缀治理与长期记忆](/blog/posts/study-copilot-be-04-context-governance-and-memory/) · [并行前端篇：前端 03 HITL 审批面板与同源同步](/blog/posts/study-copilot-fe-03-hitl-approval-and-local-sync/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
 
 做完 M1 和 M2 后，NoteLab AI 伴学导师已经是一个「答得准、不乱编、有数据托底」的增强版 RAG 问答引擎，但它还停留在**只读查资料**的阶段：
 
@@ -238,6 +238,7 @@ cd /root/ai-lab && .venv/bin/python -m unittest discover -s tests/study -v
 ## 路线导航
 
 - 上一篇（后端）：[后端 02 · M2 实战：多轮改写、Multi-RRF 精排、30 题黄金评测与 429 容灾](/blog/posts/study-copilot-be-02-hybrid-rrf-and-eval/)
+- 下一篇（后端）：[后端 04 · M4 实战：KV Cache 稳定前缀治理、Observation 遮蔽、零孤儿原子块压缩与学习者长期记忆软覆盖](/blog/posts/study-copilot-be-04-context-governance-and-memory/)
 - 并行前端篇：[前端 03 · M3 工作台：Agent 工具轨迹卡、交互式自测卡、可编辑 HITL 审批面板与同源 LocalStorage 同步](/blog/posts/study-copilot-fe-03-hitl-approval-and-local-sync/)
 - 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
 - 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)

@@ -311,11 +311,11 @@ export const PROJECT_GROUPS: RoadmapGroup[] = [
 			{
 				title: "NoteLab AI 伴学导师实战",
 				abbr: "伴学",
-				desc: "Python FastAPI + LangGraph + React/Vite 真实线上伴学 Agent（550 篇博客 RAG）：前后端双系列按 M0–M6 持续迭代，覆盖父子块增量索引、Multi-RRF 精排评测、LangGraph HITL 审批与 LWW 跨端速查卡同步。",
+				desc: "Python FastAPI + LangGraph + React/Vite 真实线上伴学 Agent（570+ 篇博客 RAG）：前后端双系列按 M0–M6 持续迭代，覆盖父子块增量索引、Multi-RRF 精排评测、LangGraph HITL 写闪卡、KV Cache 前缀治理与学习者长期记忆软覆盖。",
 				url: "/study-copilot/",
 				category: "伴学Agent实战",
 				slugPrefix: "study-copilot-",
-				chips: ["FastAPI", "LangGraph", "HITL", "RAG/SSE"],
+				chips: ["FastAPI", "LangGraph", "HITL", "长期记忆"],
 				badge: "C 端伴学实战",
 			},
 			{
