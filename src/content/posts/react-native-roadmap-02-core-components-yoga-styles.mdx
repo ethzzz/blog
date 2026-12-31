@@ -1,0 +1,734 @@
+---
+title: '第 02 章 · 核心组件、Yoga Flexbox 与双端样式系统'
+published: 2026-12-31T10:00:00+08:00
+updated: 2026-12-31
+description: '第一篇核心布局章：彻底打破 6 个致命 Web CSS 惯性，吃透 Yoga Flexbox、SafeArea、设备像素密度与双端阴影差异，并动手实现「拾刻首页概览 + 双列灵感卡片 + 悬浮按钮 + 深浅色 Token 切换」。'
+tags: [React Native, Yoga, Flexbox, 样式系统, SafeArea, 暗黑模式]
+category: React Native学习路线
+draft: false
+---
+
+> **教材学习卡 · 第一篇：快速起手与移动端 UI 思维重构（2/4）**
+> - **先修要求**：已完成 [第 01 章](/blog/posts/react-native-roadmap-01-env-and-first-screen/)，能在真机流畅运行 `pocket-log`。
+> - **预计学时**：2–2.5 小时（含真机深浅色与双端阴影验证）。
+> - **本章目标**：① 彻底切换为 Yoga 布局心智（告别 6 个 Web CSS 惯性）；② 熟练掌握 `View`、`Text`、`Image`、`ScrollView`、`StyleSheet` 与 `react-native-safe-area-context`；③ 理解 `dp/pt`、`PixelRatio.hairlineWidth` 与 iOS/Android 阴影差异；④ 搭起语义化深浅色主题 Token 体系。
+> - **本章功能例子与过关**：在真机做出 **「拾刻首页：顶部概览 + 双列灵感卡片网格 + 底部悬浮新建按钮（FAB）+ 深浅色一键切换」**，在刘海屏与底部手势条区域均无遮挡、卡片尺寸精确对齐。
+
+---
+
+## 一、先打破 6 个致命 Web CSS 惯性
+
+有前端经验的人学 React Native，90% 的布局翻车都不是因为 RN 难，而是**下意识套用了浏览器 CSS 习惯**。先背熟下面这张对比表，写样式前先扫一眼：
+
+| # | Web CSS 习惯 | React Native（Yoga 引擎）真实规则 | 典型踩坑现场 |
+| :-: | --- | --- | --- |
+| 1 | `flex-direction` 默认 `row`（横排） | **默认 `column`（竖排）** | 放两个按钮却上下堆叠，忘了写 `flexDirection: "row"` |
+| 2 | 有 `block` / `inline` / `grid` | **所有 `<View>` 天生就是 Flex 容器**，只有 `flex` 和 `none` | 想写 `display: "grid"` 直接报错；两列布局靠 `flexWrap` + 精确宽度实现 |
+| 3 | 父元素设 `color`/`fontSize` 子元素自动继承 | **没有 CSS 级联继承！** 样式仅作用于当前节点 | 在 `<View>` 写 `color: "#fff"` 无效且 TS 报错；**唯一例外**是 `<Text>` 嵌套 `<Text>` 可继承文字样式 |
+| 4 | 写 `16px`、`1rem`、`50vw` | **纯数字 = 设备无关像素（dp/pt）**，百分比写字符串 `'50%'` | 写 `fontSize: "16px"` 直接崩溃 |
+| 5 | 写简写 `border: "1px solid #eee"` / `margin: "8px 16px"` | **不支持 CSS 复合简写**，改用语义化分项属性 | 要写 `borderWidth: 1, borderColor: "#eee"` 与 `marginVertical` / `marginHorizontal` |
+| 6 | 一个 `box-shadow` 通吃全平台 | **阴影双端分裂**：iOS 用 `shadow*`，Android 只认 `elevation` | 在 iPhone 调出完美阴影，到 Android 上一片扁平 |
+
+> [!TIP]
+> **好消息**：现代 React Native（0.71+ / 新架构）已原生支持 **`gap`、`rowGap`、`columnGap`**！写列表或横排按钮间距时直接用 `gap: 12`，不用再像老教程那样手工给每个子元素拼 `marginRight` 了。
+
+---
+
+## 二、核心组件与移动端专属细节拆解
+
+### 1. `flex: 1` 的真正含义：为什么没有它页面就会塌掉？
+
+在网页里，`<body>` 会被内容自然撑高，且浏览器窗口天生能滚动。而在手机里，屏幕尺寸是固定的：
+- 如果最外层 `<View>` 不写 `flex: 1`，它的高度只会紧紧包住当前子元素，底部悬浮按钮（`position: "absolute", bottom: 24`）就会飘到屏幕半空中；
+- 只有从根容器一层层传下 `flex: 1`，容器才会占满可用视口，里面的滚动容器（`ScrollView` / `FlatList`）才能拿到明确边界正常滚动。
+
+### 2. 告别旧版 `SafeAreaView`，统一用 `react-native-safe-area-context`
+
+手机屏幕顶部有刘海、灵动岛、打孔摄像头，底部有 iOS Home Indicator 横条或 Android 三键导航栏。React Native 内置的 `SafeAreaView` **只对 iOS 生效，Android 上经常直接失效**。行业标准做法是安装社区官方库：
+
+```bash
+npx expo install react-native-safe-area-context
+```
+
+在 `App.tsx` 最外层套上 `<SafeAreaProvider>`，页面内用 `useSafeAreaInsets()` 拿到精确的 `{ top, bottom, left, right }` 像素值——想让顶部渐变背景延伸到状态栏后面、同时文字不被遮挡，或者让底部悬浮按钮恰好停在手势条上方 `16dp`，用 `insets.top` 和 `insets.bottom` 精准控制最干净。
+
+### 3. `<Image>` 的第一铁律：网络图不写宽高 = 直接隐形
+
+```tsx
+// ✅ 本地静态图：打包器（Metro）能提前读出图片原始尺寸
+<Image source={require("../assets/banner.png")} />
+
+// ✅ 网络图：必须明确给出 width 和 height（或 aspectRatio），否则默认 0×0 什么都看不见！
+<Image
+  source={{ uri: "https://images.unsplash.com/photo-1506744038136-46273834b3fb?w=600" }}
+  style={{ width: "100%", height: 112, borderRadius: 12 }}
+  resizeMode="cover"
+/>
+```
+
+### 4. 高分屏精致感秘诀：`StyleSheet.hairlineWidth`
+
+普通 `borderWidth: 1` 在 3x 视网膜屏上其实是 3 个物理像素，看起来略粗。用 React Native 内置常量 `StyleSheet.hairlineWidth`（3x 屏上自动等于 `0.333` dp = **1 物理像素**），卡片描边和分割线瞬间就有了苹果系统级的细腻感。
+
+### 5. `<Text>` 嵌套与省略号控制
+
+虽然 `<View>` 不能继承样式，但 `<Text>` 套 `<Text>` 可以实现行内混排（类似 HTML `<span>`）：
+
+```tsx
+<Text numberOfLines={2} ellipsizeMode="tail" style={styles.cardExcerpt}>
+  今天学会了 <Text style={{ fontWeight: "700", color: "#2563EB" }}>Yoga 纵向主轴</Text> 和
+  双端阴影封装，超过两行会自动以省略号截断。
+</Text>
+```
+
+---
+
+## 三、配套功能例子实战：「拾刻首页 + 双列灵感卡片 + 悬浮按钮 + 深浅色主题」
+
+这一章我们把第 01 章的单张打卡卡片升级成一个**真正像上架 App 的完整首页**，把刚学的 Yoga 布局、安全区、网络图、双列网格宽度计算、双端阴影与深浅色 Token 全部焊进肌肉记忆里。
+
+### 1. 先安装安全区库
+
+```bash
+npx expo install react-native-safe-area-context
+```
+
+### 2. 建立语义化主题与跨端阴影工具 `src/theme/tokens.ts`
+
+不要在组件里到处硬编码 `"#FFFFFF"` 和 `"#0F172A"`——从第 02 章就养成 **语义化 Token** 习惯，切换暗黑模式只需换一套对象，全站组件自动响应：
+
+```ts title="src/theme/tokens.ts"
+import { Platform, type ViewStyle } from "react-native";
+
+export type ThemeMode = "light" | "dark";
+
+export type AppTheme = {
+  mode: ThemeMode;
+  bg: string;
+  surface: string;
+  surfaceAlt: string;
+  border: string;
+  textPrimary: string;
+  textSecondary: string;
+  textMuted: string;
+  accent: string;
+  accentSoft: string;
+  accentText: string;
+  fabBg: string;
+  fabText: string;
+};
+
+export const LIGHT_THEME: AppTheme = {
+  mode: "light",
+  bg: "#F8FAFC",
+  surface: "#FFFFFF",
+  surfaceAlt: "#F1F5F9",
+  border: "#E2E8F0",
+  textPrimary: "#0F172A",
+  textSecondary: "#475569",
+  textMuted: "#94A3B8",
+  accent: "#2563EB",
+  accentSoft: "#EFF6FF",
+  accentText: "#1D4ED8",
+  fabBg: "#0F172A",
+  fabText: "#FFFFFF",
+};
+
+export const DARK_THEME: AppTheme = {
+  mode: "dark",
+  bg: "#090D16",
+  surface: "#131A29",
+  surfaceAlt: "#1E293B",
+  border: "#263248",
+  textPrimary: "#F8FAFC",
+  textSecondary: "#CBD5E1",
+  textMuted: "#64748B",
+  accent: "#60A5FA",
+  accentSoft: "#172554",
+  accentText: "#93C5FD",
+  fabBg: "#3B82F6",
+  fabText: "#FFFFFF",
+};
+
+/**
+ * 统一封装双端卡片阴影：
+ * - iOS 使用 shadow* 渲染柔和弥散投影；
+ * - Android 忽略 shadow*，改用 elevation（注意载体必须有非透明 backgroundColor）。
+ */
+export function createCardShadow(
+  elevation: number,
+  isDark: boolean,
+): ViewStyle {
+  return (
+    Platform.select<ViewStyle>({
+      ios: {
+        shadowColor: "#000000",
+        shadowOffset: { width: 0, height: Math.max(2, Math.round(elevation / 2)) },
+        shadowOpacity: isDark ? 0.35 : 0.08,
+        shadowRadius: elevation * 1.8,
+      },
+      android: {
+        elevation: isDark ? Math.max(2, elevation - 1) : elevation,
+      },
+      default: {},
+    }) ?? {}
+  );
+}
+```
+
+### 3. 编写灵感卡片组件 `src/components/InspirationCard.tsx`
+
+注意这里展示了一个移动端超高频细节：**双端阴影 + 圆角图片裁切**。
+如果把 `overflow: "hidden"` 和 iOS `shadow*` 写在同一个 `<View>` 上，iOS 的 `overflow: "hidden"` 会把容器外面的阴影一起切掉！正确做法是：**外层 `<View>` 负责阴影，内层 `<View>` 负责 `overflow: "hidden"` 圆角裁切**。
+
+```tsx title="src/components/InspirationCard.tsx"
+import { Image, Pressable, StyleSheet, Text, View } from "react-native";
+import { type AppTheme, createCardShadow } from "../theme/tokens";
+
+export type InspirationNote = {
+  id: string;
+  tag: string;
+  title: string;
+  excerpt: string;
+  timeLabel: string;
+  coverUrl?: string;
+  pinned?: boolean;
+};
+
+type InspirationCardProps = {
+  note: InspirationNote;
+  width: number;
+  theme: AppTheme;
+  onPress: (note: InspirationNote) => void;
+};
+
+export function InspirationCard({
+  note,
+  width,
+  theme,
+  onPress,
+}: InspirationCardProps) {
+  const isDark = theme.mode === "dark";
+
+  return (
+    // 外层承载双端阴影，不设 overflow: "hidden"，避免切掉 iOS 阴影
+    <Pressable
+      onPress={() => onPress(note)}
+      style={({ pressed }) => [
+        styles.shadowShell,
+        {
+          width,
+          backgroundColor: theme.surface,
+          borderColor: theme.border,
+        },
+        createCardShadow(4, isDark),
+        pressed && styles.pressed,
+      ]}
+    >
+      {/* 内层负责圆角裁切顶部封面图 */}
+      <View style={styles.innerClip}>
+        {note.coverUrl ? (
+          <Image
+            source={{ uri: note.coverUrl }}
+            style={styles.cover}
+            resizeMode="cover"
+          />
+        ) : null}
+
+        <View style={styles.body}>
+          <View style={styles.tagRow}>
+            <View
+              style={[styles.tagPill, { backgroundColor: theme.accentSoft }]}
+            >
+              <Text style={[styles.tagText, { color: theme.accentText }]}>
+                #{note.tag}
+              </Text>
+            </View>
+            {note.pinned ? (
+              <Text style={[styles.pinLabel, { color: theme.accent }]}>置顶</Text>
+            ) : null}
+          </View>
+
+          <Text
+            numberOfLines={2}
+            style={[styles.title, { color: theme.textPrimary }]}
+          >
+            {note.title}
+          </Text>
+
+          <Text
+            numberOfLines={3}
+            style={[styles.excerpt, { color: theme.textSecondary }]}
+          >
+            {note.excerpt}
+          </Text>
+
+          <View
+            style={[
+              styles.footer,
+              { borderTopColor: theme.border },
+            ]}
+          >
+            <Text style={[styles.timeText, { color: theme.textMuted }]}>
+              {note.timeLabel}
+            </Text>
+          </View>
+        </View>
+      </View>
+    </Pressable>
+  );
+}
+
+const styles = StyleSheet.create({
+  shadowShell: {
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  innerClip: {
+    borderRadius: 16,
+    overflow: "hidden",
+  },
+  pressed: {
+    opacity: 0.9,
+    transform: [{ scale: 0.985 }],
+  },
+  cover: {
+    width: "100%",
+    height: 108,
+    backgroundColor: "#CBD5E1",
+  },
+  body: {
+    padding: 12,
+  },
+  tagRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 8,
+  },
+  tagPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  tagText: {
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  pinLabel: {
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  title: {
+    fontSize: 15,
+    fontWeight: "700",
+    lineHeight: 21,
+  },
+  excerpt: {
+    marginTop: 6,
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  footer: {
+    marginTop: 10,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  timeText: {
+    fontSize: 11,
+  },
+});
+```
+
+### 4. 组装双列灵感首页 `src/screens/HomeLayoutDemo.tsx`
+
+重点留意下面三个高频实战技巧：
+1. **用 `useWindowDimensions()` 算卡片精确宽度**：在有 `gap` 的双列网格里，直接写 `width: "48%"` 会因为不同手机屏幕像素密度舍入导致右侧留白不均；用 `(screenWidth - horizontalPadding * 2 - gridGap) / numColumns` 算出来永远严丝合缝，且横屏/分屏自动重算。
+2. **给 `ScrollView` 底部预留 `paddingBottom`**：底部放了悬浮按钮（FAB）时，滚动内容底部必须多留 `insets.bottom + 96`，否则最后一张卡片会被悬浮按钮死死挡住。
+3. **顶部栏精准使用 `insets.top`**：背景色顶到屏幕最边缘，内容从状态栏正下方优雅展开。
+
+```tsx title="src/screens/HomeLayoutDemo.tsx"
+import { useState } from "react";
+import {
+  Alert,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import {
+  InspirationCard,
+  type InspirationNote,
+} from "../components/InspirationCard";
+import {
+  type AppTheme,
+  createCardShadow,
+  DARK_THEME,
+  LIGHT_THEME,
+  type ThemeMode,
+} from "../theme/tokens";
+
+const INITIAL_NOTES: InspirationNote[] = [
+  {
+    id: "n1",
+    tag: "布局",
+    title: "Yoga 主轴默认是竖排 column",
+    excerpt: "写横向排列时主动补 flexDirection: row，并用 gap 控制间距最清爽。",
+    timeLabel: "今天 09:20",
+    pinned: true,
+    coverUrl:
+      "https://images.unsplash.com/photo-1517694712202-14dd9538aa97?w=600&q=80",
+  },
+  {
+    id: "n2",
+    tag: "阴影",
+    title: "iOS 与 Android 阴影要拆层处理",
+    excerpt: "外层放 shadow/elevation，内层放 overflow: hidden，避免 iOS 圆角把阴影裁掉。",
+    timeLabel: "今天 10:05",
+  },
+  {
+    id: "n3",
+    tag: "安全区",
+    title: "告别老版 SafeAreaView",
+    excerpt: "用 useSafeAreaInsets 精准避开灵动岛和底部横条，双端视觉完全一致。",
+    timeLabel: "昨天 21:40",
+    coverUrl:
+      "https://images.unsplash.com/photo-1512941937669-90a1b58e7e9c?w=600&q=80",
+  },
+  {
+    id: "n4",
+    tag: "习惯",
+    title: "每日打卡连续 7 天复盘",
+    excerpt: "把每个新概念做成手机上摸得到的小卡片，比纯看文档记忆深十倍。",
+    timeLabel: "昨天 18:15",
+  },
+];
+
+type HomeLayoutDemoProps = {
+  mode: ThemeMode;
+  onToggleMode: () => void;
+};
+
+const HORIZONTAL_PADDING = 16;
+const GRID_GAP = 12;
+
+export function HomeLayoutDemo({ mode, onToggleMode }: HomeLayoutDemoProps) {
+  const theme: AppTheme = mode === "dark" ? DARK_THEME : LIGHT_THEME;
+  const insets = useSafeAreaInsets();
+  const { width: screenWidth } = useWindowDimensions();
+
+  const [notes, setNotes] = useState<InspirationNote[]>(INITIAL_NOTES);
+
+  // 竖屏 2 列，平板/横屏宽于 680dp 自动升级为 3 列
+  const numColumns = screenWidth >= 680 ? 3 : 2;
+  const cardWidth = Math.floor(
+    (screenWidth - HORIZONTAL_PADDING * 2 - GRID_GAP * (numColumns - 1)) /
+      numColumns,
+  );
+
+  const handleOpenNote = (note: InspirationNote) => {
+    Alert.alert(note.title, `${note.excerpt}\n\n记录时间：${note.timeLabel}`);
+  };
+
+  const handleQuickCreate = () => {
+    const nextIndex = notes.length + 1;
+    const newNote: InspirationNote = {
+      id: `n-${Date.now()}`,
+      tag: "新灵感",
+      title: `随手记 #${nextIndex}`,
+      excerpt: "第 03 章我们会把这里换成带键盘贴合工具栏的完整随记编辑器。",
+      timeLabel: "刚刚",
+    };
+    setNotes((prev) => [newNote, ...prev]);
+  };
+
+  return (
+    <View style={[styles.root, { backgroundColor: theme.bg }]}>
+      {/* 顶部栏：利用 insets.top 避让状态栏与刘海 */}
+      <View
+        style={[
+          styles.topBar,
+          {
+            paddingTop: insets.top + 12,
+            backgroundColor: theme.surface,
+            borderBottomColor: theme.border,
+          },
+        ]}
+      >
+        <View>
+          <Text style={[styles.brand, { color: theme.textPrimary }]}>
+            拾刻 PocketLog
+          </Text>
+          <Text style={[styles.subText, { color: theme.textMuted }]}>
+            已收集 {notes.length} 条灵感 · 当前 {numColumns} 列视图
+          </Text>
+        </View>
+
+        <Pressable
+          onPress={onToggleMode}
+          style={({ pressed }) => [
+            styles.modeBtn,
+            { backgroundColor: theme.surfaceAlt, borderColor: theme.border },
+            pressed && { opacity: 0.75 },
+          ]}
+        >
+          <Text style={[styles.modeBtnText, { color: theme.textPrimary }]}>
+            {mode === "dark" ? "☀️ 浅色" : "🌙 深色"}
+          </Text>
+        </Pressable>
+      </View>
+
+      {/* 主体滚动区：注意底部给悬浮按钮预留安全空间 */}
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingBottom: insets.bottom + 96 },
+        ]}
+        showsVerticalScrollIndicator={false}
+      >
+        {/* 概览统计横条 */}
+        <View
+          style={[
+            styles.statsBanner,
+            {
+              backgroundColor: theme.surface,
+              borderColor: theme.border,
+            },
+            createCardShadow(3, mode === "dark"),
+          ]}
+        >
+          <View style={styles.statItem}>
+            <Text style={[styles.statNumber, { color: theme.textPrimary }]}>
+              7
+            </Text>
+            <Text style={[styles.statLabel, { color: theme.textMuted }]}>
+              连续打卡
+            </Text>
+          </View>
+          <View style={[styles.divider, { backgroundColor: theme.border }]} />
+          <View style={styles.statItem}>
+            <Text style={[styles.statNumber, { color: theme.accent }]}>
+              {notes.length}
+            </Text>
+            <Text style={[styles.statLabel, { color: theme.textMuted }]}>
+              灵感随记
+            </Text>
+          </View>
+          <View style={[styles.divider, { backgroundColor: theme.border }]} />
+          <View style={styles.statItem}>
+            <Text style={[styles.statNumber, { color: theme.textPrimary }]}>
+              {Math.round(screenWidth)}
+            </Text>
+            <Text style={[styles.statLabel, { color: theme.textMuted }]}>
+              屏幕宽度(dp)
+            </Text>
+          </View>
+        </View>
+
+        <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+          灵感墙
+        </Text>
+
+        {/* 多列卡片网格 */}
+        <View style={styles.grid}>
+          {notes.map((note) => (
+            <InspirationCard
+              key={note.id}
+              note={note}
+              width={cardWidth}
+              theme={theme}
+              onPress={handleOpenNote}
+            />
+          ))}
+        </View>
+      </ScrollView>
+
+      {/* 底部悬浮新建按钮（FAB）：停在底部手势条上方 20dp */}
+      <Pressable
+        onPress={handleQuickCreate}
+        style={({ pressed }) => [
+          styles.fab,
+          {
+            bottom: insets.bottom + 20,
+            backgroundColor: theme.fabBg,
+          },
+          createCardShadow(8, mode === "dark"),
+          pressed && styles.fabPressed,
+        ]}
+      >
+        <Text style={[styles.fabText, { color: theme.fabText }]}>
+          ＋ 记一条
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+  },
+  topBar: {
+    paddingHorizontal: HORIZONTAL_PADDING,
+    paddingBottom: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  brand: {
+    fontSize: 22,
+    fontWeight: "800",
+  },
+  subText: {
+    fontSize: 12,
+    marginTop: 2,
+  },
+  modeBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  modeBtnText: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  scroll: {
+    flex: 1,
+  },
+  scrollContent: {
+    paddingHorizontal: HORIZONTAL_PADDING,
+    paddingTop: 16,
+  },
+  statsBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 14,
+    marginBottom: 20,
+  },
+  statItem: {
+    flex: 1,
+    alignItems: "center",
+  },
+  statNumber: {
+    fontSize: 20,
+    fontWeight: "800",
+  },
+  statLabel: {
+    fontSize: 11,
+    marginTop: 3,
+  },
+  divider: {
+    width: StyleSheet.hairlineWidth,
+    height: 28,
+  },
+  sectionTitle: {
+    fontSize: 16,
+    fontWeight: "700",
+    marginBottom: 12,
+  },
+  grid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: GRID_GAP,
+  },
+  fab: {
+    position: "absolute",
+    right: 20,
+    paddingHorizontal: 20,
+    paddingVertical: 14,
+    borderRadius: 999,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  fabPressed: {
+    opacity: 0.88,
+    transform: [{ scale: 0.96 }],
+  },
+  fabText: {
+    fontSize: 15,
+    fontWeight: "700",
+  },
+});
+```
+
+### 5. 更新 `App.tsx` 挂载 `SafeAreaProvider` 与动态状态栏
+
+```tsx title="App.tsx"
+import { StatusBar } from "expo-status-bar";
+import { useState } from "react";
+import { SafeAreaProvider } from "react-native-safe-area-context";
+import { HomeLayoutDemo } from "./src/screens/HomeLayoutDemo";
+import type { ThemeMode } from "./src/theme/tokens";
+
+export default function App() {
+  const [mode, setMode] = useState<ThemeMode>("light");
+
+  return (
+    <SafeAreaProvider>
+      <StatusBar style={mode === "dark" ? "light" : "dark"} />
+      <HomeLayoutDemo
+        mode={mode}
+        onToggleMode={() =>
+          setMode((prev) => (prev === "light" ? "dark" : "light"))
+        }
+      />
+    </SafeAreaProvider>
+  );
+}
+```
+
+保存后在手机上体验：
+1. 点击右上角 **「🌙 深色 / ☀️ 浅色」**，注意连最顶部的手机系统时间、信号和电量图标颜色也一起丝滑切换了（`<StatusBar style={...} />` 的功劳）；
+2. 连续点击右下角 **「＋ 记一条」**，滑到最底部，确认最后一张卡片依然完整露出，不会被悬浮按钮遮挡。
+
+---
+
+## 四、必做「反例踩坑实验」
+
+亲手破坏这 3 处再恢复，以后遇到布局怪象一眼就能锁定根因：
+
+1. **网络图片隐形实验**：临时删掉 `InspirationCard.tsx` 里 `cover` 样式的 `height: 108` 并保存 → 两张带封面图的卡片封面立刻彻底消失！**记住：网络 `<Image>` 必须给明确高度或 `aspectRatio`。**
+2. **根容器塌陷实验**：把 `HomeLayoutDemo.tsx` 里 `root: { flex: 1 }` 注释掉 → 观察页面滚动区与底部悬浮按钮瞬间错位。**记住：整页容器从根往下透传 `flex: 1`。**
+3. **iOS 阴影裁切实验**：把 `overflow: "hidden"` 直接加到外层 `shadowShell` 上 → 在 iPhone 上卡片四周的投影会立刻消失。**记住：阴影在外壳，裁切在内层。**
+
+---
+
+## 五、样式方案生态简评（避免一开始就陷入选型焦虑）
+
+学完原生 `StyleSheet.create` 后，你可能会在网上看到很多其他样式库，先记住定位即可：
+
+| 方案 | 特点 | 什么时候选 |
+| --- | --- | --- |
+| **`StyleSheet.create` + Token（本书主线）** | 零额外编译插件、类型安全、新架构零开销、官方基线 | **学 RN 必打地基**，中小到大型项目都稳妥 |
+| **NativeWind（Tailwind for RN）** | 用熟悉的 `className="flex-row p-4"` 写法 | 团队重度使用 Tailwind 且追求 Web/RN 样式语法统一 |
+| **react-native-unistyles** | C++ JSI 驱动，支持响应式断点与动态主题切换无重渲染 | 多主题/高动态皮肤性能要求极高的中大型项目 |
+
+先把原生 Yoga 与 `StyleSheet` 吃透，后续无论团队用哪一套库，半天就能上手。
+
+---
+
+## 六、本章验收清单与巩固改造练习
+
+### 过关验收清单
+- [ ] 不看表也能说出 6 个 Web CSS vs RN 样式的差异（尤其是默认主轴、无继承、双端阴影、网络图尺寸）。
+- [ ] 首页在自己手机上顶部不压状态栏、底部不被手势条或悬浮按钮挡住。
+- [ ] 深浅色切换时，卡片背景、文字层级、1px 细线与系统状态栏文字颜色全部同步联动。
+- [ ] 连续点击「＋ 记一条」能动态新增卡片并平稳滚动。
+
+### 动手巩固改造
+1. **自动跟随系统暗黑模式**：从 `react-native` 引入 `useColorScheme()`，让 `App.tsx` 的初始 `mode` 默认读取手机系统的当前外观（系统为暗黑时首屏即暗黑），但仍允许用户点击按钮手动覆盖。
+2. **把第 01 章的打卡卡片接进来**：在 `HomeLayoutDemo.tsx` 的统计横条下方嵌入 `DailyCheckInCard`，并给它传 `theme` 属性让它同样支持深浅色模式。
+3. **体验实时响应横屏**：在 `app.json` 中把 `"orientation": "portrait"` 临时改成 `"default"`，重启后把手机横过来，看看 `screenWidth` 和列数如何自动切换为 3 列。
+
+下一章 [第 03 章 · 触摸交互、复杂表单与键盘防遮挡实战](/blog/posts/react-native-roadmap-03-touch-forms-keyboard/)，我们将把那个「＋ 记一条」按钮背后做成真正好用的**随记编辑器**，彻底攻克移动端最折磨人的键盘遮挡与表单交互！

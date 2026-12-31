@@ -1,0 +1,868 @@
+---
+title: '第 04 章 · 高性能长列表：ScrollView、FlatList、SectionList 与 FlashList'
+published: 2026-12-31T12:00:00+08:00
+updated: 2026-12-31
+description: '第一篇收官章：从底层拆解 ScrollView、FlatList 虚拟窗口与 FlashList 单元格复用三代列表机制，吃透 6 条掉帧铁律与复用脏状态暗坑，亲手实现「1,000 条时间轴随记流」（支持吸顶分组、下拉刷新、触底分页与回到顶部）。'
+tags: [React Native, FlatList, SectionList, FlashList, 列表性能优化, 学习路线]
+category: React Native学习路线
+draft: false
+---
+
+> **教材学习卡 · 第一篇：快速起手与移动端 UI 思维重构（4/4）**
+> - **先修要求**：已完成 [第 03 章](/blog/posts/react-native-roadmap-03-touch-forms-keyboard/)，理解 React `memo` 与 `useCallback`。
+> - **预计学时**：2.5 小时（含 1,000 条数据真机滑动测试与反例对比实验）。
+> - **本章目标**：① 讲清 `ScrollView`、`FlatList`、`SectionList`、`FlashList` 的本质区别与适用边界；② 掌握避免列表掉帧的 6 条硬核铁律；③ 实现生产级下拉刷新、触底分页防重与日期吸顶分组；④ 掌握 `FlashList` 单元格复用机制及规避“幽灵状态”暗坑。
+> - **本章功能例子与过关**：在真机跑通 **「1,000 条时间轴随记流」**（实时关键词搜索、FlatList 无限流与 SectionList 日期吸顶双视图切换、下拉刷新、分页加载、回到顶部悬浮按钮，以及 FlashList 无缝迁移指南）。
+
+---
+
+## 一、底层机制：三代滚动列表为什么性能差十倍？
+
+移动端 App 里 80% 的核心页面本质都是列表（微信聊天、朋友圈、淘宝商品流、拾刻时间轴）。理解这三种渲染模型的差别，你就能彻底明白为什么有些 App 滑起来如德芙般丝滑，有些一滑就掉帧发烫：
+
+| 组件 | 底层渲染模型 | 内存占用（1,000 条） | 适用场景 |
+| --- | --- | --- | --- |
+| **`ScrollView`** | **全量挂载**：启动瞬间把 1,000 个原生视图全部创建并常驻内存 | 极高（直接卡死或 OOM 闪退） | 内容确定不超过 1–2 屏的页面（设置页、表单页、详情页） |
+| **`FlatList` / `SectionList`** | **虚拟化窗口**：只挂载可视区 + 缓冲区，滚出屏幕的**销毁**，滚进来的**新建** | 低且恒定 | 常规几十到几百条的列表、带分组吸顶的时间轴 |
+| **`FlashList`（Shopify）** | **原生单元格复用（Recycling）**：滚出屏幕的原生视图**不销毁**，塞进复用池换新数据直接顶到下方显示 | 极低且几乎无视图创建抖动 | 千条以上复杂图文信息流、低端 Android 机追求 60fps 不白屏 |
+
+用一张图记住 `FlatList` 与 `FlashList` 最本质的差别：
+
+```text
+【FlatList：销毁 + 重建】
+  滑出顶部 ─▶ 销毁原生 View #1（释放内存）
+  滑入底部 ─▶ 全新创建原生 View #12（高频快速猛滑时来不及创建 → 短暂白屏）
+
+【FlashList：视图复用池 Recycling】
+  滑出顶部 ─▶ 原生 View #1 放进复用池（保留壳子！）
+  滑入底部 ─▶ 立刻从池里取出 View #1，换上第 #12 条数据原地显示（零原生重建耗时）
+```
+
+---
+
+## 二、FlatList 性能调优的 6 条硬核铁律
+
+面试和线上排查里，80% 的 React Native 列表卡顿，都是违背了下面 6 条中的某几条：
+
+1. **`keyExtractor` 必须返回稳定业务 ID，严禁用 `index`**：
+   当你往时间轴头部插入一条新随记时，如果用 `index` 当 key，后面 999 条数据的 key 全部偏移，React 会认为每一行都变了，瞬间引发灾难性重渲染。
+2. **`renderItem` 必须抽成 `React.memo` 独立组件，回调必须用 `useCallback` 稳定**：
+   假设父组件里用户点了一下收藏，或者在搜索框敲了一个字；如果每行卡片没包 `React.memo`，或者传给子组件的 `onToggleStar={() => ...}` 每次都是新函数，**当前窗口里的几十张复杂卡片会全部跟着重新渲染一遍！**
+3. **严禁把 `FlatList` 嵌在同方向的 `ScrollView` 里**：
+   很多新手想给列表顶部加一个搜索框或统计卡片，顺手就在 `FlatList` 外面套了一层 `<ScrollView>`——这会让 `FlatList` 失去高度边界，**直接退化成全量渲染**（还会弹经典红黄警告 `VirtualizedLists should never be nested inside plain ScrollViews`）。
+   - **唯一正解**：把顶部横幅放进 **`ListHeaderComponent`**，把底部加载条放进 **`ListFooterComponent`**！
+4. **合理收紧虚拟窗口参数**：
+   `FlatList` 默认 `windowSize={21}`（等于上下各缓存 10 个屏幕高度！）。对于卡片较重的图文流，调到 `windowSize={7}`、`maxToRenderPerBatch={8}`、`initialNumToRender={10}` 能显著降低内存峰值。
+5. **等高列表必配 `getItemLayout`**：
+   如果每一行高度固定（例如通讯录每行固定 `72dp`），实现 `getItemLayout` 后，列表再也不用逐行异步测量高度，猛滑不抖动，调用 `scrollToIndex({ index: 500 })` 也能瞬间直达。
+6. **触底分页 `onEndReached` 必须加并发锁**：
+   手指快速惯性下滑到底部时，`onEndReached` 极可能在 100ms 内连续触发多次。必须在状态或 `ref` 里守好 `if (isLoadingMore || !hasMore) return;`。
+
+---
+
+## 三、配套功能例子实战：「1,000 条时间轴随记流」
+
+这一章我们直接给「拾刻 PocketLog」造一个生产级的千条时间轴信息流，支持：
+- **1,000 条仿真图文/纯文本随记数据**（分页按每页 25 条加载，感受真实网络分页节奏）；
+- **一键切换两种原生列表**：`FlatList` 无限流 ↔ `SectionList` 按日期吸顶分组（`stickySectionHeadersEnabled`）；
+- **完整生产体验**：顶部搜索过滤、下拉刷新（`RefreshControl`）、触底分页、单行收藏/展开不触发其他行重渲染、滚动超 600dp 自动浮现「回到顶部」按钮。
+
+### 1. 构造千条仿真数据与分页器 `src/features/timeline/mockTimelineData.ts`
+
+```ts title="src/features/timeline/mockTimelineData.ts"
+export type TimelineNote = {
+  id: string;
+  dayBucket: string; // 用于 SectionList 日期吸顶分组
+  tag: string;
+  title: string;
+  content: string;
+  timeText: string;
+  hasCover: boolean;
+  coverUrl?: string;
+  starred: boolean;
+};
+
+const TAGS = ["布局", "交互", "列表", "导航", "离线", "动画", "性能", "架构"];
+const BUCKETS = [
+  "今天 · 2026-12-31",
+  "昨天 · 2026-12-30",
+  "本周更早 · 12 月下旬",
+  "上月归档 · 2026-11",
+  "历史沉淀 · 2026-Q3",
+];
+const COVERS = [
+  "https://images.unsplash.com/photo-1517694712202-14dd9538aa97?w=480&q=75",
+  "https://images.unsplash.com/photo-1512941937669-90a1b58e7e9c?w=480&q=75",
+  "https://images.unsplash.com/photo-1555066931-4365d14bab8c?w=480&q=75",
+];
+
+/** 确定性生成 1,000 条时间轴随记，方便真机压测与复现 */
+export const ALL_TIMELINE_NOTES: TimelineNote[] = Array.from(
+  { length: 1000 },
+  (_, i) => {
+    const seq = 1000 - i;
+    const bucketIdx =
+      i < 12 ? 0 : i < 32 ? 1 : i < 120 ? 2 : i < 400 ? 3 : 4;
+    const hasCover = i % 4 === 0;
+    const tag = TAGS[i % TAGS.length];
+    return {
+      id: `tl-${seq}`,
+      dayBucket: BUCKETS[bucketIdx],
+      tag,
+      title: `#${seq} 关于「${tag}」的移动端实战复盘`,
+      content:
+        `这是第 ${seq} 条时间轴随记：在 React Native 长列表中，把列表项拆成 React.memo 独立组件，` +
+        `并把展开/收藏状态托管在外部数据结构中，既能避免整页重渲染，也能在切到 FlashList 复用视图时杜绝幽灵状态串台。`,
+      timeText: `${String((9 + i) % 24).padStart(2, "0")}:${String((i * 7) % 60).padStart(2, "0")}`,
+      hasCover,
+      coverUrl: hasCover ? COVERS[i % COVERS.length] : undefined,
+      starred: i % 11 === 0,
+    };
+  },
+);
+
+export type TimelineSection = {
+  title: string;
+  data: TimelineNote[];
+};
+
+/** 将平铺数组按 dayBucket 聚合成 SectionList 所需的分组结构 */
+export function groupNotesByDay(items: TimelineNote[]): TimelineSection[] {
+  const map = new Map<string, TimelineNote[]>();
+  for (const item of items) {
+    const list = map.get(item.dayBucket);
+    if (list) list.push(item);
+    else map.set(item.dayBucket, [item]);
+  }
+  return Array.from(map.entries()).map(([title, data]) => ({ title, data }));
+}
+```
+
+### 2. 用 `React.memo` 打造零浪费重渲染的行组件 `src/features/timeline/TimelineNoteRow.tsx`
+
+重点看两点工程规范：
+1. **整组件用 `memo(...)` 包裹**，所有回调均接收 `id: string` 而不是让父组件在 `renderItem` 里临时创建 `() => toggle(item.id)`；
+2. **`expanded` 展开状态由外部传入，不放在 Cell 内部 `useState`**：这样即便后面一键切成 `FlashList` 复用池，也绝不会出现“第 1 行点展开、滑到第 18 行莫名自动展开”的幽灵状态 Bug！
+
+```tsx title="src/features/timeline/TimelineNoteRow.tsx"
+import { memo } from "react";
+import { Image, Pressable, StyleSheet, Text, View } from "react-native";
+import type { AppTheme } from "../../theme/tokens";
+import type { TimelineNote } from "./mockTimelineData";
+
+type TimelineNoteRowProps = {
+  item: TimelineNote;
+  expanded: boolean;
+  theme: AppTheme;
+  onToggleStar: (id: string) => void;
+  onToggleExpand: (id: string) => void;
+};
+
+export const TimelineNoteRow = memo(function TimelineNoteRow({
+  item,
+  expanded,
+  theme,
+  onToggleStar,
+  onToggleExpand,
+}: TimelineNoteRowProps) {
+  return (
+    <View
+      style={[
+        styles.card,
+        {
+          backgroundColor: theme.surface,
+          borderColor: theme.border,
+        },
+      ]}
+    >
+      <View style={styles.topMeta}>
+        <View style={styles.leftMeta}>
+          <View style={[styles.tagPill, { backgroundColor: theme.accentSoft }]}>
+            <Text style={[styles.tagText, { color: theme.accentText }]}>
+              #{item.tag}
+            </Text>
+          </View>
+          <Text style={[styles.timeText, { color: theme.textMuted }]}>
+            {item.timeText}
+          </Text>
+        </View>
+
+        <Pressable
+          onPress={() => onToggleStar(item.id)}
+          hitSlop={12}
+          style={({ pressed }) => [pressed && { opacity: 0.6 }]}
+        >
+          <Text style={styles.starIcon}>{item.starred ? "★" : "☆"}</Text>
+        </Pressable>
+      </View>
+
+      <Text style={[styles.title, { color: theme.textPrimary }]}>
+        {item.title}
+      </Text>
+
+      <Pressable onPress={() => onToggleExpand(item.id)}>
+        <Text
+          numberOfLines={expanded ? undefined : 2}
+          style={[styles.content, { color: theme.textSecondary }]}
+        >
+          {item.content}
+        </Text>
+        <Text style={[styles.expandHint, { color: theme.accent }]}>
+          {expanded ? "收起全文" : "展开全文"}
+        </Text>
+      </Pressable>
+
+      {item.hasCover && item.coverUrl ? (
+        <Image
+          source={{ uri: item.coverUrl }}
+          style={styles.cover}
+          resizeMode="cover"
+        />
+      ) : null}
+    </View>
+  );
+});
+
+const styles = StyleSheet.create({
+  card: {
+    marginHorizontal: 16,
+    marginBottom: 12,
+    padding: 14,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  topMeta: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 8,
+  },
+  leftMeta: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  tagPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  tagText: {
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  timeText: {
+    fontSize: 12,
+  },
+  starIcon: {
+    fontSize: 18,
+    color: "#F59E0B",
+  },
+  title: {
+    fontSize: 15,
+    fontWeight: "700",
+    marginBottom: 6,
+  },
+  content: {
+    fontSize: 13,
+    lineHeight: 20,
+  },
+  expandHint: {
+    fontSize: 12,
+    fontWeight: "600",
+    marginTop: 4,
+  },
+  cover: {
+    marginTop: 10,
+    width: "100%",
+    height: 136,
+    borderRadius: 12,
+    backgroundColor: "#CBD5E1",
+  },
+});
+```
+
+### 3. 完整时间轴信息流页面 `src/screens/TimelineFeedScreen.tsx`
+
+这个页面一次性囊括了移动端长列表的所有标准能力：
+- 搜索框放在列表外部顶部固定（不要放进 `ListHeaderComponent` 里频繁重建，否则打字时输入框容易失焦！这是一个非常关键的实战细节）；
+- 支持一键在 **FlatList 无限流** 与 **SectionList 日期吸顶分组** 之间切换；
+- 下拉刷新 `RefreshControl`、触底分页防重锁 `loadingMoreRef`、滚动超过 600dp 出现「↑ 顶部」悬浮按钮。
+
+```tsx title="src/screens/TimelineFeedScreen.tsx"
+import { useCallback, useMemo, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  FlatList,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  Pressable,
+  RefreshControl,
+  SectionList,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import {
+  ALL_TIMELINE_NOTES,
+  groupNotesByDay,
+  type TimelineNote,
+  type TimelineSection,
+} from "../features/timeline/mockTimelineData";
+import { TimelineNoteRow } from "../features/timeline/TimelineNoteRow";
+import {
+  type AppTheme,
+  DARK_THEME,
+  LIGHT_THEME,
+  type ThemeMode,
+} from "../theme/tokens";
+
+const PAGE_SIZE = 25;
+
+type ViewMode = "flat" | "section";
+
+type TimelineFeedScreenProps = {
+  mode: ThemeMode;
+  onToggleMode: () => void;
+};
+
+export function TimelineFeedScreen({
+  mode,
+  onToggleMode,
+}: TimelineFeedScreenProps) {
+  const theme: AppTheme = mode === "dark" ? DARK_THEME : LIGHT_THEME;
+  const insets = useSafeAreaInsets();
+
+  const [allNotes, setAllNotes] = useState<TimelineNote[]>(ALL_TIMELINE_NOTES);
+  const [keyword, setKeyword] = useState("");
+  const [viewMode, setViewMode] = useState<ViewMode>("flat");
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [showBackTop, setShowBackTop] = useState(false);
+
+  // 用 ref 充当同步并发锁，彻底防止快速触底时重复触发分页
+  const loadingMoreRef = useRef(false);
+  const flatListRef = useRef<FlatList<TimelineNote>>(null);
+  const sectionListRef = useRef<SectionList<TimelineNote, TimelineSection>>(null);
+
+  const filteredNotes = useMemo(() => {
+    const q = keyword.trim().toLowerCase();
+    if (!q) return allNotes;
+    return allNotes.filter(
+      (n) =>
+        n.title.toLowerCase().includes(q) ||
+        n.tag.toLowerCase().includes(q) ||
+        n.content.toLowerCase().includes(q),
+    );
+  }, [allNotes, keyword]);
+
+  const pagedNotes = useMemo(
+    () => filteredNotes.slice(0, visibleCount),
+    [filteredNotes, visibleCount],
+  );
+
+  const sections = useMemo(() => groupNotesByDay(pagedNotes), [pagedNotes]);
+  const hasMore = pagedNotes.length < filteredNotes.length;
+
+  // 稳定回调引用，避免破坏 TimelineNoteRow 的 React.memo
+  const handleToggleStar = useCallback((id: string) => {
+    setAllNotes((prev) =>
+      prev.map((item) =>
+        item.id === id ? { ...item, starred: !item.starred } : item,
+      ),
+    );
+  }, []);
+
+  const handleToggleExpand = useCallback((id: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const handleRefresh = useCallback(() => {
+    setRefreshing(true);
+    setTimeout(() => {
+      setVisibleCount(PAGE_SIZE);
+      setRefreshing(false);
+    }, 500);
+  }, []);
+
+  const handleLoadMore = useCallback(() => {
+    if (loadingMoreRef.current || !hasMore) return;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+
+    setTimeout(() => {
+      setVisibleCount((prev) => prev + PAGE_SIZE);
+      setLoadingMore(false);
+      loadingMoreRef.current = false;
+    }, 350);
+  }, [hasMore]);
+
+  const handleScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const offsetY = e.nativeEvent.contentOffset.y;
+      setShowBackTop((prev) => {
+        const shouldShow = offsetY > 600;
+        return prev === shouldShow ? prev : shouldShow;
+      });
+    },
+    [],
+  );
+
+  const handleBackToTop = () => {
+    if (viewMode === "flat") {
+      flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
+    } else if (sections.length > 0) {
+      sectionListRef.current?.scrollToLocation({
+        sectionIndex: 0,
+        itemIndex: 0,
+        animated: true,
+      });
+    }
+  };
+
+  const renderItem = useCallback(
+    ({ item }: { item: TimelineNote }) => (
+      <TimelineNoteRow
+        item={item}
+        expanded={expandedIds.has(item.id)}
+        theme={theme}
+        onToggleStar={handleToggleStar}
+        onToggleExpand={handleToggleExpand}
+      />
+    ),
+    [expandedIds, theme, handleToggleStar, handleToggleExpand],
+  );
+
+  const renderFooter = () => {
+    if (pagedNotes.length === 0) return null;
+    if (loadingMore) {
+      return (
+        <View style={styles.footerBox}>
+          <ActivityIndicator size="small" color={theme.accent} />
+          <Text style={[styles.footerText, { color: theme.textMuted }]}>
+            正在加载更多随记...
+          </Text>
+        </View>
+      );
+    }
+    return (
+      <View style={styles.footerBox}>
+        <Text style={[styles.footerText, { color: theme.textMuted }]}>
+          {hasMore
+            ? `已加载 ${pagedNotes.length} / ${filteredNotes.length} 条，继续上滑加载`
+            : `已全部加载完共 ${filteredNotes.length} 条随记`}
+        </Text>
+      </View>
+    );
+  };
+
+  const renderEmpty = () => (
+    <View style={styles.emptyBox}>
+      <Text style={[styles.emptyTitle, { color: theme.textPrimary }]}>
+        没有找到匹配的随记
+      </Text>
+      <Text style={[styles.emptyDesc, { color: theme.textMuted }]}>
+        换个关键词（例如“布局”“性能”“动画”）试试看
+      </Text>
+    </View>
+  );
+
+  const refreshControl = (
+    <RefreshControl
+      refreshing={refreshing}
+      onRefresh={handleRefresh}
+      tintColor={theme.accent}
+      colors={[theme.accent]}
+    />
+  );
+
+  return (
+    <View style={[styles.root, { backgroundColor: theme.bg }]}>
+      {/* 顶部固定控制栏：搜索框放列表外部，避免列表重渲染导致键盘失焦 */}
+      <View
+        style={[
+          styles.topPanel,
+          {
+            paddingTop: insets.top + 10,
+            backgroundColor: theme.surface,
+            borderBottomColor: theme.border,
+          },
+        ]}
+      >
+        <View style={styles.titleRow}>
+          <View>
+            <Text style={[styles.title, { color: theme.textPrimary }]}>
+              拾刻 · 时间轴流
+            </Text>
+            <Text style={[styles.meta, { color: theme.textMuted }]}>
+              命中 {filteredNotes.length} 条 · 已渲染 {pagedNotes.length} 条
+            </Text>
+          </View>
+          <Pressable
+            onPress={onToggleMode}
+            style={[styles.modeBtn, { backgroundColor: theme.surfaceAlt }]}
+          >
+            <Text style={[styles.modeBtnText, { color: theme.textPrimary }]}>
+              {mode === "dark" ? "☀️" : "🌙"}
+            </Text>
+          </Pressable>
+        </View>
+
+        <TextInput
+          value={keyword}
+          onChangeText={(text) => {
+            setKeyword(text);
+            setVisibleCount(PAGE_SIZE);
+          }}
+          placeholder="搜索 1,000 条随记（标题 / 标签 / 正文）..."
+          placeholderTextColor={theme.textMuted}
+          clearButtonMode="while-editing"
+          style={[
+            styles.searchInput,
+            {
+              color: theme.textPrimary,
+              backgroundColor: theme.surfaceAlt,
+              borderColor: theme.border,
+            },
+          ]}
+        />
+
+        {/* FlatList / SectionList 模式切换分段器 */}
+        <View
+          style={[styles.segmentBar, { backgroundColor: theme.surfaceAlt }]}
+        >
+          {(
+            [
+              { key: "flat", label: "FlatList 无限流" },
+              { key: "section", label: "SectionList 日期吸顶" },
+            ] as const
+          ).map((tab) => {
+            const active = viewMode === tab.key;
+            return (
+              <Pressable
+                key={tab.key}
+                onPress={() => setViewMode(tab.key)}
+                style={[
+                  styles.segmentBtn,
+                  active && { backgroundColor: theme.surface },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.segmentText,
+                    { color: active ? theme.accent : theme.textSecondary },
+                  ]}
+                >
+                  {tab.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+
+      {/* 主体列表区 */}
+      {viewMode === "flat" ? (
+        <FlatList
+          ref={flatListRef}
+          data={pagedNotes}
+          keyExtractor={(item) => item.id}
+          renderItem={renderItem}
+          contentContainerStyle={[
+            styles.listContent,
+            { paddingBottom: insets.bottom + 28 },
+          ]}
+          refreshControl={refreshControl}
+          onEndReached={handleLoadMore}
+          onEndReachedThreshold={0.4}
+          onScroll={handleScroll}
+          scrollEventThrottle={32}
+          ListFooterComponent={renderFooter}
+          ListEmptyComponent={renderEmpty}
+          keyboardShouldPersistTaps="handled"
+          // 虚拟窗口与批渲染性能参数
+          initialNumToRender={10}
+          maxToRenderPerBatch={8}
+          windowSize={7}
+        />
+      ) : (
+        <SectionList
+          ref={sectionListRef}
+          sections={sections}
+          keyExtractor={(item) => item.id}
+          renderItem={renderItem}
+          stickySectionHeadersEnabled
+          renderSectionHeader={({ section }) => (
+            <View
+              style={[
+                styles.sectionHeader,
+                {
+                  backgroundColor: theme.bg,
+                  borderBottomColor: theme.border,
+                },
+              ]}
+            >
+              <Text
+                style={[styles.sectionHeaderText, { color: theme.textPrimary }]}
+              >
+                {section.title}
+              </Text>
+              <Text style={[styles.sectionCount, { color: theme.textMuted }]}>
+                {section.data.length} 条
+              </Text>
+            </View>
+          )}
+          contentContainerStyle={[
+            styles.listContent,
+            { paddingBottom: insets.bottom + 28 },
+          ]}
+          refreshControl={refreshControl}
+          onEndReached={handleLoadMore}
+          onEndReachedThreshold={0.4}
+          onScroll={handleScroll}
+          scrollEventThrottle={32}
+          ListFooterComponent={renderFooter}
+          ListEmptyComponent={renderEmpty}
+          keyboardShouldPersistTaps="handled"
+          initialNumToRender={10}
+          windowSize={7}
+        />
+      )}
+
+      {/* 回到顶部悬浮胶囊 */}
+      {showBackTop ? (
+        <Pressable
+          onPress={handleBackToTop}
+          style={[
+            styles.backTopBtn,
+            {
+              bottom: insets.bottom + 22,
+              backgroundColor: theme.fabBg,
+            },
+          ]}
+        >
+          <Text style={[styles.backTopText, { color: theme.fabText }]}>
+            ↑ 顶部
+          </Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+  },
+  topPanel: {
+    paddingHorizontal: 16,
+    paddingBottom: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  titleRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: 10,
+  },
+  title: {
+    fontSize: 20,
+    fontWeight: "800",
+  },
+  meta: {
+    fontSize: 12,
+    marginTop: 2,
+  },
+  modeBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  modeBtnText: {
+    fontSize: 16,
+  },
+  searchInput: {
+    height: 40,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    fontSize: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginBottom: 10,
+  },
+  segmentBar: {
+    flexDirection: "row",
+    padding: 3,
+    borderRadius: 10,
+    gap: 4,
+  },
+  segmentBtn: {
+    flex: 1,
+    paddingVertical: 7,
+    borderRadius: 8,
+    alignItems: "center",
+  },
+  segmentText: {
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  listContent: {
+    paddingTop: 12,
+  },
+  sectionHeader: {
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    marginBottom: 8,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  sectionHeaderText: {
+    fontSize: 13,
+    fontWeight: "800",
+  },
+  sectionCount: {
+    fontSize: 12,
+  },
+  footerBox: {
+    paddingVertical: 18,
+    flexDirection: "row",
+    justifyContent: "center",
+    alignItems: "center",
+    gap: 8,
+  },
+  footerText: {
+    fontSize: 12,
+  },
+  emptyBox: {
+    paddingVertical: 64,
+    alignItems: "center",
+  },
+  emptyTitle: {
+    fontSize: 16,
+    fontWeight: "700",
+  },
+  emptyDesc: {
+    fontSize: 13,
+    marginTop: 6,
+  },
+  backTopBtn: {
+    position: "absolute",
+    right: 18,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 999,
+  },
+  backTopText: {
+    fontSize: 13,
+    fontWeight: "700",
+  },
+});
+```
+
+在 `App.tsx` 中将 `<HomeLayoutDemo ... />` 临时替换为 `<TimelineFeedScreen mode={mode} onToggleMode={...} />`，保存后立刻就能在手机上猛滑这 1,000 条时间轴，测试吸顶分组、搜索和下拉刷新！
+
+---
+
+## 四、进阶武器：平滑迁移到 `FlashList` 与规避“幽灵状态”
+
+当你的真实业务满足「**数据量数百上千条 + 卡片结构复杂（含图片/多按钮）+ 需要覆盖中低端 Android 机型**」时，推荐把 `FlatList` 替换为 Shopify 开源的 **`@shopify/flash-list`**。
+
+### 1. 安装与几乎 1:1 替换的 API
+
+```bash
+npx expo install @shopify/flash-list
+```
+
+> [!NOTE]
+> 如果你当前使用 **Expo Go** 运行时提示缺少原生视图（部分 SDK 版本的 Expo Go 不内置特定第三方原生组件），可以在第 07 章切换 **Development Build** 后启用 FlashList；在此之前，上面的 `FlatList` + `SectionList` 代码可在 Expo Go 中零阻力运行。
+
+迁移时代码改动极小，重点新增 **`getItemType`**（按卡片布局结构分池复用——图文卡只复用图文卡、纯文本卡只复用纯文本卡，彻底消除视图跨类型变形抖动）：
+
+```tsx title="FlashList 核心迁移片段"
+import { FlashList } from "@shopify/flash-list";
+
+<FlashList
+  data={pagedNotes}
+  keyExtractor={(item) => item.id}
+  // 关键：区分不同布局结构的复用池，命中率翻倍！
+  getItemType={(item) => (item.hasCover ? "with-cover" : "text-only")}
+  renderItem={renderItem}
+  onEndReached={handleLoadMore}
+  onEndReachedThreshold={0.4}
+  refreshControl={refreshControl}
+  ListFooterComponent={renderFooter}
+  ListEmptyComponent={renderEmpty}
+/>
+```
+
+### 2. FlashList 头号隐藏暗坑：单元格复用的“幽灵状态”
+
+这是许多工程师第一次上 FlashList 必踩的线上 Bug：
+
+```tsx
+// ❌ 反例：把展开状态留在复用 Cell 内部
+function BadRow({ item }: { item: TimelineNote }) {
+  const [expanded, setExpanded] = useState(false); // 复用时 React 不会销毁这个 state！
+  // 结果：点开第 1 行，滑到第 18 行时，第 18 行复用同一个组件实例，竟然自己展开了！
+}
+
+// ✅ 正解 1（推荐，即本章已采用的架构）：状态提升到父级 Set<string> 或 Store
+// ✅ 正解 2（若必须在行内保留瞬时状态）：监测 item.id 变化时同步重置
+function SafeLocalStateRow({ item }: { item: TimelineNote }) {
+  const lastIdRef = useRef(item.id);
+  const [localOpen, setLocalOpen] = useState(false);
+
+  if (item.id !== lastIdRef.current) {
+    lastIdRef.current = item.id;
+    setLocalOpen(false);
+  }
+  // ...
+}
+```
+
+**记住这一条**：永远不要在 `FlashList` 的子项里随便放无重置机制的 `useState`，也不要在子项内部设会随滚动变化的 `key`（那会直接摧毁 FlashList 的复用优化）。
+
+---
+
+## 五、必做「反例踩坑实验」
+
+1. **亲眼验证 `React.memo` 救了多少次渲染**：
+   - 临时删掉 `TimelineNoteRow.tsx` 的 `memo(...)`，在组件函数体第一行加上 `console.count("row-render")`；
+   - 在手机上只点一条随记的星星收藏 → 看电脑终端瞬间狂刷 10+ 次 `row-render`；
+   - 恢复 `memo(...)` 再点一次星星 → 终端**只打印 1 次**！这个实验做一次，你对列表性能的理解会立刻甩开只背概念的人。
+2. **体验 `ScrollView` 硬扛 1,000 条的后果**：
+   - 打开手机 Dev Menu 开启 **Show Perf Monitor**，观察当前 `FlatList` 滑动时的 `UI FPS` 和 `JS FPS` 稳在 60 附近；
+   - 想象一下如果把 `ALL_TIMELINE_NOTES` 直接丢进 `ScrollView.map()`，首帧就要一次性创建上千个 `UIView` / `ImageView`，内存瞬间飙升数倍。
+
+---
+
+## 六、本章验收清单与巩固改造练习
+
+### 过关验收清单
+- [ ] 能用 3 句话讲清 `ScrollView`、`FlatList` 与 `FlashList` 的底层差异及选型边界。
+- [ ] 1,000 条时间轴流在真机滑动流畅，支持下拉刷新、触底分页、实时搜索与「回到顶部」。
+- [ ] 切换到 `SectionList` 模式后，滑动列表时日期分组头能吸顶悬浮在顶部。
+- [ ] 做完 `console.count` 实验，亲眼验证点单条收藏时仅触发 1 行重渲染。
+
+### 动手巩固改造
+1. **增加「只看收藏」快捷筛选**：在分段器旁加一个 `★ 仅收藏` 胶囊按钮，打开后只展示 `starred === true` 的随记，并自动把列表滚回顶部。
+2. **接入第 03 章的编辑器**：在时间轴页右下角放一个「＋ 记一条」按钮打开 `NoteEditorModal`，发布新随记后插入 `allNotes` 头部（分组 `dayBucket` 设为 `"今天 · 2026-12-31"`），验证在 FlatList 与 SectionList 两种视图下均立刻置顶显示。
+3. **实时阅读进度胶囊**：利用 `FlatList` 的 `onViewableItemsChanged` 与 `viewabilityConfig`（记住要用 `useRef` 保持引用稳定，不能每次渲染传新对象！），在屏幕左下角实时显示「当前浏览到第 X / 1000 条」。
+
+---
+
+> **第一篇结语**：恭喜你！完成第 01–04 章后，你已经彻底摆脱了 Web 前端的心智惯性，掌握了 React Native 最核心的四大 UI 基石（运行链路、Yoga 布局、键盘表单、千条长列表）。
+>
+> 接下来在 **第二篇（第 05–08 章）**，我们将把这些零散的单页真正串联成完整的多页面 App **「拾刻 PocketLog」**——用 **Expo Router** 搭出四 Tab + 详情页 + 深链骨架，接上 **Zustand + TanStack Query** 乐观更新、**MMKV + SQLite** 断网同步引擎，以及相机、定位与本地推送！

@@ -1,0 +1,697 @@
+---
+title: '第 03 章 · 触摸交互、复杂表单与键盘防遮挡实战'
+published: 2026-12-31T11:00:00+08:00
+updated: 2026-12-31
+description: '第一篇交互与表单章：吃透 Pressable 热区与按压反馈、TextInput 焦点链与多行对齐、KeyboardAvoidingView 双端差异与 keyboardShouldPersistTaps 陷阱，动手做出体验媲美原生的「新建随记编辑器」。'
+tags: [React Native, Pressable, TextInput, 表单, 键盘适配, 交互]
+category: React Native学习路线
+draft: false
+---
+
+> **教材学习卡 · 第一篇：快速起手与移动端 UI 思维重构（3/4）**
+> - **先修要求**：已完成 [第 02 章](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/)，掌握 `useSafeAreaInsets`、`flex: 1` 与 `src/theme/tokens.ts`。
+> - **预计学时**：2 小时（强烈建议在真机上反复测试软键盘弹起与收起）。
+> - **本章目标**：① 掌握现代触摸原语 `Pressable`（按压态、`hitSlop` 热区、长按、Android 水波纹）；② 吃透 `TextInput` 焦点链、键盘类型与多行自适应；③ 彻底解决软键盘遮挡输入栏、点按钮要连点两下等移动端高频痛点；④ 用原生 `<Modal>` 把「新建随记编辑器」接入拾刻首页。
+> - **本章功能例子与过关**：在真机跑通 **「拾刻 · 新建随记编辑器」**（标题回车直跳正文、多行自动增高、标签快选、置顶开关、实时校验、贴合键盘的底部工具条、一键收起键盘，发布后真实写入首页灵感墙）。
+
+---
+
+## 一、触摸交互的“原生感”从哪来？
+
+初学 React Native 经常看到历史代码里混用 `<Button>`、`<TouchableOpacity>`、`<TouchableHighlight>` 和 `<Pressable>`。记住一条现代选型铁律：**日常业务一律优先使用 `<Pressable>`**。
+
+| 组件 | 定位与取舍 |
+| --- | --- |
+| `<Button>` | 几乎不能自定义圆角和背景色，只用来做临时调试按钮 |
+| `<TouchableOpacity>` | 老版本常用，只能固定做透明度衰减，不支持更细粒度的状态反馈 |
+| **`<Pressable>`（推荐）** | 官方现代统一原语：支持函数式 `style={({ pressed }) => ...}`、`onLongPress`、Android 原生水波纹 `android_ripple` 与可点击热区扩展 `hitSlop` |
+
+### 90% 新手忽略的手感细节：`hitSlop`（扩大手指热区）
+
+手机屏幕是拿手指点的，不是拿 1px 尖头的鼠标指针点的。苹果人机界面规范（HIG）建议**任何可点击控件的有效触摸热区不应小于 `44 × 44 dp`**。
+
+如果右上角“关闭 ×”图标视觉上只有 `20 × 20`，强行给它加 `padding` 会撑乱顶部栏排版。用 **`hitSlop`** 可以不改变任何视觉大小，直接把四周可响应点击的隐形热区向外扩一圈：
+
+```tsx
+<Pressable
+  onPress={onClose}
+  hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }} // 简写 hitSlop={12}
+  android_ripple={{ color: "rgba(0,0,0,0.08)", borderless: true }}
+  style={({ pressed }) => [styles.iconBtn, pressed && { opacity: 0.6 }]}
+>
+  <Text>✕</Text>
+</Pressable>
+```
+
+---
+
+## 二、移动端表单与 Web `<input>` 的 5 大血泪差异
+
+网页里的表单只要丢个 `<form>` 和 `<input>` 就完事；但在手机上，**软键盘会瞬间吃掉屏幕下半边 40% 的高度**，导致下面 5 个新手必撞的高频坑：
+
+### 差异 1：没有 `<form>` 和默认回车提交，焦点跳转全靠 `ref`
+用户在标题框打完字，顺手按右下角键盘的「下一项」，光标应当自动跳到正文框——这需要：
+1. 给标题 `TextInput` 配 `returnKeyType="next"`；
+2. 配合 `submitBehavior="submit"`（旧版为 `blurOnSubmit={false}`，防止键盘先缩下去再弹上来闪烁！）；
+3. 在 `onSubmitEditing` 里手动调用 `contentInputRef.current?.focus()`。
+
+### 差异 2：Android 多行 `TextInput` 文字默认垂直居中！
+在 iOS 上给 `<TextInput multiline />` 设 `minHeight: 160`，光标会乖乖停在左上角；但一跑上 Android 真机，你会惊奇地发现光标飘在输入框正中央！
+- **解法**：凡是 `multiline` 多行输入框，**无脑加上 `textAlignVertical="top"`**。
+
+### 差异 3：软键盘遮挡底部输入区与提交栏（`KeyboardAvoidingView`）
+当键盘弹起时，必须把编辑区与底部工具条稳稳顶到键盘上方：
+- **iOS**：使用 `<KeyboardAvoidingView behavior="padding">` 效果最丝滑；
+- **Android**：在 Expo 默认 `app.json`（`android.softwareKeyboardLayoutMode` 默认为 `pan` 或可配成 `resize`）下，配合 `behavior="height"` 或在 `app.json` 中显式配置 `"softwareKeyboardLayoutMode": "resize"` 让系统窗口自动收缩，避免双倍抬高或留白错位。
+
+### 差异 4：键盘开着时，点一下“保存”按钮竟然没反应！
+这是全网 React Native 新手提问率排名前三的玄学 Bug：**输入框正在聚焦，手指点了一下 `ScrollView` 里的标签或提交按钮，结果键盘只是收起来了，按钮的 `onPress` 压根没触发，必须再点第二下才行！**
+- **真相**：`ScrollView` 的 `keyboardShouldPersistTaps` 属性默认是 **`"never"`**，意思是「只要键盘开着，你在滚动区内的第一次点击一律用来收起键盘，不传递给子按钮」。
+- **铁律**：凡是包含表单或按钮的 `ScrollView` / `FlatList`，**必须设置 `keyboardShouldPersistTaps="handled"`**！它的含义非常人性化：点到了按钮/输入框 → 直接响应控件；点到了空白处 → 自动收起键盘。
+
+### 差异 5：监听真实键盘开关状态（控制底部工具条）
+很多 App（如微信、备忘录、Notion）在键盘弹出时会在键盘正上方浮出一行辅助工具条（插时间、加清单、一键收键盘）。用 React Native 内置 `Keyboard` 模块即可监听：
+- iOS 优先监听 `keyboardWillShow` / `keyboardWillHide`（与键盘动画同步触发，零延迟）；
+- Android 监听 `keyboardDidShow` / `keyboardDidHide`（Android 不派发 `Will` 事件）。
+
+---
+
+## 三、配套功能例子实战：「拾刻 · 新建随记编辑器」
+
+下面我们为第 02 章的「拾刻首页」补齐真正的 **新建随记编辑器**，用原生 `<Modal>`（iOS 原生卡片上推效果）承载，把上面 5 个核心技巧一次性练透。
+
+### 1. 新建编辑器组件 `src/features/notes/NoteEditorModal.tsx`
+
+在项目内新建目录 `src/features/notes/`，创建完整文件：
+
+```tsx title="src/features/notes/NoteEditorModal.tsx"
+import { useEffect, useRef, useState } from "react";
+import {
+  Alert,
+  Keyboard,
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import type { InspirationNote } from "../../components/InspirationCard";
+import type { AppTheme } from "../../theme/tokens";
+
+const PRESET_TAGS = ["布局", "交互", "灵感", "复盘", "踩坑", "习惯"] as const;
+const MAX_CONTENT_LENGTH = 300;
+
+type NoteEditorModalProps = {
+  visible: boolean;
+  theme: AppTheme;
+  onClose: () => void;
+  onSubmit: (note: InspirationNote) => void;
+};
+
+function getTimeLabel(): string {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  return `今天 ${hh}:${mm}`;
+}
+
+export function NoteEditorModal({
+  visible,
+  theme,
+  onClose,
+  onSubmit,
+}: NoteEditorModalProps) {
+  const insets = useSafeAreaInsets();
+
+  const [title, setTitle] = useState("");
+  const [content, setContent] = useState("");
+  const [selectedTag, setSelectedTag] = useState<string>(PRESET_TAGS[0]);
+  const [pinned, setPinned] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [contentHeight, setContentHeight] = useState(140);
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+
+  const titleInputRef = useRef<TextInput>(null);
+  const contentInputRef = useRef<TextInput>(null);
+
+  // 监听双端键盘显示/隐藏事件：iOS 用 Will 更跟手，Android 仅触发 Did
+  useEffect(() => {
+    const showEvent =
+      Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
+    const hideEvent =
+      Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide";
+
+    const showSub = Keyboard.addListener(showEvent, () =>
+      setKeyboardVisible(true),
+    );
+    const hideSub = Keyboard.addListener(hideEvent, () =>
+      setKeyboardVisible(false),
+    );
+
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
+
+  const resetForm = () => {
+    setTitle("");
+    setContent("");
+    setSelectedTag(PRESET_TAGS[0]);
+    setPinned(false);
+    setErrorMsg(null);
+    setContentHeight(140);
+  };
+
+  // 关闭前检查未保存草稿，防止误滑丢内容
+  const handleRequestClose = () => {
+    const hasDraft = title.trim().length > 0 || content.trim().length > 0;
+    if (!hasDraft) {
+      Keyboard.dismiss();
+      onClose();
+      return;
+    }
+
+    Alert.alert("放弃当前随记？", "已输入的内容尚未发布，关闭后将不会保留。", [
+      { text: "继续编辑", style: "cancel" },
+      {
+        text: "放弃并返回",
+        style: "destructive",
+        onPress: () => {
+          Keyboard.dismiss();
+          resetForm();
+          onClose();
+        },
+      },
+    ]);
+  };
+
+  const handlePublish = () => {
+    const cleanTitle = title.trim();
+    const cleanContent = content.trim();
+
+    if (cleanTitle.length === 0) {
+      setErrorMsg("请先写一句标题（比如今天踩到的一个坑或灵光一现）");
+      titleInputRef.current?.focus();
+      return;
+    }
+    if (cleanContent.length < 4) {
+      setErrorMsg("正文至少写 4 个字，方便日后回顾上下文");
+      contentInputRef.current?.focus();
+      return;
+    }
+
+    const newNote: InspirationNote = {
+      id: `note-${Date.now()}`,
+      tag: selectedTag,
+      title: cleanTitle,
+      excerpt: cleanContent,
+      timeLabel: getTimeLabel(),
+      pinned,
+    };
+
+    Keyboard.dismiss();
+    onSubmit(newNote);
+    resetForm();
+    onClose();
+  };
+
+  const handleInsertSnippet = (snippet: string) => {
+    setContent((prev) => {
+      const next = prev.length === 0 ? snippet : `${prev}\n${snippet}`;
+      return next.slice(0, MAX_CONTENT_LENGTH);
+    });
+    contentInputRef.current?.focus();
+  };
+
+  const remaining = MAX_CONTENT_LENGTH - content.length;
+  const isNearLimit = remaining <= 20;
+
+  return (
+    <Modal
+      visible={visible}
+      animationType="slide"
+      presentationStyle="pageSheet"
+      onRequestClose={handleRequestClose}
+    >
+      <KeyboardAvoidingView
+        style={[styles.root, { backgroundColor: theme.bg }]}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+      >
+        {/* 顶部操作栏 */}
+        <View
+          style={[
+            styles.header,
+            {
+              // iOS pageSheet 自带顶部圆角距，非全屏无需叠加 insets.top；Android 需避让状态栏
+              paddingTop: Platform.OS === "ios" ? 16 : insets.top + 12,
+              backgroundColor: theme.surface,
+              borderBottomColor: theme.border,
+            },
+          ]}
+        >
+          <Pressable
+            onPress={handleRequestClose}
+            hitSlop={12}
+            style={({ pressed }) => [pressed && { opacity: 0.6 }]}
+          >
+            <Text style={[styles.cancelText, { color: theme.textSecondary }]}>
+              取消
+            </Text>
+          </Pressable>
+
+          <Text style={[styles.headerTitle, { color: theme.textPrimary }]}>
+            新建随记
+          </Text>
+
+          <Pressable
+            onPress={handlePublish}
+            hitSlop={8}
+            style={({ pressed }) => [
+              styles.publishBtn,
+              { backgroundColor: theme.accent },
+              pressed && { opacity: 0.85, transform: [{ scale: 0.97 }] },
+            ]}
+          >
+            <Text style={styles.publishBtnText}>发布</Text>
+          </Pressable>
+        </View>
+
+        {/* 表单滚动体：keyboardShouldPersistTaps="handled" 是点一次按钮即生效的关键！ */}
+        <ScrollView
+          style={styles.scroll}
+          contentContainerStyle={styles.scrollContent}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="interactive"
+        >
+          {/* 校验错误横幅 */}
+          {errorMsg !== null ? (
+            <View style={styles.errorBanner}>
+              <Text style={styles.errorBannerText}>{errorMsg}</Text>
+            </View>
+          ) : null}
+
+          {/* 标签快选区 */}
+          <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>
+            选择标签
+          </Text>
+          <View style={styles.tagWrap}>
+            {PRESET_TAGS.map((tag) => {
+              const active = tag === selectedTag;
+              return (
+                <Pressable
+                  key={tag}
+                  onPress={() => setSelectedTag(tag)}
+                  android_ripple={{ color: "rgba(37,99,235,0.12)" }}
+                  style={({ pressed }) => [
+                    styles.tagChip,
+                    {
+                      backgroundColor: active ? theme.accent : theme.surfaceAlt,
+                      borderColor: active ? theme.accent : theme.border,
+                    },
+                    pressed && { opacity: 0.8 },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.tagChipText,
+                      { color: active ? "#FFFFFF" : theme.textSecondary },
+                    ]}
+                  >
+                    #{tag}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {/* 标题输入框：按键盘「下一项」直接跳焦到正文 */}
+          <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>
+            标题
+          </Text>
+          <TextInput
+            ref={titleInputRef}
+            value={title}
+            onChangeText={(text) => {
+              setTitle(text);
+              if (errorMsg) setErrorMsg(null);
+            }}
+            placeholder="用一句话概括这条灵感..."
+            placeholderTextColor={theme.textMuted}
+            maxLength={48}
+            returnKeyType="next"
+            submitBehavior="submit"
+            onSubmitEditing={() => contentInputRef.current?.focus()}
+            style={[
+              styles.titleInput,
+              {
+                color: theme.textPrimary,
+                backgroundColor: theme.surface,
+                borderColor: theme.border,
+              },
+            ]}
+          />
+
+          {/* 多行正文输入框：textAlignVertical="top" 解决 Android 光标居中 + 自动增高 */}
+          <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>
+            正文内容
+          </Text>
+          <TextInput
+            ref={contentInputRef}
+            value={content}
+            onChangeText={(text) => {
+              setContent(text);
+              if (errorMsg) setErrorMsg(null);
+            }}
+            onContentSizeChange={(e) => {
+              const nextHeight = e.nativeEvent.contentSize.height + 24;
+              setContentHeight(Math.max(140, Math.min(320, nextHeight)));
+            }}
+            placeholder="写下你的观察、踩坑记录或明日计划..."
+            placeholderTextColor={theme.textMuted}
+            multiline
+            maxLength={MAX_CONTENT_LENGTH}
+            textAlignVertical="top"
+            style={[
+              styles.contentInput,
+              {
+                height: contentHeight,
+                color: theme.textPrimary,
+                backgroundColor: theme.surface,
+                borderColor: theme.border,
+              },
+            ]}
+          />
+
+          {/* 置顶开关行 */}
+          <View
+            style={[
+              styles.switchRow,
+              {
+                backgroundColor: theme.surface,
+                borderColor: theme.border,
+              },
+            ]}
+          >
+            <View style={styles.switchMeta}>
+              <Text style={[styles.switchTitle, { color: theme.textPrimary }]}>
+                置顶到首页顶部
+              </Text>
+              <Text style={[styles.switchDesc, { color: theme.textMuted }]}>
+                重要笔记会显示置顶标识，方便随时复习
+              </Text>
+            </View>
+            <Switch
+              value={pinned}
+              onValueChange={setPinned}
+              trackColor={{ false: theme.border, true: theme.accent }}
+            />
+          </View>
+        </ScrollView>
+
+        {/* 紧贴键盘上沿的底部工具条 */}
+        <View
+          style={[
+            styles.toolbar,
+            {
+              paddingBottom: keyboardVisible ? 10 : Math.max(12, insets.bottom),
+              backgroundColor: theme.surface,
+              borderTopColor: theme.border,
+            },
+          ]}
+        >
+          <View style={styles.toolbarActions}>
+            <Pressable
+              onPress={() => handleInsertSnippet("☐ ")}
+              hitSlop={8}
+              style={[styles.toolChip, { backgroundColor: theme.surfaceAlt }]}
+            >
+              <Text style={[styles.toolChipText, { color: theme.textPrimary }]}>
+                + 待办
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => handleInsertSnippet(`[${getTimeLabel()}] `)}
+              hitSlop={8}
+              style={[styles.toolChip, { backgroundColor: theme.surfaceAlt }]}
+            >
+              <Text style={[styles.toolChipText, { color: theme.textPrimary }]}>
+                + 时间戳
+              </Text>
+            </Pressable>
+          </View>
+
+          <View style={styles.toolbarRight}>
+            <Text
+              style={[
+                styles.counterText,
+                { color: isNearLimit ? "#DC2626" : theme.textMuted },
+              ]}
+            >
+              {content.length}/{MAX_CONTENT_LENGTH}
+            </Text>
+
+            {keyboardVisible ? (
+              <Pressable
+                onPress={() => Keyboard.dismiss()}
+                hitSlop={10}
+                style={[
+                  styles.dismissBtn,
+                  { backgroundColor: theme.surfaceAlt },
+                ]}
+              >
+                <Text
+                  style={[styles.dismissBtnText, { color: theme.textPrimary }]}
+                >
+                  收起键盘
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+  },
+  header: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 16,
+    paddingBottom: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  cancelText: {
+    fontSize: 15,
+    fontWeight: "500",
+  },
+  headerTitle: {
+    fontSize: 16,
+    fontWeight: "700",
+  },
+  publishBtn: {
+    paddingHorizontal: 16,
+    paddingVertical: 7,
+    borderRadius: 999,
+  },
+  publishBtnText: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  scroll: {
+    flex: 1,
+  },
+  scrollContent: {
+    padding: 16,
+    paddingBottom: 32,
+  },
+  errorBanner: {
+    backgroundColor: "#FEF2F2",
+    borderColor: "#FECACA",
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 14,
+  },
+  errorBannerText: {
+    color: "#B91C1C",
+    fontSize: 13,
+    fontWeight: "500",
+  },
+  fieldLabel: {
+    fontSize: 12,
+    fontWeight: "600",
+    marginBottom: 8,
+    marginTop: 12,
+  },
+  tagWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  tagChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: "hidden",
+  },
+  tagChipText: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  titleInput: {
+    fontSize: 16,
+    fontWeight: "600",
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  contentInput: {
+    fontSize: 15,
+    lineHeight: 22,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  switchRow: {
+    marginTop: 16,
+    padding: 14,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  switchMeta: {
+    flex: 1,
+  },
+  switchTitle: {
+    fontSize: 15,
+    fontWeight: "600",
+  },
+  switchDesc: {
+    fontSize: 12,
+    marginTop: 3,
+  },
+  toolbar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  toolbarActions: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  toolChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  toolChipText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  toolbarRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  counterText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  dismissBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  dismissBtnText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+});
+```
+
+### 2. 把编辑器接入第 02 章的 `HomeLayoutDemo.tsx`
+
+在 `src/screens/HomeLayoutDemo.tsx` 中只需三步改动，就能把「＋ 记一条」按钮升级为完整编辑器：
+
+```tsx title="src/screens/HomeLayoutDemo.tsx（增量接入片段）"
+// 1. 顶部引入编辑器组件
+import { NoteEditorModal } from "../features/notes/NoteEditorModal";
+
+// 2. 在组件内新增弹窗开关状态
+const [editorOpen, setEditorOpen] = useState(false);
+
+// 3. 把 FAB 的 onPress 改为 () => setEditorOpen(true)，并在根容器底部挂载 Modal：
+<NoteEditorModal
+  visible={editorOpen}
+  theme={theme}
+  onClose={() => setEditorOpen(false)}
+  onSubmit={(created) => {
+    setNotes((prev) =>
+      created.pinned ? [created, ...prev] : [created, ...prev],
+    );
+  }}
+/>
+```
+
+> [!TIP]
+> **Android 键盘布局小贴士**：如果你在 Android 真机上发现软键盘顶起底部工具条时有轻微错位，在 `app.json` 的 `expo.android` 节点下补上一行 `"softwareKeyboardLayoutMode": "resize"`，然后重新加载（Development Build 下重编译），Android 窗口就会原生贴合键盘高度。
+
+---
+
+## 四、必做「反例踩坑实验」
+
+1. **体验“连点两下才生效”陷阱**：临时把 `NoteEditorModal.tsx` 中 `ScrollView` 的 `keyboardShouldPersistTaps="handled"` 删除，打开键盘输入标题后直接点一下任意标签胶囊 → 你会发现第一次点击只收起了键盘，标签根本没切换！加回 `"handled"` 后再试，瞬间丝滑。
+2. **体验 Android 光标居中陷阱**：如果你手边有 Android 手机，临时注释掉正文输入框的 `textAlignVertical="top"`，重新打开弹窗，观察光标是否尴尬地停在多行框正中间。
+3. **体验表单焦点的自动兜底**：标题留空直接点「发布」，观察顶部红条提示的同时，光标是否自动跳进了标题输入框并唤起键盘。
+
+---
+
+## 五、常见坑速查
+
+| 现象 | 原因 | 解法 |
+| --- | --- | --- |
+| 键盘开着时点击按钮不触发 `onPress` | `ScrollView` 默认 `keyboardShouldPersistTaps="never"` | 改为 `keyboardShouldPersistTaps="handled"` |
+| iOS 标题按“下一项”键盘先收下去再弹出来 | 默认回车触发失焦 | 配置 `submitBehavior="submit"` + `onSubmitEditing` 切焦点 |
+| 多行输入框文字越写越长被裁切 | 固定了死 `height` | 用 `onContentSizeChange` 在 `[min, max]` 区间内动态更新高度 |
+| 复杂表单有十几个输入框不想自己写全套校验 | 手写 `useState` 逐字段校验会变臃肿 | 工程项目可配合 `react-hook-form` + `zod` + `<Controller>`（第 06 章后端表单提交会用到） |
+
+---
+
+## 六、本章验收清单与巩固改造练习
+
+### 过关验收清单
+- [ ] 在真机点击「＋ 记一条」弹出新建随记页，支持在深浅色模式下自然适配。
+- [ ] 在标题框打完字按键盘「下一项」，光标无缝跳进正文框且键盘不闪烁。
+- [ ] 键盘弹出时，底部工具条稳稳停在键盘正上方；点击「+ 待办」「+ 时间戳」能直接插入文本；点击「收起键盘」可顺滑收起。
+- [ ] 有未发布草稿时点「取消」，弹出原生二次确认弹窗防丢稿；正常发布后新卡片立刻出现在首页灵感墙最前面。
+
+### 动手巩固改造
+1. **情绪心情选择行**：在编辑器里加一行 4 个表情心情胶囊（`✨ 灵光` / `🔥 干劲` / `🌿 平静` / `🤔 思考`），选中后一并存入随记对象并展示在首页卡片的标签旁边。
+2. **长按快速清空防误触**：在底部工具条加一个「清空」按钮，故意只绑定 `onLongPress`（不绑 `onPress`），轻点提示“长按清空正文”，长按 500ms 才真正清空。
+3. **置顶自动排序**：修改 `HomeLayoutDemo.tsx` 的渲染逻辑，让 `pinned === true` 的随记永远排在非置顶随记前面。
+
+到这里，我们已经能写出精致的页面与丝滑表单。但如果用户坚持记录一年，攒了 **1,000 条图文随记**，继续用 `ScrollView` 渲染整个首页一定会直接卡成幻灯片！下一章 [第 04 章 · 高性能长列表：ScrollView、FlatList、SectionList 与 FlashList](/blog/posts/react-native-roadmap-04-lists-flatlist-flashlist/)，我们亲手攻克移动端最核心的列表性能防线！

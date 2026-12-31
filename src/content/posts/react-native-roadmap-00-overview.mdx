@@ -1,0 +1,193 @@
+---
+title: 'React Native 从入门到精通 · 全书导读、技术选型与环境配置'
+published: 2026-12-31T08:00:00+08:00
+updated: 2026-12-31
+description: '按 5 篇 16 章 + 附录严格顺排的 React Native 系统教材：以 Expo + 新架构（Hermes / JSI / Fabric / TurboModules）为主线，每章配套真实可跑的移动端功能例子，从零基础走到原生模块、性能调优与双端上架。'
+tags: [React Native, Expo, 跨端开发, 学习路线, 教材]
+category: React Native学习路线
+draft: false
+---
+
+> [!NOTE]
+> **全书定位**：这是一本面向 **React 前端转型、零移动端基础初学者与进阶跨端工程师** 的体系化 React Native 工程教材。全书严格按「**先在真机跑出画面 → 重塑移动端 UI 思维 → 搭通导航与离线数据流 → 打磨原生级动画手感 → 看穿新架构底层与原生模块 → 测试上架独立交付**」编排为 **5 篇 16 章 + 1 份速查附录**。
+>
+> **最核心的学习设计**：只背组件 API 三天就会忘，**每一章都配套一个贴近日常手机使用体验的具体功能例子**（如打卡卡片、瀑布流、键盘贴合编辑器、千条时间轴、断网同步、左滑归档、三档抽屉、自写 Swift/Kotlin 触觉模块等），并将它们逐步拼装成一款完整 App —— **「拾刻 PocketLog」**，帮你靠动手肌肉记忆真正掌握 React Native。
+
+---
+
+## 一、全书学习地图：按你的当前基础选起点
+
+| 你的当前基础 | 推荐起跳位置 | 本阶段通关标志 |
+| --- | --- | --- |
+| **零移动端经验，会基础 JS/TS** | 先补完 [React 实战路线](/blog/react-roadmap/) L1（Hooks 与状态），再读完本页第 1 批环境 → 从 [第 01 章](/blog/posts/react-native-roadmap-01-env-and-first-screen/) 顺读 | 5 分钟在自己手机上扫码跑出第一个可交互页面，无阻力走完第一篇 |
+| **熟练 React / Next.js Web 前端** | 速读 [第 01 章](/blog/posts/react-native-roadmap-01-env-and-first-screen/)，**重点精读 [第 02–04 章](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/)** | 彻底扭转 Web DOM/CSS 惯性，写出不遮键盘、不爆安全区、千条不掉帧的原生界面 |
+| **做过 uni-app / Flutter / 小程序** | 重点看每章开头的「跨端心智对照」与第一、二篇状态/导航模型 | 掌握 RN 堆栈不卸载机制、Expo Router 与本地优先数据同步 |
+| **写过旧版 RN（0.6x / Bridge）** | 快速过第一、二篇的 Expo Router / FlashList / MMKV 新生态 → 直攻第四、五篇 | 吃透新架构 JSI / Fabric / TurboModules、Reanimated UI 线程与 EAS 发布闭环 |
+| **有 iOS / Android 原生背景** | 顺读第一、二篇建立 React 声明式心智 → 精读第四篇原生模块与混合栈 | 既能高效用 TS 写业务界面，又能通过 Expo Modules API / Brownfield 驾驭原生能力 |
+
+---
+
+## 二、为什么以「Expo（CNG Prebuild）+ RN 新架构」为主线？
+
+很多几年前的旧文章会告诉你：「Expo 只能做玩具，正式项目必须用 Bare React Native CLI」。**这个认知早在 2024 年之后就彻底过时了。** React Native 官方文档现在明确推荐从框架（Expo）起步，核心原因有三点：
+
+1. **新架构已成默认基线**：从 React Native 0.76 起，由 **Hermes 引擎 + JSI + Fabric 新渲染器 + TurboModules + Bridgeless** 组成的新架构全面默认开启，彻底淘汰了过去异步 JSON 序列化的旧 Bridge 瓶颈。
+2. **Expo 早已不是“受限沙盒”**：借助 **CNG（Continuous Native Generation，`npx expo prebuild`）** 与 **Development Build（自定义开发客户端）**，你既可以享受零配置起步，也能随时安装任意带 C++/Swift/Kotlin 原生代码的第三方库，甚至直接编写自己的双端原生模块（本教材第 12 章就会亲手写一个）。
+3. **绝不把你困在黑盒里**：在第四、五篇（第 11、12、15 章），我们会专门打开 `ios/` 和 `android/` 原生工程，讲透 `Info.plist`、`AndroidManifest.xml`、CocoaPods、Gradle 签名与存量原生 App 混合接入（Brownfield）——**用 Expo 的高效率起步，但具备原生级工程掌控力**。
+
+### 三种运行模式一图看懂（新手最容易混）
+
+| 运行模式 | 本质是什么 | 能否用自定义原生库（如 MMKV / 自写 Swift） | 本书使用阶段 |
+| --- | --- | --- | --- |
+| **Expo Go** | 应用商店现成的通用容器 App，扫码即加载你的 JS 代码 | 不能（只含 Expo 内置的标准原生模块） | **第一篇（第 01–04 章）起步零门槛** |
+| **Development Build** | 把你项目依赖的原生代码打进一个专属调试 App（仍是热更新） | **完全支持**（含任意第三方原生库与自写模块） | **第 05–15 章主力开发模式** |
+| **Bare / 混合原生工程** | 手工长期维护 `ios/` 与 `android/` 源码目录 | **完全支持**（适合接入存量大型原生 App） | **第 12、15 章深度剖析与混合栈实战** |
+
+---
+
+## 三、分批环境准备（绝不在第一天装 30GB 劝退）
+
+不要在第一天就同时下载 Xcode（十几个 GB）、Android Studio、JDK、CocoaPods 和模拟器——**90% 的初学者都死在第一天环境报错上**。全书严格分三批按需安装：
+
+### 第 1 批（学习第 01–04 章，5 分钟搞定）：Node.js + 手机 Expo Go
+你只需要一台电脑 + 你手边正在用的真实手机（iPhone 或 Android 都可以，**Windows 电脑也能预览 iPhone**）：
+
+1. **安装 Node.js 22 LTS**：终端验证版本：
+   ```bash
+   node -v   # 建议 v22.x（至少 v20.19+）
+   npm -v
+   ```
+2. **安装代码编辑器**：推荐 **VS Code**，装上两个核心插件：
+   - `ESLint` / `Prettier`（或 `Biome`）
+   - `Expo Tools`（提供 `app.json` 智能补全与调试命令）
+3. **在真机安装 Expo Go**：
+   - iPhone：App Store 搜索 **Expo Go** 安装；
+   - Android：Google Play 或 [Expo 官网 APK 页面](https://expo.dev/go) 下载与 SDK 版本匹配的 **Expo Go**。
+4. **确保电脑和手机连在同一个 Wi-Fi 下**（若公司内网隔离了局域网设备互访，第 01 章会教用 `--tunnel` 穿透模式解决）。
+
+### 第 2 批（学到第 07 章进入 MMKV / 原生能力时安装）：本地模拟器与原生编译链
+当你开始使用包含自定义原生代码的库（MMKV、Reanimated 高级调试、相机硬件）时，再按你的操作系统补充：
+
+- **Android（Windows / macOS / Linux 均可）**：
+  1. 安装 **JDK 17**（React Native Android 构建的官方推荐 LTS 版本）并配置 `JAVA_HOME`。
+  2. 安装 **Android Studio**，在 SDK Manager 中勾选 Android SDK Platform 35 与 Android Emulator，配置 `ANDROID_HOME` 并将 `platform-tools`（含 `adb`）加入 `PATH`。
+  3. 终端运行 `adb --version` 有输出即过关。
+- **iOS（仅 macOS 支持本地编译）**：
+  1. App Store 安装 **Xcode**，首次打开并安装 iOS Simulator 运行时。
+  2. 安装命令行工具与 CocoaPods：`xcode-select --install`、`brew install cocoapods`。
+  3. **Windows 用户开发 iOS 怎么办？** 开发期可用 Expo Go / EAS Cloud Build 云端打出 iOS Development Build 安装到真机，上架也可用 EAS 云端构建，**不一定必须先买 Mac**（但长期深耕 iOS 原生模块与 Instruments 性能分析时，macOS 依然是最省心的选择）。
+
+### 第 3 批（学到第 14–15 章测试与上架时安装）：E2E 与云端发布工具
+- **Maestro CLI**（第 14 章端到端真机自动化测试）
+- **EAS CLI**（`npm install -g eas-cli`，第 15 章多环境构建、OTA 热更新与提交商店）
+
+---
+
+## 四、贯穿全书的实战主线：「拾刻 PocketLog」
+
+为了让每一章学到的知识都能立刻“挂”在一个真实场景上而不碎成一地零散 Demo，我们会从第 01 章开始，用同一套工程目录逐步长出一款完整的离线优先移动端 App —— **「拾刻 PocketLog（图文随记与习惯打卡 App）」**：
+
+```text
+pocket-log/
+├── app/                         # Expo Router 文件路由（第 05 章升级启用）
+│   ├── _layout.tsx              # 根布局（SafeArea / GestureHandler / QueryProvider）
+│   ├── (tabs)/                  # 底部四 Tab：首页流 / 习惯打卡 / 日历 / 我的
+│   ├── note/[id].tsx            # 随记详情页（支持 Deep Link 直达）
+│   └── modal/new-note.tsx       # 半屏/模态新建随记编辑器
+├── src/
+│   ├── theme/                   # 设计 Token、深浅色与平台阴影（第 02、10 章）
+│   ├── components/              # 可复用基础组件：打卡卡、随记卡、底部抽屉（第 01–04、09 章）
+│   ├── features/                # 业务模块：随记编辑器、时间轴流、点赞乐观更新（第 03–06 章）
+│   ├── storage/                 # MMKV + SecureStore + SQLite 离线同步引擎（第 07 章）
+│   ├── services/                # 网络请求、并发 Token 刷新锁、相机/定位/通知（第 06、08 章）
+│   └── i18n/                    # 中英双语与无障碍适配（第 10 章）
+└── modules/
+    └── pocket-device/           # 自写 Swift + Kotlin 双端原生模块（第 12 章）
+```
+
+> [!TIP]
+> **完全支持按章独立练习**：即使你只想跳到某一章学「键盘防遮挡」或「FlashList 千条列表」，每章的功能例子都是自包含的独立组件，复制到任意新 Expo 项目就能直接看到效果；而顺着全书一路写下去，第 16 章就能无缝拼成完整可上架的「拾刻」。
+
+---
+
+## 五、新手救命指南：3 步看懂 React Native 报错
+
+写 RN 最常遇到三种报错界面：**黑底红字的 RedBox / LogBox（JS 错误）**、**终端 Metro 打包红字**、以及 **原生闪退 / 编译失败**。记住这 3 步排查法，90% 的坑能在 2 分钟内自解：
+
+1. **先判断报错发生在“哪一层”**：
+   - 手机屏幕弹红框，提示 `Text strings must be rendered within a <Text> component` 或 `Cannot read properties of undefined` → **JS / React 渲染层错误**，直接看栈顶第一行你自己写的文件名与行号。
+   - 终端报 `Unable to resolve module ...` → **Metro 打包解析层错误**，90% 是漏装依赖或缓存陈旧，先试 `npx expo start --clear`。
+   - 提示 `Invariant Violation: TurboModuleRegistry.getEnforcing(...) could not be found` → **原生模块缺失**，最常见原因是在 **Expo Go** 里引入了需要自定义原生代码的库，切到 Development Build 即可解决。
+2. **报错栈只看最上面第一行属于你的代码**：跳过一大堆 `node_modules/react-native/...` 和 `react-reconciler` 内部帧，盯住 `src/...` 或 `app/...` 的文件名与行号。
+3. **改完配置（`app.json` / Babel / 新增原生库）必清缓存或重打原生包**：
+   - 只改 JS/TS 代码 → Fast Refresh 秒级热更新；
+   - 改了 `babel.config.js` / 安装纯 JS 库 → `npx expo start --clear`；
+   - 安装带原生代码的库或改权限配置 → 必须重新生成原生客户端（Development Build）。
+
+---
+
+## 六、全书章节总目录（5 篇 16 章 + 附录）
+
+### 第一篇 · 快速起手与移动端 UI 思维重构（第 01–04 章，预计 4–5 天）
+> 核心目标：摆脱 Web DOM/CSS 惯性，在真机上做出布局精致、键盘不遮挡、千条滑动丝滑的原生界面。
+
+| 章号 | 章节标题 | 配套具体功能例子 | 状态 |
+| :-: | --- | --- | :-: |
+| 第 01 章 | [环境搭建、运行链路与第一个移动端页面](/blog/posts/react-native-roadmap-01-env-and-first-screen/) | 「今日专注打卡卡片」（打卡状态切换 + 真机热更新 + 红屏排错） | 已发布 |
+| 第 02 章 | [核心组件、Yoga Flexbox 与双端样式系统](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/) | 「拾刻首页概览 + 双列灵感卡片 + 悬浮按钮 + 深浅色 Token 切换」 | 已发布 |
+| 第 03 章 | [触摸交互、复杂表单与键盘防遮挡实战](/blog/posts/react-native-roadmap-03-touch-forms-keyboard/) | 「新建随记编辑器」（自适应多行输入 + 贴合键盘底部工具栏 + 校验） | 已发布 |
+| 第 04 章 | [高性能长列表：ScrollView、FlatList、SectionList 与 FlashList](/blog/posts/react-native-roadmap-04-lists-flatlist-flashlist/) | 「1,000 条时间轴随记流」（日期吸顶 + 下拉刷新 + 触底分页 + 帧率对比） | 已发布 |
+
+### 第二篇 · 导航架构、数据流与本地优先存储（第 05–08 章，预计 6–8 天）
+> 核心目标：把单页拼装为完整多页 App，具备弱网可用、断网可写、调用手机硬件与推送提醒的能力。
+
+| 章号 | 章节标题 | 配套具体功能例子 | 状态 |
+| :-: | --- | --- | :-: |
+| 第 05 章 | 路由与导航体系：Expo Router、堆栈模型与 Deep Link | 「拾刻 4 Tab + 详情页 + 半屏新建弹窗 + 外部链接直达某条随记」 | 筹备中 |
+| 第 06 章 | 状态分层与网络请求：Zustand、TanStack Query 与鉴权闭环 | 「0ms 点赞乐观更新 + 失败回滚 + 无感续期 Token + 筛选持久化」 | 筹备中 |
+| 第 07 章 | 本地存储与离线优先架构：MMKV、SecureStore 与 SQLite | 「草稿秒存 + Token 加密 + 断网写随记/联网自动增量同步引擎」 | 筹备中 |
+| 第 08 章 | 系统能力与硬件接口：权限闭环、相机相册、定位与本地推送 | 「拍照/选图压缩 + 定位标签 + 每日打卡推送与权限被拒跳转设置」 | 筹备中 |
+
+### 第三篇 · 原生级交互体验与跨端精雕（第 09–10 章，预计 3–4 天）
+> 核心目标：消除“跨端塑料感”，让交互手感、双端规范与多屏适配达到大厂原生水准。
+
+| 章号 | 章节标题 | 配套具体功能例子 | 状态 |
+| :-: | --- | --- | :-: |
+| 第 09 章 | 手势系统与 UI 线程动画：Reanimated 与 Gesture Handler | 「列表左滑归档删除 + 三档吸附底部抽屉 + 下拉放大头图渐变」 | 筹备中 |
+| 第 10 章 | 平台差异治理、多屏适配、无障碍与国际化 | 「HIG/Material 双端适配 + 平板双栏布局 + 大字号防爆版 + 中英切换」 | 筹备中 |
+
+### 第四篇 · 底层原理精通、原生桥接与性能调优（第 11–13 章，预计 5–7 天）
+> 核心目标：看穿新架构底层，能自写双端原生模块、能接入存量原生项目、能拿数据工具量化解决卡顿与 OOM。
+
+| 章号 | 章节标题 | 配套具体功能例子 | 状态 |
+| :-: | --- | --- | :-: |
+| 第 11 章 | 深度剖析新架构：Hermes、JSI、Fabric、TurboModules 与 Bridgeless | 「滚动位置联动与同步读取」对比旧 Bridge 滞后 vs JSI 零拷贝 | 筹备中 |
+| 第 12 章 | 原生模块开发、自定义原生视图与混合栈（Brownfield） | 手写双端原生模块 `PocketDeviceModule`（Swift + Kotlin 精准触觉与电量监听） | 筹备中 |
+| 第 13 章 | 性能诊断、内存治理与冷启动优化实战 | 拿一个埋了 6 个性能雷的图文动态页，用 Profiler 量化定位逐项修复 | 筹备中 |
+
+### 第五篇 · 测试体系、工程发布与毕业实战（第 14–16 章，预计 5–7 天）
+> 核心目标：掌握移动端测试监控、多环境构建、热更新合规与商店提审全链路，完成脱手独立交付检验。
+
+| 章号 | 章节标题 | 配套具体功能例子 | 状态 |
+| :-: | --- | --- | :-: |
+| 第 14 章 | 自动化测试、崩溃监控与线上排障体系 | 「新建→离线→重启」RNTL + Maestro 脚本 & Sentry 符号化还原 | 筹备中 |
+| 第 15 章 | 构建、热更新与双端上架全流程（Prebuild、EAS、OTA 与审核避坑） | dev/staging/prod 三环境同机共存 + OTA 灰度回滚 + 提审自检表 | 筹备中 |
+| 第 16 章 | 毕业综合项目与独立实战挑战 | 「拾刻」20 条总验收 + 脱手挑战「离线个人记账 App」12 条硬验收 | 筹备中 |
+
+### 附录 · 全书案头速查手册
+| 编号 | 标题 | 定位说明 | 状态 |
+| :-: | --- | --- | :-: |
+| 附录 | React Native 全书速查手册与高频排雷清单 | Web vs RN 对照表、样式速查、Metro/Pods/Gradle 排雷 TOP 25、面试索引 | 筹备中 |
+
+---
+
+## 七、高效学习法：4 步把每章知识焊进脑子里
+
+学 React Native 最容易掉进「**看着像 React，以为自己全会了，一写全报错**」的假象。推荐每章按这 4 步走，每一步都不超过 30 分钟：
+
+1. **先扫「Web vs RN 心智对照表」**：立刻标记出哪些前端习惯在移动端会失效（例如文字不能裸写在 `<View>` 里、Flex 默认是竖排的）。
+2. **在自己手机上跑通本章功能例子**：不要只用眼睛看代码——在真机上用手指滑一滑列表、顶一顶键盘、切一切暗黑模式，体感记忆比死背文档牢固十倍。
+3. **亲手触发一次本章的「反例踩坑实验」**：每章我们都刻意留了一两个经典坑（比如在 `<View>` 里裸写文本、用 `ScrollView` 渲染 1,000 条数据），亲眼见过红屏和掉帧，以后排错就会形成条件反射。
+4. **合上文章完成「巩固改造任务」**：每章末尾都有 2–3 道围绕本章功能例子的微改造验收题（如“给打卡卡片加一个连续打卡徽章”），独立改完再进入下一章。
+
+准备好手机和电脑了吗？让我们进入 [第 01 章 · 环境搭建、运行链路与第一个移动端页面](/blog/posts/react-native-roadmap-01-env-and-first-screen/)，5 分钟点亮你的第一个真机界面。

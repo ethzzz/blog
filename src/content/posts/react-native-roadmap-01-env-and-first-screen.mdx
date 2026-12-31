@@ -1,0 +1,511 @@
+---
+title: '第 01 章 · 环境搭建、运行链路与第一个移动端页面'
+published: 2026-12-31T09:00:00+08:00
+updated: 2026-12-31
+description: '第一篇开篇：5 分钟用 Expo Go 在自己手机上点亮第一个 React Native 页面，拆解 TSX → Metro → Hermes → Fabric 原生视图的完整运行链路，并通过「今日专注打卡卡片」与两个必踩红屏实验建立移动端开发第一直觉。'
+tags: [React Native, Expo, 入门, Metro, 学习路线]
+category: React Native学习路线
+draft: false
+---
+
+> **教材学习卡 · 第一篇：快速起手与移动端 UI 思维重构（1/4）**
+> - **先修要求**：已完成[全书导读 · 第 1 批环境准备](/blog/posts/react-native-roadmap-00-overview/#三-分批环境准备绝不在第一天装-30gb-劝退)（Node.js 22 LTS + 手机装好 Expo Go），了解 React 函数组件与 `useState`。
+> - **预计学时**：1.5 小时（含真机实操与反例排错）。
+> - **本章目标**：① 5 分钟初始化并真机跑通贯穿项目 `pocket-log`；② 讲清 TSX 如何变成真机上的原生视图而非 WebView；③ 熟练使用真机调试菜单、Fast Refresh 与 DevTools 断点；④ 独立写出第一个交互组件。
+> - **本章功能例子与过关**：在真机跑通 **「今日专注打卡卡片」**（切换打卡状态、累加连续天数、记录打卡时间、按压视觉反馈、原生弹窗重置）。
+
+---
+
+## 一、先跑起来：5 分钟点亮你的真机首屏
+
+学移动开发最怕在第一天折腾 3 小时 Xcode 和 Android SDK 还没见到一行界面。这一章我们先走最短闭环：**电脑起 Metro 服务 → 手机扫码秒开真机画面**。
+
+### 1. 创建贯穿全书的 `pocket-log` 工程
+
+打开终端，选用 `blank-typescript` 模板创建干净的 TypeScript 工程（先不急着引入路由框架，让第 01–04 章聚焦 UI、表单和列表本身；第 05 章我们会平滑升级到 Expo Router）：
+
+```bash
+npx create-expo-app@latest pocket-log --template blank-typescript
+cd pocket-log
+npx expo start
+```
+
+执行后终端会出现一个二维码，同时列出快捷键：
+- **真机预览（强烈推荐）**：
+  - iPhone：直接打开系统自带「相机」扫二维码，点击横幅在 Expo Go 中打开；
+  - Android：打开 Expo Go App，点击「Scan QR code」扫码。
+- **电脑与手机被公司内网/校园网隔离扫不上怎么办？** 改用穿透模式启动：
+  ```bash
+  npx expo start --tunnel
+  ```
+- **如果电脑已装好模拟器**：终端直接按 `i` 打开 iOS Simulator，按 `a` 打开 Android Emulator。
+
+### 2. 看懂刚生成的 5 个核心文件
+
+和 Web 前端项目（Vite / Next.js）对比，你会发现这里**没有 `index.html`**，也没有 `ios/` 和 `android/` 目录：
+
+```text
+pocket-log/
+├── index.ts          # 入口：调用 registerRootComponent(App) 向原生容器注册根组件
+├── App.tsx           # 根组件：我们写界面的起点
+├── app.json          # App 原生配置清单：包名、图标、启动屏、权限与新架构开关
+├── package.json      # 依赖清单（安装官方库优先用 npx expo install 自动对齐版本）
+└── tsconfig.json     # TypeScript 配置（继承 expo/tsconfig.base）
+```
+
+打开 `app.json`，留意新架构配置：
+
+```json title="app.json（关键字段示意）"
+{
+  "expo": {
+    "name": "pocket-log",
+    "slug": "pocket-log",
+    "version": "1.0.0",
+    "newArchEnabled": true,
+    "orientation": "portrait"
+  }
+}
+```
+
+> [!TIP]
+> 为什么现在看不到 `ios/` 和 `android/` 目录？因为我们正借用 **Expo Go** 当“通用原生壳子”。当你第 07 章开始接入自定义原生模块、或第 15 章打生产包时，`npx expo prebuild` 会根据 `app.json` 自动生成完整标准的 Xcode 与 Android Gradle 工程——你随时掌控底层，不需要从第一天就手工维护两套原生模板。
+
+---
+
+## 二、核心机制：你的 TSX 怎么变成手机里的真实原生视图？
+
+在写业务代码前，必须先破除一个对 React Native 最大的误解：**React Native 不是套壳 WebView！**
+
+像早期 Cordova / 混合 H5 是把网页塞进手机内置浏览器里渲染 DOM；而 React Native 写下的 `<View>` 和 `<Text>`，在运行时会直接对应操作系统的真正原生控件：
+
+```text
+你写的 TSX 代码（App.tsx）
+        │
+        ▼
+  Metro Bundler（开发期：实时转译 TS/JSX、计算依赖图、推送热更新包）
+        │
+        ▼
+  Hermes JS 引擎（手机端：执行 React 组件函数、算出虚拟 UI 树差异）
+        │
+        ▼
+  Fabric 新渲染器 + Yoga 布局引擎（C++ 层：算出每个节点坐标与宽高）
+        │
+        ▼
+  平台真实原生视图（iOS: UIView / UILabel；Android: ViewGroup / TextView）
+```
+
+理解了这条链路，后面很多“为什么和网页不一样”的规则就会立刻变得理所当然：
+
+### 首章 Web vs React Native 心智对照表
+
+| 你在 Web 里的习惯 | React Native 里的对应物 | 核心区别（记住就能少踩 80% 的坑） |
+| --- | --- | --- |
+| `<div>` / `<section>` | `<View>` | 原生容器节点，**内部绝不能裸写文字** |
+| `<span>` / `<p>` / `<h1>` | `<Text>` | **所有可见文字都必须包在 `<Text>` 里**，否则直接红屏崩溃 |
+| `<button>` / `onClick` | `<Pressable>` / `onPress` | 移动端没有“鼠标悬停”，强调按下态（`pressed`）、长按与热区 |
+| `window.alert()` | `Alert.alert()` | 弹出的是 iOS / Android 系统级原生弹窗，而非浏览器对话框 |
+| Vite / Webpack | **Metro Bundler** | 专为移动端多平台后缀（`.ios.ts` / `.android.ts`）与资源倍率（`@2x`/`@3x`）优化 |
+| `localStorage` / `document` | **不存在！** | 手机 JS 运行在 Hermes 引擎里，没有浏览器 DOM 和 BOM |
+
+### Fast Refresh（热刷新）到底保留什么？
+
+改完 `App.tsx` 保存后，你会发现手机屏幕在不到 1 秒内就变了，而且**刚刚点出来的计数器数字还没丢**——这就是 **Fast Refresh**：
+- 修改函数组件内部的 JSX 或样式：**保留当前 `useState` / `useRef` 状态**，只刷新界面；
+- 修改了组件内 `useState` 的数量或顺序、改了文件外层的非组件导出、或从语法错误中恢复：自动触发**完整重载**，重置该组件状态；
+- 想手动强制彻底重启整个 App：在运行 `npx expo start` 的终端里按键盘 **`r`** 即可。
+
+---
+
+## 三、配套功能例子实战：「今日专注打卡卡片」
+
+与其写一个 5 分钟就忘的 `Hello World`，我们来给贯穿项目 **「拾刻 PocketLog」** 写出第一个真正可用的业务组件 —— **今日专注打卡卡片**。
+
+这个小功能麻雀虽小，但一口气带你摸透 5 个最常用的移动端原语：
+1. `SafeAreaView` 与 `StatusBar`：让界面乖乖待在手机顶部状态栏下方，不被时间/电池栏遮住；
+2. `<View>` 卡片分层与胶囊标签；
+3. `<Text>` 多层级排版与动态文案；
+4. `<Pressable>` 函数式按压反馈样式（替代 Web 的 CSS `:active`）；
+5. `Alert.alert` 调用真机系统级原生二次确认弹窗。
+
+### 1. 新建打卡卡片组件 `src/components/DailyCheckInCard.tsx`
+
+在项目根目录创建 `src/components/` 文件夹，新建完整文件：
+
+```tsx title="src/components/DailyCheckInCard.tsx"
+import { useState } from "react";
+import { Alert, Pressable, StyleSheet, Text, View } from "react-native";
+
+type FocusGoal = {
+  id: string;
+  label: string;
+  minutes: number;
+};
+
+const FOCUS_GOALS: FocusGoal[] = [
+  { id: "rn", label: "学 RN 30 分钟", minutes: 30 },
+  { id: "code", label: "敲完本章例子", minutes: 45 },
+  { id: "review", label: "睡前复盘 3 条", minutes: 15 },
+];
+
+function formatNowTime(): string {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  const ss = String(now.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+export function DailyCheckInCard() {
+  const [selectedGoalId, setSelectedGoalId] = useState<string>(FOCUS_GOALS[0].id);
+  const [checkedToday, setCheckedToday] = useState<boolean>(false);
+  const [streakDays, setStreakDays] = useState<number>(6);
+  const [lastCheckInTime, setLastCheckInTime] = useState<string | null>(null);
+
+  const activeGoal =
+    FOCUS_GOALS.find((item) => item.id === selectedGoalId) ?? FOCUS_GOALS[0];
+
+  const handleToggleCheckIn = () => {
+    if (checkedToday) {
+      // 调用手机系统原生确认弹窗（iOS UIAlertController / Android AlertDialog）
+      Alert.alert(
+        "撤销今日打卡？",
+        "撤销后连续打卡天数会回退 1 天。",
+        [
+          { text: "保留打卡", style: "cancel" },
+          {
+            text: "确认撤销",
+            style: "destructive",
+            onPress: () => {
+              setCheckedToday(false);
+              setStreakDays((prev) => Math.max(0, prev - 1));
+              setLastCheckInTime(null);
+            },
+          },
+        ],
+      );
+      return;
+    }
+
+    setCheckedToday(true);
+    setStreakDays((prev) => prev + 1);
+    setLastCheckInTime(formatNowTime());
+  };
+
+  return (
+    <View style={[styles.card, checkedToday && styles.cardChecked]}>
+      {/* 顶部标题与连续天数徽章 */}
+      <View style={styles.headerRow}>
+        <View>
+          <Text style={styles.eyebrow}>POCKETLOG · 今日专注</Text>
+          <Text style={styles.title}>
+            {checkedToday ? "今天已稳稳打卡" : "准备开始今天的专注"}
+          </Text>
+        </View>
+
+        <View style={[styles.badge, checkedToday && styles.badgeChecked]}>
+          <Text style={[styles.badgeText, checkedToday && styles.badgeTextChecked]}>
+            连续 {streakDays} 天
+          </Text>
+        </View>
+      </View>
+
+      {/* 目标切换胶囊区 */}
+      <View style={styles.goalRow}>
+        {FOCUS_GOALS.map((goal) => {
+          const isSelected = goal.id === selectedGoalId;
+          return (
+            <Pressable
+              key={goal.id}
+              onPress={() => setSelectedGoalId(goal.id)}
+              style={({ pressed }) => [
+                styles.goalChip,
+                isSelected && styles.goalChipActive,
+                pressed && styles.pressedScale,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.goalChipText,
+                  isSelected && styles.goalChipTextActive,
+                ]}
+              >
+                {goal.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+
+      {/* 当前选中目标提示 */}
+      <Text style={styles.summary}>
+        当前目标：{activeGoal.label}（预计 {activeGoal.minutes} 分钟）
+      </Text>
+
+      {/* 注意：绝不能写 lastCheckInTime && ... 裸字符串，务必在条件内包裹 <Text> */}
+      {lastCheckInTime !== null ? (
+        <Text style={styles.timestamp}>最近打卡时间：{lastCheckInTime}</Text>
+      ) : (
+        <Text style={styles.timestampMuted}>点击下方按钮记录今天的第一次打卡</Text>
+      )}
+
+      {/* 主操作按钮：使用 Pressable 的函数式 style 做真实手指按压反馈 */}
+      <Pressable
+        onPress={handleToggleCheckIn}
+        style={({ pressed }) => [
+          styles.primaryBtn,
+          checkedToday && styles.primaryBtnDone,
+          pressed && styles.primaryBtnPressed,
+        ]}
+      >
+        <Text
+          style={[
+            styles.primaryBtnText,
+            checkedToday && styles.primaryBtnTextDone,
+          ]}
+        >
+          {checkedToday ? "已完成今日打卡（点击可撤销）" : "立即打卡 +1 天"}
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: 20,
+    padding: 20,
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+  },
+  cardChecked: {
+    borderColor: "#10B981",
+    backgroundColor: "#F0FDF4",
+  },
+  headerRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "flex-start",
+    gap: 12,
+  },
+  eyebrow: {
+    fontSize: 11,
+    fontWeight: "700",
+    letterSpacing: 1,
+    color: "#64748B",
+    marginBottom: 4,
+  },
+  title: {
+    fontSize: 20,
+    fontWeight: "700",
+    color: "#0F172A",
+  },
+  badge: {
+    backgroundColor: "#F1F5F9",
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+  },
+  badgeChecked: {
+    backgroundColor: "#10B981",
+  },
+  badgeText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#334155",
+  },
+  badgeTextChecked: {
+    color: "#FFFFFF",
+  },
+  goalRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+    marginTop: 16,
+  },
+  goalChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    backgroundColor: "#F1F5F9",
+  },
+  goalChipActive: {
+    backgroundColor: "#0F172A",
+  },
+  goalChipText: {
+    fontSize: 13,
+    fontWeight: "500",
+    color: "#475569",
+  },
+  goalChipTextActive: {
+    color: "#FFFFFF",
+  },
+  summary: {
+    marginTop: 14,
+    fontSize: 14,
+    color: "#334155",
+  },
+  timestamp: {
+    marginTop: 6,
+    fontSize: 12,
+    fontWeight: "600",
+    color: "#059669",
+  },
+  timestampMuted: {
+    marginTop: 6,
+    fontSize: 12,
+    color: "#94A3B8",
+  },
+  primaryBtn: {
+    marginTop: 18,
+    backgroundColor: "#2563EB",
+    paddingVertical: 14,
+    borderRadius: 14,
+    alignItems: "center",
+  },
+  primaryBtnDone: {
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#10B981",
+  },
+  primaryBtnPressed: {
+    opacity: 0.85,
+    transform: [{ scale: 0.985 }],
+  },
+  pressedScale: {
+    opacity: 0.75,
+  },
+  primaryBtnText: {
+    color: "#FFFFFF",
+    fontSize: 15,
+    fontWeight: "700",
+  },
+  primaryBtnTextDone: {
+    color: "#059669",
+  },
+});
+```
+
+### 2. 在入口 `App.tsx` 中挂载并运行
+
+替换项目根目录的 `App.tsx`：
+
+```tsx title="App.tsx"
+import { StatusBar } from "expo-status-bar";
+import { SafeAreaView, StyleSheet, Text, View } from "react-native";
+import { DailyCheckInCard } from "./src/components/DailyCheckInCard";
+
+export default function App() {
+  return (
+    <SafeAreaView style={styles.screen}>
+      <StatusBar style="dark" />
+      <View style={styles.container}>
+        <Text style={styles.brand}>拾刻 PocketLog</Text>
+        <Text style={styles.subtitle}>每天记下一点灵光，累积看得见的成长</Text>
+        <DailyCheckInCard />
+      </View>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  screen: {
+    flex: 1,
+    backgroundColor: "#F8FAFC",
+  },
+  container: {
+    flex: 1,
+    paddingHorizontal: 20,
+    paddingTop: 24,
+  },
+  brand: {
+    fontSize: 28,
+    fontWeight: "800",
+    color: "#0F172A",
+  },
+  subtitle: {
+    fontSize: 14,
+    color: "#64748B",
+    marginTop: 6,
+    marginBottom: 24,
+  },
+});
+```
+
+保存文件，看看你手机上的画面：
+1. 点击上方 3 个目标胶囊，观察文字与背景色即时切换；
+2. 点击蓝色 **「立即打卡 +1 天」**，感受按压轻微缩放，卡片瞬间切到翡翠绿完成态，连续天数从 `6` 跳到 `7` 并记下精确到秒的打卡时间；
+3. 再次点击按钮，iPhone 会弹出原生毛玻璃 Alert，Android 会弹出 Material 对话框——**这就是真正调用原生组件的手感**。
+
+> [!NOTE]
+> 你可能注意到 Android 真机上 `react-native` 自带的 `SafeAreaView` 顶部留白有时不够精准（它只对 iOS 生效）。第 02 章我们会立刻升级为社区标准 `react-native-safe-area-context`，一次性解决双端刘海屏、状态栏与底部手势条适配。
+
+---
+
+## 四、真机调试武器库 + 两个必做「反例踩坑实验」
+
+### 1. 真机上最常用的 3 个调试技巧
+1. **呼出开发者菜单（Dev Menu）**：真机用力摇一摇手机，或在运行 Metro 的电脑终端里按 **`m`**；
+2. **手机屏幕上的“审查元素”**：在 Dev Menu 点击 **Toggle Element Inspector**，然后点手机上的任意卡片或按钮，屏幕下方会立刻显示该元素的真实宽高、padding、margin 与层级，和浏览器 F12 一样直观；
+3. **打开浏览器断点调试器**：在终端按 **`j`**，会自动打开 **React Native DevTools**，你可以像调试网页一样查看 `console.log`、在 `handleToggleCheckIn` 打断点、查看组件树与 `useState` 实时值。
+
+### 2. 必做反例实验：亲眼见过这两次红屏，以后永远不再犯
+
+**实验 A：在 `<View>` 里裸写文字**
+把 `App.tsx` 里 `<Text style={styles.brand}>拾刻 PocketLog</Text>` 临时删掉 `<Text>` 标签，改成：
+
+```tsx
+<View style={styles.container}>
+  拾刻 PocketLog
+</View>
+```
+
+保存后手机立刻弹红屏：
+`Error: Text strings must be rendered within a <Text> component.`
+
+**为什么？** 在浏览器里，`<div>hello</div>` 合法是因为 DOM 规范允许容器里直接挂载 `TextNode`；而在移动端，`UIView` 和 `ViewGroup` 只是布局矩形容器，压根没有文字排版能力，只有原生文本控件（`<Text>`）才具备字体、字号和折行渲染引擎。
+
+**实验 B：比 Web 更致命的 `0 && <Text>` 陷阱**
+在 `DailyCheckInCard.tsx` 里，假设你把条件渲染写成：
+
+```tsx
+// ❌ 千万别这样写！当 streakDays === 0 时会直接把数字 0 塞进 <View> 里导致红屏崩溃！
+{streakDays && <Text>连续 {streakDays} 天</Text>}
+
+// ✅ 永远转成明确布尔值
+{streakDays > 0 && <Text>连续 {streakDays} 天</Text>}
+```
+
+在 React Web 中，`0 && <span />` 只是在页面上尴尬地多渲染一个 `"0"`；而在 React Native 里，这个逃逸出来的裸数字 `0` 不在 `<Text>` 里，**会直接让整个页面白屏/红屏崩溃**！务必养成写 `count > 0 && ...` 或三元运算符的肌肉记忆。
+
+做完两个实验后记得还原代码，确认手机恢复正常。
+
+---
+
+## 五、首章常见坑速查（TOP 5）
+
+| 报错或现象 | 真正原因 | 一步解决 |
+| --- | --- | --- |
+| 手机扫码一直转圈，最后报 `Could not connect to development server` | 电脑和手机不在同一局域网，或公司 Wi-Fi 开启了 AP 隔离 / Windows 防火墙拦了 8081 端口 | 改用 `npx expo start --tunnel`；或放行本地 8081 端口 |
+| Expo Go 提示 `Project is incompatible with this version of Expo Go` | 手机上的 Expo Go SDK 版本与本地项目不一致 | 更新手机 Expo Go，或按终端提示升级项目 Expo SDK |
+| 装完包后 Metro 报 `Unable to resolve module` | Metro 依赖图缓存未刷新 | `Ctrl+C` 停止后运行 `npx expo start --clear` |
+| 写了 `document.title` 或 `localStorage.getItem` 直接报错 | Hermes 里没有浏览器 DOM / BOM 对象 | 用原生 API 或状态管理替代（第 07 章会学 MMKV / SQLite） |
+| `console.log` 在手机上看不见 | 日志输出在运行 `npx expo start` 的电脑终端或按 `j` 打开的 DevTools 里 | 盯住电脑终端，不要在手机画面找日志 |
+
+---
+
+## 六、本章验收清单与巩固改造练习
+
+### 过关验收清单
+- [ ] 在真机或模拟器成功跑通 `pocket-log`，保存代码后能观察到 1 秒内 Fast Refresh。
+- [ ] 能用自己的话讲清 `TSX → Metro → Hermes → Fabric/Yoga → 原生视图` 的链路，不再把 RN 误认为 WebView。
+- [ ] 「今日专注打卡卡片」可切换目标、点击打卡更新连续天数与时间、再次点击弹出原生确认框撤销。
+- [ ] 亲手用 Dev Menu 打开过 Element Inspector，并按 `j` 打开过 React Native DevTools。
+- [ ] 亲手触发并修复过「`<View>` 裸写文本」红屏错误。
+
+### 动手巩固改造（合上正文自己写）
+1. **里程碑视觉激励**：当 `streakDays >= 7` 且今日已打卡时，在卡片右上角额外渲染一枚金色徽章 `<Text>🔥 达成 7 天里程碑</Text>`（注意不要踩裸文本或 `0 &&` 的坑）。
+2. **自定义专注时长**：在卡片里新增 `-5 分钟` / `+5 分钟` 两个小按钮（下限 `5` 分钟，上限 `120` 分钟），点击调整当前专注目标时长。
+3. **断点验证**：按 `j` 打开 DevTools，在 `handleToggleCheckIn` 函数第一行打断点，在手机上点按钮，单步观察 `checkedToday` 与 `streakDays` 的变化。
+
+搞定之后，进入 [第 02 章 · 核心组件、Yoga Flexbox 与双端样式系统](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/)，彻底摆脱 Web CSS 惯性，搭出「拾刻」双列灵感卡片首页与暗黑模式！

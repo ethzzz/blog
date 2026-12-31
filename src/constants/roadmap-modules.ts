@@ -55,7 +55,7 @@ export const ROADMAP_GROUPS: RoadmapGroup[] = [
 	},
 	{
 		name: "前端与交互核心",
-		desc: "夯实 TypeScript/JS 语言机制、React/Vue/Next.js 框架生态、前端工程化、浏览器性能与 3D 图形交互。",
+		desc: "夯实 TypeScript/JS 语言机制、React/Vue/Next.js/React Native 跨端框架生态、前端工程化、浏览器性能与 3D 图形交互。",
 		modules: [
 			{
 				title: "TypeScript 从零基础到精通",
@@ -96,6 +96,14 @@ export const ROADMAP_GROUPS: RoadmapGroup[] = [
 				url: "/nextjs-roadmap/",
 				category: "Next.js学习路线",
 				chips: ["App Router", "RSC", "Server Actions"],
+			},
+			{
+				title: "React Native 从入门到精通",
+				abbr: "RN",
+				desc: "5 篇 16 章 + 附录：以 Expo + 新架构为主线，每章配具体移动端功能例子，从布局/列表/导航/离线同步走到原生模块、性能调优与双端上架",
+				url: "/react-native-roadmap/",
+				category: "React Native学习路线",
+				chips: ["Expo", "RN 新架构", "Reanimated", "原生模块"],
 			},
 			{
 				title: "前端工程化",

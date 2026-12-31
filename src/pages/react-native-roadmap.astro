@@ -1,0 +1,293 @@
+---
+import { getCollection } from "astro:content";
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { getPostUrlBySlug, url } from "@utils/url-utils";
+
+// 获取所有 React Native 学习路线文章
+const allPosts = await getCollection("posts", ({ data }) => {
+	return (
+		data.category === "React Native学习路线" &&
+		(import.meta.env.PROD ? data.draft !== true : true)
+	);
+});
+
+const publishedSlugs = new Set(allPosts.map((post) => post.slug));
+
+const overviewPost = allPosts.find(
+	(post) => post.slug === "react-native-roadmap-00-overview",
+);
+
+const chapters = allPosts
+	.filter((post) => post !== overviewPost)
+	.map((post) => {
+		const isAppendix =
+			post.slug === "react-native-roadmap-appendix-quick-reference";
+		const rawNum = post.slug.match(/^react-native-roadmap-(\d+)-/)?.[1] ?? "";
+		const stage = isAppendix ? 99 : Number.parseInt(rawNum, 10);
+		const label = isAppendix ? "附录" : rawNum;
+		return { post, stage, label };
+	})
+	.sort((a, b) => a.stage - b.stage);
+
+const groups = [
+	{
+		title: "第一篇 · 快速起手与移动端 UI 思维重构（第 01–04 章）",
+		description:
+			"摆脱 Web DOM/CSS 惯性，通过打卡卡片、瀑布流首页、自适应编辑器与 1,000 条时间轴长列表，吃透运行链路、Yoga 布局、键盘防遮挡与列表虚拟化。",
+		chapters: chapters.filter(({ stage }) => stage >= 1 && stage <= 4),
+		planned: [
+			"第 01 章 · 环境搭建、运行链路与第一个移动端页面",
+			"第 02 章 · 核心组件、Yoga Flexbox 与双端样式系统",
+			"第 03 章 · 触摸交互、复杂表单与键盘防遮挡实战",
+			"第 04 章 · 高性能长列表：ScrollView、FlatList、SectionList 与 FlashList",
+		],
+	},
+	{
+		title: "第二篇 · 导航架构、数据流与本地优先存储（第 05–08 章）",
+		description:
+			"围绕「拾刻 PocketLog」搭建四 Tab + Stack + Modal 与 Deep Link 骨架，贯通 Zustand + TanStack Query 乐观更新、MMKV/SQLite 离线同步以及相机定位通知权限闭环。",
+		chapters: chapters.filter(({ stage }) => stage >= 5 && stage <= 8),
+		planned: [
+			"第 05 章 · 路由与导航体系：Expo Router、堆栈模型与 Deep Link",
+			"第 06 章 · 状态分层与网络请求：Zustand、TanStack Query 与鉴权闭环",
+			"第 07 章 · 本地存储与离线优先架构：MMKV、SecureStore 与 SQLite",
+			"第 08 章 · 系统能力与硬件接口：权限闭环、相机相册、定位与本地推送",
+		],
+	},
+	{
+		title: "第三篇 · 原生级交互体验与跨端精雕（第 09–10 章）",
+		description:
+			"把动画搬上 UI 线程实现 60/120fps 手势交互（左滑归档、三档抽屉、下拉放大头图），并系统治理双端规范差异、平板折叠屏、大字号防爆版与无障碍国际化。",
+		chapters: chapters.filter(({ stage }) => stage >= 9 && stage <= 10),
+		planned: [
+			"第 09 章 · 手势系统与 UI 线程动画：Reanimated 与 Gesture Handler",
+			"第 10 章 · 平台差异治理、多屏适配、无障碍与国际化",
+		],
+	},
+	{
+		title: "第四篇 · 底层原理精通、原生桥接与性能调优（第 11–13 章）",
+		description:
+			"看穿新架构底层（Hermes / JSI / Fabric / TurboModules），亲手编写 Swift + Kotlin 双端原生模块，并系统排查列表掉帧、内存泄漏与冷启动耗时。",
+		chapters: chapters.filter(({ stage }) => stage >= 11 && stage <= 13),
+		planned: [
+			"第 11 章 · 深度剖析新架构：Hermes、JSI、Fabric、TurboModules 与 Bridgeless",
+			"第 12 章 · 原生模块开发、自定义原生视图与混合栈（Brownfield）",
+			"第 13 章 · 性能诊断、内存治理与冷启动优化实战",
+		],
+	},
+	{
+		title: "第五篇 · 测试体系、工程发布与毕业实战（第 14–16 章）",
+		description:
+			"打通 RNTL 单测、Maestro 真机 E2E、Sentry 崩溃符号化、Prebuild/EAS 多环境构建与 OTA 灰度上架，完成「拾刻」总验收与脱手独立实战挑战。",
+		chapters: chapters.filter(({ stage }) => stage >= 14 && stage <= 16),
+		planned: [
+			"第 14 章 · 自动化测试、崩溃监控与线上排障体系",
+			"第 15 章 · 构建、热更新与双端上架全流程（Prebuild、EAS、OTA 与审核避坑）",
+			"第 16 章 · 毕业综合项目与独立实战挑战",
+		],
+	},
+	{
+		title: "附录 · 全书速查手册与排雷清单",
+		description:
+			"Web vs RN 心智与 API 对照表、核心样式速查、Metro/CocoaPods/Gradle 高频报错 TOP 25 与移动端面试索引。",
+		chapters: chapters.filter(({ stage }) => stage === 99),
+		planned: ["附录 · React Native 全书速查手册与高频排雷清单"],
+	},
+];
+
+const quickJumps = [
+	{
+		slug: "react-native-roadmap-00-overview",
+		label: "零移动基础 · 全书导读与分批装环境",
+	},
+	{
+		slug: "react-native-roadmap-02-core-components-yoga-styles",
+		label: "会 React · 摆脱 Web 样式惯性（第 02 章）",
+	},
+	{
+		slug: "react-native-roadmap-04-lists-flatlist-flashlist",
+		label: "攻列表 · 1,000 条时间轴与 FlashList（第 04 章）",
+	},
+	{
+		slug: "react-native-roadmap-05-navigation-expo-router-deeplink",
+		label: "搭架构 · 导航、数据流与离线同步（第 05 章）",
+	},
+	{
+		slug: "react-native-roadmap-11-new-architecture-jsi-fabric",
+		label: "向精通 · 新架构、原生模块与调优（第 11 章）",
+	},
+].filter((item) => publishedSlugs.has(item.slug));
+---
+
+<MainGridLayout title="React Native 从入门到精通">
+	<div class="onload-animation">
+		<!-- 页面标题 -->
+		<div class="mb-8">
+			<h1 class="text-3xl font-bold text-90 mb-2">React Native 从入门到精通</h1>
+			<p class="text-75 text-lg">
+				按 5 篇 16 章 + 附录严格顺排：以 Expo + RN 新架构为主线，每章配套可落地的移动端功能例子，从零基础走到原生模块、性能调优与双端上架 · 已发布 {allPosts.length} / 18 篇
+			</p>
+			{quickJumps.length > 0 && (
+				<nav aria-label="按基础选择起点" class="flex flex-wrap gap-x-5 gap-y-2 mt-4">
+					{quickJumps.map((item) => (
+						<a class="link text-[var(--primary)]" href={getPostUrlBySlug(item.slug)}>
+							{item.label}
+						</a>
+					))}
+				</nav>
+			)}
+		</div>
+
+		<!-- 技术基线信息卡片 -->
+		<div class="card-base card-shadow p-5 mb-6 bg-gradient-to-r from-[var(--btn-regular-bg)] to-transparent">
+			<div class="flex items-start gap-4">
+				<div class="flex-shrink-0 w-12 h-12 rounded-lg bg-[var(--primary)] flex items-center justify-center text-white dark:text-black/70 font-bold text-lg">
+					RN
+				</div>
+				<div class="flex-1">
+					<h2 class="text-lg font-bold text-90 mb-1">React Native 新架构 + Expo（CNG Prebuild）全链路</h2>
+					<p class="text-75 text-sm mb-2">
+						用一份 TypeScript + React 代码构建真正的 iOS / Android 原生组件应用。全书围绕贯穿项目「拾刻 PocketLog（本地优先图文随记与打卡 App）」逐章递进，既用 Expo 降低起步门槛，又彻底讲透底层 ios/android 工程与 Swift/Kotlin 原生模块。
+					</p>
+					<div class="flex flex-wrap gap-2 text-xs">
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Expo SDK 52+</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">RN 0.76+ 新架构</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Expo Router</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">FlashList</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">MMKV / SQLite</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">Reanimated</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">JSI / Fabric</span>
+					</div>
+				</div>
+				<a href="https://reactnative.dev/" target="_blank" rel="noopener"
+				   class="flex-shrink-0 text-[var(--primary)] hover:opacity-75 transition-opacity" aria-label="React Native 官网">
+					<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+						<circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/>
+						<ellipse cx="12" cy="12" rx="10" ry="4.2"/>
+						<ellipse cx="12" cy="12" rx="10" ry="4.2" transform="rotate(60 12 12)"/>
+						<ellipse cx="12" cy="12" rx="10" ry="4.2" transform="rotate(120 12 12)"/>
+					</svg>
+				</a>
+			</div>
+		</div>
+
+		<!-- 总览卡片 -->
+		{overviewPost && (
+			<a href={getPostUrlBySlug(overviewPost.slug)}
+			   class="block card-base card-shadow p-6 mb-6 hover:shadow-lg transition-all group">
+				<div class="flex items-start justify-between">
+					<div class="flex-1">
+						<div class="flex items-center gap-2 mb-2">
+							<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--primary)] text-white dark:text-black/70">
+								总览
+							</span>
+							<span class="text-sm text-50">
+								{overviewPost.data.published.toLocaleDateString("zh-CN")}
+							</span>
+						</div>
+						<h2 class="text-xl font-bold text-90 group-hover:text-[var(--primary)] transition-colors mb-2">
+							{overviewPost.data.title}
+						</h2>
+						<p class="text-75 text-sm line-clamp-2">
+							{overviewPost.data.description}
+						</p>
+					</div>
+					<div class="ml-4 text-[var(--primary)] opacity-0 group-hover:opacity-100 transition-opacity">
+						<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+							<path d="M5 12h14M12 5l7 7-7 7"/>
+						</svg>
+					</div>
+				</div>
+			</a>
+		)}
+
+		<!-- 分篇章节列表 -->
+		{groups.map((group) => (
+			<section class="mt-8">
+				<h2 class="text-xl font-bold text-90 mb-1">{group.title}</h2>
+				<p class="text-75 text-sm mb-4">{group.description}</p>
+				{group.chapters.length > 0 ? (
+					<div class="space-y-4">
+						{group.chapters.map(({ post, label }) => (
+							<a href={getPostUrlBySlug(post.slug)}
+							   class="block card-base card-shadow p-5 hover:shadow-lg transition-all group">
+								<div class="flex items-start gap-4">
+									<div class="flex-shrink-0 w-12 h-12 rounded-full bg-[var(--btn-regular-bg)] flex items-center justify-center text-[var(--btn-content)] font-bold text-lg group-hover:bg-[var(--primary)] group-hover:text-white dark:group-hover:text-black/70 transition-colors">
+										{label}
+									</div>
+									<div class="flex-1 min-w-0">
+										<div class="flex items-center gap-2 mb-1">
+											<h3 class="text-lg font-bold text-90 group-hover:text-[var(--primary)] transition-colors">
+												{post.data.title}
+											</h3>
+										</div>
+										<p class="text-75 text-sm mb-2 line-clamp-2">
+											{post.data.description}
+										</p>
+										<div class="flex flex-wrap items-center gap-3 text-xs text-50">
+											<span>{post.data.published.toLocaleDateString("zh-CN")}</span>
+											{post.data.tags && post.data.tags.length > 0 && (
+												<span class="flex items-center gap-1">
+													{post.data.tags.slice(0, 3).map((tag) => (
+														<span class="px-1.5 py-0.5 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">
+															#{tag}
+														</span>
+													))}
+												</span>
+											)}
+										</div>
+									</div>
+									<div class="flex-shrink-0 text-[var(--primary)] opacity-0 group-hover:opacity-100 transition-opacity self-center">
+										<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+											<path d="M5 12h14M12 5l7 7-7 7"/>
+										</svg>
+									</div>
+								</div>
+							</a>
+						))}
+					</div>
+				) : (
+					<div class="card-base card-shadow p-5 border border-dashed border-black/10 dark:border-white/10">
+						<div class="flex items-center gap-2 text-xs font-medium text-[var(--primary)] mb-2">
+							<span class="px-2 py-0.5 rounded-full bg-[var(--btn-regular-bg)]">即将更新</span>
+							<span>本篇章节正在按计划连载</span>
+						</div>
+						<ul class="space-y-1.5 text-sm text-75">
+							{group.planned.map((item) => (
+								<li class="flex items-center gap-2">
+									<span class="w-1.5 h-1.5 rounded-full bg-black/25 dark:bg-white/25 shrink-0"></span>
+									<span>{item}</span>
+								</li>
+							))}
+						</ul>
+					</div>
+				)}
+			</section>
+		))}
+
+		<!-- 学习建议 -->
+		<div class="mt-8 p-4 rounded-lg bg-[var(--btn-regular-bg)] text-75 text-sm">
+			<p class="font-medium mb-1">💡 学习建议：每章用「真机动手 + 功能例子」建立肌肉记忆</p>
+			<p>
+				学 React Native 最忌讳只看文档不上手：<strong>第一篇（01–04）</strong>一定要在自己手机上跑起来，亲手调一遍 Yoga 主轴、键盘弹起和 1,000 条列表滑动，才能彻底摆脱 Web 习惯；<strong>第二、三篇（05–10）</strong>把单页拼成「拾刻 PocketLog」完整应用；<strong>第四、五篇（11–16）</strong>带你看穿 JSI/Fabric 底层、写双端原生模块并走完测试与上架。如果你还不熟悉 React Hooks，建议先刷完
+				<a href={url("/react-roadmap/")} class="link text-[var(--primary)]">React 实战路线</a> 的 L1–L2。
+			</p>
+		</div>
+
+		<!-- 官方参考文档 -->
+		<div class="mt-4 flex flex-wrap gap-4 text-sm">
+			<a href="https://reactnative.dev/docs/getting-started" target="_blank" rel="noopener" class="link text-[var(--primary)]">
+				React Native 官方文档
+			</a>
+			<a href="https://docs.expo.dev/" target="_blank" rel="noopener" class="link text-[var(--primary)]">
+				Expo 官方文档
+			</a>
+			<a href="https://docs.expo.dev/router/introduction/" target="_blank" rel="noopener" class="link text-[var(--primary)]">
+				Expo Router 指南
+			</a>
+			<a href="https://docs.swmansion.com/react-native-reanimated/" target="_blank" rel="noopener" class="link text-[var(--primary)]">
+				Reanimated 动画文档
+			</a>
+		</div>
+	</div>
+</MainGridLayout>
