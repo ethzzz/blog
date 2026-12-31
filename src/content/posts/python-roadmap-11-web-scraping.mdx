@@ -1,533 +1,238 @@
 ---
-title: '网络爬虫'
+title: '第 11 章 · 现代网络采集：httpx 异步并发与 Playwright'
 published: 2026-09-18T14:30:00+08:00
-description: 'Python 网络爬虫全面讲解：爬虫原理与 robots 协议、requests 请求、BeautifulSoup/lxml 解析、正则与 XPath 提取、Selenium 处理动态渲染页面、Scrapy 框架、并发抓取、数据持久化与反爬应对及合规。'
-tags: [Python, 爬虫, requests, Scrapy, Selenium, BeautifulSoup]
+updated: 2026-12-31
+description: '第三篇数据采集开篇：严守合法合规与礼貌限速红线，告别笨重老旧 Selenium，掌握 httpx 异步并发限流、指数退避重试、SQLite 断点去重与 Playwright 拦截动态 XHR 接口，打造合规异步图书行情采集器。'
+tags: [Python, 爬虫, httpx, Playwright, asyncio, 数据采集]
 category: Python学习路线
 draft: false
 ---
 
-> [!NOTE]
-> 本文对应仓库 **Day61~65**：网络爬虫原理、抓取动态内容、并发下载、Scrapy 框架、分布式爬虫。爬虫是数据采集的核心技能，广泛用于数据分析、舆情监控、比价、SEO 等场景。但务必**合法合规、尊重目标站点**。
+> **教材学习卡 · 第三篇：数据采集、分析与机器学习（1/4）**
+> - **先修要求**：已完成 [第 04、07 章](/blog/posts/python-roadmap-07-advanced/)，了解 HTTP 状态码与基础 SQLite。
+> - **预计学时**：2 小时。
+> - **本章目标**：① 牢记数据采集的法律与道德红线（`robots.txt`、不碰隐私与付费墙、不绕验证码、不打垮目标服务器）；② 掌握现代静态采集黄金组合 **`httpx.AsyncClient` + `BeautifulSoup` + `asyncio.Semaphore` 并发限流 + 指数退避重试**；③ 用 SQLite 实现**断点续抓与 URL 去重**；④ 掌握用 **`Playwright`** 替代老旧 Selenium 抓取 JS 动态渲染页（并学会直接拦截底层 XHR JSON 响应）。
+> - **本章功能例子与过关**：运行 **`async_crawler.py`**（面向专门供练习的公开靶站 `books.toscrape.com`），实现 5 并发限流、礼貌随机延时、失败退避重试与 SQLite 断点续抓。
 
 ---
 
-## 一、爬虫原理与合规
+## 一、动手前的两条红线：合规边界与现代工具选型
 
-### 爬虫工作流程
+### 1. 合法合规红线（写第一行采集代码前必须守住）
+- **先看 `robots.txt` 与服务条款**：遵守允许抓取路径与 Crawl-delay；
+- **绝不绕过认证、付费墙、反爬验证码（CAPTCHA）或窃取个人隐私数据**（涉及《网络安全法》《数据安全法》《个人信息保护法》红线）；
+- **控制并发与速率**：采集是对目标服务器资源的借用，必须限并发、设合理 `User-Agent` 与请求间隔，绝不能写无节制死循环把人家小站打成 DDoS！
 
+### 2. 现代采集工具选型矩阵（别再盲目一上来就开浏览器！）
+
+| 目标页面类型 | 2026 推荐方案 | 速度与资源 | 说明 |
+| --- | --- | --- | --- |
+| 公开 JSON API / 服务端渲染 HTML | **`httpx`（支持 HTTP/2 与异步）+ `beautifulsoup4` / `lxml`** | 极快（单机轻松几十 req/s） | 优先在浏览器 F12 Network 找 JSON 接口，比解析 HTML 稳十倍！ |
+| 重度 SPA / JS 动态渲染页 | **`Playwright`**（微软开源，全面替代旧 Selenium） | 中等（无头浏览器） | 自动等待 DOM 稳定、无需手工折腾 ChromeDriver 版本、支持直接拦截 XHR JSON |
+| 大规模分布式站点采集 | **Scrapy**（成熟异步爬虫框架） | 高吞吐、插件完备 | 自带去重调度器、Pipeline 与中间件，适合长期运行的采集集群 |
+
+安装本章现代依赖：
+
+```bash
+uv add httpx beautifulsoup4 lxml
+# 需要抓 JS 动态页时再装 Playwright：
+# uv add playwright && uv run playwright install chromium
 ```
-1. 获取 URL（种子页面）
-2. 发送 HTTP 请求，下载页面内容（HTML/JSON）
-3. 解析页面，提取数据 + 提取新 URL
-4. 数据持久化（文件/数据库）
-5. 对新 URL 重复上述过程（广度/深度优先）
-```
-
-### robots 协议
-
-`robots.txt` 是网站的"君子协定"，声明哪些路径允许/禁止爬虫访问。
-
-```
-# 访问 https://example.com/robots.txt 查看
-User-agent: *              # 对所有爬虫
-Disallow: /admin/          # 禁止爬 /admin/
-Disallow: /private/
-Allow: /public/            # 允许爬 /public/
-Crawl-delay: 10            # 爬取间隔 10 秒
-```
-
-```python
-# Python 内置检查 robots 协议
-from urllib.robotparser import RobotFileParser
-
-rp = RobotFileParser()
-rp.set_url("https://example.com/robots.txt")
-rp.read()
-print(rp.can_fetch("*", "https://example.com/data/"))   # True/False
-```
-
-> [!WARNING]
-> **爬虫合规红线**（务必遵守，否则可能触犯法律）：
-> 1. 遵守 robots.txt 协议
-> 2. 不爬取需要登录/付费/个人隐私的数据
-> 3. 控制频率，不给目标服务器造成压力（加延时、限并发）
-> 4. 不爬取受版权保护的内容用于商业牟利
-> 5. 抓取的数据合法使用，注明来源
-> 6. 反爬措施有明确的法律边界，绕过技术防护可能违法
 
 ---
 
-## 二、requests 发起请求
+## 二、配套功能例子实战：限流、重试、断点续抓的异步采集器
 
-`requests` 是最人性化的 HTTP 库，爬虫第一步。
+下面针对全球爬虫教学官方免费公开靶站 `https://books.toscrape.com/`，实现一套工业级轻量采集器 `src/pypulse/async_crawler.py`（集齐 `Semaphore` 限流、超时控制、指数退避重试与 SQLite 断点续抓）：
 
-```bash
-pip install requests
-```
-
-```python
-import requests
-
-# GET 请求
-resp = requests.get("https://httpbin.org/get")
-print(resp.status_code)          # 200
-print(resp.text)                 # 响应文本（HTML/字符串）
-print(resp.json())               # 响应 JSON（自动解析为 dict）
-print(resp.encoding)             # 编码
-print(resp.content)              # 原始字节（下载图片/文件用）
-
-# 带参数
-resp = requests.get("https://api.example.com/search",
-                    params={"q": "python", "page": 1})   # ?q=python&page=1
-
-# POST 请求
-resp = requests.post("https://httpbin.org/post",
-                     data={"user": "tom"})               # 表单
-resp = requests.post(url, json={"user": "tom"})         # JSON
-
-# 请求头（伪装浏览器，反爬基础）
-headers = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                  "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-    "Referer": "https://www.google.com/",
-}
-resp = requests.get(url, headers=headers)
-
-# 超时、Cookie、代理
-resp = requests.get(url, timeout=10)                    # 超时（必设！）
-resp = requests.get(url, cookies={"session": "xxx"})    # 带 Cookie
-resp = requests.get(url, proxies={"http": "http://1.2.3.4:8080"})  # 代理
-```
-
-### Session 保持会话
-
-```python
-# Session 自动管理 Cookie，登录后的请求都复用
-session = requests.Session()
-session.get("https://example.com/login")
-session.post("https://example.com/login", data={"user": "tom", "pwd": "123"})
-resp = session.get("https://example.com/profile")   # 已登录状态
-```
-
-### 下载文件
-
-```python
-# 下载图片/文件（用 content 二进制流式写入）
-def download_image(url, filename):
-    resp = requests.get(url, timeout=10)
-    if resp.status_code == 200:
-        with open(filename, "wb") as f:
-            f.write(resp.content)
-
-# 大文件流式下载（避免占满内存）
-with requests.get(big_file_url, stream=True) as r:
-    with open("file.zip", "wb") as f:
-        for chunk in r.iter_content(chunk_size=8192):
-            f.write(chunk)
-```
-
-> [!TIP]
-> 请求失败要**重试 + 异常处理**。用 `requests.adapters.HTTPAdapter` 配合 `urllib3.Retry` 实现自动重试；`resp.raise_for_status()` 在非 2xx 时抛异常。
-
----
-
-## 三、解析 HTML：BeautifulSoup 与 lxml
-
-拿到 HTML 后要提取数据，两大主流解析库。
-
-### BeautifulSoup（bs4，易用）
-
-```bash
-pip install beautifulsoup4 lxml
-```
-
-```python
-from bs4 import BeautifulSoup
-
-html = """
-<div class="articles">
-    <h2 id="title">文章标题</h2>
-    <a href="/post/1" class="link">链接1</a>
-    <a href="/post/2" class="link">链接2</a>
-    <p>段落内容</p>
-</div>
-"""
-soup = BeautifulSoup(html, "lxml")      # lxml 解析器（快）
-
-# 查找节点
-print(soup.title)                        # 标签
-print(soup.find("h2", id="title").text)  # 按标签+属性找单个 → 文章标题
-print(soup.find_all("a"))                # 找所有 a 标签
-
-# CSS 选择器（select）
-links = soup.select("div.articles a.link")    # 类选择器
-for a in links:
-    print(a.text, a["href"])             # 文本 + href 属性
-
-# 获取属性
-a = soup.find("a")
-print(a.get("href"))                     # /post/1
-print(a.attrs)                           # {'href': '/post/1', 'class': ['link']}
-
-# 遍历
-for child in soup.div.children:          # 直接子节点
-    print(child)
-```
-
-### CSS 选择器速查
-
-```
-tag              标签（div）
-.class           类（.article）
-#id              ID（#title）
-div p            后代（div 内所有 p）
-div > p          直接子级
-div, span        多个选择器
-a[href]          有 href 属性
-a[href="/x"]     属性等于
-a[href^="http"]  属性以...开头
-li:nth-child(2)  第 2 个子元素
-```
-
-### lxml + XPath（高效，Scrapy 用）
-
-```python
-from lxml import etree
-
-tree = etree.HTML(html)
-
-# XPath 提取
-titles = tree.xpath('//h2[@id="title"]/text()')      # 按 id 取文本
-links = tree.xpath('//a[@class="link"]/@href')       # 取属性
-items = tree.xpath('//div[@class="articles"]/a')     # 取节点
-
-for item in items:
-    print(item.xpath('./text()')[0])                 # 相对路径
-    print(item.xpath('./@href')[0])
-```
-
-```
-XPath 语法速查：
-//node           任意位置的 node
-/node            根下的 node
-.                当前节点
-..               父节点
-@attr            属性
-text()           文本
-[条件]           过滤（//a[@href]、//li[1]）
-*                通配符
-|                或
-```
-
-> [!NOTE]
-> **三种提取方式对比**：正则表达式（`re`）适合简单文本，但对嵌套 HTML 无能为力；BeautifulSoup 用 CSS 选择器最直观易学；XPath 功能最强、性能最好，Scrapy 默认用它。复杂结构优先 XPath/bs4，别用正则解析 HTML。
-
----
-
-## 四、抓取动态内容（Day62）
-
-很多网站用 JavaScript 动态渲染，`requests` 拿到的是空壳 HTML，数据靠 Ajax 加载。
-
-### 方法1：直接分析 Ajax 接口（首选）
-
-```python
-# 打开浏览器 F12 → Network → XHR/Fetch，找到返回数据的接口
-# 很多"动态页面"其实是请求 JSON 接口再渲染，直接爬接口最高效！
-import requests
-
-api = "https://example.com/api/articles?page=1"
-resp = requests.get(api, headers=headers)
-data = resp.json()                        # 直接拿到结构化 JSON
-for item in data["results"]:
-    print(item["title"])
-```
-
-### 方法2：Selenium 模拟浏览器（万能但慢）
-
-```bash
-pip install selenium
-# 还需下载浏览器驱动（ChromeDriver），新版 Selenium 4.6+ 自动管理
-```
-
-```python
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-
-# 启动浏览器
-options = webdriver.ChromeOptions()
-options.add_argument("--headless")        # 无头模式（不显示界面）
-driver = webdriver.Chrome(options=options)
-
-try:
-    driver.get("https://example.com")
-
-    # 显式等待（等元素出现，比 sleep 可靠）
-    element = WebDriverWait(driver, 10).until(
-        EC.presence_of_element_located((By.CSS_SELECTOR, ".article-title"))
-    )
-
-    # 查找元素
-    titles = driver.find_elements(By.CSS_SELECTOR, ".article-title")
-    for t in titles:
-        print(t.text)
-
-    # 模拟交互
-    driver.find_element(By.ID, "load-more").click()      # 点击
-    driver.find_element(By.NAME, "q").send_keys("python") # 输入
-    driver.execute_script("window.scrollTo(0, 10000)")   # 滚动到底部（触发懒加载）
-
-    # 获取渲染后的 HTML
-    print(driver.page_source)
-finally:
-    driver.quit()                         # 关闭浏览器
-```
-
-```
-requests vs Selenium：
-┌──────────┬────────────────┬────────────────┐
-│          │ requests       │ Selenium       │
-├──────────┼────────────────┼────────────────┤
-│ 执行 JS  │ 否             │ 是（真实浏览器）│
-│ 速度     │ 快             │ 慢             │
-│ 资源占用 │ 低             │ 高（开浏览器） │
-│ 动态页面 │ 需找接口       │ 直接渲染       │
-│ 适用     │ 静态/JSON 接口 │ 复杂交互/验证码│
-└──────────┴────────────────┴────────────────┘
-原则：能爬接口就别用 Selenium，性能差几十倍。
-```
-
-> [!TIP]
-> 还有更轻量的方案：`Playwright`（微软出品，比 Selenium 快、API 现代）、`requests-html`。处理 JS 渲染优先考虑直接调 Ajax 接口，其次 Playwright/Selenium。
-
----
-
-## 五、Scrapy 框架（Day63）
-
-Scrapy 是专业的**异步爬虫框架**，适合大规模、结构化抓取，自带调度、去重、管道、中间件。
-
-### 架构与安装
-
-```bash
-pip install scrapy
-```
-
-```
-Scrapy 架构（五大组件）：
-       ┌──────────────────────────────────────┐
-       │              ENGINE（引擎）            │  总调度
-       └──────────────────────────────────────┘
-          │          │          │          │
-   SCHEDULER     SPIDERS    PIPELINES  DOWNLOADER
-   （调度器）    （爬虫）    （管道）    （下载器）
-   管理待爬 URL  解析提取    处理数据    发请求下页面
-                    │
-              DOWNLOADER MIDDLEWARES（下载器中间件：代理、UA、重试）
-```
-
-### 创建项目与爬虫
-
-```bash
-scrapy startproject myspider          # 创建项目
-cd myspider
-scrapy genspider quotes quotes.toscrape.com   # 创建爬虫
-scrapy crawl quotes                    # 运行爬虫
-```
-
-```python
-# myspider/spiders/quotes_spider.py
-import scrapy
-
-class QuotesSpider(scrapy.Spider):
-    name = "quotes"                    # 爬虫名（唯一）
-    allowed_domains = ["quotes.toscrape.com"]
-    start_urls = ["https://quotes.toscrape.com/page/1/"]
-
-    def parse(self, response):         # 默认回调，解析响应
-        # 提取数据
-        for quote in response.css("div.quote"):
-            yield {                    # yield 字典 → 交给 Pipeline
-                "text": quote.css("span.text::text").get(),
-                "author": quote.css("small.author::text").get(),
-                "tags": quote.css("div.tags a.tag::text").getall(),
-            }
-
-        # 翻页：yield Request 继续爬
-        next_page = response.css("li.next a::attr(href)").get()
-        if next_page:
-            yield response.follow(next_page, callback=self.parse)
-```
-
-### Item 与 Pipeline
-
-```python
-# items.py：定义数据结构（可选，也可直接 yield dict）
-import scrapy
-
-class QuoteItem(scrapy.Item):
-    text = scrapy.Field()
-    author = scrapy.Field()
-    tags = scrapy.Field()
-
-# pipelines.py：处理数据（清洗、去重、存库）
-class MySpiderPipeline:
-    def process_item(self, item, spider):
-        item["text"] = item["text"].strip()      # 清洗
-        return item
-
-    def open_spider(self, spider):               # 爬虫启动时（连数据库）
-        pass
-    def close_spider(self, spider):              # 爬虫关闭时（关连接）
-        pass
-```
-
-```python
-# settings.py
-ITEM_PIPELINES = {
-    "myspider.pipelines.MySpiderPipeline": 300,   # 数字越小越先执行
-}
-ROBOTSTXT_OBEY = True            # 遵守 robots
-DOWNLOAD_DELAY = 1               # 下载延时（防封）
-CONCURRENT_REQUESTS = 16         # 并发请求数
-DEFAULT_REQUEST_HEADERS = {"User-Agent": "Mozilla/5.0 ..."}
-```
-
-### 存储结果
-
-```bash
-# 导出为 JSON/CSV
-scrapy crawl quotes -o quotes.json
-scrapy crawl quotes -o quotes.csv
-
-# 存 MongoDB / MySQL 在 Pipeline 的 process_item 里写库
-```
-
-> [!NOTE]
-> Scrapy 内置**去重**（同样的请求不重复发）、**异步并发**（Twisted 引擎）、**自动重试**、**限流**，比自己用 requests 循环强大得多。大规模结构化抓取首选 Scrapy；简单小任务用 requests + bs4 即可。
-
----
-
-## 六、并发抓取与反爬应对
-
-### 并发加速（多线程 / 异步）
-
-```python
-# 多线程并发下载
-from concurrent.futures import ThreadPoolExecutor
-
-def fetch(url):
-    return requests.get(url, headers=headers, timeout=10).text
-
-urls = [f"https://example.com/page/{i}" for i in range(1, 50)]
-with ThreadPoolExecutor(max_workers=10) as pool:
-    results = list(pool.map(fetch, urls))
-
-# 异步（aiohttp，高并发首选，见语言进阶篇）
-# import aiohttp, asyncio
-```
-
-### 常见反爬手段与应对
-
-| 反爬手段 | 应对策略 |
-|:--|:--|
-| 检查 User-Agent | 请求头伪装成浏览器，随机切换 UA |
-| 检查 Referer/IP | 带 Referer，使用 IP 代理池 |
-| 频率限制 | 加 `DOWNLOAD_DELAY` 延时，控制并发 |
-| 登录/验证码 | 带 Cookie/Session，验证码可打码平台或人工 |
-| 动态渲染 JS | Selenium/Playwright，或直接爬 Ajax 接口 |
-| 数据加密/字体混淆 | 逆向 JS，破解加密参数（有法律风险，谨慎） |
-
-```python
-# 随机 User-Agent
+```python title="src/pypulse/async_crawler.py"
+import asyncio
+from dataclasses import dataclass
+from pathlib import Path
 import random
-UA_LIST = [
-    "Mozilla/5.0 ... Chrome/120.0",
-    "Mozilla/5.0 ... Firefox/121.0",
-    "Mozilla/5.0 ... Safari/605.1",
-]
-headers = {"User-Agent": random.choice(UA_LIST)}
+import sqlite3
+from urllib.parse import urljoin
 
-# 代理池（IP 被封时切换）
-proxies = {"http": "http://proxy1:8080", "https": "https://proxy1:8080"}
-resp = requests.get(url, headers=headers, proxies=proxies, timeout=10)
+from bs4 import BeautifulSoup
+import httpx
+
+BASE_URL = "https://books.toscrape.com/"
+HEADERS = {
+    "User-Agent": "PyPulseEduBot/1.0 (+https://haolo.cloud; learning crawler)",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class BookItem:
+    url: str
+    title: str
+    price_gbp: str
+    availability: str
+
+
+def init_crawl_db(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS crawled_books (
+            url TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            price_gbp TEXT NOT NULL,
+            availability TEXT NOT NULL,
+            crawled_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+async def fetch_html_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    sem: asyncio.Semaphore,
+    max_retries: int = 3,
+) -> str:
+    """带并发信号量限制、礼貌随机延时与指数退避重试的异步抓取函数。"""
+    for attempt in range(1, max_retries + 1):
+        async with sem:
+            # 礼貌随机抖动，避免机械整秒脉冲冲击目标服务器
+            await asyncio.sleep(random.uniform(0.15, 0.4))
+            try:
+                resp = await client.get(url)
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    raise httpx.HTTPStatusError(
+                        f"可重试状态码 {resp.status_code}",
+                        request=resp.request,
+                        response=resp,
+                    )
+                resp.raise_for_status()
+                return resp.text
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError) as err:
+                if attempt == max_retries:
+                    raise
+                backoff = (2 ** (attempt - 1)) * 0.8 + random.uniform(0, 0.3)
+                print(f"[RETRY {attempt}/{max_retries}] {url} → {err}，{backoff:.1f}s 后重试")
+                await asyncio.sleep(backoff)
+    raise RuntimeError("不可达分支")
+
+
+def parse_catalog_page(html: str, page_url: str) -> list[BookItem]:
+    soup = BeautifulSoup(html, "lxml")
+    items: list[BookItem] = []
+    for card in soup.select("article.product_pod"):
+        link = card.select_one("h3 a")
+        price = card.select_one("p.price_color")
+        avail = card.select_one("p.instock.availability")
+        if not link or not price:
+            continue
+        href = str(link.get("href", ""))
+        items.append(
+            BookItem(
+                url=urljoin(page_url, href),
+                title=str(link.get("title", "")).strip(),
+                price_gbp=price.get_text(strip=True),
+                availability=avail.get_text(strip=True) if avail else "",
+            )
+        )
+    return items
+
+
+async def crawl_pages(page_count: int = 3) -> None:
+    conn = init_crawl_db(Path("data/lab11_books.db"))
+    seen_urls = {
+        row[0] for row in conn.execute("SELECT url FROM crawled_books").fetchall()
+    }
+    sem = asyncio.Semaphore(3)  # 严格限制同时在途最多 3 个请求
+
+    urls = [
+        BASE_URL if i == 1 else f"{BASE_URL}catalogue/page-{i}.html"
+        for i in range(1, page_count + 1)
+    ]
+
+    # 生产红线：永远设置显式 timeout，杜绝僵尸 TCP 连接永久挂死！
+    timeout = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
+    async with httpx.AsyncClient(
+        headers=HEADERS, timeout=timeout, follow_redirects=True
+    ) as client:
+        html_list = await asyncio.gather(
+            *(fetch_html_with_retry(client, u, sem=sem) for u in urls)
+        )
+
+    inserted = 0
+    skipped = 0
+    for page_url, html in zip(urls, html_list):
+        for book in parse_catalog_page(html, page_url):
+            if book.url in seen_urls:
+                skipped += 1
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO crawled_books (url, title, price_gbp, availability) VALUES (?, ?, ?, ?)",
+                (book.url, book.title, book.price_gbp, book.availability),
+            )
+            seen_urls.add(book.url)
+            inserted += 1
+
+    conn.commit()
+    conn.close()
+    print(f"采集完成：新增 {inserted} 条，断点去重跳过 {skipped} 条（已入库 data/lab11_books.db）")
+
+
+if __name__ == "__main__":
+    asyncio.run(crawl_pages(page_count=3))
 ```
 
-> [!WARNING]
-> 反爬与反反爬是持续的博弈，但**绕过技术防护措施可能违反《反不正当竞争法》《数据安全法》甚至《刑法》**。爬虫的底线是：不碰个人隐私、不破坏系统、不恶意占用资源、不侵犯版权。学习和正当数据采集用，切勿用于非法用途。
+连跑两次 `uv run python src/pypulse/async_crawler.py`：第一次入库 60 条图书，第二次自动输出 **`新增 0 条，断点去重跳过 60 条`**！
 
 ---
 
-## 七、爬虫数据存储
+## 三、动态 JS 页面终极武器：`Playwright` 直接拦截 XHR JSON
 
-```python
-# 存 CSV
-import csv
-with open("data.csv", "w", newline="", encoding="utf-8-sig") as f:
-    writer = csv.writer(f)
-    writer.writerow(["标题", "作者"])       # 表头
-    writer.writerow(["文章1", "张三"])
+遇到 React/Vue 渲染的页面，最笨的办法是死等 DOM 再拼脆弱的 CSS 选择器；老手直接用 **Playwright 监听网络响应事件**，原封不动拿走页面背后的结构化 JSON：
 
-# 存 JSON
-import json
-with open("data.json", "w", encoding="utf-8") as f:
-    json.dump(items, f, ensure_ascii=False, indent=2)
+```python title="Playwright 拦截动态 XHR 接口标准范式"
+from playwright.sync_api import sync_playwright
 
-# 存 MySQL（用 pymysql，见数据库篇）
-# 存 MongoDB（适合非结构化，Schema 灵活）
-# from pymongo import MongoClient
-# client = MongoClient("mongodb://localhost:27017/")
-# db = client["spider"]
-# db["quotes"].insert_one({"text": "...", "author": "..."})
+def capture_dynamic_api(target_url: str, api_keyword: str) -> list[dict]:
+    captured: list[dict] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+
+        def on_response(resp):
+            if api_keyword in resp.url and resp.status == 200:
+                try:
+                    captured.append(resp.json())
+                except Exception:
+                    pass
+
+        page.on("response", on_response)
+        page.goto(target_url, wait_until="networkidle", timeout=20_000)
+        browser.close()
+    return captured
 ```
 
 ---
 
-## 常见问题 Q&A
+## 四、必做「反例踩坑实验」
 
-**Q1：requests 拿到的是空页面/没有数据？**
-A：多半是**动态渲染**——页面数据由 JavaScript 加载。解决：① 打开 F12 → Network → XHR，找返回数据的 Ajax 接口直接爬（首选）；② 用 Selenium/Playwright 执行 JS 渲染后再解析。
-
-**Q2：BeautifulSoup、lxml、正则怎么选？**
-A：正则适合从纯文本提取简单模式（如所有邮箱），不适合解析嵌套 HTML；BeautifulSoup 用 CSS 选择器最直观；lxml + XPath 性能最好、功能最强。解析 HTML 优先 bs4/XPath。
-
-**Q3：什么时候用 Scrapy，什么时候用 requests？**
-A：小任务、几十个页面、逻辑简单 → requests + bs4 足够；大规模、需翻页/去重/并发/存库、结构化抓取 → Scrapy（自带调度、管道、去重、限流）。
-
-**Q4：`get()` 和 `getall()` 的区别（Scrapy 选择器）？**
-A：`get()`（等价 `extract_first()`）返回**第一个**匹配（无匹配返回 None）；`getall()`（等价 `extract()`）返回**所有**匹配的列表。
-
-**Q5：IP 被封了怎么办？**
-A：① 降低频率（加延时、减并发）；② 用代理 IP 池轮换；③ 分布式部署在不同机器；④ 遵守 robots、错峰抓取。根本上还是别把人家服务器爬崩，控制速率最重要。
-
-**Q6：如何处理需要登录的网站？**
-A：用 `requests.Session()` 保持会话：先请求登录接口（带上 CSRF token、账号密码），登录成功后 Session 自动携带 Cookie，后续请求都是登录态。或用 Selenium 模拟登录后导出 Cookie。注意别爬隐私数据。
-
-**Q7：爬虫合法吗？**
-A：爬虫技术本身中立，合法与否看**用途和方式**。遵守 robots、不爬隐私/版权数据、不影响服务器正常运行、数据合法使用，一般没问题；恶意抓取、绕过防护牟利、爬个人隐私可能违法。商用前务必咨询法律意见。
+1. **体验 `timeout=None` 挂死风险**：在 `httpx.get(url)` 中若不配超时，一旦对端防火墙黑洞丢包，采集脚本会一直卡死到天荒地老！始终显式构造 `httpx.Timeout(...)`。
+2. **体验 `Semaphore` 控制并发节拍**：把 `asyncio.Semaphore(3)` 临时改成 `1`，观察抓取 3 页的总耗时变化，直观体会信号量对出站流量的精准削峰作用。
 
 ---
 
-## 复习卡片
+## 五、本章验收清单与巩固改造练习
 
-> [!TIP]
-> **网络爬虫速记**
->
-> 1. **流程**：获取 URL → 发请求 → 解析 → 存数据 → 提取新 URL 循环
-> 2. **合规**：遵守 robots.txt、不碰隐私版权、控频率、不破坏系统
-> 3. **requests**：get/post、headers 伪装 UA、Session 保持登录、content 下载、timeout 必设
-> 4. **解析三剑客**：正则（纯文本）、BeautifulSoup（CSS 选择器易学）、lxml+XPath（高性能）
-> 5. **动态页面**：优先爬 Ajax/JSON 接口；其次 Selenium/Playwright 渲染
-> 6. **Scrapy 架构**：Engine/Scheduler/Spiders/Pipelines/Downloader + 中间件
-> 7. **Scrapy 用法**：`yield` 数据给 Pipeline，`yield Request/follow` 翻页，`-o` 导出
-> 8. **并发**：ThreadPoolExecutor 多线程、aiohttp 异步、Scrapy 自带异步
-> 9. **反爬应对**：随机 UA、代理池、延时、Cookie、破解 JS（有法律风险）
-> 10. **存储**：CSV/JSON（简单）、MySQL（结构化）、MongoDB（灵活 Schema）
+### 过关验收清单
+- [ ] 能说出数据采集的合法合规边界（`robots.txt`、隐私与反爬红线）。
+- [ ] 连续两次运行 `async_crawler.py`，验证 SQLite 断点去重与重试超时配置生效。
+- [ ] 理解为什么现代动态采集首选 Playwright 且优先拦截底层 XHR JSON。
 
----
+### 动手巩固改造
+1. **自动解析 `robots.txt`**：引入标准库 `urllib.robotparser.RobotFileParser`，在采集前先校验 `rp.can_fetch("*", url)`，不允许的路径直接跳过并打印提示。
+2. **导出采集结果为 CSV**：复用第 04 章的 `utf-8-sig` 写法，把 `lab11_books.db` 中的数据导出为带表头的 `books.csv` 供下一章 pandas 分析！
 
-> [!TIP]
-> 下一篇：[数据分析：NumPy 与 pandas](/blog/posts/python-roadmap-12-data-analysis/) 将进入数据科学赛道，讲解 NumPy 数组运算、pandas 的 Series/DataFrame、数据清洗、分组聚合、合并重塑与时间序列处理。
->
-> 返回 [Python 学习路线总览](/blog/posts/python-roadmap-00-overview/) | [合集页](/blog/python-roadmap/)
+数据拿到手只是原材料，真正值钱的是把几十万行原始记录变成商业洞察。下一章 [第 12 章 · 数据分析：NumPy、pandas 2.x 与 Polars](/blog/posts/python-roadmap-12-data-analysis/)，我们用一份 **5 万行仿真电商订单数据集** 跑通清洗、向量化与 RFM 客户分层！

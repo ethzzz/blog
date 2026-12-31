@@ -1,0 +1,112 @@
+---
+title: '附录 · Python 全书速查手册、排雷 TOP 25 与面试索引'
+published: 2026-12-31T19:00:00+08:00
+updated: 2026-12-31
+description: 'Python 从入门到精通案头速查手册：收录现代 Python 3.12+ 语法与类型速查、JS/Java 对照表、uv/ruff/pytest/Docker/py-spy 高频 CLI、工程排雷 TOP 25 与大厂高频面试题索引。'
+tags: [Python, 速查手册, 排雷清单, 面试索引, uv, ruff]
+category: Python学习路线
+draft: false
+---
+
+> **使用说明**：本附录专供日常写代码、线上排查与面试冲刺时随手翻查，遇到生疏点直接点击最右侧章节链接回看完整原理与实战例子。
+
+---
+
+## 一、JS / Java vs Python 3.12+ 终极速查对照表
+
+| 场景 | JS / TS / Java 习惯 | 现代 Python 3.12+ 规范 | 精读章节 |
+| --- | --- | --- | :-: |
+| 包与环境管理 | `pnpm` / `Maven` | **`uv`**（`pyproject.toml` + `uv.lock`） | [00 总览](/blog/posts/python-roadmap-00-overview/)、[第 15 章](/blog/posts/python-roadmap-15-project-interview/) |
+| Lint + 格式化 | `Biome` / `ESLint + Prettier` | **`ruff check` + `ruff format`** | [第 15 章](/blog/posts/python-roadmap-15-project-interview/) |
+| 精确金额运算 | `BigDecimal` / 整数分 | **`Decimal("18.90")`**（严禁传 float） | [第 01 章](/blog/posts/python-roadmap-01-python-basics/) |
+| 不可变数据对象 | Java `record` / TS `readonly` | **`@dataclass(frozen=True, slots=True)`** | [第 03](/blog/posts/python-roadmap-03-function-oop/)、[17 章](/blog/posts/python-roadmap-17-internals-gil-performance/) |
+| 接口抽象 | `interface` | **`typing.Protocol`**（结构化鸭子类型） | [第 03 章](/blog/posts/python-roadmap-03-function-oop/) |
+| 文件路径与资源 | `path.join` / `try-with-resources` | **`pathlib.Path`** + `with path.open(..., encoding="utf-8")` | [第 04 章](/blog/posts/python-roadmap-04-file-processing/) |
+| 惰性流式处理 | Java `Stream` / JS Generator | **`yield` 生成器管道**（O(1) 内存） | [第 07 章](/blog/posts/python-roadmap-07-advanced/) |
+| 异步与并发 | JS Promise / Java 线程池+虚拟线程 | IO 用 **`asyncio` / 线程池**；CPU 用 **`ProcessPoolExecutor`** | [第 07](/blog/posts/python-roadmap-07-advanced/)、[16 章](/blog/posts/python-roadmap-16-fastapi-asyncio/) |
+| 现代 Web 双轨 | Spring Boot / Express / NestJS | 企业全栈 **Django 5/DRF**；异步流式/AI **FastAPI** | [第 09–10](/blog/posts/python-roadmap-09-django-basics/)、[16 章](/blog/posts/python-roadmap-16-fastapi-asyncio/) |
+
+---
+
+## 二、日常高频 CLI 命令一页速查
+
+```bash
+# ── uv 项目、Python 版本与依赖管理 ────────────────────
+uv python install 3.12                 # 自动安装指定 Python 版本
+uv init myproj --python 3.12           # 初始化标准 pyproject.toml 工程
+uv add fastapi httpx pydantic          # 添加生产依赖并自动更新 uv.lock
+uv add --dev pytest ruff mypy          # 添加开发依赖组
+uv sync --frozen                       # CI/生产严格按 uv.lock 复现环境
+uv run python app.py                   # 自动在隔离虚拟环境中运行脚本
+
+# ── 代码质量、类型与测试 ──────────────────────────────
+uv run ruff check . --fix              # 毫秒级 Lint 检查并自动修复安全项
+uv run ruff format .                   # 统一代码格式化
+uv run mypy src                        # 静态类型检查
+uv run pytest -q --cov=src             # 跑全量测试并统计行覆盖率
+
+# ── Web 服务、数据库与性能剖析 ────────────────────────
+uv run uvicorn app.main:app --reload --port 8000     # 开发期热重载 FastAPI
+uv run uvicorn app.main:app --host 0.0.0.0 --workers 4  # 生产多进程启动
+uv run python manage.py makemigrations && uv run python manage.py migrate  # Django 迁移
+py-spy record -o flame.svg --duration 30 --pid <PID> # 生产无侵入抓取火焰图
+```
+
+---
+
+## 三、Python 工程高频排雷 TOP 25
+
+### A. 语言核心与内存引用（1–7）
+| # | 报错或踩坑现象 | 根因 | 一步解法 |
+| :-: | --- | --- | --- |
+| 1 | `0.1 + 0.2 == 0.3` 为 `False` | IEEE 754 二进制浮点精度误差 | 金额一律用 `Decimal("0.1")` 或整数分 |
+| 2 | 多次调用 `def f(a, items=[])` 列表越积越多 | 可变默认参数只在定义时创建一次，所有调用共享 | 改 `items: list \| None = None`，函数内新建 |
+| 3 | `a = [[]] * 3; a[0].append(1)` 三个子列表全变了 | `* 3` 复制了 3 个指向同一空列表的引用 | 改推导式 `[[] for _ in range(3)]` |
+| 4 | 在 `for x in nums:` 中 `nums.remove(x)` 漏删元素 | 边遍历边原地删导致下标前移跳过下一项 | 用列表推导式 `[x for x in nums if ...]` |
+| 5 | `b = a.copy()` 改嵌套字典把 `a` 也改坏了 | 浅拷贝只复制最外层容器 | 嵌套可变结构用 `copy.deepcopy(a)` |
+| 6 | 生成器第二遍遍历神秘变空 `[]` | 生成器是一次性惰性迭代器 | 需重复遍历时才转 `list`/`tuple` |
+| 7 | `1000 is 1000` 为 `False` 而 `256 is 256` 为 `True` | CPython 仅缓存 `-5..256` 小整数对象 | 判相等永远用 `==`，仅 `None/True/False` 用 `is` |
+
+### B. 文件、编码与系统自动化（8–12）
+| # | 报错或踩坑现象 | 根因 | 一步解法 |
+| :-: | --- | --- | --- |
+| 8 | Windows 读 UTF-8 文件报 `UnicodeDecodeError: 'gbk'` | Windows 下 `open()` 默认编码为 GBK | 每次 `open()` 必显式传 `encoding="utf-8"` |
+| 9 | 导出的中文 CSV 用 Excel 双击打开全是乱码 | 缺少 UTF-8 BOM 头 | 写给 Excel 的 CSV 用 `encoding="utf-8-sig", newline=""` |
+| 10 | 手机竖拍照片经 Pillow 缩放后莫名横躺 90 度 | 未处理图片 EXIF Orientation 标签 | 缩放前必调 `ImageOps.exif_transpose(img)` |
+| 11 | Pillow 把 PNG 存成 JPEG 报 `cannot write mode RGBA` | JPEG 不支持透明 Alpha 通道 | 先铺白底再 `.convert("RGB")` |
+| 12 | 写正则 `(a+)+$` 遇长串直接 CPU 100% 卡死 | 嵌套量词触发 ReDoS 灾难性回溯 | 消除嵌套量词，拆清明确字符集边界 |
+
+### C. 数据库与 Web 后端（13–18）
+| # | 报错或踩坑现象 | 根因 | 一步解法 |
+| :-: | --- | --- | --- |
+| 13 | Django 列表页 50 条数据发了 101 条 SQL | 循环里隐式触发外键/多对多懒加载（N+1） | 外键用 `select_related`，多对多用 `prefetch_related` |
+| 14 | MySQL 隔夜首请求报 `MySQL server has gone away` | 连接池僵尸连接已被服务端超期断开 | SQLAlchemy 开 `pool_pre_ping=True, pool_recycle=1800` |
+| 15 | 事务里调 `task.delay(id)`，Celery 查不到刚插的记录 | Worker 在数据库 `COMMIT` 完成前抢跑执行 | 用 `transaction.on_commit(lambda: task.delay(id))` |
+| 16 | FastAPI `async def` 端点并发 5 个请求耗时从 1 秒变 5 秒 | 在协程里调了 `requests.get` / `time.sleep` 锁死事件循环 | 换异步库 `httpx` / `await asyncio.sleep`，或改端点为 `def` |
+| 17 | 线上 Nginx 反代 FastAPI SSE 流卡 10 秒才整坨吐出 | Nginx 默认开启 `proxy_buffering on` | 响应头加 `X-Accel-Buffering: no` + Nginx `proxy_buffering off;` |
+| 18 | 异步 SQLAlchemy 报 `MissingGreenlet` | 异步会话中触发了隐式同步懒加载属性 | 显式加 `.options(selectinload(...))` 预加载 |
+
+### D. 数据科学、机器学习与工程性能（19–25）
+| # | 报错或踩坑现象 | 根因 | 一步解法 |
+| :-: | --- | --- | --- |
+| 19 | pandas 遍历计算 5 万行耗时好几秒 | 用了 `df.iterrows()` 逐行拆装箱 | 改为列级向量化表达式或 `np.select` |
+| 20 | matplotlib 出图中文全显示成 `□□□` 方框 | 默认字体 `DejaVu Sans` 无中文字形 | 设置系统可用中文字体 + `axes.unicode_minus = False` |
+| 21 | 后端循环出图内存一路飙升 OOM | 没调用 `plt.close(fig)` 导致 Figure 驻留内存 | 每张图保存后立刻 `plt.close(fig)` 并用 `Agg` 后端 |
+| 22 | 机器学习线下 98% 准确率一上线就崩 | 数据泄漏（全量先 fit 缩放器再切测试集）或类别不平衡只看 Accuracy | 先切分再把预处理装进 `Pipeline`；盯 PR-AUC/Recall/F1 |
+| 23 | CPU 密集任务开了 8 个线程反而比单线程更慢 | CPython GIL 导致多线程轮流抢锁空耗 | 改用 `ProcessPoolExecutor` 多进程或 NumPy/Polars |
+| 24 | Docker 容器里 `print()` 实时日志在 `docker logs` 看不到 | 非 TTY 模式下 stdout 默认块缓冲 | Dockerfile 必设 `ENV PYTHONUNBUFFERED=1` |
+| 25 | 容器镜像莫名膨胀到 1.5GB 且含 `.env` 密钥 | 缺 `.dockerignore` 把 `.venv`/`.git`/`.env` 全拷进镜像 | 配齐 `.dockerignore` + 多阶段 `uv sync --frozen --no-dev` |
+
+---
+
+## 四、Python 高频面试题索引（直达对应教材章节）
+
+| 高频面试题 | 核心必答要点 | 对应回看章节 |
+| --- | --- | :-: |
+| **Python 的 `list`、`tuple`、`dict`、`set` 底层结构与复杂度？** | `list` 动态指针数组（索引 O(1)、头插 O(n)）；`dict`/`set` 开放定址哈希表（平均 O(1)，3.7+ 紧凑表保持插入序）；`tuple` 不可变可哈希可作键 | [第 02 章](/blog/posts/python-roadmap-02-data-structures/) |
+| **解释 Python 的 GIL，多线程到底有没有用？3.13 有什么变化？** | CPython 同一时刻仅一线程执行字节码保护引用计数；IO 密集释放 GIL 故多线程/asyncio 有效；CPU 密集用多进程或 C/Rust 扩展；Python 3.13 引入 PEP 703 Free-Threaded 实验无锁模式 | [第 07](/blog/posts/python-roadmap-07-advanced/)、[17 章](/blog/posts/python-roadmap-17-internals-gil-performance/) |
+| **CPython 垃圾回收机制是什么？`__slots__` 为什么省内存？** | 引用计数为主（零延迟）+ 分代 GC 解决循环引用；`__slots__` 去掉实例动态哈希表 `__dict__`，直接用固定 C 槽位数组省 50%–65% 内存 | [第 17 章](/blog/posts/python-roadmap-17-internals-gil-performance/) |
+| **Django 和 FastAPI 怎么选？`async def` 端点里调 `requests` 会怎样？** | Django 全家桶适合中后台快交付，FastAPI 类型驱动 + 原生异步适合高并发/SSE/AI；`async def` 里调同步阻塞库会锁死整个事件循环导致全站串行假死 | [第 09–10](/blog/posts/python-roadmap-09-django-basics/)、[16 章](/blog/posts/python-roadmap-16-fastapi-asyncio/) |
+| **如何排查并解决 Django/SQLAlchemy ORM 的 N+1 查询？** | 用查询计数/日志定位循环内的关联 SQL；一对一/多对一用 JOIN（`select_related`），多对多/一对多用批量 `IN` 预取（`prefetch_related` / `selectinload`） | [第 09](/blog/posts/python-roadmap-09-django-basics/)、[16 章](/blog/posts/python-roadmap-16-fastapi-asyncio/) |
+| **为什么说机器学习必须把预处理装进 `Pipeline`？不平衡分类怎么评？** | 先切分后在训练集 fit 防止测试集分布泄漏（Data Leakage），且序列化整条流水线杜绝线上线下预处理漂移；不平衡分类看 PR-AUC / Precision / Recall / F1 并按业务调阈值 | [第 14 章](/blog/posts/python-roadmap-14-machine-learning/) |
+| **用 Python 搭建大模型/Agent 后端有哪些必做的工程防护？** | 共享异步连接池 + `Semaphore` 并发限流 + 退避超时；Pydantic v2 结构化输出校验与自纠错重试；SSE 流式透传（禁 Nginx 缓冲 + 断连检测）；BM25 + 向量 RRF 混合检索 | [第 18 章](/blog/posts/python-roadmap-18-ai-llm-engineering/) |

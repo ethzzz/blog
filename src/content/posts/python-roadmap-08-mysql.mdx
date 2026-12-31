@@ -1,474 +1,263 @@
 ---
-title: '数据库与 MySQL'
+title: '第 08 章 · 数据库、MySQL 调优与 SQLAlchemy 2.x'
 published: 2026-09-18T13:00:00+08:00
-description: 'MySQL 数据库全面讲解：关系型数据库概念、SQL 四大类（DDL/DML/DQL/DCL）、多表连接、窗口函数、索引原理与优化、视图与存储过程、Python 接入 MySQL 及 Hive 入门。'
-tags: [Python, MySQL, SQL, 数据库, 索引, Hive]
+updated: 2026-12-31
+description: '第二篇数据底座章：吃透关系表设计红线、MySQL B+Tree 联合索引与 EXPLAIN 分析、参数化防 SQL 注入与事务 ACID，并动手用 SQLAlchemy 2.0 搭建 pypulse 数据库仓储（含原子转账与 5 万行索引提速实测）。'
+tags: [Python, MySQL, SQLAlchemy, 索引优化, 事务, 学习路线]
 category: Python学习路线
 draft: false
 ---
 
-> [!NOTE]
-> 本文对应仓库 **Day36~45**：关系型数据库与 MySQL、SQL 详解、索引优化、Python 接入数据库、Hive 实战。数据库是后端开发的基石，SQL 更是每个程序员的必备技能。
+> **教材学习卡 · 第二篇：数据库与经典 Web 后端（1/3）**
+> - **先修要求**：已完成第一篇（[第 01–07 章](/blog/posts/python-roadmap-07-advanced/)），理解上下文管理器与类型标注；建议同步准备 Docker Desktop（本地无 Docker 也可直接用内建 SQLite 模式跑通本章实验，改一行 URL 即可连 MySQL）。
+> - **预计学时**：2.5 小时。
+> - **本章目标**：① 掌握生产级关系表建模规范（金额用 `DECIMAL`、索引最左前缀、游标分页替代深 `OFFSET`）；② 牢记参数化查询铁律，彻底消灭 SQL 注入；③ 熟练使用 **SQLAlchemy 2.0** 现代类型安全声明式 API（`Mapped` / `mapped_column` / 连接池）；④ 用代码量化验证事务原子回滚与联合索引查询提速。
+> - **本章功能例子与过关**：运行 **`db_ledger.py`** —— ① 完成带行锁的原子转账事务（中途注错自动回滚，总账分毫不差）；② 灌入 50,000 条流水对比加联合索引前后的真实查询耗时与执行计划。
 
 ---
 
-## 一、关系型数据库概述
+## 一、生产级 MySQL 表设计与调优的 5 条红线
 
-关系型数据库（RDBMS）用**二维表**存储数据，表之间通过外键关联，支持 SQL 查询和事务（ACID）。
+如果你希望系统深入刷 SQL，本站还有独立专项路线 [SQL 与数据库实战](/blog/sql-roadmap/)；进入 Python 后端开发前，先把这 5 条最高频红线焊进脑子：
 
-| 概念 | 说明 |
-|:--|:--|
-| 数据库 Database | 多张表的集合 |
-| 表 Table | 行（记录）+ 列（字段） |
-| 主键 Primary Key | 唯一标识一行，非空且唯一 |
-| 外键 Foreign Key | 关联另一张表的主键 |
-| 索引 Index | 加速查询的数据结构 |
-| 事务 Transaction | 一组操作，要么全成功要么全失败 |
+1. **金额与高精度字段严禁 `FLOAT`/`DOUBLE`**：一律使用 `DECIMAL(12, 2)` 或整数分 `BIGINT`；
+2. **所有表必带主键与时间戳**：`id BIGINT PRIMARY KEY AUTO_INCREMENT`、`created_at`、`updated_at`，字符集固定 `utf8mb4`（否则存一个 Emoji 就直接报错）；
+3. **联合索引遵循最左前缀原则**：建了 `INDEX idx_cat_date (category, entry_date)`，查 `WHERE category = '餐饮' AND entry_date >= '2026-12-01'` 飞快；但如果只查 `WHERE entry_date >= '2026-12-01'` 会直接跳过联合索引退化成全表扫描！
+4. **用 `EXPLAIN` 验慢 SQL**：重点盯 `type` 列——`ALL`（全表扫描）必须警惕，`ref` / `range` / `const` 才健康；盯 `Extra` 列——出现 `Using index` 代表命中覆盖索引无需回表；
+5. **严禁手拼用户输入进 SQL 字符串**：无论手写 SQL 还是 ORM 原生查询，永远使用**绑定参数**（`:user_id` / `%s`），绝不用 `f"SELECT ... WHERE name = '{name}'"`！
+
+### 一行 Docker 拉起本地 MySQL 8.0（第 2 批环境）
 
 ```bash
-# 安装 MySQL（Ubuntu）
-sudo apt install mysql-server
-sudo systemctl start mysql
-
-# 连接
-mysql -u root -p
-
-# 基本命令
-SHOW DATABASES;              # 查看所有数据库
-CREATE DATABASE shop;        # 建库
-USE shop;                    # 选择数据库
-SHOW TABLES;                 # 查看所有表
-DESC users;                  # 查看表结构
+docker run -d --name pypulse-mysql \
+  -e MYSQL_ROOT_PASSWORD=rootpass \
+  -e MYSQL_DATABASE=pypulse \
+  -p 3306:3306 \
+  mysql:8.0 --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
 ```
 
 ---
 
-## 二、SQL 之 DDL（数据定义）
+## 二、现代 SQLAlchemy 2.0：为什么不再用老旧 1.x 写法？
 
-DDL 用于定义数据库结构（库、表、字段）。
+SQLAlchemy 2.0 带来了革命性的类型安全体验：`Mapped[Decimal]` 同时充当 **Python 类型标注 + 数据库列定义**，IDE 补全和 `mypy` 检查一路绿灯，并且显式区分连接池健康检查（`pool_pre_ping=True`，彻底告别 MySQL 隔夜连接断开报 `MySQL server has gone away`！）。
 
-```sql
--- 建表
-CREATE TABLE users (
-    id INT PRIMARY KEY AUTO_INCREMENT,        -- 自增主键
-    username VARCHAR(50) NOT NULL UNIQUE,     -- 非空且唯一
-    email VARCHAR(100),
-    age INT DEFAULT 0,                        -- 默认值
-    balance DECIMAL(10, 2),                   -- 精确小数（金额）
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-
--- 修改表
-ALTER TABLE users ADD COLUMN phone VARCHAR(20);       -- 加列
-ALTER TABLE users MODIFY COLUMN age SMALLINT;         -- 改列类型
-ALTER TABLE users DROP COLUMN phone;                  -- 删列
-ALTER TABLE users RENAME TO members;                  -- 改表名
-
--- 删除表 / 库
-DROP TABLE IF EXISTS users;
-DROP DATABASE IF EXISTS shop;
-```
-
-### 常用数据类型
-
-| 类型 | 说明 |
-|:--|:--|
-| INT / BIGINT | 整数 / 大整数 |
-| DECIMAL(M,D) | 精确小数（金额必用，避免 float 精度问题） |
-| VARCHAR(n) | 变长字符串 |
-| CHAR(n) | 定长字符串 |
-| TEXT | 大文本 |
-| DATE / DATETIME / TIMESTAMP | 日期 / 日期时间 / 时间戳 |
-| JSON | JSON 类型（MySQL 5.7+） |
-| BOOLEAN | 布尔（实际是 TINYINT） |
-
----
-
-## 三、SQL 之 DML（数据操作）
-
-DML 用于增删改数据。
-
-```sql
--- 插入
-INSERT INTO users (username, email, age) VALUES ('tom', 'tom@x.com', 25);
-INSERT INTO users (username, age) VALUES ('amy', 30), ('bob', 28);   -- 批量
-
--- 更新
-UPDATE users SET age = 26 WHERE username = 'tom';
-UPDATE users SET age = age + 1 WHERE age < 30;   -- 表达式更新
-
--- 删除
-DELETE FROM users WHERE id = 1;
-DELETE FROM users;                 -- 删所有行（可回滚）
-TRUNCATE TABLE users;              -- 清空表（更快，不可回滚，重置自增）
-```
-
-> [!WARNING]
-> `UPDATE` / `DELETE` **一定要带 WHERE**！不带条件会修改/删除全表数据，是生产事故高发区。执行前先用相同 WHERE 跑一遍 `SELECT` 确认影响范围。
-
----
-
-## 四、SQL 之 DQL（数据查询，重点）
-
-查询是 SQL 最核心、最复杂的部分。
-
-### 基本查询
-
-```sql
--- 投影与别名
-SELECT username AS name, age FROM users;
-SELECT * FROM users;                       -- 查所有列（生产慎用）
-
--- 筛选 WHERE
-SELECT * FROM users WHERE age > 18;
-SELECT * FROM users WHERE age BETWEEN 18 AND 30;
-SELECT * FROM users WHERE username IN ('tom', 'amy');
-SELECT * FROM users WHERE username LIKE 't%';     -- 模糊（% 任意多，_ 单个）
-SELECT * FROM users WHERE email IS NULL;          -- 空值判断用 IS NULL
-SELECT * FROM users WHERE age > 18 AND balance > 100;
-
--- 去重
-SELECT DISTINCT city FROM users;
-
--- 排序（ASC 升序默认，DESC 降序）
-SELECT * FROM users ORDER BY age DESC, username ASC;
-
--- 分页（LIMIT 偏移量, 条数）
-SELECT * FROM users ORDER BY id LIMIT 10 OFFSET 20;   -- 跳过20取10条
-SELECT * FROM users LIMIT 20, 10;                     -- 等价写法
-```
-
-### 聚合与分组
-
-```sql
--- 聚合函数
-SELECT COUNT(*) FROM users;                    -- 计数
-SELECT AVG(age), MAX(balance), MIN(balance), SUM(balance) FROM users;
-
--- 分组 GROUP BY
-SELECT city, COUNT(*) AS num, AVG(age) AS avg_age
-FROM users
-GROUP BY city;
-
--- 分组后筛选 HAVING（WHERE 不能用聚合函数，HAVING 可以）
-SELECT city, COUNT(*) AS num
-FROM users
-GROUP BY city
-HAVING COUNT(*) > 10;
-```
-
-> [!NOTE]
-> **WHERE vs HAVING**：`WHERE` 在分组**前**过滤行，不能用聚合函数；`HAVING` 在分组**后**过滤组，可以用聚合函数。执行顺序：FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT。
-
-### 多表连接（JOIN）
-
-```sql
--- 假设有 orders 表：orders(id, user_id, amount)
-
--- 内连接：只返回两表都匹配的行
-SELECT u.username, o.amount
-FROM users u
-INNER JOIN orders o ON u.id = o.user_id;
-
--- 左连接：返回左表全部 + 右表匹配（无匹配为 NULL）
-SELECT u.username, o.amount
-FROM users u
-LEFT JOIN orders o ON u.id = o.user_id;
-
--- 右连接：返回右表全部
-SELECT u.username, o.amount
-FROM users u
-RIGHT JOIN orders o ON u.id = o.user_id;
-
--- 自连接（表和自己连）
-SELECT e.name AS 员工, m.name AS 上级
-FROM employees e
-LEFT JOIN employees m ON e.manager_id = m.id;
-```
-
-```
-连接类型示意：
-内连接 INNER JOIN     A ∩ B          （交集）
-左连接 LEFT JOIN      A 全部 + B匹配  （A 为主）
-右连接 RIGHT JOIN     B 全部 + A匹配  （B 为主）
-全连接 FULL JOIN      A ∪ B          （并集，MySQL 不支持，用 UNION 模拟）
-```
-
-### 子查询与窗口函数
-
-```sql
--- 子查询：嵌套在另一个查询里
-SELECT username FROM users
-WHERE age > (SELECT AVG(age) FROM users);      -- 大于平均年龄
-
-SELECT * FROM users
-WHERE id IN (SELECT user_id FROM orders WHERE amount > 1000);
-
--- 窗口函数（MySQL 8.0+）：不合并行，做组内计算
--- 每个城市内按余额排名
-SELECT username, city, balance,
-    RANK() OVER (PARTITION BY city ORDER BY balance DESC) AS rk,
-    ROW_NUMBER() OVER (PARTITION BY city ORDER BY balance DESC) AS rn,
-    SUM(balance) OVER (PARTITION BY city) AS city_total
-FROM users;
-```
-
-| 窗口函数 | 作用 |
-|:--|:--|
-| `ROW_NUMBER()` | 连续序号 1,2,3,4 |
-| `RANK()` | 排名（并列跳号）1,2,2,4 |
-| `DENSE_RANK()` | 排名（并列不跳号）1,2,2,3 |
-| `LAG(col, n)` | 取前 n 行的值 |
-| `LEAD(col, n)` | 取后 n 行的值 |
-
----
-
-## 五、SQL 之 DCL（数据控制）
-
-```sql
--- 创建用户
-CREATE USER 'app'@'localhost' IDENTIFIED BY 'password';
-
--- 授权
-GRANT SELECT, INSERT ON shop.* TO 'app'@'localhost';   -- 授予某库权限
-GRANT ALL PRIVILEGES ON shop.* TO 'admin'@'%';         -- 授予全部权限
-FLUSH PRIVILEGES;                                       -- 刷新权限
-
--- 回收权限
-REVOKE INSERT ON shop.* FROM 'app'@'localhost';
-
--- 删除用户
-DROP USER 'app'@'localhost';
-```
-
----
-
-## 六、视图、函数与存储过程
-
-```sql
--- 视图：把复杂查询封装成"虚拟表"
-CREATE VIEW active_users AS
-SELECT id, username, email FROM users WHERE age > 18;
-SELECT * FROM active_users;              -- 像查表一样用
-
--- 存储过程：封装一段可复用的 SQL 逻辑
-DELIMITER //
-CREATE PROCEDURE get_user_count(OUT total INT)
-BEGIN
-    SELECT COUNT(*) INTO total FROM users;
-END //
-DELIMITER ;
-CALL get_user_count(@n);                 -- 调用
-SELECT @n;
-```
-
----
-
-## 七、索引
-
-### 索引原理
-
-索引用 **B+ 树**结构加速查询，把全表扫描 O(n) 降到 O(log n)，但会占用空间、拖慢写入。
-
-```sql
--- 创建索引
-CREATE INDEX idx_username ON users(username);         -- 普通索引
-CREATE UNIQUE INDEX idx_email ON users(email);        -- 唯一索引
-CREATE INDEX idx_city_age ON users(city, age);        -- 复合索引
-CREATE INDEX idx_name ON users(username(10));         -- 前缀索引（长字符串）
-
--- 查看 / 删除
-SHOW INDEX FROM users;
-DROP INDEX idx_username ON users;
-```
-
-### 执行计划（EXPLAIN）
-
-```sql
--- 分析查询是否用到索引
-EXPLAIN SELECT * FROM users WHERE username = 'tom';
-```
-
-| 关键字段 | 含义 |
-|:--|:--|
-| type | 访问类型，性能：system > const > eq_ref > ref > range > index > ALL |
-| key | 实际使用的索引 |
-| rows | 预估扫描行数（越少越好） |
-| Extra | Using index（覆盖索引，好）/ Using filesort（需优化） |
-
-### 索引使用注意事项
-
-```
-✅ 该建索引的场景：
-- WHERE、JOIN、ORDER BY、GROUP BY 频繁用到的列
-- 区分度高的列（如用户名、订单号）
-- 复合索引遵循"最左前缀"原则
-
-❌ 索引失效的场景：
-- 对索引列做运算/函数：WHERE YEAR(created_at)=2026（改用范围）
-- 隐式类型转换：WHERE phone = 138xxx（phone 是字符串却传数字）
-- LIKE '%xxx' 以通配符开头
-- 复合索引不满足最左前缀
-- OR 连接非索引列
-```
-
----
-
-## 八、Python 接入 MySQL
+安装依赖：
 
 ```bash
-pip install pymysql        # 或 mysql-connector-python
+uv add sqlalchemy pymysql
 ```
 
-```python
-import pymysql
+---
 
-# 1. 创建连接
-conn = pymysql.connect(
-    host="localhost",
-    port=3306,
-    user="root",
-    password="your_password",      # 生产用环境变量
-    database="shop",
-    charset="utf8mb4",
-    cursorclass=pymysql.cursors.DictCursor,   # 结果返回字典
-)
+## 三、配套功能例子实战：SQLAlchemy 2.0 原子转账与 5 万行索引提速实验
 
-try:
-    # 2. 获取游标
-    with conn.cursor() as cursor:
-        # 3. 执行 SQL（用参数化查询防 SQL 注入！）
-        sql = "SELECT * FROM users WHERE age > %s"
-        cursor.execute(sql, (18,))          # 参数用元组，%s 占位
+下面这份 `src/pypulse/db_ledger.py` 默认使用本地 SQLite 文件开箱即跑；只要把环境变量 `DATABASE_URL` 设为 `mysql+pymysql://root:rootpass@127.0.0.1:3306/pypulse`，立刻无缝切换到真实 MySQL 8.0！
 
-        # 4. 抓取数据
-        rows = cursor.fetchall()            # 取全部
-        # one = cursor.fetchone()           # 取一条
-        # many = cursor.fetchmany(10)       # 取多条
-        for row in rows:
-            print(row["username"], row["age"])
+```python title="src/pypulse/db_ledger.py"
+from datetime import date, timedelta
+from decimal import Decimal
+import os
+import time
 
-        # 增删改需要提交事务
-        cursor.execute(
-            "INSERT INTO users (username, age) VALUES (%s, %s)",
-            ("new_user", 20),
+from sqlalchemy import Date, Index, Numeric, String, create_engine, select, text
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Account(Base):
+    __tablename__ = "accounts"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    balance: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+
+
+class LedgerRow(Base):
+    __tablename__ = "ledger_rows"
+    __table_args__ = (
+        # 联合索引：同时服务按「分类 + 日期区间」的最高频报表查询
+        Index("idx_ledger_cat_date", "category", "entry_date"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    merchant: Mapped[str] = mapped_column(String(128), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    entry_date: Mapped[date] = mapped_column(Date, nullable=False)
+
+
+def build_session_factory() -> tuple[sessionmaker[Session], str]:
+    db_url = os.getenv("DATABASE_URL", "sqlite:///data/lab08_pypulse.db")
+    if db_url.startswith("sqlite:///"):
+        os.makedirs("data", exist_ok=True)
+
+    engine = create_engine(
+        db_url,
+        echo=False,
+        # 生产保命参数：借出连接前探活，自动剔除 MySQL wait_timeout 断开的僵尸连接
+        pool_pre_ping=True,
+    )
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine, expire_on_commit=False), db_url
+
+
+def transfer_atomic(
+    factory: sessionmaker[Session],
+    *,
+    from_name: str,
+    to_name: str,
+    amount: Decimal,
+    simulate_crash: bool = False,
+) -> None:
+    """
+    原子转账事务：
+    1) with session.begin() 成功自动 COMMIT，任意异常自动 ROLLBACK；
+    2) 在 MySQL/PG 下 with_for_update() 对涉及账户行加排他锁，防并发双花超扣。
+    """
+    if amount <= Decimal("0"):
+        raise ValueError("转账金额必须大于 0")
+
+    with factory() as session, session.begin():
+        # 按名称排序锁定，避免 A→B 与 B→A 并发交叉加锁引发死锁！
+        names = sorted([from_name, to_name])
+        stmt = select(Account).where(Account.name.in_(names)).with_for_update()
+        accounts = {acc.name: acc for acc in session.scalars(stmt)}
+
+        src = accounts[from_name]
+        dst = accounts[to_name]
+        if src.balance < amount:
+            raise ValueError(f"余额不足：{from_name} 当前仅有 ¥{src.balance}")
+
+        src.balance -= amount
+        if simulate_crash:
+            raise RuntimeError("模拟入账前进程突然崩溃！")
+        dst.balance += amount
+
+
+def demo_atomic_transfer(factory: sessionmaker[Session]) -> None:
+    print("=== 实验 1：ACID 原子转账与异常回滚 ===")
+    with factory() as s, s.begin():
+        s.execute(text("DELETE FROM accounts"))
+        s.add_all(
+            [
+                Account(name="日常钱包", balance=Decimal("1000.00")),
+                Account(name="储蓄账户", balance=Decimal("500.00")),
+            ]
         )
-        conn.commit()                       # 提交
-except Exception as e:
-    conn.rollback()                         # 出错回滚
-    print(f"数据库错误：{e}")
-finally:
-    conn.close()                            # 释放连接
-```
 
-> [!WARNING]
-> **绝不要用字符串拼接 SQL**（`f"SELECT * FROM users WHERE name='{name}'"`）！这会导致 **SQL 注入**攻击。永远用 `%s` 占位符 + 参数元组，让驱动做转义。
-
-### 编写 ETL 脚本
-
-```python
-# ETL：Extract（提取）→ Transform（转换）→ Load（加载）
-def etl_example():
-    # Extract：从源库读取
-    with conn.cursor() as cursor:
-        cursor.execute("SELECT id, username, balance FROM users")
-        rows = cursor.fetchall()
-
-    # Transform：清洗转换
-    cleaned = [
-        {"id": r["id"], "name": r["username"].strip().upper(),
-         "level": "VIP" if r["balance"] > 1000 else "普通"}
-        for r in rows if r["balance"] is not None
-    ]
-
-    # Load：写入目标表
-    with conn.cursor() as cursor:
-        cursor.executemany(
-            "INSERT INTO user_summary (id, name, level) VALUES (%s,%s,%s)",
-            [(c["id"], c["name"], c["level"]) for c in cleaned],
+    transfer_atomic(factory, from_name="日常钱包", to_name="储蓄账户", amount=Decimal("200.00"))
+    try:
+        transfer_atomic(
+            factory,
+            from_name="日常钱包",
+            to_name="储蓄账户",
+            amount=Decimal("300.00"),
+            simulate_crash=True,
         )
-        conn.commit()
+    except RuntimeError as err:
+        print(f"  捕获中途故障（已自动回滚）：{err}")
+
+    with factory() as s:
+        accs = list(s.scalars(select(Account).order_by(Account.id)))
+        total = sum((a.balance for a in accs), Decimal("0.00"))
+        for a in accs:
+            print(f"  账户 {a.name}: ¥{a.balance:.2f}")
+        print(f"  资金守恒校验：总额 = ¥{total:.2f}（应恒为 ¥1500.00）\n")
+
+
+def demo_index_benchmark(factory: sessionmaker[Session], total_rows: int = 50_000) -> None:
+    print(f"=== 实验 2：{total_rows:,} 条流水联合索引命中验证 ===")
+    cats = ["餐饮", "交通", "学习", "工具", "住房", "医疗", "旅行", "娱乐"]
+    base_day = date(2026, 1, 1)
+
+    with factory() as s, s.begin():
+        existing = s.scalar(select(text("COUNT(*)")).select_from(LedgerRow)) or 0
+        if existing < total_rows:
+            s.execute(text("DELETE FROM ledger_rows"))
+            batch = [
+                {
+                    "category": cats[i % len(cats)],
+                    "merchant": f"商户-{i % 500}",
+                    "amount": Decimal(f"{(i % 200) + 1}.50"),
+                    "entry_date": base_day + timedelta(days=i % 360),
+                }
+                for i in range(total_rows)
+            ]
+            s.execute(LedgerRow.__table__.insert(), batch)
+
+    # 1) 命中联合索引 (category, entry_date)
+    q_indexed = select(LedgerRow).where(
+        LedgerRow.category == "学习",
+        LedgerRow.entry_date >= date(2026, 12, 1),
+    )
+    # 2) 按无索引 merchant 模糊查询（被迫全表扫描）
+    q_fullscan = select(LedgerRow).where(LedgerRow.merchant.like("%99%"))
+
+    with factory() as s:
+        t0 = time.perf_counter()
+        rows_idx = list(s.scalars(q_indexed))
+        ms_idx = (time.perf_counter() - t0) * 1000
+
+        t1 = time.perf_counter()
+        rows_scan = list(s.scalars(q_fullscan))
+        ms_scan = (time.perf_counter() - t1) * 1000
+
+        print(f"  命中联合索引查询：返回 {len(rows_idx)} 行，耗时 {ms_idx:.2f} ms")
+        print(f"  前导通配全表扫描：返回 {len(rows_scan)} 行，耗时 {ms_scan:.2f} ms")
+
+
+if __name__ == "__main__":
+    session_factory, url = build_session_factory()
+    print("当前数据库连接：", url, "\n")
+    demo_atomic_transfer(session_factory)
+    demo_index_benchmark(session_factory)
+```
+
+运行查看输出（既可直接跑本地 SQLite，也可设 `DATABASE_URL` 直连 Docker MySQL 8.0）：
+
+```bash
+uv run python src/pypulse/db_ledger.py
 ```
 
 ---
 
-## 九、Hive 入门（大数据）
+## 四、必做「反例踩坑实验」
 
-Hive 是建立在 Hadoop 上的数据仓库工具，用类 SQL（HQL）查询 HDFS 上的海量数据。
+1. **SQL 注入直观反例（记住绝对不要用 f-string 拼 SQL）**：
+   ```python
+   # ❌ 致命漏洞：若用户输入 user_input = "x' OR '1'='1"
+   # sql = f"SELECT * FROM accounts WHERE name = '{user_input}'"
+   # 拼出：SELECT * FROM accounts WHERE name = 'x' OR '1'='1' → 直接拖库！
 
-```sql
--- Hive 适合离线大数据分析（TB/PB 级），不适合在线事务
-
--- 建表
-CREATE TABLE logs (
-    user_id INT,
-    action STRING,
-    ts TIMESTAMP
-)
-PARTITIONED BY (dt STRING);        -- 按日期分区（重要优化）
-
--- 加载数据
-LOAD DATA INPATH '/data/logs' INTO TABLE logs PARTITION (dt='2026-09-18');
-
--- 查询（和 MySQL 语法基本一致）
-SELECT user_id, COUNT(*) AS cnt
-FROM logs
-WHERE dt = '2026-09-18'            -- 分区过滤，避免全表扫描
-GROUP BY user_id;
-
--- 性能优化要点：
--- 1. 分区裁剪：WHERE 带上分区字段
--- 2. 只选需要的列（列式存储 ORC/Parquet）
--- 3. 小表用 MAP JOIN
--- 4. 避免 COUNT(DISTINCT)，改用 GROUP BY 后计数
-```
+   # ✅ 唯一正解：ORM 条件表达式或 text("... WHERE name = :name").bindparams(name=user_input)
+   ```
+2. **深分页陷阱思考**：
+   MySQL 执行 `SELECT * FROM ledger_rows ORDER BY id DESC LIMIT 20 OFFSET 40000` 时，InnoDB 必须先扫描并丢弃前 `40,020` 行！生产列表翻页务必改为**游标分页**：`WHERE id < :last_seen_id ORDER BY id DESC LIMIT 20`，无论翻到第 10 页还是第 10,000 页，耗时恒定毫秒级！
 
 ---
 
-## 常见问题 Q&A
+## 五、常见坑速查
 
-**Q1：MySQL 和 Hive 的区别？**
-A：MySQL 是 OLTP（在线事务处理），面向业务系统，毫秒级响应，数据量 GB 级；Hive 是 OLAP（在线分析处理），面向数据仓库，分钟级响应，数据量 TB/PB 级，用于离线分析。
-
-**Q2：为什么金额字段要用 DECIMAL 不用 FLOAT？**
-A：FLOAT/DOUBLE 是二进制浮点，有精度误差（`0.1 + 0.2 != 0.3`）。金额必须用 `DECIMAL(M,D)` 精确定点数，避免"少一分钱"的账务问题。
-
-**Q3：`DELETE`、`TRUNCATE`、`DROP` 区别？**
-A：`DELETE` 删行（可带 WHERE，可回滚，DML）；`TRUNCATE` 清空整表（不可回滚，重置自增，DDL）；`DROP` 删表结构+数据（表都没了）。
-
-**Q4：什么是 SQL 注入？怎么防？**
-A：把用户输入拼进 SQL，攻击者可输入 `' OR '1'='1` 绕过验证。防护：**永远用参数化查询**（`%s` 占位符），不要字符串拼接；输入校验；最小权限。
-
-**Q5：`WHERE` 和 `HAVING` 到底怎么选？**
-A：过滤**行**（分组前）用 `WHERE`；过滤**组**（分组后，含聚合函数如 `COUNT(*)>10`）用 `HAVING`。能用 WHERE 提前过滤就别放到 HAVING，性能更好。
-
-**Q6：复合索引 `(a, b, c)` 怎么用才生效？**
-A：遵循**最左前缀**原则。`WHERE a=?`、`WHERE a=? AND b=?`、`WHERE a=? AND b=? AND c=?` 能用；但 `WHERE b=?`（跳过 a）用不上。范围查询（`>`、`<`、`LIKE`）后的列也用不上索引。
-
-**Q7：连接池有什么用？**
-A：频繁创建/销毁数据库连接开销大。连接池（如 DBUtils、SQLAlchemy）预先建好一批连接复用，大幅提升性能。生产环境必用连接池，ORM（SQLAlchemy/Django ORM）通常自带。
+| 现象 | 原因 | 一步解决 |
+| --- | --- | --- |
+| 隔夜服务第一次请求报 `MySQL server has gone away` | 空闲连接超过 MySQL `wait_timeout` 被服务端切断 | `create_engine(..., pool_pre_ping=True, pool_recycle=1800)` |
+| 并发转账互相等待报 `Deadlock found` | 事务 A 先锁甲再锁乙，事务 B 先锁乙再锁甲 | 所有涉及多行加锁的事务**按主键/ID 升序统一加锁** |
+| 在 `with session:` 退出后访问 `obj.balance` 报 `DetachedInstanceError` | Session 默认 `commit` 后使属性过期 | `sessionmaker(..., expire_on_commit=False)` |
 
 ---
 
-## 复习卡片
+## 六、本章验收清单与巩固改造练习
 
-> [!TIP]
-> **数据库速记**
->
-> 1. **SQL 四类**：DDL（建改删表 CREATE/ALTER/DROP）、DML（增删改 INSERT/UPDATE/DELETE）、DQL（查询 SELECT）、DCL（权限 GRANT/REVOKE）
-> 2. **查询顺序**：FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT
-> 3. **WHERE vs HAVING**：分组前过滤行用 WHERE，分组后过滤组用 HAVING
-> 4. **JOIN**：INNER（交集）、LEFT（左全）、RIGHT（右全）；ON 写连接条件
-> 5. **窗口函数**：`ROW_NUMBER/RANK/DENSE_RANK OVER(PARTITION BY ... ORDER BY ...)`，不合并行
-> 6. **索引**：B+ 树，加速读拖慢写；最左前缀；`EXPLAIN` 看执行计划
-> 7. **索引失效**：列上运算/函数、隐式类型转换、`LIKE '%x'`、不满足最左前缀
-> 8. **Python 接入**：pymysql，游标 execute + `%s` 参数化，事务 commit/rollback
-> 9. **防注入**：永远参数化查询，不拼接 SQL
-> 10. **Hive**：离线大数据分析，分区裁剪是关键优化
+### 过关验收清单
+- [ ] 跑通 `db_ledger.py`，亲眼验证中途故障自动回滚、账户总额守恒为 `¥1500.00`，且联合索引查询显著快于全表扫描。
+- [ ] 理解并能口述联合索引最左前缀、`with_for_update()` 防并发超扣、排序加锁防死锁与游标分页原理。
 
----
+### 动手巩固改造
+1. **切到真实 MySQL 8.0 并查看 `EXPLAIN`**：用 Docker 起好 MySQL 后，传 `DATABASE_URL=mysql+pymysql://root:rootpass@127.0.0.1:3306/pypulse` 重跑一次，再执行 `EXPLAIN SELECT * FROM ledger_rows WHERE category='学习' AND entry_date >= '2026-12-01'`，亲眼看到 `key: idx_ledger_cat_date`。
+2. **实现游标分页函数 `list_ledger_cursor(session, *, after_id: int | None, limit: int = 20)`**：验证连续翻页无漏行、无重复。
 
-> [!TIP]
-> 下一篇：[Django 入门](/blog/posts/python-roadmap-09-django-basics/) 将进入 Web 开发，讲解 Django 框架快速上手、ORM 模型与 CRUD、静态资源与 Ajax、Cookie 和 Session、报表日志以及中间件的应用。
->
-> 返回 [Python 学习路线总览](/blog/posts/python-roadmap-00-overview/) | [合集页](/blog/python-roadmap/)
+数据库底座已经打牢！下一章 [第 09 章 · Django 5 入门与 ORM 实战](/blog/posts/python-roadmap-09-django-basics/)，我们搭建企业工单后台 **`TicketDesk`**，系统掌握 Django MTV、Admin 定制、中间件，并亲手复现并消灭最经典的 **ORM N+1 查询风暴**！

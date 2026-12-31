@@ -1,392 +1,209 @@
 ---
-title: '文件操作与数据交换'
+title: '第 04 章 · 文件 I/O、异常体系与数据交换'
 published: 2026-09-18T11:00:00+08:00
-description: 'Python 文件与数据处理：文本/二进制文件读写、异常处理机制、with 上下文管理器、JSON 序列化反序列化、CSV 读写、pip 包管理和调用网络 API 获取数据。'
-tags: [Python, 文件操作, 异常处理, JSON, CSV, API]
+updated: 2026-12-31
+description: '第一篇持久化与容错章：全面拥抱 pathlib 与显式 UTF-8 编码，吃透异常分层、异常链与原子写文件防损毁，动手打造 pypulse 批量 CSV/JSON 安全读写与坏行隔离恢复器。'
+tags: [Python, pathlib, 文件IO, 异常处理, CSV, JSON]
 category: Python学习路线
 draft: false
 ---
 
-> [!NOTE]
-> 本文对应仓库 **Day21~23**：文件读写与异常处理、对象序列化（JSON）、CSV 文件读写、pip 包管理、调用网络 API。这是与外部数据打交道的基础能力。
+> **教材学习卡 · 第一篇：Python 语言核心与自动化实践（4/7）**
+> - **先修要求**：已完成 [第 03 章](/blog/posts/python-roadmap-03-function-oop/)，拥有 `LedgerEntry` 领域模型。
+> - **预计学时**：2 小时。
+> - **本章目标**：① 用 `pathlib.Path` 彻底告别跨平台路径拼接踩坑；② 养成每次文件读写必带 `with` 上下文与显式 `encoding="utf-8"` 的铁律；③ 掌握优雅的异常分层、自定义异常与 `raise ... from err` 保留根因链；④ 实现带「坏行隔离 + 原子写盘」的数据导入导出流水线。
+> - **本章功能例子与过关**：跑通 **`pypulse` CSV/JSON 账单安全导入与坏行隔离恢复器**（合法行精准入库、脏行连同行号与报错原因自动落进 `rejected.csv`、JSON 经临时文件原子替换落盘防损坏）。
 
 ---
 
-## 一、文件读写
+## 一、现代文件 I/O 的 4 条保命铁律
 
-### 打开和关闭文件
-
-```python
-# 传统方式（不推荐，容易忘记 close）
-f = open("test.txt", "r", encoding="utf-8")
-content = f.read()
-f.close()
-
-# 推荐方式：with 上下文管理器（自动关闭，即使出错）
-with open("test.txt", "r", encoding="utf-8") as f:
-    content = f.read()
-# 出了 with 块，文件自动关闭
-```
-
-### 打开模式
-
-| 模式 | 含义 | 文件不存在 | 文件存在 |
-|:--|:--|:--|:--|
-| `r` | 只读（默认） | 报错 | 从头读 |
-| `w` | 只写 | 创建 | **清空**后写 |
-| `a` | 追加 | 创建 | 末尾追加 |
-| `r+` | 读写 | 报错 | 从头读写 |
-| `w+` | 读写 | 创建 | 清空后读写 |
-| `b` | 二进制（叠加，如 `rb`） | - | 按字节 |
-
-> [!WARNING]
-> `w` 模式会**清空原文件**！想追加内容一定要用 `a`。处理中文文本务必指定 `encoding="utf-8"`，否则 Windows 下默认 GBK 会乱码。
-
-### 读写文本文件
-
-```python
-# 写入
-with open("note.txt", "w", encoding="utf-8") as f:
-    f.write("第一行\n")
-    f.write("第二行\n")
-    f.writelines(["第三行\n", "第四行\n"])   # 写多行（不会自动加换行）
-
-# 读取的三种方式
-with open("note.txt", "r", encoding="utf-8") as f:
-    all_content = f.read()          # 一次读全部（大文件慎用，占内存）
-
-with open("note.txt", "r", encoding="utf-8") as f:
-    lines = f.readlines()           # 读成列表，每行一个元素
-
-# 推荐：逐行迭代（省内存，适合大文件）
-with open("note.txt", "r", encoding="utf-8") as f:
-    for line in f:                  # 文件对象是可迭代的
-        print(line.strip())         # strip() 去掉行尾换行符
-```
-
-### 读写二进制文件
-
-```python
-# 复制图片（二进制用 rb / wb）
-with open("source.jpg", "rb") as src, open("copy.jpg", "wb") as dst:
-    # 分块读取，避免大文件撑爆内存
-    while chunk := src.read(4096):   # 海象运算符 := (Python 3.8+)
-        dst.write(chunk)
-```
+| 铁律 | 坏习惯（迟早线上炸） | 现代规范写法 |
+| --- | --- | --- |
+| **1. 路径全用 `pathlib.Path`** | `dir + "\\" + name`（换 Linux/Mac 立刻失效） | `Path("data") / "2026" / "ledger.csv"`（跨平台自动处理斜杠） |
+| **2. 永远显式写 `encoding`** | `open("a.csv", "r")`（Windows 默认 GBK 读 UTF-8 直接崩！） | 普通文件写 `encoding="utf-8"`；给 Excel 打开的 CSV 写 **`encoding="utf-8-sig"`**（带 UTF-8 BOM 防中文乱码！） |
+| **3. 永远用 `with` 管理句柄** | `f = open(...); ...; f.close()`（中途抛异常就泄漏句柄） | `with path.open("r", encoding="utf-8") as f:`（退出块自动关闭） |
+| **4. 重要状态文件原子落盘** | 直接覆写目标 JSON（写到一半断电/Ctrl+C 原文件彻底归零！） | 先写同目录 `.tmp` 临时文件并 `flush`，再 `tmp.replace(target)` 原子替换！ |
 
 ---
 
-## 二、异常处理
+## 二、异常处理：绝不要写“吞掉一切的裸 `except:`”
 
-### try / except / else / finally
+初学者最容易写出 `try: ... except: pass`，这是最危险的“静默掩埋事故”写法：它连用户按 `Ctrl+C`（`KeyboardInterrupt`）和你自己拼错的变量名（`NameError`）都会一起吞掉！
 
-```python
-try:
-    num = int(input("输入一个整数："))
-    result = 10 / num
-except ValueError:                    # 捕获特定异常
-    print("输入的不是有效整数")
-except ZeroDivisionError:
-    print("不能除以 0")
-except (TypeError, KeyError) as e:    # 捕获多种，as e 拿到异常对象
-    print(f"其他错误：{e}")
-except Exception as e:                # 兜底捕获所有（放最后）
-    print(f"未知错误：{e}")
-else:
-    print(f"没有异常，结果 = {result}")   # try 成功才执行
-finally:
-    print("无论如何都会执行（常用于清理资源）")
-```
-
-### 执行流程
-
-```
-try 块
-  ├─ 无异常 → 执行 else → 执行 finally
-  └─ 有异常 → 匹配 except → 执行对应 except → 执行 finally
-```
-
-### 主动抛出与自定义异常
-
-```python
-# 主动抛出异常
-def set_age(age):
-    if age < 0:
-        raise ValueError("年龄不能为负数")
-    return age
-
-# 自定义异常类（继承 Exception）
-class BusinessError(Exception):
-    def __init__(self, code, message):
-        self.code = code
-        self.message = message
-        super().__init__(message)
-
-try:
-    raise BusinessError(404, "用户不存在")
-except BusinessError as e:
-    print(f"错误码 {e.code}: {e.message}")
-
-# 重新抛出 / 异常链
-try:
-    1 / 0
-except ZeroDivisionError:
-    print("记录日志...")
-    raise                # 重新抛出原异常
-```
-
-### 上下文管理器语法
-
-`with` 能自动管理资源，本质是对象实现了 `__enter__` 和 `__exit__`。也可自定义：
-
-```python
-# 方式1：类实现
-class MyContext:
-    def __enter__(self):
-        print("进入")
-        return self
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        print("退出（自动清理）")
-        return False     # False 表示不吞掉异常
-
-with MyContext() as ctx:
-    print("执行中")
-
-# 方式2：contextlib 装饰器（更简洁）
-from contextlib import contextmanager
-
-@contextmanager
-def timer():
-    import time
-    start = time.time()
-    yield                       # yield 前是 __enter__，后是 __exit__
-    print(f"耗时 {time.time()-start:.4f}s")
-
-with timer():
-    sum(range(1000000))
-```
+正确姿势记住三条：
+1. **只捕获你预期且知道怎么恢复的具体异常**（如 `ValueError`、`FileNotFoundError`、`json.JSONDecodeError`）；
+2. **用 `try / except / else / finally` 分清职责**：只在 `try` 里放可能出错的那几行，成功后的后续逻辑放 `else`，必执行清理放 `finally`；
+3. **转译业务异常时用 `raise DomainError(...) from err`**：既给上游清晰的业务报错，又在 Traceback 里完整保留底层原始根因！
 
 ---
 
-## 三、JSON 序列化与反序列化
+## 三、配套功能例子实战：`pypulse` 批量 CSV 导入与坏行隔离恢复器
 
-JSON 是跨语言的数据交换格式，Python 用内置 `json` 模块处理。
+真实业务导入的 CSV 从来不是完美的——总有几行金额写成 `"待定"`、日期少写一位或者商户名为空。如果遇到第 3 行脏数据就整批崩掉，运营同学会疯掉；如果静默跳过又不告知，账就会平不了。
 
-```python
-import json
+专业做法是 **「好行入账 + 坏行连同错误原因写进隔离表 `rejected.csv`」**！新建 `src/pypulse/io_pipeline.py`：
 
-data = {"name": "Ethan", "age": 25, "skills": ["Python", "Go"], "vip": True}
-
-# 序列化：Python 对象 → JSON 字符串
-json_str = json.dumps(data)                      # 紧凑
-json_str = json.dumps(data, ensure_ascii=False)  # 保留中文（不转义成 \uXXXX）
-json_str = json.dumps(data, indent=2, ensure_ascii=False)  # 美化缩进
-print(json_str)
-
-# 反序列化：JSON 字符串 → Python 对象
-obj = json.loads(json_str)
-print(obj["name"])       # Ethan
-
-# 直接读写文件
-# 写入文件
-with open("data.json", "w", encoding="utf-8") as f:
-    json.dump(data, f, ensure_ascii=False, indent=2)
-
-# 从文件读取
-with open("data.json", "r", encoding="utf-8") as f:
-    loaded = json.load(f)
-```
-
-### Python 类型 ↔ JSON 类型对照
-
-| Python | JSON |
-|:--|:--|
-| dict | object `{}` |
-| list / tuple | array `[]` |
-| str | string |
-| int / float | number |
-| True / False | true / false |
-| None | null |
-
-> [!NOTE]
-> `dumps/dump` 是序列化（s = string），`loads/load` 是反序列化。带 `s` 的处理字符串，不带 `s` 的直接处理文件对象。`ensure_ascii=False` 是让中文正常显示的关键。
-
----
-
-## 四、CSV 文件读写
-
-CSV（逗号分隔值）是最简单的表格数据格式，用内置 `csv` 模块。
-
-```python
+```python title="src/pypulse/io_pipeline.py"
 import csv
+from datetime import date
+from decimal import Decimal, InvalidOperation
+import json
+from pathlib import Path
 
-# 写入 CSV
-with open("users.csv", "w", newline="", encoding="utf-8") as f:
-    writer = csv.writer(f)
-    writer.writerow(["姓名", "年龄", "城市"])           # 写一行（表头）
-    writer.writerows([                                  # 写多行
-        ["Ethan", 25, "上海"],
-        ["Tom", 30, "北京"],
-    ])
+from pypulse.models import LedgerEntry
 
-# 读取 CSV（每行是一个列表）
-with open("users.csv", "r", newline="", encoding="utf-8") as f:
-    reader = csv.reader(f)
-    for row in reader:
-        print(row)          # ['姓名', '年龄', '城市'] ...
 
-# 用字典方式读写（更适合有表头的数据）
-# 写入
-with open("users.csv", "w", newline="", encoding="utf-8") as f:
-    fields = ["姓名", "年龄"]
-    writer = csv.DictWriter(f, fieldnames=fields)
-    writer.writeheader()
-    writer.writerow({"姓名": "Ethan", "年龄": 25})
+class LedgerImportError(Exception):
+    """账单导入领域的顶层业务异常。"""
 
-# 读取（每行是一个字典）
-with open("users.csv", "r", newline="", encoding="utf-8") as f:
-    for row in csv.DictReader(f):
-        print(row["姓名"], row["年龄"])
+
+def parse_csv_row(row: dict[str, str]) -> LedgerEntry:
+    """将单行 CSV 字典严格校验并转为 LedgerEntry，非法行抛出带上下文的 ValueError。"""
+    try:
+        entry_date = date.fromisoformat((row.get("date") or "").strip())
+    except ValueError as err:
+        raise ValueError(f"日期格式非法（需 YYYY-MM-DD）：{row.get('date')!r}") from err
+
+    try:
+        amount = Decimal((row.get("amount") or "").strip())
+    except InvalidOperation as err:
+        raise ValueError(f"金额无法解析：{row.get('amount')!r}") from err
+
+    raw_tags = (row.get("tags") or "").strip()
+    tags = tuple(t.strip() for t in raw_tags.split("|") if t.strip())
+    return LedgerEntry(
+        entry_date=entry_date,
+        merchant=(row.get("merchant") or "").strip(),
+        category=(row.get("category") or "未分类").strip(),
+        amount=amount,
+        tags=tags,
+    )
+
+
+def import_ledger_csv(
+    csv_path: Path,
+    *,
+    rejected_path: Path,
+) -> tuple[list[LedgerEntry], int]:
+    """导入 CSV：合法行返回列表，坏行写入隔离文件供人工核对，绝不静默丢数据。"""
+    if not csv_path.exists():
+        raise LedgerImportError(f"待导入文件不存在：{csv_path}")
+
+    entries: list[LedgerEntry] = []
+    rejected_rows: list[dict[str, str]] = []
+
+    # utf-8-sig 能无缝兼容带 BOM（Excel 导出）与不带 BOM 的 UTF-8 文件
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for line_no, row in enumerate(reader, start=2):
+            try:
+                entries.append(parse_csv_row(row))
+            except ValueError as err:
+                rejected_rows.append(
+                    {
+                        "line_no": str(line_no),
+                        "reason": str(err),
+                        "raw_row": json.dumps(row, ensure_ascii=False),
+                    }
+                )
+
+    if rejected_rows:
+        rejected_path.parent.mkdir(parents=True, exist_ok=True)
+        with rejected_path.open("w", encoding="utf-8-sig", newline="") as rf:
+            writer = csv.DictWriter(rf, fieldnames=["line_no", "reason", "raw_row"])
+            writer.writeheader()
+            writer.writerows(rejected_rows)
+
+    return entries, len(rejected_rows)
+
+
+def save_entries_json_atomic(entries: list[LedgerEntry], target: Path) -> None:
+    """原子落盘 JSON：先写临时文件再 replace，避免写到一半中断把原数据毁掉。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(f"{target.suffix}.tmp")
+
+    payload = [
+        {
+            "date": e.entry_date.isoformat(),
+            "merchant": e.merchant,
+            "category": e.category,
+            "amount": str(e.amount),
+            "tags": list(e.tags),
+        }
+        for e in entries
+    ]
+    tmp_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    tmp_path.replace(target)
+
+
+if __name__ == "__main__":
+    demo_dir = Path("data/lab04")
+    demo_dir.mkdir(parents=True, exist_ok=True)
+    sample_csv = demo_dir / "raw_bills.csv"
+
+    # 自动造一份含 2 行脏数据的测试 CSV
+    sample_csv.write_text(
+        "date,merchant,category,amount,tags\n"
+        "2026-12-28,瑞幸咖啡,餐饮,18.90,咖啡|提神\n"
+        "2026/12/29,坏日期行,餐饮,22.00,午餐\n"
+        "2026-12-29,极客书店,学习,89.00,Python|教材\n"
+        "2026-12-30,金额乱写行,交通,待报销,通勤\n"
+        "2026-12-30,空商户行,其他,-10,测试\n",
+        encoding="utf-8-sig",
+    )
+
+    rejected = demo_dir / "rejected.csv"
+    output_json = demo_dir / "ledger.json"
+
+    good_entries, bad_count = import_ledger_csv(sample_csv, rejected_path=rejected)
+    save_entries_json_atomic(good_entries, output_json)
+
+    print(f"导入完成：有效 {len(good_entries)} 条 → {output_json}")
+    print(f"隔离脏行：{bad_count} 条 → {rejected}")
+    print("\n--- rejected.csv 内容预览 ---")
+    print(rejected.read_text(encoding="utf-8-sig"))
 ```
 
-> [!WARNING]
-> Windows 下写 CSV 一定要加 `newline=""`，否则每行之间会多一个空行。
-
----
-
-## 五、pip 包管理
+运行查看完整导入与隔离报告：
 
 ```bash
-# 安装第三方库
-pip install requests
-pip install requests==2.31.0      # 指定版本
-pip install "requests>=2.0"       # 版本范围
-
-# 查看 / 卸载
-pip list                          # 已安装的所有包
-pip show requests                 # 某个包的信息
-pip uninstall requests            # 卸载
-
-# 依赖管理（项目协作必备）
-pip freeze > requirements.txt     # 导出当前环境依赖
-pip install -r requirements.txt   # 从文件安装依赖
-
-# 使用国内镜像加速
-pip install requests -i https://pypi.tuna.tsinghua.edu.cn/simple
-```
-
-```txt
-# requirements.txt 示例
-requests==2.31.0
-pandas>=2.0
-Django~=4.2          # ~= 兼容版本（>=4.2, <4.3）
+PYTHONPATH=src uv run python src/pypulse/io_pipeline.py
 ```
 
 ---
 
-## 六、用网络 API 获取数据
+## 四、必做「反例踩坑实验」
 
-结合 `requests` 库和 JSON 处理，是爬虫和数据获取的基础。
-
-```python
-import requests
-
-# GET 请求一个公开 API
-response = requests.get("https://api.github.com/users/jackfrued")
-
-# 检查状态码
-if response.status_code == 200:
-    data = response.json()          # 直接把响应体解析成 dict
-    print(data["login"])            # jackfrued
-    print(data["public_repos"])
-
-# 带参数的请求
-resp = requests.get(
-    "https://api.github.com/search/repositories",
-    params={"q": "python", "sort": "stars"},   # 自动拼成 ?q=python&sort=stars
-    headers={"User-Agent": "my-app"},           # 自定义请求头
-    timeout=10,                                 # 超时（务必设置！）
-)
-
-# POST 请求（提交 JSON）
-resp = requests.post(
-    "https://httpbin.org/post",
-    json={"key": "value"},           # 自动序列化并设 Content-Type
-)
-
-# 异常处理
-try:
-    resp = requests.get(url, timeout=5)
-    resp.raise_for_status()          # 4xx/5xx 抛异常
-except requests.exceptions.Timeout:
-    print("请求超时")
-except requests.exceptions.RequestException as e:
-    print(f"请求失败：{e}")
-```
-
-### 实战：抓取并保存数据
-
-```python
-import requests
-import json
-
-def fetch_and_save(url, filename):
-    try:
-        resp = requests.get(url, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
-        # 保存为 JSON 文件
-        with open(filename, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        print(f"已保存到 {filename}")
-    except requests.RequestException as e:
-        print(f"抓取失败：{e}")
-
-fetch_and_save("https://api.github.com/users/jackfrued", "user.json")
-```
+1. **体验 Windows UTF-8 BOM 对 Excel 的决定性影响**：把 `rejected.csv` 分别用 `encoding="utf-8"` 和 `encoding="utf-8-sig"` 写出一份，双击用 Microsoft Excel 打开对比——不带 BOM 的中文全变乱码，带 `utf-8-sig` 的中文清爽完美！
+2. **体验 `raise ... from err` 的排障价值**：直接调一次 `parse_csv_row({"date": "bad", "merchant": "A", "amount": "10"})`，观察 Traceback 同时给出「原 `ValueError: Invalid isoformat string`」和「业务语义 `日期格式非法（需 YYYY-MM-DD）`」，定位效率翻倍。
+3. **验证坏路径报错**：把 `sample_csv` 改成不存在的路径，验证 `LedgerImportError` 清晰指出缺失路径，而不是吐出含糊堆栈。
 
 ---
 
-## 常见问题 Q&A
+## 五、常见坑速查
 
-**Q1：为什么一定要用 `with open(...)`？**
-A：`with` 是上下文管理器，无论代码是否出错，退出块时都会自动 `close()` 文件，避免资源泄漏。手动 open/close 容易在异常时忘记关闭。
-
-**Q2：`read()`、`readline()`、`readlines()` 区别？**
-A：`read()` 读全部成一个字符串；`readline()` 读一行；`readlines()` 读所有行成列表。大文件推荐直接 `for line in f` 逐行迭代，最省内存。
-
-**Q3：处理中文为什么会乱码？**
-A：没指定编码。`open()` 时务必加 `encoding="utf-8"`；`json.dumps()` 时加 `ensure_ascii=False`。Windows 默认编码是 GBK，不指定容易出问题。
-
-**Q4：`except Exception` 能捕获所有异常吗？**
-A：能捕获绝大多数，但捕获不了 `SystemExit`、`KeyboardInterrupt`（它们继承 `BaseException`）。不要写裸 `except:`，会连 Ctrl+C 都拦截。
-
-**Q5：JSON 和 pickle 怎么选？**
-A：JSON 跨语言、可读、安全，但只支持基本类型；pickle 是 Python 专用、支持任意对象，但**不安全**（反序列化可执行恶意代码），不要对不可信数据用 pickle。数据交换用 JSON。
-
-**Q6：`requests` 是标准库吗？**
-A：不是，需要 `pip install requests`。标准库是 `urllib`，但 API 难用，实际项目基本都用 requests（或异步的 httpx/aiohttp）。
+| 现象 | 原因 | 一步解决 |
+| --- | --- | --- |
+| Windows 写 CSV 每一行中间多出一个空行 | 漏传 `newline=""` 给 `open()` | 读写 CSV 一律 `open(..., encoding="utf-8-sig", newline="")` |
+| `json.dumps` 把中文全转成 `\u4e2d\u6587` | 默认 `ensure_ascii=True` | 显式传 `ensure_ascii=False` |
+| `json.dumps(Decimal("18.9"))` 报 `TypeError: Object of type Decimal is not JSON serializable` | 标准 JSON 无 Decimal 类型 | 序列化前转字符串 `str(d)`（切忌转 `float` 丢精度！） |
+| `FileNotFoundError` 找不到相对路径文件 | 终端当前工作目录（CWD）变了 | 基于模块位置定位：`BASE_DIR = Path(__file__).resolve().parent` |
 
 ---
 
-## 复习卡片
+## 六、本章验收清单与巩固改造练习
 
-> [!TIP]
-> **本篇速记**
->
-> 1. **文件操作**：`with open(f, mode, encoding="utf-8")`，模式 r/w/a/rb/wb，`w` 会清空
-> 2. **读取三法**：`read()` 全部 / `readlines()` 列表 / `for line in f` 逐行（大文件首选）
-> 3. **异常结构**：`try → except(可多个) → else(成功时) → finally(必执行)`
-> 4. **主动抛错**：`raise ValueError(...)`；自定义异常继承 `Exception`
-> 5. **上下文管理器**：`__enter__/__exit__` 或 `@contextmanager` + `yield`
-> 6. **JSON**：`dumps/dump` 序列化，`loads/load` 反序列化，`ensure_ascii=False` 保中文
-> 7. **CSV**：`csv.writer/reader`，字典用 `DictWriter/DictReader`，Windows 加 `newline=""`
-> 8. **pip**：`freeze > requirements.txt` 导出，`-r` 安装，用国内镜像加速
-> 9. **requests**：`get/post`，`resp.json()`，务必设 `timeout`，`raise_for_status()` 检查
+### 过关验收清单
+- [ ] 跑通 `io_pipeline.py`，成功生成 `ledger.json`（2 条有效账单）与 `rejected.csv`（3 条带精确行号和原因的脏行）。
+- [ ] 养成所有文件 I/O 必写 `Path`、`with` 与显式 `encoding` 的肌肉记忆。
+- [ ] 理解为什么重要配置/账单文件必须走 `.tmp → replace()` 原子写入。
 
----
+### 动手巩固改造
+1. **写一个反向读取函数 `load_entries_json(path: Path) -> list[LedgerEntry]`**：文件不存在时返回空列表，文件损坏（`JSONDecodeError`）时抛出清晰的 `LedgerImportError`。
+2. **接入第 02 章去重器**：在 `import_ledger_csv` 返回前，结合 `LedgerEntry.fingerprint` 自动剔除本次 CSV 中的重复交易行并在终端打印去重条数。
 
-> [!TIP]
-> 下一篇：[办公自动化与图像处理](/blog/posts/python-roadmap-05-office-automation/) 将讲解用 openpyxl 处理 Excel、python-docx/python-pptx 操作 Word 和 PPT、PyPDF 处理 PDF、Pillow 处理图像，以及发送邮件短信。
->
-> 返回 [Python 学习路线总览](/blog/posts/python-roadmap-00-overview/) | [合集页](/blog/python-roadmap/)
+有了安全的 CSV/JSON 读写底座，下一章 [第 05 章 · 办公自动化与批量图像处理](/blog/posts/python-roadmap-05-office-automation/)，我们让 `pypulse` 一步产出带**自动求和公式、斑马纹和超额高亮的月度 Excel 财务表**，再顺手把一堆 4K 发票照片批量压缩加水印！

@@ -152,12 +152,12 @@ export const ROADMAP_GROUPS: RoadmapGroup[] = [
 				chips: ["goroutine", "net/http", "标准库", "部署"],
 			},
 			{
-				title: "Python 全栈",
+				title: "Python 从入门到精通",
 				abbr: "Py",
-				desc: "100 天从新手到大师：后端 / 爬虫 / 数据科学全赛道，也是 LangGraph 与 AI 生态主力语言",
+				desc: "5 篇 19 章 + 附录：以 Python 3.12+ / uv / ruff 为现代基线，贯通自动化工具、Django/FastAPI 双栈 Web、数据科学与 AI 工程底座、CPython 底层调优及脱手交付挑战",
 				url: "/python-roadmap/",
 				category: "Python学习路线",
-				chips: ["FastAPI/Django", "爬虫", "AI 底座"],
+				chips: ["Python 3.12+", "uv/FastAPI", "数据/AI底座", "CPython精通"],
 			},
 			{
 				title: "Node.js 全栈开发",

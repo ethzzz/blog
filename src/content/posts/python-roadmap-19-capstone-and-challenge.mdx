@@ -1,0 +1,130 @@
+---
+title: '第 19 章 · 毕业综合项目与独立实战挑战'
+published: 2026-12-31T18:00:00+08:00
+updated: 2026-12-31
+description: '第五篇收官大考：上半篇完成全书模块总装项目「PulseHub：异步知识采集与智能看板后端」20 条硬核验收；下半篇提供不给参考代码的脱手独立挑战「WatchTower 异步巡检与告警服务」与 12 条硬验收标准。'
+tags: [Python, 毕业项目, 独立实战, 架构总装, 验收清单]
+category: Python学习路线
+draft: false
+---
+
+> **教材学习卡 · 第五篇：CPython 底层精通、AI 工程底座与毕业交付（3/3）**
+> - **先修要求**：已完成 [第 01–18 章](/blog/posts/python-roadmap-18-ai-llm-engineering/)。
+> - **预计学时**：上半篇总装验收 1–2 天；下半篇独立挑战建议留出 4–6 天整块时间脱离参考代码独立交付。
+> - **本章目标**：① 把全书 18 章积累的 CLI、数据库、Web/SSE、数据清洗、性能剖析与 AI 检索底座收束为一个可上线的现代 Python 后端服务 **「PulseHub」**；② 通过**脱手独立实战挑战**，彻底检验你是否具备独立从 0 到 1 交付生产级 Python 系统的资深工程师水准！
+
+---
+
+## 上半篇 · 「PulseHub」全栈总装与 20 条生产级硬验收
+
+### 一、最终生产级工程目录全景图
+
+```text
+pulsehub/
+├── pyproject.toml                   # 第 15 章：uv.lock + ruff + mypy + pytest + CLI 入口
+├── Dockerfile                       # 第 15 章：多阶段非 root 瘦身镜像（< 150MB）
+├── .github/workflows/ci.yml         # 第 15 章：自动跑 ruff / mypy / pytest
+├── src/pulsehub/
+│   ├── domain/
+│   │   ├── models.py                # 第 03、17 章：@dataclass(frozen=True, slots=True) + 描述符校验
+│   │   └── protocols.py             # 第 03 章：Protocol 结构化导出/存储接口
+│   ├── storage/
+│   │   ├── db.py                    # 第 08、16 章：SQLAlchemy 2.0 异步引擎 + 联合索引 + 原子事务
+│   │   └── io_pipeline.py           # 第 04、05 章：坏行隔离 CSV 导入 + 双 Sheet Excel 报表导出
+│   ├── workers/
+│   │   ├── crawler.py               # 第 11 章：httpx + Semaphore 限流 + 退避重试 + 断点去重
+│   │   └── analytics.py             # 第 12–14 章：pandas 聚合 + 无头图表 + sklearn 防泄漏推理
+│   ├── ai/
+│   │   └── hybrid_rag.py            # 第 18 章：SQLite FTS5 + 向量 RRF 混合检索 + Pydantic 结构化抽取
+│   └── api/
+│       ├── main.py                  # 第 16 章：FastAPI lifespan + 鉴权依赖 + CRUD + SSE 流式问答
+│       └── middleware.py            # 第 09 章：X-Request-ID + 慢请求耗时追踪
+└── tests/
+    ├── test_domain_and_io.py        # 第 15 章：tmp_path + parametrize 单元测试
+    └── test_async_api.py            # 第 16 章：httpx.ASGITransport 异步端到端接口测试
+```
+
+### 二、「PulseHub」20 条全链路总验收清单
+
+**维度 A · 语言与工程底座（第 01–07、15 章）**
+- [ ] **1.** 仓库采用 `src/` 布局、`pyproject.toml` 与 `uv.lock` 完整锁定依赖，新机器 `uv sync --frozen` 一键复现。
+- [ ] **2.** 金额与财务字段 100% 使用 `Decimal` 或整数分，零浮点精度误差。
+- [ ] **3.** 所有文件读写统一 `pathlib.Path`、`with` 上下文与显式 `utf-8`/`utf-8-sig`，关键状态落盘采用 `.tmp → replace` 原子替换。
+- [ ] **4.** 百万行日志/流式文件处理采用 `yield` 生成器管道，峰值内存控制在 MB 级。
+- [ ] **5.** `uv run ruff check .`、`uv run ruff format --check .` 与 `uv run mypy src` 全部 0 报错。
+
+**维度 B · 数据库与 Web 后端（第 08–10、16 章）**
+- [ ] **6.** 数据库连接池开启 `pool_pre_ping=True`，高频组合查询均配联合索引并经 `EXPLAIN` 验证未走全表扫描。
+- [ ] **7.** 核心写操作走显式事务（异常 100% 原子回滚），高并发修改防死锁按序加锁，列表翻页采用游标分页。
+- [ ] **8.** 所有关联查询无 N+1 风暴（Django 用 `select_related`/`prefetch_related`，SQLAlchemy 异步用 `selectinload`）。
+- [ ] **9.** 写接口具备鉴权（401）与对象级权限（403）双重防护，输入经 Pydantic / Serializer 严格校验，严禁批量赋值篡改状态。
+- [ ] **10.** FastAPI 全异步链路零同步阻塞调用，SSE 流式端点带 `X-Accel-Buffering: no` 与 `request.is_disconnected()` 断连止损。
+
+**维度 C · 采集、数据与 AI 能力（第 11–14、18 章）**
+- [ ] **11.** 外部抓取遵守合规边界，具备 `Semaphore` 限并发、显式超时、指数退避重试与 URL 断点去重。
+- [ ] **12.** 数据清洗与特征计算全面向量化（零 `iterrows`），分析产物按 Parquet 持久化；图表出图设 `Agg` 后端、中文字体无乱码且主动 `plt.close`。
+- [ ] **13.** 机器学习预处理与分类器完整封装在 `sklearn Pipeline` 内，先切分后 fit 零数据泄漏，类别编码器带 `handle_unknown="ignore"`。
+- [ ] **14.** 大模型结构化抽取经 Pydantic v2 校验与自动纠错重试，检索走关键词 + 向量 RRF 混合排序。
+
+**维度 D · 底层性能、测试与容器交付（第 15、17 章）**
+- [ ] **15.** 高频数据对象使用 `slots=True`，关键热点路径经 `cProfile` / `tracemalloc` 验证无 O(n²) 与内存泄漏。
+- [ ] **16.** 全局排查无悬空文件句柄、无未关闭 `httpx.AsyncClient`、无未注册清理的后台任务。
+- [ ] **17.** `uv run pytest` 覆盖核心 IO、事务、权限与异步 SSE 接口，全部绿灯通过。
+- [ ] **18.** 多阶段 `Dockerfile` 镜像体积 `< 150MB`、以非 `root` 用户运行、设 `PYTHONUNBUFFERED=1` 且 `.dockerignore` 排除 `.venv` 与 `.env`。
+- [ ] **19.** `.github/workflows/ci.yml` 推送自动跑全套 Lint、类型与单测门禁。
+- [ ] **20.** 敏感密钥全部走环境变量读取，仓库历史 0 硬编码 API Key / 数据库密码。
+
+---
+
+## 下半篇 · 脱手独立实战挑战：「异步 API 巡检与异常告警服务（WatchTower）」
+
+> [!IMPORTANT]
+> **规则**：本关**不提供任何参考代码**。请新建独立仓库 `watchtower`，仅凭下方需求规格与前面学过的能力，从 0 到 1 独立完成设计、编码、测试与容器交付。
+
+### 一、产品需求规格
+
+你要为一家小型研发团队交付一套轻量化 **「WatchTower 网站与接口可用性巡检服务」**：
+
+1. **监控目标管理（REST API）**：
+   - 使用 **FastAPI + SQLAlchemy 2.0（SQLite 或 MySQL/PG）** 提供监控目标的增删改查接口（字段：`id`、`name`、`url`、`method`、`timeout_ms`、`expected_status`、`interval_sec`、`enabled`）；
+   - 所有管理写接口需要校验 `X-API-Key` 鉴权（未带返回 401）。
+2. **高并发异步巡检引擎**：
+   - 后台异步调度器按各目标的 `interval_sec` 并发发起真实 HTTP 探活（共享 `httpx.AsyncClient` + `asyncio.Semaphore(10)` 限流，绝不互相阻塞！）；
+   - 每次探活落库一条 `probe_logs` 记录（状态码、耗时 `latency_ms`、是否成功、错误摘要、时间戳），建立 `(target_id, checked_at)` 联合索引。
+3. **连续失败防抖告警 + 幂等去重**：
+   - 单个偶发抖动不报警；当同一目标**连续失败达到 3 次**时，触发一次告警事件（记录进 `alerts` 表并支持 Webhook 通知）；
+   - 目标恢复连续正常前**不得重复发送相同告警**；待恢复后自动发送一条「已恢复」通知。
+4. **实时 SSE 监控流与统计报表**：
+   - 提供 `GET /api/stream/probes` **SSE 接口**，每当后台完成一次探活，实时把结果推送给所有在线订阅客户端（客户端断开自动清理订阅队列防泄漏！）；
+   - 提供 `GET /api/targets/{id}/stats` 返回近 24 小时可用率（%）、平均耗时与 P95 耗时；
+   - 提供 `GET /api/reports/weekly.xlsx` 动态生成带高亮异常行的双 Sheet 周报 Excel 下载。
+5. **工程与交付要求**：
+   - 完整 `pyproject.toml` + `uv.lock` + `ruff` + `mypy` + `pytest` + 非 root 多阶段 `Dockerfile`。
+
+### 二、建议 4 轮里程碑
+
+| 轮次 | 核心产出 |
+| --- | --- |
+| **M1（第 1 天）** | 搭 `uv` 工程、SQLAlchemy 异步表结构（含索引）、目标 CRUD + 鉴权与 `httpx.ASGITransport` 测试 |
+| **M2（第 2 天）** | 实现 `asyncio` 并发探活引擎（带 `Semaphore`、超时与优雅停机 `lifespan` 取消）+ 连续 3 次失败去重告警状态机 |
+| **M3（第 3 天）** | 落地多客户端广播 SSE 流（`asyncio.Queue` + 断连清理）、P95 统计接口与 `openpyxl` 周报导出 |
+| **M4（第 4 天）** | 压测 20 个并发目标验证零事件循环阻塞、跑 `tracemalloc` 确认 10 分钟无内存增长、补齐测试并打通 Docker 镜像运行 |
+
+### 三、12 条硬验收标准（全部通过即真正精通 Python 工程开发！）
+
+- [ ] **硬指标 1**：`uv run ruff check .`、`uv run mypy src` 与 `uv run pytest` 三项全部 0 错通过。
+- [ ] **硬指标 2**：同时巡检 20 个耗时 500ms 的慢目标，一轮总耗时接近 `~1.0s`（验证真并发与 `Semaphore(10)` 生效，而非 10 秒串行）。
+- [ ] **硬指标 3**：某目标连续失败 1 次、2 次时不发告警；第 3 次失败精确触发 1 次告警；第 4、5 次失败不重复刷屏；恢复成功时发出 1 次恢复通知（必须有对应 `pytest` 单元测试验证！）。
+- [ ] **硬指标 4**：打开 2 个终端同时 `curl -N /api/stream/probes`，都能实时收到探活帧；强制断开其中一个后，服务端日志确认订阅队列被正确注销清理。
+- [ ] **硬指标 5**：在探活过程中触发 `SIGTERM`（`Ctrl+C`），服务优雅取消后台任务、关闭 `AsyncClient` 并零报错退出。
+- [ ] **硬指标 6**：`GET /api/targets/{id}/stats` 准确返回可用率与 P95 耗时，查询计划命中联合索引。
+- [ ] **硬指标 7**：下载 `/api/reports/weekly.xlsx` 在 Excel 打开中文正常、含汇总公式且失败率超标行自动标红。
+- [ ] **硬指标 8**：写接口不带或带错 `X-API-Key` 稳定返回 `401`，非法 URL（如 `ftp://` 或缺协议）被 Pydantic 返回 `422`。
+- [ ] **硬指标 9**：所有核心配置（`API_KEY`、`DATABASE_URL`、`MAX_CONCURRENCY`）均通过环境变量加载，代码无硬编码密钥。
+- [ ] **硬指标 10**：通过 `cProfile` / `tracemalloc` 自检确认持续运行无订阅队列或对象泄漏。
+- [ ] **硬指标 11**：`docker build` 产出的非 root 多阶段运行镜像体积 `< 180MB`，`docker run` 启动后 `curl /healthz` 返回 `200`。
+- [ ] **硬指标 12**：仓库附带清晰的 `README.md`（包含启动命令、环境变量表与验收方式），换一台电脑 5 分钟能完整拉起。
+
+---
+
+恭喜通关 **《Python 从入门到精通》** 全书 19 章！日常开发排错与面试冲刺时，随时翻阅案头手册：[附录 · Python 全书速查手册、排雷 TOP 25 与面试索引](/blog/posts/python-roadmap-appendix-quick-reference/)！

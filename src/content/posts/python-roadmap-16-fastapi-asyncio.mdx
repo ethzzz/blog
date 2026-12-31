@@ -1,283 +1,286 @@
 ---
-title: 'Python 进阶：FastAPI + asyncio 异步 Web（对照 Django）'
+title: '第 16 章 · FastAPI + asyncio 异步 Web 实战（对照 Django）'
 published: 2026-11-05T10:00:00+08:00
-description: '补齐 Python 路线里缺失的现代异步 Web：从事件循环、协程与超时取消，到 FastAPI 的类型化路由、依赖注入、异步数据库、SSE 流式输出、测试与部署，并与前面学过的 Django 做对照。'
-tags: [Python, FastAPI, asyncio, 异步, SSE, Web]
+updated: 2026-12-31
+description: '第四篇收官章：彻底吃透 asyncio 事件循环、TaskGroup 结构化并发与阻塞陷阱，掌握 FastAPI 类型化路由、Pydantic v2、依赖注入、异步数据库与 SSE 流式输出，动手打造异步工单与实时事件流服务。'
+tags: [Python, FastAPI, asyncio, 异步, SSE, Pydantic, Web]
 category: Python学习路线
 draft: false
 ---
 
-> [!NOTE]
-> 前面的 Web 篇用的是 Django：同步、 batteries-included、上手快。
-> 但真实项目里还有另一条常见路线——**FastAPI + asyncio**：类型驱动、原生异步、天生适合流式与高并发 IO。
-> NoteLab 的 AI 试验场就是 FastAPI 单体（同时服务 API 与前端产物），这一篇把这条路线补齐。
+> **教材学习卡 · 第四篇：现代工程化与异步 Web 实战（2/2）**
+> - **先修要求**：已完成 [第 07、15 章](/blog/posts/python-roadmap-15-project-interview/)，了解 HTTP 基础、类型标注与 `pytest`。
+> - **预计学时**：2.5–3 小时。
+> - **本章目标**：① 彻底吃透 `asyncio` 单线程事件循环、超时取消与 Python 3.11+ **`asyncio.TaskGroup`** 结构化并发；② 掌握 FastAPI 核心（Pydantic v2 契约、Lifespan 生命周期、依赖注入 `Depends`、`async def` vs `def` 线程模型）；③ 实现 **SSE（Server-Sent Events）实时流式接口**（大模型打字机输出与进度推流的核心协议！）；④ 用 `httpx.AsyncClient` 写出零起端口的异步接口测试。
+> - **本章功能例子与过关**：运行完整的 **`async_tickets_api.py`**（FastAPI + Pydantic v2 + 依赖注入鉴权 + SSE 实时日志流 + 阻塞事件循环 5 秒假死 vs 非阻塞 1 秒并发的压测对照端点）并通过 `pytest-asyncio` 自动化测试！
 
-## 知识地图
+---
 
+## 一、先打通底层心智：`asyncio` 单线程为什么能扛上万并发？
+
+`asyncio` **不是多线程**。它只用一个线程运行一个**事件循环（Event Loop）**：当某个协程遇到 `await`（等数据库返回、等 LLM 流式响应、等外部 API）时，立刻主动交出控制权去推进其他就绪的协程；等内核通知 IO 就绪后再切回来继续执行。
+
+> **前端对照**：Python 的 `async/await` 很像 JavaScript 的事件循环，但后端部署时往往会启多个 Uvicorn Worker 进程（`--workers 4`），每个进程独立跑一条事件循环，既吃满多核又兼顾高并发 IO！
+
+### `asyncio` 必须刻在骨子里的 4 条铁律
+1. **调用 `async def` 不会立刻执行**：只返回一个协程对象，必须 `await` 或交由任务调度才会运行；
+2. **在 `async def` 里调任何同步阻塞函数 = 冻死整个进程的所有用户！** `time.sleep()`、`requests.get()`、同步数据库驱动会把唯一事件循环死死卡住；实在绕不开同步库时，用 **`await asyncio.to_thread(sync_fn, ...)`** 丢进后台线程池；
+3. **超时与取消是常态**：客户端断开或上游超时，用 `async with asyncio.timeout(3.0):` 及时止损，确保 `finally` / `async with` 释放连接；
+4. **并发编排优先 `asyncio.TaskGroup`（3.11+ 结构化并发）**：任一子任务异常，自动取消组内其余仍在跑的冗余任务，彻底告别孤儿协程泄漏！
+
+---
+
+## 二、FastAPI vs Django 5 终极选型对照
+
+| 维度 | Django 5 + DRF（第 09–10 章） | FastAPI + asyncio（本章） |
+| --- | --- | --- |
+| **接口契约与文档** | 需手写 Serializer + 额外配 OpenAPI 插件 | **Pydantic v2 类型标注即契约**，自动生成 `/docs` 交互页 |
+| **默认执行模型** | 传统同步为主（生态成熟稳定） | **原生 ASGI 异步优先**，天然契合 SSE 流式与高并发 IO |
+| **管理后台与 ORM** | 自带强大 Admin 与一体 ORM/迁移 | 轻量自由拼装（常搭 SQLAlchemy 2.0 异步 + Alembic） |
+| **最佳主战场** | 企业中后台、电商/内容管理台 | **AI/LLM 网关、Agent 流式接口、BFF 与高性能微服务** |
+
+---
+
+## 三、配套功能例子实战：FastAPI 异步工单、SSE 实时推流与阻塞反例压测
+
+安装依赖：
+
+```bash
+uv add "fastapi[standard]" uvicorn httpx
+uv add --dev pytest-asyncio
 ```
-fastapi-async/
-├── app/
-│   ├── main.py            应用与 lifespan
-│   ├── deps.py           依赖注入（db / 当前用户）
-│   ├── routers/
-│   │   ├── tasks.py      CRUD
-│   │   └── chat.py       SSE 流式
-│   ├── models.py         Pydantic 请求/响应
-│   ├── db.py             async SQLAlchemy
-│   └── core/config.py    Settings
-├── tests/
-│   └── test_tasks.py     httpx.AsyncClient
-└── pyproject.toml
+
+新建完整可运行服务端 `src/pypulse/async_tickets_api.py`：
+
+```python title="src/pypulse/async_tickets_api.py"
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import json
+import time
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+
+# ── 1. Pydantic v2 强类型请求/响应契约 ────────────────────
+class TicketCreate(BaseModel):
+    title: str = Field(min_length=3, max_length=120, description="工单标题")
+    priority: int = Field(default=2, ge=1, le=4, description="优先级 1-4")
+
+
+class TicketOut(TicketCreate):
+    id: int
+    owner: str
+    created_at: datetime
+
+
+# ── 2. 应用级生命周期（替代已废弃的 @app.on_event）──────────
+class AppMemoryStore:
+    def __init__(self) -> None:
+        self.items: dict[int, TicketOut] = {}
+        self._seq = 0
+
+    def create(self, req: TicketCreate, owner: str) -> TicketOut:
+        self._seq += 1
+        item = TicketOut(
+            id=self._seq,
+            title=req.title,
+            priority=req.priority,
+            owner=owner,
+            created_at=datetime.now(timezone.utc),
+        )
+        self.items[item.id] = item
+        return item
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # 启动期初始化共享连接池 / 异步 httpx.AsyncClient（绝不在每次请求里新建客户端！）
+    app.state.store = AppMemoryStore()
+    yield
+    # 优雅停机期释放资源
+    app.state.store.items.clear()
+
+
+app = FastAPI(title="PyPulse Async API", version="1.0.0", lifespan=lifespan)
+
+
+# ── 3. 依赖注入（鉴权与状态获取）──────────────────────────
+async def get_current_user(x_api_token: str = Header(default="")) -> str:
+    if x_api_token != "secret-demo-token":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="缺少或无效的 X-API-Token",
+        )
+    return "ethan"
+
+
+def get_store(request: Request) -> AppMemoryStore:
+    return request.app.state.store
+
+
+# ── 4. 异步 CRUD 端点 ────────────────────────────────────
+@app.post("/api/tickets", response_model=TicketOut, status_code=status.HTTP_201_CREATED)
+async def create_ticket(
+    req: TicketCreate,
+    owner: str = Depends(get_current_user),
+    store: AppMemoryStore = Depends(get_store),
+) -> TicketOut:
+    return store.create(req, owner=owner)
+
+
+@app.get("/api/tickets", response_model=list[TicketOut])
+async def list_tickets(store: AppMemoryStore = Depends(get_store)) -> list[TicketOut]:
+    return list(store.items.values())
+
+
+# ── 5. SSE 实时事件流（AI 流式输出 & 实时日志标准范式）───────
+@app.get("/api/events/stream")
+async def stream_progress(request: Request, steps: int = 5) -> StreamingResponse:
+    """
+    演示生产级 SSE 流式推送：
+    1) 每步用 async generator yield 标准 `data: ...\n\n` 帧；
+    2) 检测 request.is_disconnected()，客户端关闭页面立刻停止计算释放资源！
+    3) 加 X-Accel-Buffering: no 防止线上 Nginx 攒包导致流式卡成一整坨！
+    """
+    safe_steps = max(1, min(steps, 10))
+
+    async def event_generator() -> AsyncIterator[str]:
+        for step in range(1, safe_steps + 1):
+            if await request.is_disconnected():
+                break
+            payload = {
+                "step": step,
+                "total": safe_steps,
+                "message": f"正在异步处理第 {step}/{safe_steps} 阶段...",
+            }
+            yield f"event: progress\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            await asyncio.sleep(0.25)
+        yield 'event: done\ndata: {"status":"completed"}\n\n'
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ── 6. 必做反例实验端点：阻塞事件循环 vs 正确异步并发 ─────────
+@app.get("/demo/blocking")
+async def demo_blocking() -> dict[str, str]:
+    """❌ 反例：在 async def 里调同步 time.sleep，5 个并发请求会排队串行卡满 5 秒！"""
+    time.sleep(1.0)
+    return {"mode": "blocking-bad"}
+
+
+@app.get("/demo/nonblocking")
+async def demo_nonblocking() -> dict[str, str]:
+    """✅ 正解：await asyncio.sleep 让出事件循环，5 个并发请求仅耗时 1 秒！"""
+    await asyncio.sleep(1.0)
+    return {"mode": "nonblocking-good"}
 ```
 
-## 1. asyncio：先理解「单线程为什么能并发」
+启动服务并打开交互文档 `http://127.0.0.1:8000/docs`：
 
-异步不是多线程。事件循环在一个线程里轮流推进任务：遇到 `await`（等网络、等磁盘）就挂起当前协程，去跑别的，等 IO 就绪再回来。
+```bash
+PYTHONPATH=src uv run uvicorn pypulse.async_tickets_api:app --reload --port 8000
+```
+
+在另一个终端用 `curl -N` 实时看 SSE 打字机逐条吐出进度帧：
+
+```bash
+curl -N "http://127.0.0.1:8000/api/events/stream?steps=4"
+```
+
+### 零起端口异步自动化测试 `tests/test_async_api.py`
+
+利用 `httpx.ASGITransport(app=app)` 直接在内存里向 FastAPI 发真实 HTTP 请求，毫秒级跑完鉴权、参数校验、SSE 流式与结构化并发测试：
+
+```python title="tests/test_async_api.py"
+import httpx
+import pytest
+
+from pypulse.async_tickets_api import app
+
+
+@pytest.mark.asyncio
+async def test_ticket_auth_create_and_sse_stream() -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1) 未带 Token 必须被 401 拒绝
+            unauth = await client.post("/api/tickets", json={"title": "无令牌测试"})
+            assert unauth.status_code == 401
+
+            # 2) 合法 Token 创建成功
+            created = await client.post(
+                "/api/tickets",
+                headers={"X-API-Token": "secret-demo-token"},
+                json={"title": "排查慢查询", "priority": 4},
+            )
+            assert created.status_code == 201
+            assert created.json()["owner"] == "ethan"
+
+            # 3) 验证 SSE 流式端点返回 event: done
+            sse = await client.get("/api/events/stream?steps=2")
+            assert sse.status_code == 200
+            assert "event: done" in sse.text
+```
+
+---
+
+## 四、必做「反例踩坑实验」：亲眼测出 `async def` 调同步库卡死全站
+
+保持上面的 Uvicorn（单进程 `--workers 1`）运行，在另一个终端跑下面 8 行脚本同时发 5 个并发请求：
 
 ```python
-import asyncio, time
+import asyncio, time, httpx
 
-async def fetch(name: str, delay: float) -> str:
-    print(f"{name} start")
-    await asyncio.sleep(delay)       # 模拟 IO：让出控制权
-    print(f"{name} done")
-    return name
+async def bench(path: str) -> None:
+    t0 = time.perf_counter()
+    async with httpx.AsyncClient(base_url="http://127.0.0.1:8000") as c:
+        await asyncio.gather(*(c.get(path) for _ in range(5)))
+    print(f"5 并发打 {path:<18} 总耗时 = {time.perf_counter() - t0:.2f}s")
 
 async def main() -> None:
-    start = time.perf_counter()
-    # 顺序：总耗时 = 1 + 1 = 2s
-    # await fetch("a", 1); await fetch("b", 1)
-
-    # 并发：总耗时约 1s
-    results = await asyncio.gather(fetch("a", 1), fetch("b", 1))
-    print(results, f"{time.perf_counter() - start:.2f}s")
+    await bench("/demo/nonblocking")  # ✅ ~1.02s（真正并发！）
+    await bench("/demo/blocking")     # ❌ ~5.02s（事件循环被锁死成纯串行！）
 
 asyncio.run(main())
 ```
 
-必须记住的四件事：
+这个 1 秒 vs 5 秒的直观数字，就是 FastAPI 线上最高频的性能事故根因：**只要函数体里要调同步库（如 `requests` / `pymysql` / 同步 SDK），要么把路由声明改成普通 `def`（FastAPI 自动丢给线程池），要么改用异步库（`httpx` / `asyncpg` / `aiosqlite`）！**
 
-1. **`async def` 定义协程，调用它不会执行**，只有 `await` 或交给事件循环才会跑。
-2. **在协程里调用阻塞函数 = 阻塞整个事件循环**。`requests.get()`、`time.sleep()`、同步数据库驱动都会把全站卡住。
-3. 阻塞调用要用 `await asyncio.to_thread(fn, ...)`（IO 型）或丢进进程池（CPU 型）。
-4. 超时与取消是常态：客户端断开、上游超时都应该释放资源。
+---
 
-```python
-# 超时：超时后协程被取消，内部的 finally/async with 仍会执行
-try:
-    async with asyncio.timeout(3):
-        data = await fetch("slow", 5)
-except TimeoutError:
-    print("超时，已取消")
+## 五、常见坑速查
 
-# Python 3.11+ 的结构化并发：任一子任务失败，其余一起取消
-async with asyncio.TaskGroup() as tg:
-    t1 = tg.create_task(fetch("a", 1))
-    t2 = tg.create_task(fetch("b", 2))
-# 退出 with 时两个任务都已完成
-print(t1.result(), t2.result())
-```
+| 现象 | 原因 | 一步解决 |
+| --- | --- | --- |
+| 线上 Nginx 反代 SSE 接口，客户端死等 10 秒后一次性吐出全部文本 | Nginx 默认开启 `proxy_buffering on` 攒够 4KB 才下发 | 响应头加 `X-Accel-Buffering: no`，且 Nginx location 配 `proxy_buffering off;` |
+| 异步 SQLAlchemy 报 `MissingGreenlet` | 异步模式下触发了同步隐式懒加载关联属性 | 显式用 `select(...).options(selectinload(...))` 预加载 |
+| 每次请求里写 `async with httpx.AsyncClient()` 吞吐上不去 | 每次建新客户端反复做 TCP/TLS 握手 | 在 `lifespan` 启动期创建全局共享 `AsyncClient`，停机期 `aclose()` |
 
-> **前端对照**：`await` 很像 JS 的 `await`，但 JS 只有一个调用栈 + 微任务队列；Python 的协程可以由多个 worker 进程各跑一个事件循环。另外 Python 的 `async with` 对应的是「异步上下文管理器」，常用于连接/会话/锁。
+---
 
-## 2. FastAPI 最小应用
+## 六、本章验收清单与巩固改造练习
 
-```bash
-pip install "fastapi[standard]" uvicorn
-# 或：uv add fastapi uvicorn
-```
+### 过关验收清单
+- [ ] 启动 `async_tickets_api`，通过 `/docs` 与 `curl -N` 测通鉴权创建与 SSE 逐帧流式输出。
+- [ ] 亲手跑完 5 并发压测实验，亲眼看到 `/demo/blocking` 耗时 5 秒 vs `/demo/nonblocking` 耗时 1 秒。
+- [ ] 运行 `uv run pytest tests/test_async_api.py` 绿灯通过。
 
-```python
-# app/main.py
-from fastapi import FastAPI
-from pydantic import BaseModel, Field
+### 动手巩固改造
+1. **用 `asyncio.TaskGroup` 写聚合查询端点**：新增 `GET /api/dashboard`，内部用 `TaskGroup` 并行执行 3 个 `asyncio.sleep(0.2)` 模拟外部微服务调用，并在 `asyncio.timeout(0.5)` 保护下汇总返回，验证总耗时 `~0.2s` 而非 `0.6s`。
 
-app = FastAPI(title="Task API", version="1.0.0")
+---
 
-class TaskCreate(BaseModel):
-    title: str = Field(min_length=1, max_length=120)
-    priority: int = Field(default=3, ge=1, le=5)
-
-class Task(TaskCreate):
-    id: int
-
-@app.get("/api/tasks/{task_id}", response_model=Task)
-async def get_task(task_id: int) -> Task:
-    return Task(id=task_id, title="demo", priority=3)
-
-@app.post("/api/tasks", response_model=Task, status_code=201)
-async def create_task(req: TaskCreate) -> Task:
-    return Task(id=1, **req.model_dump())
-```
-
-运行 `uvicorn app.main:app --reload`，打开 `/docs` 就有可交互文档。这是 FastAPI 最大的体感差异：**类型标注就是接口契约**，不用再手写一遍 Swagger。
-
-**`async def` 还是 `def`？**
-
-| 端点实现 | FastAPI 行为 |
-| :-- | :-- |
-| `async def` | 直接在事件循环里执行，内部只能 `await` 异步库 |
-| `def` | 自动丢到线程池执行，可以安全调用同步库，但会占线程 |
-
-判断标准：**链路里有一个阻塞调用，就用 `def` 或整体改异步库**；全异步链路才用 `async def`。最危险的是「`async def` 里调 `requests.get()`」——看起来异步，实际把事件循环锁死。
-
-## 3. 依赖注入：把 session、当前用户抽出来
-
-```python
-# app/deps.py
-from collections.abc import AsyncIterator
-from sqlalchemy.ext.asyncio import AsyncSession
-from fastapi import Depends, Header, HTTPException
-
-async def get_db() -> AsyncIterator[AsyncSession]:
-    async with SessionLocal() as session:
-        yield session          # 请求结束自动关闭
-
-async def current_user(authorization: str = Header(default="")) -> str:
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="请先登录")
-    return authorization.removeprefix("Bearer ")
-
-# routers/tasks.py
-@router.get("/tasks", response_model=list[Task])
-async def list_tasks(
-    done: bool | None = None,
-    db: AsyncSession = Depends(get_db),
-    user: str = Depends(current_user),
-) -> list[Task]:
-    ...
-```
-
-`yield` 依赖在请求结束时执行清理，适合数据库会话、临时文件、锁。**不要在依赖外长期持有 session**：异步 session 不是线程安全的，也不适合跨请求复用。
-
-## 4. 异步数据库：SQLAlchemy 2.x
-
-```python
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-
-class Base(DeclarativeBase): ...
-
-class TaskRow(Base):
-    __tablename__ = "task"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    title: Mapped[str] = mapped_column(index=True)
-    done: Mapped[bool] = mapped_column(default=False)
-
-engine = create_async_engine(
-    "mysql+aiomysql://user:pass@127.0.0.1:3306/demo",
-    pool_size=10, max_overflow=20, pool_pre_ping=True,
-)
-SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
-
-async def create_task(db: AsyncSession, req: TaskCreate) -> TaskRow:
-    row = TaskRow(title=req.title)
-    db.add(row)
-    await db.commit()
-    await db.refresh(row)
-    return row
-```
-
-如果你用的是同步驱动（`pymysql` / `mysqlclient`），端点要么写成 `def`，要么用 `to_thread` 包一层——**别在 `async def` 里直接调同步驱动**。
-
-## 5. SSE 流式：AI 应用的基本功
-
-```python
-import asyncio, json
-from fastapi.responses import StreamingResponse
-
-async def token_stream(prompt: str):
-    for ch in ["你", "好", "，", "世", "界"]:
-        await asyncio.sleep(0.1)
-        yield f"data: {json.dumps({'delta': ch}, ensure_ascii=False)}\n\n"
-    yield "data: [DONE]\n\n"
-
-@router.post("/chat/stream")
-async def chat_stream(req: ChatReq) -> StreamingResponse:
-    return StreamingResponse(
-        token_stream(req.prompt),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",   # 让 nginx 不要缓冲
-        },
-    )
-```
-
-三个必须处理的点：
-
-1. 客户端断开时，`StreamingResponse` 会取消生成器——把上游请求放在 `try/finally` 里关闭。
-2. 反代必须关闭缓冲（nginx `proxy_buffering off`，或上面的 `X-Accel-Buffering`），否则用户看到的是「等 10 秒然后一次性出现」。
-3. 每帧格式固定 `data: ...\n\n`；错误也要推一帧 `event: error`，而不是直接断流让前端猜。
-
-## 6. 应用生命周期与统一错误
-
-```python
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    app.state.http = httpx.AsyncClient(timeout=10)
-    yield
-    await app.state.http.aclose()
-
-app = FastAPI(lifespan=lifespan)
-
-@app.exception_handler(ValueError)
-async def on_value_error(_: Request, e: ValueError) -> JSONResponse:
-    return JSONResponse(status_code=400, content={"error": str(e)})
-```
-
-`lifespan` 取代了旧的 `@app.on_event("startup")`，用来建连接池、加载配置、启动后台任务；退出时务必关闭，避免热重载泄漏连接。
-
-## 7. 测试：不启服务器也能测
-
-```python
-# tests/test_tasks.py
-import pytest
-from httpx import ASGITransport, AsyncClient
-from app.main import app
-
-@pytest.mark.asyncio
-async def test_create_rejects_blank_title():
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-        res = await ac.post("/api/tasks", json={"title": ""})
-    assert res.status_code == 422
-```
-
-依赖安装：`pip install pytest pytest-asyncio httpx`。数据库依赖用 `app.dependency_overrides[get_db]` 换成测试 session；不要连生产库。
-
-## 8. 部署与排障
-
-```bash
-# 生产：多进程（每个进程一个事件循环），进程数 ≈ CPU 核数
-uvicorn app.main:app --host 127.0.0.1 --port 8002 --workers 2
-```
-
-| 现象 | 常见原因 | 处理 |
-| :-- | :-- | :-- |
-| 全站偶发卡顿 | `async def` 里调了同步库 | 改异步库或 `to_thread` |
-| SSE 一次性输出 | nginx 缓冲 | `proxy_buffering off` |
-| 连接数暴涨 | session 未关闭 | 用 `yield` 依赖 / `async with` |
-| 400/500 混在一起 | 没统一异常处理 | 业务异常用 `HTTPException`，兜底 handler 只回通用文案 |
-| CPU 打满 | 在事件循环里做计算 | 进程池 / 任务队列，不要阻塞 loop |
-| 请求取消后仍在跑 | 没处理 `CancelledError` | `try/finally` 关上游、释放连接 |
-
-## 小结
-
-- asyncio 的价值是**在单线程里等待 IO**，前提是整条链路都不阻塞；
-- FastAPI 把「类型 → 校验 → 文档 → 序列化」合成一步，`async def` 与 `def` 的选择取决于链路里有没有阻塞调用；
-- 依赖注入管资源生命周期，`yield` 依赖是数据库会话的标准写法；
-- SSE 是 AI 流式应用的基础，反代缓冲与取消传播是上线必查项；
-- Django 适合「后台 + 表单 + 权限」的传统站点，FastAPI 适合「API + 流式 + 高并发 IO」的服务，两者不冲突，可以同仓共存。
-
-## 练习
-
-1. 把第 2 节的 `create_task` 改成真实落库，并加一个「同标题任务不能重复」的约束（返回 409）。
-2. 写一个 `GET /api/tasks/stream`，用 SSE 每 200ms 推送一条任务变更，客户端断开后停止推送。
-3. 用 `asyncio.gather` 并发请求两个上游接口，任一超过 2s 就整体超时并返回 504。
-4. 给 `get_db` 依赖加事务：请求成功提交，异常回滚。提示：`yield` 前后 try/except。
-5. 用 `pytest` + `httpx.AsyncClient` 测 401、422、201 三个分支，要求不启动 uvicorn。
-6. 解释为什么 `async def` 里调 `time.sleep(1)` 会拖慢其他请求，并用两个并发请求实测前后耗时。
+> **第四篇结语**：到这里，你已经具备现代 Python 全栈与异步 Web 交付的完整工程实力！
+>
+> 最后冲刺 **第五篇（第 17–19 章）+ 速查附录**：深入 CPython 对象内存、元编程、GIL 与火焰图性能调优，搭建生产级 Python AI 大模型异步检索引擎，并完成全书终局毕业总装与脱手独立挑战！先进入 [第 17 章 · Python 底层精通：CPython 内存、元编程、GIL 与火焰图](/blog/posts/python-roadmap-17-internals-gil-performance/)。
