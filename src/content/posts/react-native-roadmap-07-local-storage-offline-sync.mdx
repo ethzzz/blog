@@ -1,7 +1,7 @@
 ---
 title: '第 07 章 · 本地存储与离线优先架构：MMKV、SecureStore 与 SQLite'
 published: 2026-12-31T15:00:00+08:00
-updated: 2026-12-31
+updated: 2027-01-01
 description: '第二篇离线存储章：建立 MMKV、SecureStore 与 SQLite 三层存储选型矩阵，跨过 Expo Go 到 Development Build 的关键分水岭，亲手实现「Token 加密存 + 草稿秒恢复 + SQLite 断网写队列与 LWW 冲突合并同步引擎」。'
 tags: [React Native, MMKV, SQLite, SecureStore, 离线优先, 同步引擎]
 category: React Native学习路线
@@ -74,8 +74,8 @@ npx expo run:ios
 
 ```bash
 npx expo install expo-sqlite expo-secure-store
-# 若已切换 Development Build，再补装 MMKV：
-# npx expo install react-native-mmkv
+# 若已切换 Development Build，再补装 MMKV v4（需配合 react-native-nitro-modules）：
+# npx expo install react-native-mmkv react-native-nitro-modules
 ```
 
 ### 2. 第一层：硬件级加密存取 Token `src/storage/secureTokens.ts`
@@ -120,16 +120,19 @@ export async function clearSecureTokens(): Promise<void> {
 import type { StateStorage } from "zustand/middleware";
 
 /**
- * 生产环境（Development Build）接入真实 react-native-mmkv 的标准写法：
+ * 生产环境（Development Build）接入真实 react-native-mmkv v4（Nitro Modules）的标准写法：
  *
- *   import { MMKV } from "react-native-mmkv";
- *   const mmkv = new MMKV({ id: "pocketlog-kv" });
+ *   import { createMMKV } from "react-native-mmkv";
+ *   const mmkv = createMMKV({ id: "pocketlog-kv" });
  *   export const kvStorage: StateStorage = {
  *     getItem: (name) => mmkv.getString(name) ?? null,
  *     setItem: (name, value) => mmkv.set(name, value),
- *     removeItem: (name) => mmkv.delete(name),
+ *     removeItem: (name) => {
+ *       mmkv.remove(name);
+ *     },
  *   };
  *
+ * （注：如果你维护的是旧版 MMKV v3 工程，对应 API 为 new MMKV(...) 与 mmkv.delete(name)。）
  * 下面附带 SQLite KV 兜底实现，保证你在 Expo Go 阶段也能零报错真机持久化草稿与主题！
  */
 import * as SQLite from "expo-sqlite";

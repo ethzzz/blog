@@ -1,7 +1,7 @@
 ---
 title: '第 11 章 · 深度剖析新架构：Hermes、JSI、Fabric、TurboModules 与 Bridgeless'
 published: 2026-12-31T19:00:00+08:00
-updated: 2026-12-31
+updated: 2027-01-01
 description: '第四篇底层精通开篇：从旧 Bridge 异步序列化瓶颈出发，逐层拆解 Hermes 字节码、JSI 零拷贝调用、Fabric 三棵树与同步测量、TurboModules + Codegen 强类型契约，并配「首帧零闪烁智能气泡」与 Spec 契约实战。'
 tags: [React Native, 新架构, Hermes, JSI, Fabric, TurboModules, Codegen]
 category: React Native学习路线
@@ -41,7 +41,7 @@ draft: false
 
 ## 二、新架构五大支柱：一张全貌图彻底看穿黑盒
 
-从 React Native 0.76 起默认全面启用的 **新架构（New Architecture / Bridgeless）**，用一套统一的 C++ 底座彻底拆掉了那条 JSON 大桥：
+从 React Native 0.76 起默认全面启用、并在 **Expo SDK 55（RN 0.83+）成为唯一强制运行时** 的 **新架构（New Architecture / Bridgeless）**，用一套统一的 C++ 底座彻底拆掉了那条 JSON 大桥：
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -72,7 +72,7 @@ draft: false
 ### 2. JSI（JavaScript Interface）：拆掉 Bridge 的核心钥匙
 JSI 是一层轻量 C++ 接口，让 C++ 代码可以直接把原生对象封装成 **`jsi::HostObject`** 注入到 JS 全局作用域中：
 - JS 调用 `mmkv.getString("theme")` 时，**没有 JSON 序列化，没有消息队列，直接顺着 C++ 指针同步执行底层原生函数并立刻拿到返回值！**
-- 这就是为什么第 07 章的 **MMKV** 能比 `AsyncStorage` 快 20 倍、第 09 章的 **Reanimated** 能把动画无缝搬上 UI 线程——它们的底层全都是 **JSI**！
+- 这就是为什么第 07 章的 **MMKV v4**（底层升级为基于 JSI 的 **Nitro Modules**）能比 `AsyncStorage` 快 20 倍、第 09 章的 **Reanimated v4**（`react-native-worklets`）能把动画无缝搬上 UI 线程——它们的底层全都是 **JSI**！
 
 ### 3. Fabric 新渲染器与「三棵树」流水线
 Fabric 把原本在 iOS（ObjC）和 Android（Java）各自写了一遍的渲染调度逻辑，**统一收拢到 C++ 层**，形成清晰的三棵树演进：
@@ -92,7 +92,7 @@ Fabric 把原本在 iOS（ObjC）和 Android（Java）各自写了一遍的渲�
 - **Codegen 编译期强类型契约**：开发者先用 TypeScript 写好一份原生模块接口定义（`Native*.ts`），构建期 Codegen 自动生成对应的 C++ / ObjC++ / Java 强类型接口，彻底消灭旧版“JS 传了 number、Android 期望 String，上线才闪退”的低级灾难。
 
 ### 5. Bridgeless Mode（无桥模式）
-过去即使开了 Fabric 和 TurboModules，运行时底层仍留着一层老 Bridge 兜底错误处理和定时回调；在 RN 0.76+ 的 **Bridgeless** 下，老 Bridge 从进程中彻底退役，整套启动链路、事件派发与错误上报全部直走新架构 C++ 引擎。
+过去即使开了 Fabric 和 TurboModules，运行时底层仍留着一层老 Bridge 兜底错误处理和定时回调；在 RN 0.76+ 的 **Bridgeless** 下老 Bridge 默认退居幕后，到 **Expo SDK 55（RN 0.83+）** 更已彻底移除旧架构代码，整套启动链路、事件派发与错误上报全部直走新架构 C++ 引擎。
 
 ---
 

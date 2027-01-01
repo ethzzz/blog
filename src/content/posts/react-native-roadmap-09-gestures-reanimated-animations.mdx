@@ -1,7 +1,7 @@
 ---
 title: '第 09 章 · 手势系统与 UI 线程动画：Reanimated 与 Gesture Handler'
 published: 2026-12-31T17:00:00+08:00
-updated: 2026-12-31
+updated: 2027-01-01
 description: '第三篇开篇：彻底讲清双线程帧率模型与 Reanimated Worklet 为何能让手势稳跑 60/120fps，攻克横向左滑与纵向滚动的手势冲突，亲手实现移动端三大王牌交互「列表左滑归档 + 三档吸附底部抽屉 + 下拉放大头图」。'
 tags: [React Native, Reanimated, Gesture Handler, 动画, 手势, 60fps]
 category: React Native学习路线
@@ -11,7 +11,7 @@ draft: false
 > **教材学习卡 · 第三篇：原生级交互体验与跨端精雕（1/2）**
 > - **先修要求**：已完成第二篇（[第 05–08 章](/blog/posts/react-native-roadmap-08-device-hardware-permissions/)），理解 React 组件生命周期与基础样式 `transform`。
 > - **预计学时**：2.5–3 小时（强烈建议在真机上用手指亲自拖一拖左滑和底部抽屉）。
-> - **本章目标**：① 彻底理解为什么 JS 线程繁忙会导致传统动画掉帧，而 **Reanimated Worklet** 能稳跑 60/120fps；② 掌握 `useSharedValue`、`useAnimatedStyle`、`withSpring`/`withTiming`、`interpolate` 与 `runOnJS`；③ 掌握 `react-native-gesture-handler` 的手势组合与**横向/纵向冲突仲裁**；④ 亲手实现三大高频原生级手势交互。
+> - **本章目标**：① 彻底理解为什么 JS 线程繁忙会导致传统动画掉帧，而 **Reanimated v4 Worklet** 能稳跑 60/120fps；② 掌握 `useSharedValue`、`useAnimatedStyle`、`withSpring`/`withTiming`、`interpolate` 与 `scheduleOnRN`；③ 掌握 `react-native-gesture-handler` 的手势组合与**横向/纵向冲突仲裁**；④ 亲手实现三大高频原生级手势交互。
 > - **本章功能例子与过关**：在真机跑通三大经典交互——**① 列表项左滑归档/删除（不干扰列表上下滑）；② 可跟手拖拽并按速度惯性吸附三档高度的底部抽屉（Bottom Sheet）；③ 下拉放大头图 + 吸顶导航栏渐变**。
 
 ---
@@ -41,14 +41,14 @@ draft: false
 | **`useSharedValue(init)`** | 同时被 JS 线程和 UI 线程共享的可变响应式值（`.value` 读写），**修改它绝不触发 React 重渲染** | 不要在 JSX 渲染体里直接写 `{offset.value}`（UI 线程改它不会驱动 React 文本重绘） |
 | **`useAnimatedStyle(() => ...)`** | 标记为 Worklet 的样式计算函数：自动追踪内部读到的 `SharedValue`，值一变立刻在 UI 线程算新样式 | 内部只改 GPU 友好的 `transform`、`opacity`、`backgroundColor` 等，尽量少高频改 `height`/`width` 触发全树重新排版 |
 | **`withSpring` / `withTiming`** | 弹簧物理动画（自然回弹，适合手势松手吸附）与缓动时间动画（适合显隐/渐变） | 交互回弹优先 `withSpring`（把松手初速度 `velocity` 传进去，手感瞬间原生化！） |
-| **`runOnJS(fn)(args)`** | Worklet 跑在 UI 线程，不能直接调 React 的 `setState` 或 `Alert`——必须经 `runOnJS` 切回 JS 线程 | 只在手势结束（`onEnd`）等离散节点切回 JS，**绝不要在每帧 `onUpdate` 里调 `runOnJS(setState)`！** |
+| **`scheduleOnRN(fn, ...args)`**（来自 `react-native-worklets`） | Worklet 跑在 UI 线程，不能直接调 React 的 `setState` 或 `Alert`——必须经 `scheduleOnRN` 切回 JS 线程（替代 Reanimated v3 已废弃的 `runOnJS`） | `fn` 必须定义在 JS/组件作用域（不能在 Worklet 内部临时声明）；只在 `onEnd` 等离散节点切回 JS，**绝不要在每帧 `onUpdate` 里高频回调 `setState`！** |
 
 ---
 
 ## 二、安装与根部唯一必做配置
 
 ```bash
-npx expo install react-native-reanimated react-native-gesture-handler
+npx expo install react-native-reanimated react-native-worklets react-native-gesture-handler
 ```
 
 然后记住一条铁律：**全应用最外层（`app/_layout.tsx`）必须包一层 `<GestureHandlerRootView style={{ flex: 1 }}>`**，否则 Android 上所有手势（特别是 Modal 内部的手势）都会静默失效！
@@ -66,7 +66,7 @@ export default function RootLayout() {
 ```
 
 > [!TIP]
-> 在现代 Expo（SDK 52+）中，`babel-preset-expo` 已自动识别并接入 `react-native-reanimated/plugin`。如果你自定义了 `babel.config.js`，务必确认 `'react-native-reanimated/plugin'` 位于 `plugins` 数组的**最后一项**，改完后执行 `npx expo start --clear`。
+> **Reanimated v4 重要变更（Expo SDK 54–55）**：Worklet 运行时已从 `react-native-reanimated` 拆分为独立包 `react-native-worklets`。在现代 Expo 中，`babel-preset-expo` 会自动识别并接入 `react-native-worklets/plugin`；如果你自定义了 `babel.config.js`，务必确认 `'react-native-worklets/plugin'`（注意不再是旧版 v3 的 `'react-native-reanimated/plugin'`）位于 `plugins` 数组的**最后一项**，改完后执行 `npx expo start --clear`。
 
 ---
 
@@ -85,12 +85,12 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
   interpolate,
-  runOnJS,
   useAnimatedStyle,
   useSharedValue,
   withSpring,
   withTiming,
 } from "react-native-reanimated";
+import { scheduleOnRN } from "react-native-worklets";
 
 const ACTION_WIDTH = 88;
 const DELETE_THRESHOLD = -170;
@@ -137,7 +137,7 @@ export function SwipeableNoteRow({
         translateX.value = withTiming(-360, { duration: 180 });
         rowOpacity.value = withTiming(0, { duration: 180 });
         rowHeight.value = withTiming(0, { duration: 200 }, (finished) => {
-          if (finished) runOnJS(triggerArchive)();
+          if (finished) scheduleOnRN(triggerArchive);
         });
         return;
       }
@@ -182,7 +182,7 @@ export function SwipeableNoteRow({
           onPress={() => {
             rowOpacity.value = withTiming(0, { duration: 160 });
             rowHeight.value = withTiming(0, { duration: 180 }, (done) => {
-              if (done) runOnJS(triggerArchive)();
+              if (done) scheduleOnRN(triggerArchive);
             });
           }}
           style={styles.actionBtn}
@@ -276,11 +276,11 @@ import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
   Extrapolation,
   interpolate,
-  runOnJS,
   useAnimatedStyle,
   useSharedValue,
   withSpring,
 } from "react-native-reanimated";
+import { scheduleOnRN } from "react-native-worklets";
 
 type DraggableBottomSheetProps = {
   open: boolean;
@@ -345,7 +345,7 @@ export function DraggableBottomSheet({
       });
 
       if (nearest === SNAP_CLOSED) {
-        runOnJS(onClose)();
+        scheduleOnRN(onClose);
       }
     });
 
@@ -563,15 +563,15 @@ const styles = StyleSheet.create({
    - 点击按钮后立刻用手指上下狂拖 `DraggableBottomSheet` → **JS 线程已经完全冻死了，但抽屉依然以 60/120fps 死死粘着你的手指流畅滑动！** 一瞬间彻底悟透什么叫 UI 线程动画。
 2. **体验丢失 `.failOffsetY([-10, 10])` 的列表冲突**：
    - 临时把 `SwipeableNoteRow.tsx` 中的 `.activeOffsetX` 与 `.failOffsetY` 注释掉，放进 `FlatList` 里斜着向上滑 → 列表频繁被横向手势拦截卡住！加回这两行后立刻顺滑如原生。
-3. **验证忘记 `runOnJS` 的红屏提示**：
-   - 在 `onEnd` 里故意直接写 `onArchive(id)` 而不包 `runOnJS` → 亲眼看一次 `Tried to synchronously call a non-worklet function on the UI thread` 报错，以后再也不混 UI/JS 线程边界。
+3. **验证忘记 `scheduleOnRN` 的红屏提示**：
+   - 在 `onEnd` 里故意直接写 `onArchive(id)` 而不经 `scheduleOnRN` 调度 → 亲眼看一次 `Tried to synchronously call a non-worklet function on the UI thread` 报错，以后再也不混 UI/JS 线程边界（在维护旧版 Reanimated v3 代码库时，它对应的老 API 是 `runOnJS(fn)(args)`）。
 
 ---
 
 ## 七、本章验收清单与巩固改造练习
 
 ### 过关验收清单
-- [ ] 能向面试官清晰讲清 JS 线程与 UI 线程分离原理、Worklet、SharedValue 和 `runOnJS`。
+- [ ] 能向面试官清晰讲清 JS 线程与 UI 线程分离原理、Worklet、SharedValue 和 `scheduleOnRN`（以及它与旧版 `runOnJS` 的演进关系）。
 - [ ] 左滑归档行放在 `FlatList` 内时，纵向滚动零卡顿、横向左滑跟手、猛滑超阈值流畅收起行高并移除。
 - [ ] 底部抽屉支持半屏/全屏/关闭三档吸附，且对快速轻拨具备惯性响应，遮罩随高度实时渐变。
 - [ ] 个人页头图下拉弹性放大、上滑吸顶导航栏平滑渐显。

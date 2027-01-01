@@ -1,7 +1,7 @@
 ---
 title: '第 02 章 · 核心组件、Yoga Flexbox 与双端样式系统'
 published: 2026-12-31T10:00:00+08:00
-updated: 2026-12-31
+updated: 2027-01-01
 description: '第一篇核心布局章：彻底打破 6 个致命 Web CSS 惯性，吃透 Yoga Flexbox、SafeArea、设备像素密度与双端阴影差异，并动手实现「拾刻首页概览 + 双列灵感卡片 + 悬浮按钮 + 深浅色 Token 切换」。'
 tags: [React Native, Yoga, Flexbox, 样式系统, SafeArea, 暗黑模式]
 category: React Native学习路线
@@ -42,15 +42,16 @@ draft: false
 - 如果最外层 `<View>` 不写 `flex: 1`，它的高度只会紧紧包住当前子元素，底部悬浮按钮（`position: "absolute", bottom: 24`）就会飘到屏幕半空中；
 - 只有从根容器一层层传下 `flex: 1`，容器才会占满可用视口，里面的滚动容器（`ScrollView` / `FlatList`）才能拿到明确边界正常滚动。
 
-### 2. 告别旧版 `SafeAreaView`，统一用 `react-native-safe-area-context`
+### 2. 安全区进阶：从 `<SafeAreaView>` 升级到 `useSafeAreaInsets()`
 
-手机屏幕顶部有刘海、灵动岛、打孔摄像头，底部有 iOS Home Indicator 横条或 Android 三键导航栏。React Native 内置的 `SafeAreaView` **只对 iOS 生效，Android 上经常直接失效**。行业标准做法是安装社区官方库：
+手机屏幕顶部有刘海、灵动岛、打孔摄像头，底部有 iOS Home Indicator 横条或 Android Edge-to-Edge 手势导航栏。React Native 0.81+ 已正式废弃内置 `SafeAreaView`，第 01 章我们已安装了社区标准库 `react-native-safe-area-context`：
 
 ```bash
+# 若第 01 章已装过可跳过
 npx expo install react-native-safe-area-context
 ```
 
-在 `App.tsx` 最外层套上 `<SafeAreaProvider>`，页面内用 `useSafeAreaInsets()` 拿到精确的 `{ top, bottom, left, right }` 像素值——想让顶部渐变背景延伸到状态栏后面、同时文字不被遮挡，或者让底部悬浮按钮恰好停在手势条上方 `16dp`，用 `insets.top` 和 `insets.bottom` 精准控制最干净。
+在简单单页里套一层 `react-native-safe-area-context` 的 `<SafeAreaView>` 就够用；但做真实 App 首页时（比如想让顶部渐变色延伸到状态栏后面、同时文字不被遮挡，或者让右下角悬浮按钮恰好停在手势条上方 `16dp`），更优雅的做法是在根部套 `<SafeAreaProvider>`，在页面内用 **`useSafeAreaInsets()`** 直接拿到精确的 `{ top, bottom, left, right }` 像素值按需注入！
 
 ### 3. `<Image>` 的第一铁律：网络图不写宽高 = 直接隐形
 
@@ -87,7 +88,7 @@ npx expo install react-native-safe-area-context
 
 这一章我们把第 01 章的单张打卡卡片升级成一个**真正像上架 App 的完整首页**，把刚学的 Yoga 布局、安全区、网络图、双列网格宽度计算、双端阴影与深浅色 Token 全部焊进肌肉记忆里。
 
-### 1. 先安装安全区库
+### 1. 确认已安装安全区库（第 01 章已装过可跳过）
 
 ```bash
 npx expo install react-native-safe-area-context

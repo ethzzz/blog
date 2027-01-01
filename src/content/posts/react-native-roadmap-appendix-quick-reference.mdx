@@ -1,7 +1,7 @@
 ---
 title: '附录 · React Native 全书速查手册与高频排雷清单'
 published: 2026-12-31T23:55:00+08:00
-updated: 2026-12-31
+updated: 2027-01-01
 description: '全书案头速查手册：收录 Web vs RN 终极对照表、Yoga Flexbox 与样式属性速查、Expo/EAS/ADB/Maestro 高频命令、Metro/CocoaPods/Gradle/新架构排雷 TOP 25 与移动端面试题索引。'
 tags: [React Native, 速查手册, 排雷清单, 面试索引, Expo]
 category: React Native学习路线
@@ -17,6 +17,7 @@ draft: false
 | 场景 | Web / React | React Native（新架构 + Expo） | 精读章节 |
 | --- | --- | --- | :-: |
 | 块容器 / 文本 | `<div>` / `<span>` / `<p>` | `<View>` / `<Text>`（文字必包 `<Text>`） | [第 01 章](/blog/posts/react-native-roadmap-01-env-and-first-screen/) |
+| 安全区避让 | `env(safe-area-inset-*)` | **`react-native-safe-area-context`**（RN 0.81+ 已废弃内置 `SafeAreaView`） | [第 01](/blog/posts/react-native-roadmap-01-env-and-first-screen/)、[02 章](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/) |
 | 按钮交互 | `<button onClick>` + `:active` | `<Pressable onPress style={({ pressed }) => ...}>` + `hitSlop` | [第 03 章](/blog/posts/react-native-roadmap-03-touch-forms-keyboard/) |
 | 默认 Flex 主轴 | `flex-direction: row` | **`flexDirection: "column"`** | [第 02 章](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/) |
 | 样式继承 | CSS 级联向下继承 | **无继承**（仅 `<Text>` 嵌套 `<Text>` 例外） | [第 02 章](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/) |
@@ -25,8 +26,8 @@ draft: false
 | 图片加载 | `<img>` | `<Image>`（网络图必写宽高） / 生产首选 **`expo-image`** | [第 02](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/)、[13 章](/blog/posts/react-native-roadmap-13-performance-memory-startup/) |
 | 长列表 | 虚拟滚动库 | `FlatList` / `SectionList` / **`FlashList`**（禁止嵌在 `ScrollView` 内） | [第 04 章](/blog/posts/react-native-roadmap-04-lists-flatlist-flashlist/) |
 | 路由与页面栈 | React Router / Next.js（切换卸载） | **Expo Router**（压栈不卸载，用 `useFocusEffect`） | [第 05 章](/blog/posts/react-native-roadmap-05-navigation-expo-router-deeplink/) |
-| 本地持久化 | `localStorage` / `IndexedDB` | **SecureStore**（Token）+ **MMKV**（热配置）+ **SQLite**（业务/队列） | [第 07 章](/blog/posts/react-native-roadmap-07-local-storage-offline-sync/) |
-| 流畅手势动画 | CSS Transition / WAAPI | **Reanimated**（UI 线程 Worklet）+ **Gesture Handler** | [第 09 章](/blog/posts/react-native-roadmap-09-gestures-reanimated-animations/) |
+| 本地持久化 | `localStorage` / `IndexedDB` | **SecureStore**（Token）+ **MMKV v4**（`createMMKV` 热配置）+ **SQLite**（业务/队列） | [第 07 章](/blog/posts/react-native-roadmap-07-local-storage-offline-sync/) |
+| 流畅手势动画 | CSS Transition / WAAPI | **Reanimated v4 + `react-native-worklets`**（UI 线程 Worklet）+ **Gesture Handler** | [第 09 章](/blog/posts/react-native-roadmap-09-gestures-reanimated-animations/) |
 | 平台分支 | UA 判断 / 媒体查询 | `Platform.select` / **`.ios.tsx` & `.android.tsx`** / `useWindowDimensions` | [第 10 章](/blog/posts/react-native-roadmap-10-platform-adaptive-a11y-i18n/) |
 
 ---
@@ -120,7 +121,7 @@ eas update:rollback --branch production              # 一键秒级回滚 OTA
 | 9 | Android 上 `elevation` 阴影无效或出现怪异灰框 | 容器没有非透明 `backgroundColor` | 给带 `elevation` 的 `<View>` 设明确实色背景 |
 | 10 | FlashList 滑动时第 18 行自动复用了第 1 行的展开态/旧图片 | 单元格复用池未重置局部状态或旧图 | 展开态提至父级 `Set`；`expo-image` 必传 `recyclingKey={item.id}` |
 | 11 | Android 上所有 Gesture Handler 手势无反应 | 根部漏包 `<GestureHandlerRootView style={{ flex: 1 }}>` | 在 `app/_layout.tsx` 最外层包裹（Modal 内亦需注意） |
-| 12 | `Tried to synchronously call a non-worklet function on the UI thread` | 在 Reanimated Worklet 回调里直接调用了 JS 的 `setState` 或普通函数 | 改用 `runOnJS(fn)(args)` 切回 JS 线程 |
+| 12 | `Tried to synchronously call a non-worklet function on the UI thread` | 在 Reanimated Worklet 回调里直接调用了 JS 的 `setState` 或普通函数 | 改用 `react-native-worklets` 的 `scheduleOnRN(fn, ...args)` 切回 JS 线程（旧版 v3 写法为 `runOnJS(fn)(args)`） |
 | 13 | 列表项横向左滑时把 `FlatList` 上下滑卡死 | 横向 `Gesture.Pan()` 未让权给纵向滚动 | 加 `.activeOffsetX([-14, 14]).failOffsetY([-10, 10])` |
 
 ### C. 网络、存储与硬件权限层（14–18）
@@ -135,7 +136,7 @@ eas update:rollback --branch production              # 一键秒级回滚 OTA
 ### D. Metro、原生编译（CocoaPods / Gradle）与上架层（19–25）
 | # | 报错现象 | 根因 | 一步解法 |
 | :-: | --- | --- | --- |
-| 19 | `TurboModuleRegistry.getEnforcing(...) could not be found` | 在 **Expo Go** 中调用了未内置的第三方原生库（如 MMKV） | 切换至 Development Build（`npx expo install expo-dev-client` + 重编） |
+| 19 | `TurboModuleRegistry.getEnforcing(...) could not be found` | 在 **Expo Go** 中调用了未内置的第三方原生库（如 MMKV v4 / Nitro Modules） | 补装 `react-native-nitro-modules`（MMKV v4 必需）并切换至 Development Build（`npx expo install expo-dev-client` + 重编） |
 | 20 | 改了 `babel.config.js` 或刚装包报 `Unable to resolve module` | Metro 依赖缓存陈旧 | 执行 `npx expo start --clear`（或删 `node_modules` 重装） |
 | 21 | iOS `pod install` 失败或报 Ruby/Specs 冲突 | CocoaPods 缓存或版本陈旧 | `cd ios && pod repo update && pod install`；CNG 项目可直接 `npx expo prebuild --clean` |
 | 22 | Android Gradle 报 JDK 版本不兼容或 `Unsupported class file major version` | 本机 `JAVA_HOME` 指向了过老（JDK 8/11）或过新未支持的 JDK | 对齐官方推荐 **JDK 17**，执行 `cd android && ./gradlew --stop && ./gradlew clean` |

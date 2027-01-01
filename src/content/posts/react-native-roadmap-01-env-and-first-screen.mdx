@@ -1,7 +1,7 @@
 ---
 title: '第 01 章 · 环境搭建、运行链路与第一个移动端页面'
 published: 2026-12-31T09:00:00+08:00
-updated: 2026-12-31
+updated: 2027-01-01
 description: '第一篇开篇：5 分钟用 Expo Go 在自己手机上点亮第一个 React Native 页面，拆解 TSX → Metro → Hermes → Fabric 原生视图的完整运行链路，并通过「今日专注打卡卡片」与两个必踩红屏实验建立移动端开发第一直觉。'
 tags: [React Native, Expo, 入门, Metro, 学习路线]
 category: React Native学习路线
@@ -22,11 +22,12 @@ draft: false
 
 ### 1. 创建贯穿全书的 `pocket-log` 工程
 
-打开终端，选用 `blank-typescript` 模板创建干净的 TypeScript 工程（先不急着引入路由框架，让第 01–04 章聚焦 UI、表单和列表本身；第 05 章我们会平滑升级到 Expo Router）：
+打开终端，**务必带上 `--template blank-typescript`** 创建干净的 TypeScript 单页工程（Expo SDK 54/55 的默认模板直接生成带 `app/` 目录的 Expo Router 多页脚手架，没有根目录 `App.tsx`；我们先用单页模板让第 01–04 章聚焦 UI、表单和列表本身，第 05 章再亲手平滑升级到 Expo Router），并顺手安装安全区标准库 `react-native-safe-area-context`：
 
 ```bash
 npx create-expo-app@latest pocket-log --template blank-typescript
 cd pocket-log
+npx expo install react-native-safe-area-context
 npx expo start
 ```
 
@@ -53,19 +54,23 @@ pocket-log/
 └── tsconfig.json     # TypeScript 配置（继承 expo/tsconfig.base）
 ```
 
-打开 `app.json`，留意新架构配置：
+打开 `app.json`，留意项目核心配置字段：
 
-```json title="app.json（关键字段示意）"
+```json title="app.json（Expo SDK 55+ 现代配置示意）"
 {
   "expo": {
     "name": "pocket-log",
     "slug": "pocket-log",
     "version": "1.0.0",
-    "newArchEnabled": true,
     "orientation": "portrait"
   }
 }
 ```
+
+> [!NOTE]
+> **为什么模板里看不到或看到了 `newArchEnabled`？**
+> - 在 **Expo SDK 55（React Native 0.83+）** 中，旧架构（Legacy Architecture）已彻底移除，新架构强制默认开启，因此 `app.json` 里不再需要写 `"newArchEnabled": true`；
+> - 如果你本地安装的是 **Expo SDK 52–54**，生成的模板里仍会看到 `"newArchEnabled": true`（以及 Android 端的 `"edgeToEdgeEnabled": true`），保留默认即可，完全不影响后续学习。
 
 > [!TIP]
 > 为什么现在看不到 `ios/` 和 `android/` 目录？因为我们正借用 **Expo Go** 当“通用原生壳子”。当你第 07 章开始接入自定义原生模块、或第 15 章打生产包时，`npx expo prebuild` 会根据 `app.json` 自动生成完整标准的 Xcode 与 Android Gradle 工程——你随时掌控底层，不需要从第一天就手工维护两套原生模板。
@@ -121,7 +126,7 @@ pocket-log/
 与其写一个 5 分钟就忘的 `Hello World`，我们来给贯穿项目 **「拾刻 PocketLog」** 写出第一个真正可用的业务组件 —— **今日专注打卡卡片**。
 
 这个小功能麻雀虽小，但一口气带你摸透 5 个最常用的移动端原语：
-1. `SafeAreaView` 与 `StatusBar`：让界面乖乖待在手机顶部状态栏下方，不被时间/电池栏遮住；
+1. `SafeAreaProvider`、`SafeAreaView`（来自 `react-native-safe-area-context`）与 `StatusBar`：让界面在 iOS 和 Android 双端都乖乖待在状态栏与底部手势条之间，不被时间、灵动岛或导航栏遮住；
 2. `<View>` 卡片分层与胶囊标签；
 3. `<Text>` 多层级排版与动态文案；
 4. `<Pressable>` 函数式按压反馈样式（替代 Web 的 CSS `:active`）；
@@ -388,23 +393,26 @@ const styles = StyleSheet.create({
 
 ### 2. 在入口 `App.tsx` 中挂载并运行
 
-替换项目根目录的 `App.tsx`：
+确认你已在第 1 步执行过 `npx expo install react-native-safe-area-context`（如未执行可现在补装），然后替换项目根目录的 `App.tsx`：
 
 ```tsx title="App.tsx"
 import { StatusBar } from "expo-status-bar";
-import { SafeAreaView, StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, View } from "react-native";
+import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { DailyCheckInCard } from "./src/components/DailyCheckInCard";
 
 export default function App() {
   return (
-    <SafeAreaView style={styles.screen}>
-      <StatusBar style="dark" />
-      <View style={styles.container}>
-        <Text style={styles.brand}>拾刻 PocketLog</Text>
-        <Text style={styles.subtitle}>每天记下一点灵光，累积看得见的成长</Text>
-        <DailyCheckInCard />
-      </View>
-    </SafeAreaView>
+    <SafeAreaProvider>
+      <SafeAreaView style={styles.screen} edges={["top", "bottom"]}>
+        <StatusBar style="dark" />
+        <View style={styles.container}>
+          <Text style={styles.brand}>拾刻 PocketLog</Text>
+          <Text style={styles.subtitle}>每天记下一点灵光，累积看得见的成长</Text>
+          <DailyCheckInCard />
+        </View>
+      </SafeAreaView>
+    </SafeAreaProvider>
   );
 }
 
@@ -438,7 +446,8 @@ const styles = StyleSheet.create({
 3. 再次点击按钮，iPhone 会弹出原生毛玻璃 Alert，Android 会弹出 Material 对话框——**这就是真正调用原生组件的手感**。
 
 > [!NOTE]
-> 你可能注意到 Android 真机上 `react-native` 自带的 `SafeAreaView` 顶部留白有时不够精准（它只对 iOS 生效）。第 02 章我们会立刻升级为社区标准 `react-native-safe-area-context`，一次性解决双端刘海屏、状态栏与底部手势条适配。
+> **为什么不从 `"react-native"` 直接导入 `SafeAreaView`？**
+> React Native 内置的 `SafeAreaView` 历史上只对 iOS 生效，在 Android Edge-to-Edge 全面屏下直接失效，因此自 **React Native 0.81（Expo SDK 54+）起已被官方正式标记为 `@deprecated`**（编辑器会直接划线提示 `Use react-native-safe-area-context instead.`）。我们从第 01 章起就直接采用官方标准库 `react-native-safe-area-context`（且已在 Expo Go 中原生内置，无需额外编原生包）；第 02 章还会进一步用它的 `useSafeAreaInsets()` 做精细到单边像素的沉浸式顶部与悬浮按钮避让。
 
 ---
 

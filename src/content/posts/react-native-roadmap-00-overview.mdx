@@ -1,7 +1,7 @@
 ---
 title: 'React Native 从入门到精通 · 全书导读、技术选型与环境配置'
 published: 2026-12-31T08:00:00+08:00
-updated: 2026-12-31
+updated: 2027-01-01
 description: '按 5 篇 16 章 + 附录严格顺排的 React Native 系统教材：以 Expo + 新架构（Hermes / JSI / Fabric / TurboModules）为主线，每章配套真实可跑的移动端功能例子，从零基础走到原生模块、性能调优与双端上架。'
 tags: [React Native, Expo, 跨端开发, 学习路线, 教材]
 category: React Native学习路线
@@ -31,9 +31,23 @@ draft: false
 
 很多几年前的旧文章会告诉你：「Expo 只能做玩具，正式项目必须用 Bare React Native CLI」。**这个认知早在 2024 年之后就彻底过时了。** React Native 官方文档现在明确推荐从框架（Expo）起步，核心原因有三点：
 
-1. **新架构已成默认基线**：从 React Native 0.76 起，由 **Hermes 引擎 + JSI + Fabric 新渲染器 + TurboModules + Bridgeless** 组成的新架构全面默认开启，彻底淘汰了过去异步 JSON 序列化的旧 Bridge 瓶颈。
+1. **新架构已成唯一基线**：React Native 0.76 起默认开启由 **Hermes 引擎 + JSI + Fabric 新渲染器 + TurboModules + Bridgeless** 组成的新架构；到 **Expo SDK 55（RN 0.83+）** 更已彻底移除旧 Bridge 架构，连 `app.json` 里的 `newArchEnabled` 开关也退出历史舞台。
 2. **Expo 早已不是“受限沙盒”**：借助 **CNG（Continuous Native Generation，`npx expo prebuild`）** 与 **Development Build（自定义开发客户端）**，你既可以享受零配置起步，也能随时安装任意带 C++/Swift/Kotlin 原生代码的第三方库，甚至直接编写自己的双端原生模块（本教材第 12 章就会亲手写一个）。
 3. **绝不把你困在黑盒里**：在第四、五篇（第 11、12、15 章），我们会专门打开 `ios/` 和 `android/` 原生工程，讲透 `Info.plist`、`AndroidManifest.xml`、CocoaPods、Gradle 签名与存量原生 App 混合接入（Brownfield）——**用 Expo 的高效率起步，但具备原生级工程掌控力**。
+
+### 全书实测版本基线（2026–2027 现代生态）
+
+如果你用 `npx create-expo-app@latest` 新建项目，本教材所有代码与配置均已对齐以下现代基线（遇到网上旧博客写法冲突时，以本表为准）：
+
+| 核心组件 / 库 | 本书对齐基线 | 相对老教程的关键变化（避坑重点） |
+| --- | --- | --- |
+| **Expo SDK & RN** | **Expo SDK 54–55 / RN 0.81–0.83 / React 19** | SDK 55 彻底移除旧架构（不再需要 `newArchEnabled`）；默认模板已切到 Expo Router `app/`，第 01–04 章建项目**必须带 `--template blank-typescript`** |
+| **运行环境** | **Node.js 22 LTS** + JDK 17（Android） | 依赖统一用 `npx expo install <pkg>` 自动锁定与当前 SDK 兼容的版本 |
+| **安全区适配** | **`react-native-safe-area-context`** | RN 0.81+ 已正式废弃内置 `SafeAreaView`（`@deprecated`），从第 01 章起直接用 `SafeAreaProvider` + `SafeAreaView` / `useSafeAreaInsets` |
+| **高性能长列表** | **`@shopify/flash-list` v2** | v2 专为新架构重写，不再需要手填 v1 的 `estimatedItemSize` |
+| **热键值存储** | **`react-native-mmkv` v4 + `react-native-nitro-modules`** | v4 改用工厂函数 `createMMKV()` 与 `.remove()`（替代 v3 的 `new MMKV()` 与 `.delete()`） |
+| **UI 线程手势动画** | **`react-native-reanimated` v4 + `react-native-worklets`** | Worklet 引擎独立拆包：Babel 插件改为 `react-native-worklets/plugin`，切回 JS 线程改用 `scheduleOnRN`（替代废弃的 `runOnJS`） |
+| **本地通知 & 原生模块** | **`expo-notifications` & `expo`（SDK 54–55）** | 冷启动通知改用同步 `getLastNotificationResponse()`；自定义原生模块直接从 `"expo"` 引入 `NativeModule` / `requireNativeModule` |
 
 ### 三种运行模式一图看懂（新手最容易混）
 

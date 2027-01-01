@@ -1,7 +1,7 @@
 ---
 title: '第 12 章 · 原生模块开发、自定义原生视图与混合栈（Brownfield）'
 published: 2026-12-31T20:00:00+08:00
-updated: 2026-12-31
+updated: 2027-01-01
 description: '第四篇原生桥接实战章：掌握何时必须下沉写原生代码，亲手用 Expo Modules API（纯 Swift + 纯 Kotlin）编写双端原生模块 PocketDeviceModule（同步查存储 + 精准触觉 + 省电模式事件推送），并拆解存量原生 App 嵌入 RN 的 Brownfield 混合栈架构。'
 tags: [React Native, 原生模块, Swift, Kotlin, Expo Modules, Brownfield]
 category: React Native学习路线
@@ -238,7 +238,7 @@ class PocketDeviceModule : Module() {
 ### 4. TypeScript 强类型导出与业务侧联调
 
 ```ts title="modules/pocket-device/index.ts"
-import { EventEmitter, requireNativeModule } from "expo-modules-core";
+import { NativeModule, requireNativeModule } from "expo";
 
 export type HapticLevel = "light" | "medium" | "heavy";
 
@@ -248,35 +248,39 @@ export type DeviceStorageSnapshot = {
   platform: "ios" | "android";
 };
 
-type PocketDeviceNativeModule = {
-  getDeviceStorageSync(): DeviceStorageSnapshot;
-  triggerHaptic(level: HapticLevel): void;
-  addListener(eventName: string): void;
-  removeListeners(count: number): void;
+type PocketDeviceEvents = {
+  onLowPowerModeChange: (event: { enabled: boolean }) => void;
 };
 
-const NativePocketDevice =
+// Expo SDK 52–55+ 标准写法：原生模块直接继承 NativeModule<Events>，天生自带强类型事件监听，无需再包旧版 new EventEmitter(...)
+declare class PocketDeviceNativeModule extends NativeModule<PocketDeviceEvents> {
+  getDeviceStorageSync(): DeviceStorageSnapshot;
+  triggerHaptic(level: HapticLevel): void;
+}
+
+export const PocketDeviceModule =
   requireNativeModule<PocketDeviceNativeModule>("PocketDevice");
 
-const emitter = new EventEmitter(NativePocketDevice as never);
-
 export function getDeviceStorageSync(): DeviceStorageSnapshot {
-  return NativePocketDevice.getDeviceStorageSync();
+  return PocketDeviceModule.getDeviceStorageSync();
 }
 
 export function triggerHaptic(level: HapticLevel): void {
-  NativePocketDevice.triggerHaptic(level);
+  PocketDeviceModule.triggerHaptic(level);
 }
 
 export function subscribeLowPowerMode(
   listener: (enabled: boolean) => void,
 ): { remove: () => void } {
-  return emitter.addListener(
+  return PocketDeviceModule.addListener(
     "onLowPowerModeChange",
-    (event: { enabled: boolean }) => listener(Boolean(event.enabled)),
+    (event) => listener(Boolean(event.enabled)),
   );
 }
 ```
+
+> [!TIP]
+> 在现代 Expo（SDK 52–55+）的 React 组件中，你甚至可以直接从 `"expo"` 引入 `useEvent(PocketDeviceModule, "onLowPowerModeChange")` 或 `useEventListener(...)` 声明式订阅原生事件，免去手写 `useEffect` 与 `sub.remove()` 清理样板代码！（旧教程里常见的 `import { EventEmitter } from "expo-modules-core"` 已逐步被 `expo` 主包的 `NativeModule` + `useEvent` 替代。）
 
 现在在「拾刻」的「我的 → 设备诊断」面板中调用它们：
 

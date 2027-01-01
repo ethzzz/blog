@@ -1,7 +1,7 @@
 ---
 title: '第 15 章 · 构建、热更新与双端上架全流程（Prebuild、EAS、OTA 与审核避坑）'
 published: 2026-12-31T23:00:00+08:00
-updated: 2026-12-31
+updated: 2027-01-01
 description: '第五篇交付发布章：掌握 CNG Prebuild 与三环境同机共存配置（app.config.ts）、iOS/Android 签名保命红线、EAS Build 与本地离线打包、OTA 热更新 runtimeVersion 与合规红线，以及双端提审避坑清单。'
 tags: [React Native, EAS Build, OTA热更新, App Store, Google Play, 上架发布]
 category: React Native学习路线
@@ -60,7 +60,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     slug: "pocket-log",
     version: "1.0.0",
     scheme: VARIANT === "production" ? "pocketlog" : `pocketlog-${VARIANT}`,
-    newArchEnabled: true,
+    // Expo SDK 55+ 已彻底移除旧架构，新架构强制默认开启，无需再配 newArchEnabled；SDK 52–54 可保留 newArchEnabled: true
     orientation: "default",
 
     // OTA 热更新保命字段：用 appVersion 或 fingerprint 锁死原生二进制兼容边界！

@@ -1,7 +1,7 @@
 ---
 title: '第 08 章 · 系统能力与硬件接口：权限闭环、相机相册、定位与本地推送'
 published: 2026-12-31T16:00:00+08:00
-updated: 2026-12-31
+updated: 2027-01-01
 description: '第二篇收官章：吃透双端动态权限三态机与永久拒绝跳转设置页闭环，配置合规隐私声明，亲手为拾刻接通「拍照/选图端侧压缩防 OOM + 一键逆地理编码定位标签 + 每日定时打卡推送直达路由」。'
 tags: [React Native, 权限管理, 相机相册, 定位, 本地通知, Expo]
 category: React Native学习路线
@@ -387,8 +387,12 @@ export function useNotificationRouter() {
       }
     };
 
-    // 1) App 被杀掉时点击通知冷启动唤醒
-    Notifications.getLastNotificationResponseAsync().then(handleResponse);
+    // 1) App 被杀掉时点击通知冷启动唤醒（SDK 54+ 已用同步 API 替代废弃的 getLastNotificationResponseAsync）
+    const lastResponse = Notifications.getLastNotificationResponse();
+    if (lastResponse) {
+      handleResponse(lastResponse);
+      Notifications.clearLastNotificationResponse();
+    }
 
     // 2) App 在前台或后台时点击通知横幅
     const sub = Notifications.addNotificationResponseReceivedListener(
