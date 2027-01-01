@@ -94,6 +94,7 @@ draft: false
 | `api/study/runs/:id/resume` | `POST` | M3 | HITL 审批恢复接口（`decision`、`edited_cards`、乐观锁 `version`、`idempotency_key`） |
 | `api/study/memories` | `GET` / `POST` / `DELETE` | M4 | 查看（含已覆盖历史）、手动添加或一键软遗忘学习者薄弱点/掌握状态与偏好记忆 |
 | `api/study/sessions` | `GET` / `DELETE` / `POST batch-delete` | M5 | 伴学多会话列表、完整多轮回放、级联删除与批量清理（含历史单轮无损迁回） |
+| `api/study/diagnostics` | `GET` | M6 | 当前账号只读 Trace 分步耗时、缓存命中与估算费用、Trajectory `pass^3` 与 5 项红蓝安全看板 |
 
 ### 3.2 统一 SSE 事件帧协议
 
@@ -124,7 +125,7 @@ draft: false
 | **M3** | LangGraph 1.3 状态图、SQLite Checkpoint 续跑与 HITL 跨端幂等写闪卡 | 15/15 服务端真实单测绿、重启进程后可续跑、并发连点审批不双写且 0 覆盖老闪卡 | [后端 03](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) · [前端 03](/blog/posts/study-copilot-fe-03-hitl-approval-and-local-sync/) |
 | **M4** | KV Cache 稳定前缀、Observation 遮蔽、零孤儿原子块压缩与长期记忆软覆盖 | 23/23 服务端真实单测绿、OpenAI/DeepSeek `cached_tokens` 计量、软覆盖审计链与记忆抽屉上线 | [后端 04](/blog/posts/study-copilot-be-04-context-governance-and-memory/) · [前端 04](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/) |
 | **M5** | 多会话线程管理、rAF 流式防抖与 Haolo Space 学习中心 `/learn` 无缝联动 | 27/27 服务端单测绿、ArchGuard 0 error、16ms 首帧反馈与 `/learn` 侧栏抽屉上线 | [后端 05](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/) · [前端 05](/blog/posts/study-copilot-fe-05-streaming-ux-and-learn-drawer/) |
-| **M6** | Trajectory 评测、Trace 成本诊断台与 5 项红蓝安全防护 | 5 条对抗用例代码层拦截、全链路复盘指标 | 规划中（M6 上线后补齐） |
+| **M6** | Trajectory `pass^3` 评测、Trace 成本诊断看板与 5 项红蓝安全护栏 | 32/32 服务端单测全绿、`Tool F1 / pass^3 100%`、5/5 红蓝对抗代码层拦截与只读诊断面板上线 | [后端 06](/blog/posts/study-copilot-be-06-eval-trace-and-guardrails/) · [前端 06](/blog/posts/study-copilot-fe-06-diagnostics-and-security-panel/) |
 
 ---
 

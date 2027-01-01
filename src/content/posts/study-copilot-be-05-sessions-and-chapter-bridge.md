@@ -8,7 +8,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：后端 04 KV Cache 前缀治理与长期记忆](/blog/posts/study-copilot-be-04-context-governance-and-memory/) · [并行前端篇：前端 05 多会话导出、rAF 流式防抖与学习中心抽屉](/blog/posts/study-copilot-fe-05-streaming-ux-and-learn-drawer/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [上一篇：后端 04 KV Cache 前缀治理与长期记忆](/blog/posts/study-copilot-be-04-context-governance-and-memory/) · [下一篇：后端 06 Trajectory 评测与 5 项红蓝安全护栏](/blog/posts/study-copilot-be-06-eval-trace-and-guardrails/) · [并行前端篇：前端 05 多会话导出、rAF 流式防抖与学习中心抽屉](/blog/posts/study-copilot-fe-05-streaming-ux-and-learn-drawer/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
 
 走到 M4 收官时，伴学导师的内核能力（混合检索、LangGraph 工具与 HITL 写闪卡、KV Cache 治理与长期记忆软覆盖）已经很扎实了，但在“每天真实使用”的工程体验上，后端仍留着两块明显的短板：
 
@@ -128,6 +128,7 @@ cd /root/ai-lab && .venv/bin/python -m unittest discover -s tests/study -v
 ## 路线导航
 
 - 上一篇（后端）：[后端 04 · M4 实战：KV Cache 稳定前缀治理、Observation 遮蔽、零孤儿原子块压缩与学习者长期记忆软覆盖](/blog/posts/study-copilot-be-04-context-governance-and-memory/)
+- 下一篇（后端）：[后端 06 · M6 收官实战：Trajectory pass^3 轨迹评测、Trace 成本引擎、5 项红蓝安全护栏与 M0–M6 全链路复盘](/blog/posts/study-copilot-be-06-eval-trace-and-guardrails/)
 - 并行前端篇：[前端 05 · M5 工作台与跨站联动：多会话侧栏导出、rAF 流式防抖与学习中心阅读器 AI 伴学抽屉](/blog/posts/study-copilot-fe-05-streaming-ux-and-learn-drawer/)
 - 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
 - 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)

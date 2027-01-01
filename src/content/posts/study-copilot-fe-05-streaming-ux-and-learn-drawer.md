@@ -8,7 +8,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：前端 04 长期记忆抽屉与缓存监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/) · [对应后端篇：后端 05 多会话线程与章节上下文尾部注入](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [上一篇：前端 04 长期记忆抽屉与缓存监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/) · [下一篇：前端 06 只读 Trace 成本看板与红蓝安全面板](/blog/posts/study-copilot-fe-06-diagnostics-and-security-panel/) · [对应后端篇：后端 05 多会话线程与章节上下文尾部注入](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
 
 Agent 产品做到中后期，决定用户是「打开尝鲜一次就关」还是「每天学习都顺手挂着」的，往往不再是又多接了几个模型，而是两件非常具体的前端体验细节：
 
@@ -134,6 +134,7 @@ if (res.type === 'opaqueredirect' || res.status === 401 || res.status === 302) {
 ## 路线导航
 
 - 上一篇（前端）：[前端 04 · M4 工作台：学习者长期记忆抽屉、冲突历史审计、延迟无感刷新与缓存命中监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/)
+- 下一篇（前端）：[前端 06 · M6 收官工作台：只读 Trace 成本看板、红蓝安全绿灯卡、抽屉互斥治理与全栈演进复盘](/blog/posts/study-copilot-fe-06-diagnostics-and-security-panel/)
 - 对应后端篇：[后端 05 · M5 实战：多会话线程与历史无损迁回、章节上下文零漂移尾部注入及指代补全](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/)
 - 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
 - 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
