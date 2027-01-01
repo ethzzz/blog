@@ -473,6 +473,9 @@ export function HomeLayoutDemo({ mode, onToggleMode }: HomeLayoutDemoProps) {
 
         <Pressable
           onPress={onToggleMode}
+          // 视觉保持小巧胶囊，但按 iOS HIG 44pt 规范隐形扩大可点击热区，并防止真机手指微抖导致 onPress 被取消
+          hitSlop={12}
+          pressRetentionOffset={20}
           style={({ pressed }) => [
             styles.modeBtn,
             { backgroundColor: theme.surfaceAlt, borderColor: theme.border },
@@ -693,6 +696,10 @@ export default function App() {
 1. 点击右上角 **「🌙 深色 / ☀️ 浅色」**，注意连最顶部的手机系统时间、信号和电量图标颜色也一起丝滑切换了（`<StatusBar style={...} />` 的功劳）；
 2. 连续点击右下角 **「＋ 记一条」**，滑到最底部，确认最后一张卡片依然完整露出，不会被悬浮按钮遮挡。
 
+> [!TIP]
+> **iPhone 真机高频避坑：为什么这颗按钮必须加 `hitSlop={12}` 与 `pressRetentionOffset={20}`？**
+> `modeBtn` 视觉高度只有约 `30pt`（小于苹果 HIG 要求的 `44 × 44 pt` 最小触控热区），且位于 iPhone 右上角紧贴状态栏与控制中心手势边缘。如果不加 `hitSlop`，真机手指指腹经常点偏落空，或按下抬起时轻微滑动几个像素就触发 `Pressable` 取消态，表现成「**连点十几次只偶发触发一两次**」。加上 `hitSlop`（扩大隐形命中热区）和 `pressRetentionOffset`（放宽抬手前滑出容错边界）后，视觉依然紧凑、点击则 100% 跟手——凡是宽高小于 `44pt` 的小按钮（关闭 `×`、图标、顶栏胶囊）都应默认加上这两个属性。
+
 ---
 
 ## 四、必做「反例踩坑实验」
@@ -728,7 +735,7 @@ export default function App() {
 - [ ] 连续点击「＋ 记一条」能动态新增卡片并平稳滚动。
 
 ### 动手巩固改造
-1. **自动跟随系统暗黑模式**：从 `react-native` 引入 `useColorScheme()`，让 `App.tsx` 的初始 `mode` 默认读取手机系统的当前外观（系统为暗黑时首屏即暗黑），但仍允许用户点击按钮手动覆盖。
+1. **自动跟随系统暗黑模式**：从 `react-native` 引入 `useColorScheme()`，让 `App.tsx` 的初始 `mode` 默认读取手机系统的当前外观（系统为暗黑时首屏即暗黑），但仍允许用户点击按钮手动覆盖（注意先把 `app.json` 里的 `"userInterfaceStyle"` 改为 `"automatic"`，否则默认 `"light"` 会锁死 `useColorScheme()` 返回值）。
 2. **把第 01 章的打卡卡片接进来**：在 `HomeLayoutDemo.tsx` 的统计横条下方嵌入 `DailyCheckInCard`，并给它传 `theme` 属性让它同样支持深浅色模式。
 3. **体验实时响应横屏**：在 `app.json` 中把 `"orientation": "portrait"` 临时改成 `"default"`，重启后把手机横过来，看看 `screenWidth` 和列数如何自动切换为 3 列。
 
