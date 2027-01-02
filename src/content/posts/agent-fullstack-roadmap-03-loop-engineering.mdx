@@ -1,11 +1,18 @@
 ---
 title: '03 · Loop Engineering：Agent 执行循环、状态机收口、自愈与 Checkpoint 恢复'
 published: 2026-12-28T15:30:00+08:00
+updated: 2027-01-02
 description: '吃透 Agent Loop Engineering：五大执行拓扑选型、确定性状态机收口、工具错误分级自愈、重复调用指纹与三预算死循环熔断、持久化 Checkpoint 与 HITL 审批挂起恢复的完整工程实现。'
 tags: [Agent全栈, Loop Engineering, 状态机, Checkpoint, HITL]
 category: Agent全栈学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第一篇：模型底层与单 Agent 核心工程（3/3）**
+> - **先修要求**：已完成 [第 02 章 · Prompt 与 Context Engineering](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/)，熟悉数据库基础事务与状态机概念。
+> - **预计学时**：2–2.5 小时（含死循环熔断与并发审批压测实验）。
+> - **本章目标**：① 分清五大执行拓扑与「外层状态机套小环」模式；② 实现工具错误四级自愈；③ 装齐四道死循环硬熔断闸门；④ 落地持久化 Checkpoint 与跨重启 HITL 审批续跑。
+> - **真实生产对照**：[伴学 M3 · SQLite Checkpoint 与 HITL 审批实录](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) · [AgentDesk 后端 01–02](/blog/posts/agent-desk-be-02-checkpoint-and-hitl/)。
 
 > [!NOTE]
 > **为什么 JD 专门把「Loop Engineering」和 Prompt/Context 并列？**
@@ -234,11 +241,20 @@ export async function runAgentLoop(params: {
 }
 ```
 
-前端如何承接上面的 `run.approval_required` 与流式事件协议？直接对照阅读 [Agent 前端事件协议](/blog/posts/agent-frontend-roadmap-07-agent-event-protocol/) 与 [AgentDesk 后端 Checkpoint 与 HITL 实战](/blog/posts/agent-desk-be-02-checkpoint-and-hitl/)。
+前端如何承接上面的 `run.approval_required` 与流式事件协议？直接对照阅读 [Agent 前端事件协议](/blog/posts/agent-frontend-roadmap-07-agent-event-protocol/)、[伴学 M3 · SQLite Checkpoint 与 HITL 实录](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) 与 [AgentDesk 后端 Checkpoint 与 HITL 实战](/blog/posts/agent-desk-be-02-checkpoint-and-hitl/)。
 
 ---
 
-## 6. 本章验收清单
+## 6. 必做「反例踩坑实验」
+
+1. **实验 A · 去掉指纹去重，亲眼看死循环烧穿预算**：
+   - 把上面 `runAgentLoop` 里的 `seenFingerprints` 检测临时注释，接一个永远返回 `{"items":[]}` 的模拟搜索工具，观察模型是否反复拿相同参数一路烧满 `maxSteps`；恢复指纹检测与最后一步 `tool_choice: "none"` 后，确认第 2 次重复即被阻断并体面输出总结。
+2. **实验 B · 模拟前端弱网连点两次「批准」测试并发防双写**：
+   - 在写操作工具里加 `await sleep(300)`，对同一个挂起 `run_id` 用 `Promise.all([approve(), approve()])` 并发发两次审批：不带乐观锁 `version` 和 `idempotency_key` 唯一键时，下游会收到 **2 次写操作**；补上 `UPDATE ... WHERE run_id = ? AND version = ?` 与幂等表后，严格只执行 1 次。
+
+---
+
+## 7. 本章验收清单
 
 - [ ] 能对比说明 ReAct、Plan-and-Execute、Critic 与状态机混合循环的适用边界，并解释何时该果断回退为无循环确定性 Workflow。
 - [ ] 在你的 Agent Runtime 里实测触达 `maxSteps` 最后一步：确认系统关闭工具并优雅产出阶段总结，而不是直接 500 报错。

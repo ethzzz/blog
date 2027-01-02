@@ -1,11 +1,18 @@
 ---
 title: '08 · 多 Agent 系统架构设计：Supervisor、Handoff、黑板模式与防通信爆炸'
 published: 2026-12-28T22:10:00+08:00
+updated: 2027-01-02
 description: '从单 Agent 跃迁到生产级 Multi-Agent 架构：明确拆分判据，深度对比 Supervisor、Handoff、黑板模式与 Critic 审查拓扑，攻克传话失真、Token 乘法爆炸、并发写冲突与预算分摊四大线上事故。'
 tags: [Agent全栈, Multi-Agent, Supervisor, 黑板模式, Handoff, 系统架构]
 category: Agent全栈学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第三篇：高阶能力演进：记忆、多 Agent 与沙箱（2/3）**
+> - **先修要求**：已完成 [第 03 章 Loop 工程](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/) 与 [第 07 章长期记忆与图检索](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/)。
+> - **预计学时**：2–2.5 小时（含并发扇出降级与黑板预算熔断实验）。
+> - **本章目标**：① 用四条硬信号判断是否真需拆分多 Agent；② 掌握 Supervisor、Handoff、黑板模式与 Critic 四大拓扑；③ 根治传话失真、Token 乘法爆炸、并发写冲突与踢皮球死循环。
+> - **真实生产对照**：[AgentStudio 多 Agent 协同实战（8 篇双系列）](/blog/agent-studio/)。
 
 > [!NOTE]
 > **先泼一盆冷水：80% 的场景根本不需要多 Agent！**
@@ -203,7 +210,16 @@ function withTimeout<T>(promise: Promise<T>, ms: number, tag: string): Promise<T
 
 ---
 
-## 6. 本章验收清单
+## 6. 必做「反例踩坑实验」
+
+1. **实验 A · 对比“全量历史透传” vs “最小任务包 + 黑板引用”的 Token 爆炸**：
+   - 启动 3 个并行 Worker，先把主会话完整 12 轮历史（约 8,000 tokens）原样复制给每个 Worker，再对比只下发「200 字子任务指令 + 黑板所需字段 ID」——实测前者单次总输入瞬间放大 **3×–6×** 且极易串味。
+2. **实验 B · 制造 Critic 无限扯皮死循环再加熔断收口**：
+   - 把 `runCritic` 临时写死永远返回 `{ passed: false, feedback: "请再润色细节" }`，先不加 `maxRevisions` 与 `globalTokenBudget` 观察循环失控；补上最大返工 `<= 2` 轮、分数无提升即停及全局 Token 预算硬顶后，验证稳稳在可控成本内收敛交付。
+
+---
+
+## 7. 本章验收清单
 
 - [ ] 面对一个新需求，能用「4 条硬信号」判断是否真需要拆成多 Agent，而不是先盲目套用多角色框架。
 - [ ] 在本地用 `Promise.allSettled` 模拟 3 个并发子 Agent，刻意让其中 1 个超时报错，验证协调器记录降级信息且其余 2 路事实正常写入黑板完成交付。

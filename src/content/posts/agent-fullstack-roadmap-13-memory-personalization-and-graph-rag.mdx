@@ -1,11 +1,18 @@
 ---
 title: '07 · 长期记忆引擎、个性化与 Agentic RAG / GraphRAG 演进'
 published: 2026-12-28T22:40:00+08:00
+updated: 2027-01-02
 description: '突破普通向量检索与简单聊天记录的天花板：吃透 Agentic RAG 自主检索引擎、GraphRAG 多跳推理与全局汇总的落地取舍，以及带冲突合并（ADD/UPDATE/DELETE）、时间衰减与隐私遗忘机制的生产级长期记忆引擎。'
 tags: [Agent全栈, 长期记忆, Agentic RAG, GraphRAG, 个性化, 知识图谱]
 category: Agent全栈学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第三篇：高阶能力演进：记忆、多 Agent 与沙箱（1/3）**
+> - **先修要求**：已完成 [第 04 章生产级 RAG](/blog/posts/agent-fullstack-roadmap-04-production-rag/) 与 [第 06 章 MCP/Skills 协议](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/)。
+> - **预计学时**：2 小时（含记忆冲突合并反例实验）。
+> - **本章目标**：① 掌握 Naive RAG → Agentic RAG → 轻量 GraphRAG 的成本与能力选型边界；② 落地带 `ADD/UPDATE/DELETE` 冲突合并与时间衰减的长期记忆引擎；③ 守住多租户记忆隔离与「被遗忘权」隐私红线。
+> - **真实生产对照**：[伴学 M4 · 学习者长期记忆软覆盖引擎](/blog/posts/study-copilot-be-04-context-governance-and-memory/) · [伴学 M4 前端记忆抽屉与冲突审计](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/)。
 
 > [!NOTE]
 > **当你的 RAG 与对话助手跑过半年后，用户一定会抛出两类让普通向量库瞬间失灵的问题**：
@@ -151,7 +158,17 @@ export function scoreMemory(params: {
 
 ---
 
-## 4. 本章验收清单
+## 4. 必做「反例踩坑实验」
+
+1. **实验 A · 亲眼看到“只追加不合并”的记忆自相矛盾**：
+   - 先把「用户常驻北京，对花生过敏」和「用户上周已调岗到上海」两条记录直接追加进向量库不做合并，接着提问「帮我推荐今晚公司附近的晚餐」→ 检索结果同时捞出“北京”和“上海”，模型开始摇摆或推荐北京餐厅；
+   - 切回本章带 `superseded_at` 软覆盖的冲突合并逻辑后，旧记录自动失活且保留审计链，回答稳定命中上海并继续牢记“花生过敏”（真实线上实现见 [伴学 M4 长期记忆实录](/blog/posts/study-copilot-be-04-context-governance-and-memory/)）。
+2. **实验 B · 模拟 Agentic RAG 无上限重检陷入延迟黑洞**：
+   - 问一个知识库根本没有的问题，去掉「最多允许 2 次检索改写」限制，观察模型连续改写 6 次空转 15 秒；加上硬上限与低分拒答后，2 次改写未果即在 3 秒内体面拒答。
+
+---
+
+## 5. 本章验收清单
 
 - [ ] 举例说明两类普通向量 RAG 必然答错的问题，并解释分别该用 Agentic RAG 还是轻量实体图 + 向量来解。
 - [ ] 用冲突合并测试用例验证：连续输入「我常驻北京」和「我上个月调岗到上海了」后，活跃记忆只保留「上海」，且旧记录「北京」被标记 `superseded_at` 而不是丢失或同时并存。

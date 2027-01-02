@@ -1,11 +1,18 @@
 ---
 title: '05 · 主流 Agent 与 LLM 框架实战：LangChain、LangGraph、LlamaIndex、CrewAI 与自研取舍'
 published: 2026-12-28T15:50:00+08:00
+updated: 2027-01-02
 description: '深度对比 LangChain、LangGraph、LlamaIndex、CrewAI 与 Spring AI / 轻量自研方案：涵盖 LangGraph 状态图与 interrupt() 人工审批恢复、LlamaIndex 混合检索管线实战代码，以及多语言全栈混部架构选型矩阵。'
 tags: [Agent全栈, LangGraph, LangChain, LlamaIndex, CrewAI, 框架选型]
 category: Agent全栈学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第二篇：知识检索、主流框架与协议生态（2/3）**
+> - **先修要求**：已完成 [第 03 章 Loop 工程](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/) 与 [第 04 章生产级 RAG](/blog/posts/agent-fullstack-roadmap-04-production-rag/)，已理解底层状态机与检索引擎本质。
+> - **预计学时**：2–2.5 小时（含 LangGraph 1.x 审批恢复实验）。
+> - **本章目标**：① 掌握 LangChain / LangGraph / LlamaIndex / CrewAI 四大框架底层抽象差异；② 跑通 LangGraph 1.x `interrupt()` + `Command(resume=...)` 持久化审批；③ 掌握「Java/Node 主站 BFF + Python Agent Sidecar」混部四契约。
+> - **真实生产对照**：[伴学 M3 · LangGraph 1.3 状态图与 SQLite Checkpoint 实录](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) · [AgentDesk Java 自控状态机](/blog/agent-desk/)。
 
 > [!NOTE]
 > **面试高频灵魂拷问**：
@@ -238,7 +245,17 @@ CrewAI 通过 `Agent(role, goal, backstory)` + `Task(description, expected_outpu
 
 ---
 
-## 6. 本章验收清单
+## 6. 必做「反例踩坑实验」（LangGraph 1.x 最容易踩的两个生产雷）
+
+1. **实验 A · 把副作用写在 `interrupt()` 前面，亲眼看到写库执行两次**：
+   - 在带 `interrupt()` 的审批节点最前面故意加一行 `print("SIDE_EFFECT_CALLED")`（模拟发通知或扣库存），先执行至挂起，再传入 `Command(resume={"approved": True})` 恢复 → 你会看到控制台打印了 **两次** `SIDE_EFFECT_CALLED`！
+   - **根因与铁律**：LangGraph 恢复中断节点时会**从该节点第一行重新执行**直到 `interrupt()` 处再替换返回值。因此所有不可逆副作用一律放在 `interrupt()` 之后或拆进独立下游节点，并叠加幂等键！
+2. **实验 B · 对比 `InMemorySaver` 与持久化 `SqliteSaver` 重启恢复**：
+   - 先用 `InMemorySaver` 挂起一个审批线程，重启 Python 进程后再调用 `get_state(config)` → 状态彻底丢失；切换为持久化 `SqliteSaver` / `AsyncPostgresSaver` 后重启再试，审批状态完整保留（真实生产落地见 [伴学 M3 实录](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/)）。
+
+---
+
+## 7. 本章验收清单
 
 - [ ] 用自己的话讲清 LangChain、LangGraph、LlamaIndex、CrewAI 各自最核心的抽象原语与适用边界。
 - [ ] 在本地跑通上面的 LangGraph 示例，亲眼验证进程在 `interrupt()` 挂起后，传入 `Command(resume=...)` 能从 Checkpoint 恢复并带入修改后的参数继续执行。

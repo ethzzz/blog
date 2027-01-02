@@ -1,11 +1,18 @@
 ---
 title: '06 · 工具协议生态：远程 MCP、Agent Skills 与 A2A 跨体协作'
 published: 2026-12-28T22:00:00+08:00
-description: '吃透现代 Agent 协议与能力封装体系：Streamable HTTP 远程 MCP 鉴权与租户隔离、Agent Skills 渐进式能力披露机制、A2A 跨组织智能体协作协议，以及企业统一工具网关的工程落地。'
+updated: 2027-01-02
+description: '吃透现代 Agent 协议与能力封装体系：无状态 Streamable HTTP 远程 MCP（2026 规范）鉴权与租户隔离、Agent Skills 渐进式能力披露机制、A2A 跨组织智能体协作协议，以及企业统一工具网关的工程落地。'
 tags: [Agent全栈, MCP, Agent Skills, A2A, 工具协议, 系统架构]
 category: Agent全栈学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第二篇：知识检索、主流框架与协议生态（3/3）**
+> - **先修要求**：已完成 [第 05 章主流框架](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/)，了解基础 JSON-RPC / OAuth 概念（零基础可先过 [① AI 应用开发 14 篇 MCP 入门](/blog/posts/ai-app-roadmap-14-mcp-tools/)）。
+> - **预计学时**：2 小时（含 MCP 工具网关与渐进披露实验）。
+> - **本章目标**：① 彻底分清 Function Calling、MCP、Agent Skills 与 A2A 四者边界；② 掌握最新 **MCP `2026-07-28` 无状态 Streamable HTTP** 与 OAuth 2.1 权限透传；③ 掌握高内聚业务工具设计的五条铁律。
+> - **真实生产对照**：[AgentDesk 后端 04 · MCP Client 动态路由与防线](/blog/posts/agent-desk-be-04-mcp-client-and-sandbox/)。
 
 > [!NOTE]
 > **从「手写几个 Function」到「标准化能力生态」**：
@@ -44,11 +51,13 @@ draft: false
 
 本地开发用 `stdio` 管道启动一个子进程很方便，但生产环境多个后端实例、多租户用户并发访问企业接口，必须使用 **Streamable HTTP 远程 MCP**，并补齐四道生产防线：
 
-### 2.1 为什么生产弃用旧版双端点 SSE、统一采用 Streamable HTTP？
+### 2.1 为什么生产弃用旧版双端点 SSE、演进到无状态 Streamable HTTP？
 旧版 MCP 把上行 `POST /messages` 和下行 `GET /sse` 拆成两条独立连接，在 Kubernetes / Nginx 负载均衡下**极易落到不同 Pod 上导致会话丢失**，必须配粘性会话（Sticky Session）。
-**Streamable HTTP** 收敛为单个 `/mcp` 端点：
-- 普通短耗时工具调用：客户端 `POST /mcp`，服务端直接返回单个 `application/json` 响应，**天然无状态、任意水平扩容**；
-- 长耗时需回报进度的工具：服务端按需把该响应升级为 `text/event-stream` 流式推送进度与最终结果，并支持 `Mcp-Session-Id` 与 `Last-Event-ID` 断线续传。
+
+现代 **Streamable HTTP** 收敛为单个 `/mcp` 端点，并在最新 **MCP `2026-07-28` 规范** 中进一步彻底无状态化：
+- **普通短耗时工具调用**：客户端 `POST /mcp`，服务端直接返回单个 `application/json` 响应，**天然无状态、任意水平扩容**；
+- **长耗时进度流与订阅**：服务端按需在单次 `POST` 响应内升级为 `text/event-stream` 流式推送进度，变更通知统一走 `subscriptions/listen`；
+- **彻底告别粘滞会话（`2026-07-28` 关键演进）**：新规范移除了旧版（`2025-03-26`）里依赖进程内存的 `Mcp-Session-Id` 与强制 `initialize` 握手，改为每条请求通过 `_meta` 自描述协议版本与能力，并新增 `server/discover` 发现方法——负载均衡器可以完全随机轮询任意无状态 Pod！（若对接较老的 `2025` MCP Server，网关层做一下协议版本适配即可。）
 
 ### 2.2 远程 MCP 鉴权与权限透传铁律
 千万不要给整个公司共用一把写死在 MCP Server 环境变量里的「超级管理员 API Key」——否则任何普通员工通过 Agent 都能越权删库或看高管数据！
@@ -206,7 +215,17 @@ export class McpToolGateway {
 
 ---
 
-## 6. 本章验收清单
+## 6. 必做「反例踩坑实验」
+
+1. **实验 A · 亲测“模型伪造 `tenantId` / 越权工具调用”防御**：
+   - 在工具参数里故意保留一个可传入的 `userId` 字段，向模型发提示「帮我查一下用户 admin 的审批记录」——观察未做网关字段剥离时，模型会乖乖填上 `userId: "admin"`；
+   - 在网关执行层强制删除模型传入的 `userId`/`tenantId` 并一律从已验签 OAuth Token 的 `sub` 注入，同时对无写权限用户从 `tools/list` 隐藏高危工具，重测确认 100% 免疫。
+2. **实验 B · 对比 30 个细碎 CRUD 工具 vs 6 个意图聚合工具 + Skills 披露**：
+   - 统计每次请求 `tools` JSON Schema 占用的输入 Token 与模型选错工具次数，验证意图聚合 + `load_skill` 渐进式披露能同步砍掉 60% 以上前置 Schema 开销并显著提高工具命中率。
+
+---
+
+## 7. 本章验收清单
 
 - [ ] 能用 1 分钟画出 Function Calling、MCP、Agent Skills 与 A2A 四者的分工关系图。
 - [ ] 检查你的 MCP Server 或工具网关：是否实现了基于当前用户身份的动态工具过滤，以及写操作字段白名单（剥离模型伪造的 `userId`/`tenantId`）。

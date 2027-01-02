@@ -1,11 +1,18 @@
 ---
 title: '01 · 大语言模型工程原理：Attention、Token、KV Cache 与延迟成本模型'
 published: 2026-12-28T15:10:00+08:00
+updated: 2027-01-02
 description: '面向 Agent 全栈工程师的 LLM 底层机制：从 Transformer 自注意力、BPE 分词、Prefill/Decode 两阶段推理、KV Cache 与 Prompt Caching，到采样参数、受限解码与长上下文衰减的工程推演。'
 tags: [Agent全栈, LLM原理, KV Cache, 推理优化, Token]
 category: Agent全栈学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第一篇：模型底层与单 Agent 核心工程（1/3）**
+> - **先修要求**：已完成 [00 · 全书总览与版本基线](/blog/posts/agent-fullstack-roadmap-00-overview/)，写过基础 HTTP API 调用（零基础建议先速通 [① AI 应用开发 01 篇](/blog/posts/ai-app-roadmap-01-llm-api-basics/)）。
+> - **预计学时**：1.5–2 小时（含本地流式测速与缓存命中实验）。
+> - **本章目标**：① 讲透 Prefill/Decode 硬件瓶颈与 TTFT/TPOT 关系；② 掌握 KV Cache 与 Prompt Caching 命中条件；③ 理解受限解码与长上下文 Lost in the Middle 衰减；④ 亲手写出可观测延迟与单次成本的测速探针。
+> - **真实生产对照**：[模型网关成本审计](/blog/model-gateway/) · [伴学 M4 缓存监控条实录](/blog/posts/study-copilot-be-04-context-governance-and-memory/)。
 
 > [!NOTE]
 > **学习目标**：做 Agent 全栈开发不需要自己从零训练千亿模型，但你必须看懂推理引擎的黑盒行为。学完本章，你能用底层原理解释并解决四个高频工程问题：
@@ -211,6 +218,14 @@ export async function benchmarkStreamCall(opts: {
   };
 }
 ```
+
+### 必做「反例踩坑实验」（亲眼验证两个最烧钱的隐形坑）
+
+1. **实验 A · 亲手击穿一次 KV Cache**：
+   - 把上面测速脚本的 `system` 文本扩展到 `>= 1,200` tokens（放一段业务规范或长示例），连续发 2 次相同请求，记录第 2 次的 `cachedPromptTokens` 与 `ttftMs`；
+   - 接着故意在 `system` 首行拼上 `` `当前时间：${new Date().toISOString()}` `` 再连续跑 2 次 → 亲眼看到 `cachedPromptTokens` **瞬间归零**、账单暴涨数倍！把动态时间移回最新 `user` 消息尾部后，缓存命中立刻恢复。
+2. **实验 B · 对比“口头要求 JSON” vs `strict` Schema 拒答出口**：
+   - 给模型一段缺关键字段的模糊输入，先关闭 `strict` 只在 Prompt 写「请输出 JSON」，观察模型偶尔多包一层 markdown 围栏或编造默认值；再切回严格 Schema 并在枚举里增加 `"UNKNOWN"` / `"INSUFFICIENT_INFO"` 出口，验证语法合法且不再硬编。
 
 ### 常见工程坑速查表
 

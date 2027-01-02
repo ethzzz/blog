@@ -1,11 +1,18 @@
 ---
 title: '02 · Prompt 与 Context Engineering：KV Cache 稳定前缀、动态工具加载与记忆分层'
 published: 2026-12-28T15:20:00+08:00
+updated: 2027-01-02
 description: '从 Prompt Engineering 升级到 Context Engineering：系统掌握稳定前缀设计、上下文预算管理器、Tool Output 遮蔽与摘要压缩、动态工具按需挂载、短期/长期记忆分层路由以及子 Agent 上下文隔离。'
 tags: [Agent全栈, Prompt工程, Context Engineering, 记忆系统, KV Cache]
 category: Agent全栈学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第一篇：模型底层与单 Agent 核心工程（2/3）**
+> - **先修要求**：已完成 [第 01 章 · 大语言模型工程原理](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/)，理解 KV Cache 与长上下文衰减机制。
+> - **预计学时**：2 小时（含预算裁剪脚本与孤儿消息反例实验）。
+> - **本章目标**：① 掌握按变更频率排布的四层上下文结构；② 落地 Observation 遮蔽与 70% 阈值零孤儿原子块压缩；③ 学会动态工具按需加载与子 Agent 上下文隔离。
+> - **真实生产对照**：[伴学 M4 · KV Cache 稳定前缀与零孤儿原子压缩实录](/blog/posts/study-copilot-be-04-context-governance-and-memory/) · [AgentDesk 后端 03 · 上下文治理](/blog/posts/agent-desk-be-03-context-and-memory/)。
 
 > [!NOTE]
 > **核心观念转变**：
@@ -211,7 +218,17 @@ function estimateTokens(text: string): number {
 
 ---
 
-## 7. 本章验收清单
+## 7. 必做「反例踩坑实验」
+
+1. **实验 A · 亲手触发一次 `400: tool_call_id not found` 孤儿消息事故**：
+   - 构造一段包含 `user → assistant(tool_calls) → tool → assistant` 的 8 条历史消息，故意用朴素的 `messages.slice(-3)` 从中间拦腰截断再发给模型 API → 立刻触发厂商 `400` 协议错误（残存的 `role: "tool"` 找不到配对的 `tool_call_id`）；
+   - 改为按「`assistant(tool_calls) + 全部对应 tool` 原子块」整体保留或摘要压缩，验证零报错（真实生产 Python 代码见 [伴学 M4 实录](/blog/posts/study-copilot-be-04-context-governance-and-memory/)）。
+2. **实验 B · 观察超大工具原文污染与 Observation 遮蔽收益**：
+   - 模拟一次检索工具返回 `20KB` 原始 JSON 塞进第 1 轮历史，连续追问 4 轮记录累计 `prompt_tokens`；再把 2 轮之前的工具原文替换为 150 字摘要 + `artifact_id` 指针，对比累计 Token 消耗降幅（通常立省 50%–75%）。
+
+---
+
+## 8. 本章验收清单
 
 - [ ] 检查你现有项目的 System Prompt：是否混入了时间戳、用户动态数据或乱序工具列表？如有，迁出到动态注入区。
 - [ ] 给你的工具执行层加上「超大返回截断 + 落盘句柄」逻辑，并在测试中确认单条 tool 返回不会超过预算上限。

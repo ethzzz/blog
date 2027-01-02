@@ -1,11 +1,18 @@
 ---
-title: '09 · 代码执行沙箱、Browser/Computer Use 与高危工具隔离'
+title: '09 · 代码执行沙箱、Browser/Computer Use、Coding Agent 与异步长任务隔离'
 published: 2026-12-28T22:20:00+08:00
-description: '拆解 Coding Agent、数据分析代码解释器与 Browser/Computer Use 的生产级隔离工程：四级沙箱选型（AST/WASM/gVisor/Firecracker MicroVM）、容器加固参数骨架、ARIA 树 vs 视觉定位选型与高危操作人工接管。'
-tags: [Agent全栈, 代码沙箱, Firecracker, Browser Use, Computer Use, 安全隔离]
+updated: 2027-01-02
+description: '拆解代码解释器、Browser/Computer Use、Coding Agent 终端补丁自修复闭环与分钟级异步长任务队列的生产级隔离工程：覆盖四级沙箱、ARIA 树混合定位、Diff 补丁验证与断线可回放后台作业架构。'
+tags: [Agent全栈, 代码沙箱, Firecracker, Browser Use, Coding Agent, 异步长任务]
 category: Agent全栈学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第三篇：高阶能力演进：记忆、多 Agent 与沙箱（3/3）**
+> - **先修要求**：已完成 [第 06 章 MCP/Skills 协议](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/) 与 [第 08 章多 Agent 架构](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/)，具备基础 Docker 容器概念。
+> - **预计学时**：2.5 小时（含加固容器逃逸拦截实验与 Coding Agent / 异步队列设计）。
+> - **本章目标**：① 掌握 AST / WASM / gVisor / Firecracker 四级代码沙箱与七道加固红线；② 掌握 Browser Use 的 ARIA 树优先 + 视觉兜底定位；③ 吃透 Coding Agent 的「读仓 → 精准补丁 → 测试自修复」闭环；④ 设计分钟级异步长任务与后台巡检 Agent 队列。
+> - **真实生产对照**：[AgentDesk 后端 04 · 受限执行沙箱与防线](/blog/posts/agent-desk-be-04-mcp-client-and-sandbox/)。
 
 > [!NOTE]
 > **给 Agent 装上「写代码执行」和「操作浏览器」后，能力直接跨升一个维度——风险也同时拉到顶格。**
@@ -149,11 +156,89 @@ export async function runPythonInSandbox(params: {
 
 ---
 
-## 4. 本章验收清单
+## 4. Coding Agent 核心工程：读仓、精准补丁与测试自修复闭环
+
+以 Cursor / Claude Code / Codex 为代表的 **Coding Agent** 是当前一线招聘最高频的实战考察方向。把一个通用 LLM 改造成真正能安全改代码仓的 Coding Agent，核心不在“换更贵的模型”，而在下面 **四个确定性工程设计**：
+
+```text
+[1. 低噪声代码库导航（绝不把整个仓库塞进 Prompt）]
+   文件树索引 + ripgrep 符号检索 + 按行号分段读文件（每次 100–250 行）
+        │
+        ▼
+[2. 隔离工作区（git worktree / 沙箱分支）]
+   每个任务在独立 worktree 或 MicroVM 里修改，严禁直接污染主分支工作区
+        │
+        ▼
+[3. 精准局部补丁（Search/Replace 或 Unified Diff，绝不整文件重写！）]
+   大文件整篇重写既慢又极易顺手删掉注释和无关逻辑；
+   要求模型输出「唯一上下文锚点 Target → Replacement」，若匹配失败返回精确行号让其重读再改
+        │
+        ▼
+[4. 编译器 / LSP / 单测反馈自修复环（硬上限 <= 3 轮）]
+   改完立刻在沙箱跑 `tsc` / `ruff` / `pytest` / `mvn test`
+   ├─ 全部 PASS ──▶ 生成 git diff 摘要 + 测试证据，提交 PR 或等待人类 Review
+   └─ 报错 ──▶ 只截取首个关键错误帧 + 对应源码上下 15 行喂回模型定向修复（防整屏日志爆窗）
+```
+
+> **Coding Agent 最易翻车的三条红线**：
+> 1. **禁止“修测试来让测试通过”**：必须在指令与 Diff 审计规则里监控是否未经授权修改/跳过了既有断言文件；
+> 2. **防补丁漂移**：同一文件连续多次编辑时，每次只做一处原子补丁或在单次调用中基于修改前快照做互不重叠的批量替换；
+> 3. **命令执行白名单 + 审批分层**：只读命令（`git status` / `rg` / `pytest`）沙箱自动放行，推送远端、删文件、改生产配置与安装外部依赖强制走 HITL 人工审批。
+
+---
+
+## 5. 超越单次 SSE：分钟级异步长任务与后台巡检 Agent 队列
+
+普通对话 SSE 适合 **3–60 秒** 的交互；但真实业务里大量高价值任务会跑 **5–30 分钟**（例如深度研报、全库代码迁移、线上发布后 5 分钟自动巡检、每日定时日志复盘）。如果死扛一条 HTTP SSE 连接，浏览器切后台、Nginx 读超时或服务端重启就会把整条任务直接打断。
+
+生产级异步长任务 Agent 必须拆成 **「控制面（HTTP 秒回 Job ID）+ 执行面（后台 Worker + 事件日志表）」**：
+
+```sql
+CREATE TABLE async_agent_jobs (
+  job_id          VARCHAR(64) PRIMARY KEY,
+  session_id      VARCHAR(64) NOT NULL,
+  user_id         VARCHAR(64) NOT NULL,
+  status          VARCHAR(24) NOT NULL, -- PENDING | RUNNING | WAITING_APPROVAL | SUCCEEDED | FAILED | CANCELLED
+  worker_id       VARCHAR(64) NULL,
+  lease_until     TIMESTAMP NULL,       -- Worker 心跳租约：进程宕机超时后可被其他 Worker 安全接管
+  last_event_seq  INT NOT NULL DEFAULT 0,
+  result_artifact JSON NULL,
+  updated_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);
+
+CREATE TABLE async_agent_events (
+  job_id          VARCHAR(64) NOT NULL,
+  seq             INT NOT NULL,         -- 严格单调递增，前端断线重连带 ?after_seq=N 零丢帧补全！
+  event_type      VARCHAR(32) NOT NULL, -- step | tool_result | approval_required | alert | done
+  payload         JSON NOT NULL,
+  created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (job_id, seq)
+);
+```
+
+### 异步长任务四条落地铁律
+1. **断线不丢进度**：用户提交任务后立刻拿到 `job_id`，关掉浏览器 5 分钟后再打开，前端按 `after_seq` 拉取历史事件并无缝续接 SSE/轮询；
+2. **租约心跳防僵死**：后台 Worker 每 15 秒续期 `lease_until`，若 Pod OOM 被杀，超时后另一台 Worker 从最近 Checkpoint 接管续跑（配合 `idempotency_key` 防重复副作用）；
+3. **高危节点异步唤醒人类**：后台巡检发现错误率飙升需要回滚时，写入 `approval_required` 事件并通过飞书/钉钉/站内通知唤醒负责人审批；
+4. **严格成本与并发配额**：异步后台任务用户不盯着屏幕，最容易悄悄烧钱——必须设置更严格的每任务费用上限与租户级并发槽位锁（例如每租户同时最多跑 3 个长任务）。
+
+---
+
+## 6. 必做「反例踩坑实验」
+
+1. **实验 A · 亲测容器沙箱拦截出网与提权写入**：
+   - 调用上面的 `runPythonInSandbox` 执行两段恶意测试脚本：① `import urllib.request; urllib.request.urlopen("https://example.com")`；② `open("/etc/pwn", "w").write("x")`；③ `while True: os.fork()`——亲眼验证全部被 `--network=none`、`--read-only` 与 `--pids-limit=64` 当场截杀且宿主机纹丝不动。
+2. **实验 B · 量化对比网页原始 HTML vs 精简 ARIA Snapshot**：
+   - 用 Playwright 打开任意常见后台页面，分别打印 `document.body.innerHTML.length` 与精简 ARIA 交互树文本长度，验证上下文直降 20×–50× 且定位准确率显著提升。
+
+---
+
+## 7. 本章验收清单
 
 - [ ] 能对比说明 AST、WASM、Docker+gVisor 与 Firecracker MicroVM 四类沙箱在隔离强度、冷启动速度和适用场景上的差异。
-- [ ] 在本地运行一次加固沙箱实验：尝试在 Python 脚本里执行 `import urllib.request; urllib.request.urlopen("https://example.com")` 和写 `/etc/test`，验证全部被断网和只读根文件系统拦截。
-- [ ] 对比同一个网页的原始 HTML 字节数与精简 ARIA Snapshot 字节数，感受上下文压缩 20 倍以上的效果。
+- [ ] 在本地运行一次加固沙箱实验：验证出网、写只读根目录与超时死循环均被安全拦截且临时目录自动清理。
+- [ ] 能画清 Coding Agent「导航 → worktree 隔离 → 局部补丁 → 测试自修复」四步闭环，并解释为何禁止整文件重写与修改既有断言。
+- [ ] 能讲清超过 60 秒的异步长任务 Agent 为何不能死绑单条 SSE，并设计出带租约心跳与 `after_seq` 断线补帧的状态表。
 
 ---
 
