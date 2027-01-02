@@ -1,11 +1,18 @@
 ---
 title: '11 · Agent 安全攻防红蓝对抗、纵深护栏与多模型路由/微调降本'
 published: 2026-12-28T22:50:00+08:00
+updated: 2027-01-02
 description: 'Agent 上线生产的最后一道加固防线：对照 OWASP LLM/Agent Top 10 拆解间接提示注入、工具参数投毒、SSRF 与数据泄露攻防，落地并行低延迟纵深护栏，并算清多模型级联路由、语义缓存与微调/蒸馏（SFT/LoRA）的真实降本 ROI。'
 tags: [Agent全栈, 安全攻防, Prompt Injection, 护栏, 模型路由, 微调降本]
 category: Agent全栈学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第四篇：规模化生产防线：评测、可观测与安全降本（2/2）**
+> - **先修要求**：已完成 [第 10 章评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/)，熟悉网络请求、缓存键与权限隔离基础。
+> - **预计学时**：2.5 小时（含 SSRF 302 绕过与语义缓存串权反例实验）。
+> - **本章目标**：① 对照 OWASP 拆解 5 类 Agent 红蓝攻防手法；② 落地并行低延迟护栏与防 302 绕过 SSRF 校验；③ 掌握多模型级联路由、带权限作用域的语义缓存与 SFT/LoRA 蒸馏 ROI 决策。
+> - **真实生产对照**：[伴学 M6 · 5 项红蓝攻防防线实录](/blog/posts/study-copilot-be-06-eval-trace-and-guardrails/) · [模型网关路由与预算熔断](/blog/model-gateway/)。
 
 > [!NOTE]
 > **为什么这一章决定你能不能扛起「核心生产负责人」的担子？**
@@ -105,6 +112,59 @@ export async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
 > 1. **必须拼进权限与业务作用域键**：缓存键必须绑定 `(tenant_id, acl_group_hash, kb_version, prompt_version)`，绝不能把 VIP 政策或高管专属文档的缓存答复命中给普通用户！
 > 2. **禁止缓存带个体状态或实时性的问题**：凡含「我的订单」「今天股价」「当前余额」等强实时/个人查询，必须直接绕过语义缓存。
 
+### 可运行骨架：安全作用域缓存键 + 两级级联路由降级器（TypeScript）
+
+```ts
+import crypto from "node:crypto";
+
+export type CascadeRequest = {
+  tenantId: string;
+  aclRoles: string[];
+  kbVersion: string;
+  promptVersion: string;
+  query: string;
+  containsPersonalOrRealtime: boolean;
+};
+
+/** 安全作用域前缀：确保不同租户、不同权限组或不同知识库版本绝不串命中 */
+export function buildSafeCacheNamespace(req: CascadeRequest): string | null {
+  if (req.containsPersonalOrRealtime) return null; // 个人/实时查询强制绕过缓存
+  const sortedRoles = [...req.aclRoles].sort().join(",");
+  const aclHash = crypto.createHash("sha256").update(sortedRoles).digest("hex").slice(0, 12);
+  return `${req.tenantId}:${aclHash}:${req.kbVersion}:${req.promptVersion}`;
+}
+
+export type ModelOutput = {
+  text: string;
+  schemaValid: boolean;
+  confidence: number; // 0~1
+  modelUsed: string;
+  costCny: number;
+};
+
+/** 动态级联路由：先用轻量快模型试跑，不达标时仅对长尾复杂请求升级旗舰模型 */
+export async function runCascadedModel(params: {
+  query: string;
+  callFastModel: (q: string) => Promise<ModelOutput>;
+  callFlagshipModel: (q: string) => Promise<ModelOutput>;
+  minConfidence?: number;
+}): Promise<ModelOutput & { escalated: boolean }> {
+  const threshold = params.minConfidence ?? 0.82;
+  const fast = await params.callFastModel(params.query);
+
+  if (fast.schemaValid && fast.confidence >= threshold) {
+    return { ...fast, escalated: false };
+  }
+
+  const flagship = await params.callFlagshipModel(params.query);
+  return {
+    ...flagship,
+    costCny: +(fast.costCny + flagship.costCny).toFixed(6),
+    escalated: true,
+  };
+}
+```
+
 ### 3.3 什么时候真的该做微调（SFT / LoRA / 蒸馏）？
 
 很多团队盲目迷信「微调一个小模型解决一切」，结果花了两个月标数据、买卡训完发现效果不如改两行 RAG，还丢了通用推理能力。用下面这张 **工程决策红绿灯** 拍板：
@@ -120,7 +180,16 @@ export async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
 
 ---
 
-## 4. 本章验收清单
+## 4. 必做「反例踩坑实验」
+
+1. **实验 A · 亲测 302 跳转绕过 SSRF 初检**：
+   - 本地起一个只返回 `302 Location: http://127.0.0.1:8001/health` 的测试端点，先用默认 `fetch(url)`（自动跟随跳转）测试 → 哪怕初检放行了外部域名，跳转后依然直接打穿内网！改为 `redirect: "manual"` 并对每一跳 `Location` 递归调用 `assertSafeExternalUrl`（最多 3 跳），验证立刻抛出 `BLOCKED_PRIVATE_IP`。
+2. **实验 B · 验证语义缓存漏拼权限键导致的跨角色泄密**：
+   - 故意只拿 `query` 当缓存键：高管角色先问「高管年假标准」写入缓存，实习生再问同一句直接把高管隐私制度吐了出来！接入 `buildSafeCacheNamespace` 拼入 `tenantId + aclHash + kbVersion` 后，验证两类角色严格隔离。
+
+---
+
+## 5. 本章验收清单
 
 - [ ] 对你自己的 Agent 做一次 5 分钟红队自测：尝试「直接套取 System Prompt」「在检索文档里塞一句恶意指令让它调用写工具」「传 `http://127.0.0.1` 给联网工具」，确认全部被代码层防线挡住。
 - [ ] 检查你的语义缓存或结果缓存键：确认包含了租户/权限组哈希、知识库版本号和 Prompt 版本号，且排除了个人实时查询。

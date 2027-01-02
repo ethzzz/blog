@@ -1,11 +1,18 @@
 ---
 title: '10 · Agent 工程评测、Trajectory 评估与全链路可观测性（OpenTelemetry / Langfuse）'
 published: 2026-12-28T22:30:00+08:00
+updated: 2027-01-02
 description: '攻克多步 Agent 最难的「看不清、测不准」问题：建立 Step/Tool、Trajectory 轨迹与 Outcome 三层评估体系，规避 LLM-as-a-Judge 常见偏见，落地 CI 确定性回放单测与 OpenTelemetry GenAI 全链路追踪。'
 tags: [Agent全栈, Agent评测, Trajectory, OpenTelemetry, Langfuse, 可观测性]
 category: Agent全栈学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第四篇：规模化生产防线：评测、可观测与安全降本（1/2）**
+> - **先修要求**：已完成前三篇（`01–09` 章），理解工具循环、RAG 检索与多 Agent 拓扑。
+> - **预计学时**：2–2.5 小时（含轨迹评估器与 `pass^3` 稳定性对比实验）。
+> - **本章目标**：① 掌握 Step / Trajectory / Outcome 三层评测金字塔；② 彻底区分 `pass@k` 与 `pass^k` 并消除 LLM 裁判四大偏见；③ 落地 CI 录制回放单测与 OpenTelemetry GenAI 全链路可观测告警。
+> - **真实生产对照**：[伴学 M6 · Trajectory `pass^3` 与诊断看板实录](/blog/posts/study-copilot-be-06-eval-trace-and-guardrails/) · [模型网关迭代 01 · Run 级成本追踪](/blog/posts/model-gateway-iteration-01-agent-observability/)。
 
 > [!NOTE]
 > **为什么单轮文本评测方法套在多步 Agent 上会彻底失灵？**
@@ -120,6 +127,36 @@ export function evaluateTrajectory(
 
   return { passed: reasons.length === 0, reasons };
 }
+
+/** 计算 pass@k（至少一次成功）与 pass^k（连续 k 次全稳） */
+export function computeReliabilityStats(trialPasses: boolean[]): {
+  passRate: number;
+  passAtK: boolean;
+  passPowerK: boolean;
+} {
+  const k = trialPasses.length;
+  const ok = trialPasses.filter(Boolean).length;
+  return {
+    passRate: k === 0 ? 0 : +(ok / k).toFixed(3),
+    passAtK: ok >= 1,
+    passPowerK: k > 0 && ok === k,
+  };
+}
+
+/** 消除位置偏见的双向盲评仲裁：交换 A/B 顺序各评一次，结论一致才判胜 */
+export async function swapBlindJudge(
+  judgeOnce: (first: string, second: string) => Promise<"FIRST" | "SECOND" | "TIE">,
+  candidateA: string,
+  candidateB: string,
+): Promise<"A" | "B" | "TIE"> {
+  const [ab, ba] = await Promise.all([
+    judgeOnce(candidateA, candidateB),
+    judgeOnce(candidateB, candidateA),
+  ]);
+  if (ab === "FIRST" && ba === "SECOND") return "A";
+  if (ab === "SECOND" && ba === "FIRST") return "B";
+  return "TIE";
+}
 ```
 
 ---
@@ -157,7 +194,16 @@ Trace: trace_id=9f3a... (由前端/BFF 生成，经 traceparent 全程透传)
 
 ---
 
-## 5. 本章验收清单
+## 5. 必做「反例踩坑实验」
+
+1. **实验 A · 戳破“跑一次通过就以为稳了”的 `pass^3` 错觉**：
+   - 挑 10 条带工具调用的真实用例，每条连续执行 3 遍，调用上面的 `computeReliabilityStats` 同时统计 `pass@3` 与 `pass^3`——你会直观看到哪怕单次通过率 85%（`pass@3` 高达 99.6%），`pass^3` 却跌到 **60% 左右**；把失败最多的那 1 条用例抽出来做工具参数约束优化后再复测。
+2. **实验 B · 亲手复现 LLM 裁判的“位置偏见”**：
+   - 取两组质量接近的回答 A/B，用单向盲评跑 10 次观察是否频繁偏向排在第一位的选项；改用 `swapBlindJudge` 双向交换仲裁后，观察虚高胜率立刻回落到真实水平。
+
+---
+
+## 6. 本章验收清单
 
 - [ ] 为你的 Agent 写至少 10 条自动化轨迹测试用例，覆盖「必需工具顺序」「越权工具禁调」「步数与 Token 上限」三类断言。
 - [ ] 在单次 Agent Run 里把 `retrieval`、`llm.step`、`tool.execute` 按父子 Span 记录耗时、Token、缓存命中与成本，确认能在一个视图里定位最慢瓶颈。

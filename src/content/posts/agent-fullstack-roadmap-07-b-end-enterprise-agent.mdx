@@ -1,11 +1,18 @@
 ---
 title: '13 · B 端企业级 AI Agent 架构：风控、合规、财务、法务、人力场景与系统集成'
 published: 2026-12-28T16:10:00+08:00
+updated: 2027-01-02
 description: '面向企业级 B 端高合规场景的 Agent 全栈实战：逐一拆解法务合同审查、财务报销稽核、风控合规调查与人力问答架构，讲透 ERP/OA/钉钉飞书审批集成、行级 RBAC/ABAC 权限注入、PII 脱敏与不可篡改审计体系。'
 tags: [Agent全栈, B端Agent, 企业集成, 风控合规, 财务法务, RBAC]
 category: Agent全栈学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第五篇：C/B 端行业落地、产品闭环与毕业实战（2/4）**
+> - **先修要求**：已完成 [第 11 章安全攻防](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/) 与 [第 12 章 C 端实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/)，了解企业 RBAC/ABAC 与 Outbox 异步事务模式。
+> - **预计学时**：2–2.5 小时（含可逆 PII 脱敏网关与合同原文引用校验实验）。
+> - **本章目标**：① 掌握法务/财务/风控/人力/运维五大 B 端场景的“规则 + Agent + 人工拍板”边界；② 落地钉钉/飞书异步审批 Webhook 与 300ms 快速回包架构；③ 实现服务端可信权限注入、可逆 PII 脱敏与不可篡改审计表。
+> - **真实生产对照**：[AI 智能数据分析 BI（21 篇）](/blog/ai-bi/) · [AI 日志排障（7 篇）](/blog/ai-log-workshop/)。
 
 > [!NOTE]
 > **为什么企业极度看重「B 端 AI Agent 研发与系统集成经验」？**
@@ -132,9 +139,85 @@ export async function handleImApprovalWebhook(req: WebhookRequest) {
 4. **不可篡改的全链路审计日志（Audit Trail）**：
    - 每次 Agent Run 落盘以下审计字段，支持事后合规回溯与定责：`trace_id`、`tenant_id`、`operator_user_id`、`prompt_version`、`model_name`、`retrieved_doc_ids`、`tool_calls_with_args_redacted`、`approver_user_id`、`approved_at`、`downstream_write_receipt`。
 
+### 可运行骨架：可逆 PII 脱敏网关与合同原文引用硬校验（TypeScript）
+
+```ts
+export class SessionPiiVault {
+  private readonly rawToToken = new Map<string, string>();
+  private readonly tokenToRaw = new Map<string, string>();
+  private seq = 0;
+
+  /** 发给公有云大模型前脱敏：手机号、身份证号、银行卡号一律换为可逆占位符 */
+  mask(text: string): string {
+    const patterns: Array<[string, RegExp]> = [
+      ["IDCARD", /\b\d{17}[\dXx]\b/g],
+      ["PHONE", /\b1[3-9]\d{9}\b/g],
+      ["BANK", /\b\d{16,19}\b/g],
+    ];
+    let masked = text;
+    for (const [label, regex] of patterns) {
+      masked = masked.replace(regex, (raw) => {
+        const hit = this.rawToToken.get(raw);
+        if (hit) return hit;
+        const token = `[${label}_${++this.seq}]`;
+        this.rawToToken.set(raw, token);
+        this.tokenToRaw.set(token, raw);
+        return token;
+      });
+    }
+    return masked;
+  }
+
+  /** 模型回复返回给有权限的内部业务前端前按需还原 */
+  unmask(text: string): string {
+    let restored = text;
+    for (const [token, raw] of this.tokenToRaw.entries()) {
+      restored = restored.replaceAll(token, raw);
+    }
+    return restored;
+  }
+}
+
+export type ContractFinding = {
+  clauseId: string;
+  quote: string;
+  riskLevel: "HIGH" | "MEDIUM" | "LOW";
+  suggestion: string;
+};
+
+/** 法务审查防幻觉硬门禁：模型引用的原文 quote 必须真实存在于对应条款中 */
+export function filterVerifiedFindings(
+  findings: ContractFinding[],
+  clauseMap: Record<string, string>,
+): { verified: ContractFinding[]; droppedHallucinations: ContractFinding[] } {
+  const verified: ContractFinding[] = [];
+  const droppedHallucinations: ContractFinding[] = [];
+  for (const f of findings) {
+    const source = clauseMap[f.clauseId] ?? "";
+    const normSource = source.replace(/\s+/g, "");
+    const normQuote = f.quote.replace(/\s+/g, "");
+    if (normQuote.length >= 6 && normSource.includes(normQuote)) {
+      verified.push(f);
+    } else {
+      droppedHallucinations.push(f);
+    }
+  }
+  return { verified, droppedHallucinations };
+}
+```
+
 ---
 
-## 5. 本章验收清单
+## 5. 必做「反例踩坑实验」
+
+1. **实验 A · 亲测 Webhook 同步执行超时引发的 ERP 重复记账**：
+   - 模拟审批回调接口内部直接 `await sleep(5000)` 同步跑 Agent 写库，同时模拟钉钉/飞书 3 秒超时后发起第 2 次重试回调——无状态机 CAS 乐观锁时下游会生成 2 张记账凭证；改为 `compareAndSetApproval` + 300ms 异步 Outbox 入队后，确认重复回调被幂等忽略。
+2. **实验 B · 用 `filterVerifiedFindings` 拦截法务审查编造条款**：
+   - 故意给模型喂一份仅 3 条的测试合同，要求其找出“知识产权归属条款风险”——当模型强行编造一段原合同里根本不存在的 `quote` 时，校验器立刻将其归入 `droppedHallucinations` 拦截，绝不误导审合同的法务人员。
+
+---
+
+## 6. 本章验收清单
 
 - [ ] 审查你现有项目的全部工具定义：确认没有任何一个工具把 `userId`、`tenantId` 或 `role` 放进 LLM 可填写的参数 Schema 中。
 - [ ] 画出一份「法务合同审查」或「财务报销稽核」的架构图，明确标出哪一步由确定性规则执行、哪一步由 LLM 执行、哪一步挂起等人工审批。

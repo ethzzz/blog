@@ -1,11 +1,18 @@
 ---
 title: '14 · AI Agent 产品 Sense、ROI 评估与数据驱动迭代闭环'
 published: 2026-12-28T16:20:00+08:00
+updated: 2027-01-02
 description: '把招聘 JD 加分项里的「产品 Sense」工程化落地：AI 场景四维优先级筛选法、从规则代码到自主 Agent 的四级选型阶梯、单次任务 Unit Economics 成本算账模板、信任交互设计以及线上数据驱动的 Bad Case 迭代飞轮。'
 tags: [Agent全栈, 产品Sense, ROI, 数据驱动, Eval飞轮, 面试复盘]
 category: Agent全栈学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第五篇：C/B 端行业落地、产品闭环与毕业实战（3/4）**
+> - **先修要求**：已完成 [第 12 章 C 端实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) 与 [第 13 章 B 端架构](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/)。
+> - **预计学时**：1.5–2 小时（含单笔经济账计算器与 Bad Case 5 层归因实验）。
+> - **本章目标**：① 用四维矩阵与四级克制阶梯快速筛掉伪 AI 需求；② 算清含人工复核耗时在内的真实 Unit Economics 账本；③ 落地 5 条信任交互原则与周度 Bad Case → Golden Eval 数据飞轮。
+> - **真实生产对照**：[伴学 M6 收官工作台与全栈复盘](/blog/posts/study-copilot-fe-06-diagnostics-and-security-panel/)。
 
 > [!NOTE]
 > **为什么顶级团队招 Agent 全栈工程师，把「产品 Sense」列为关键加分项？**
@@ -56,6 +63,39 @@ draft: false
   - 综合单笔成本压降至 **1.25 元/单**，每天净省超 **23,000 元**，模型 API 费仅占总收益的不到 **1%**！
 
 > **算账启示**：在绝大多数业务里，**省下的最大钱不是把模型费从 5 分压到 2 分，而是靠「证据可信 + 交互顺滑」把人工复核率与返工率打下来**；但在百万 DAU 的免费 C 端场景，单次推理成本则必须靠三级模型路由与缓存压到厘级。
+
+### 可运行骨架：Agent 单笔经济账（Unit Economics）与回本周期算账器（TypeScript）
+
+```ts
+export type RoiScenarioInput = {
+  dailyTasks: number;
+  manualMinutesPerTask: number;
+  humanCostPerMinuteCny: number;
+  aiApiCostPerTaskCny: number;
+  infraCostPerTaskCny: number;
+  /** 仍需人工复核/接管的任务比例（0~1） */
+  humanReviewRatio: number;
+  humanReviewMinutes: number;
+  devAndOpsFixedCostCny: number;
+};
+
+export function evaluateAgentRoi(s: RoiScenarioInput) {
+  const baselinePerTask = s.manualMinutesPerTask * s.humanCostPerMinuteCny;
+  const aiHumanPart = s.humanReviewRatio * s.humanReviewMinutes * s.humanCostPerMinuteCny;
+  const aiTotalPerTask = s.aiApiCostPerTaskCny + s.infraCostPerTaskCny + aiHumanPart;
+  const netSavingPerTask = baselinePerTask - aiTotalPerTask;
+  const dailyNetSaving = netSavingPerTask * s.dailyTasks;
+  const paybackDays = dailyNetSaving > 0 ? Math.ceil(s.devAndOpsFixedCostCny / dailyNetSaving) : Infinity;
+
+  return {
+    baselinePerTaskCny: +baselinePerTask.toFixed(3),
+    aiTotalPerTaskCny: +aiTotalPerTask.toFixed(3),
+    apiSharePercent: +((s.aiApiCostPerTaskCny / Math.max(0.0001, aiTotalPerTask)) * 100).toFixed(1),
+    dailyNetSavingCny: Math.round(dailyNetSaving),
+    paybackDays,
+  };
+}
+```
 
 ---
 
@@ -135,7 +175,16 @@ export type AgentFeedbackTelemetry = {
 
 ---
 
-## 6. 本章验收清单
+## 6. 必做「反例踩坑实验」
+
+1. **实验 A · 用算账器证伪“盲目换最便宜小模型省钱”**：
+   - 调用 `evaluateAgentRoi` 对比两组参数：① 中档路由方案（`aiApiCostPerTaskCny = 0.08`，因证据可信 `humanReviewRatio = 0.25`）；② 廉价小模型方案（`aiApiCostPerTaskCny = 0.01`，但幻觉多导致 `humanReviewRatio = 0.80`）——算完立刻看到后者表面省了 7 分 API 费，**综合单笔成本却飙升近 3 倍**！
+2. **实验 B · 演练 5 层归因拒绝“笼统甩锅模型”**：
+   - 挑出 5 条你近期项目里答得不好的真实对话，禁止写「模型不够聪明」，强制逐条落到 `检索 / 工具 / 上下文与循环 / Prompt 与模型 / 产品交互` 之一，你会发现超过 70% 都是纯工程配置或检索交互问题。
+
+---
+
+## 7. 本章验收清单
 
 - [ ] 选一个你正在做或计划做的 AI 功能，完成一遍「四维优先级诊断表」与「单次任务 Unit Economics 算账」。
 - [ ] 在你自己的 Agent 项目中埋入至少 3 个业务级隐性指标（如采纳率、修改比例、中途放弃/转人工率），而不是只看 HTTP 200 状态码。
