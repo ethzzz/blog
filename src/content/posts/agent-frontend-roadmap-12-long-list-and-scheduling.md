@@ -2,7 +2,7 @@
 title: "12 · 长列表与渲染调度：把 1000 条消息做顺"
 published: 2026-12-14T15:00:00+08:00
 updated: 2027-01-02
-description: "对话到 1000 条时，打开会话要 6 秒白屏 —— 因为一次性渲染了 1000 条消息，每条都带 Markdown 解析与代码高亮。"
+description: "解决千条历史消息与高频流式并存的性能瓶颈：动态高度虚拟列表、按优先级拆分渲染调度（rAF/startTransition），以及可量化的流式 E2E 性能预算。"
 tags: ["AI Agent", "编排画布与性能", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
@@ -114,6 +114,14 @@ function keepAnchor(scrollTop: number, insertedHeight: number, atTop: boolean): 
 console.log('上翻时保持阅读位置', keepAnchor(300, 100, true))   // 400
 console.log('在底部时贴底', keepAnchor(300, 100, false))        // 300（由贴底逻辑另行处理）
 ```
+
+### 核心对照：长对话工作台渲染与调度性能预算
+
+| 优化环节 | 目标阈值 | 核心手段 | 验收工具 |
+| --- | --- | --- | --- |
+| 千条历史首屏挂载 | `< 300ms` 交互就绪 | 视口虚拟列表 + 动态高度测量缓存（仅挂可见区 ~15 条） | Chrome Performance / `performance.mark` |
+| 流式输出主线程帧率 | `>= 55fps`（单帧 `< 16.7ms`） | `rAF` 帧合批 + 单节点细粒度订阅 + 稳定前缀缓存 | React DevTools Profiler + Long Task API |
+| 非关键面板更新 | 不阻塞输入与打字机流 | 搜索过滤、侧栏列表与统计看板包入 `startTransition` | INP（Interaction to Next Paint）`< 100ms` |
 
 ## 四、三个常见误区
 

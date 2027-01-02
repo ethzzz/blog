@@ -2,7 +2,7 @@
 title: "04 · 消息模型：把一条消息拆成 part，而不是一坨字符串"
 published: 2026-12-14T11:00:00+08:00
 updated: 2027-01-02
-description: "最常见的起点是 messages: { role, content: string }[]。第一个 tool call 需求来了，于是把工具结果塞进 content："
+description: "告别把思考、工具调用与引用全揉进单字符串的旧模型，以有序 MessagePart 联合类型重构对话数据结构，支持增量追加、独立渲染与持久序列化。"
 tags: ["AI Agent", "对话状态建模", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
@@ -127,6 +127,15 @@ console.log(msgs[1].parts.map((p) => p.type).join(' → '))
 console.log('用户消息引用未变:', msgs[0] === user) // true
 console.log('文本内容:', (msgs[1].parts[0] as TextPart).text) // 我查一下。
 ```
+
+### 核心对照：纯字符串模型 vs 有序 `MessagePart[]` 模型
+
+| 维度 | `content: string` 字符串拼接 | `parts: MessagePart[]` 结构化分片（推荐） | 对工程演进的影响 |
+| --- | --- | --- | --- |
+| 思考 + 工具 + 正文混排 | 靠特殊标签/正则硬拆，极易和正文代码块冲突 | 每类内容为独立可辨识联合类型（`text`/`reasoning`/`tool`/`citation`） | 新增图表、审批卡、Artifact 只需加一种 Part |
+| 复制/导出纯净回答 | 还得用正则清洗过程噪音 | 只过滤 `part.type === "text"` 直接拼装 | 一键复制与 Markdown 导出零污染 |
+| 局部更新性能 | 任意工具状态变化都改整条字符串 | 仅更新目标 `partId` 对应卡片节点 | 与细粒度订阅配合实现单卡独立刷新 |
+| 历史回放与协议兼容 | 前后端解析规则紧耦合 | 直接对齐 Vercel AI SDK `UIMessage.parts` 与 AG-UI | 换后端框架只需改薄适配层，UI 零重写 |
 
 ## 四、三个常见误区
 

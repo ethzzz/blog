@@ -2,7 +2,7 @@
 title: "06 · 订阅粒度：为什么你的流式一卡一卡"
 published: 2026-12-14T12:00:00+08:00
 updated: 2027-01-02
-description: "const messages = useChatStore((s) => s.messages)"
+description: "定位流式对话掉帧根因：通过数据规范化（byId + ids）、单消息/单 Part 细粒度 Selector 订阅与渲染边界隔离，让高频写入只重绘活跃气泡。"
 tags: ["AI Agent", "对话状态建模", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
@@ -136,6 +136,14 @@ console.log('数组订阅通知次数', arrayHits)   // 101（含初始化那次
 console.log('流式消息通知次数', a1Hits)      // 100
 console.log('历史消息通知次数', oldHits)     // 0  ← 这就是细粒度订阅的价值
 ```
+
+### 核心对照：粗粒度整数组订阅 vs 规范化单节点细粒度订阅
+
+| 优化手段 | 订阅写法 | 流式吐字时的重渲染范围 | 典型踩坑 |
+| --- | --- | --- | --- |
+| 顶层订阅整条消息数组 | `useStore(s => s.messages)` | 每次 token 触发全部 N 条历史消息与代码块重渲染 | 对话超过 30 轮后主线程帧耗时破 50ms |
+| 返回新对象的派生 Selector | `useStore(s => ({ a: s.a, b: s.b }))` | 每次引用不同导致无意义全量重渲染 | 必须拆原子 Selector 或使用 `useShallow` |
+| `ids` + `byId[id]` 规范化订阅 | 列表只订 `messageIds`，气泡只订 `byId[id]` | **仅末尾 1 个活跃 Part 重绘，历史消息重渲染为 0** | 需确保不可变更新只克隆变动路径而非深拷贝全表 |
 
 ## 四、三个常见误区
 

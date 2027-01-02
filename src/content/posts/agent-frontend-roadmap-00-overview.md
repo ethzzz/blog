@@ -2,7 +2,7 @@
 title: "AI Agent 前端实战总览：从流式机制、状态机到现代协议工作台"
 published: 2026-12-14T09:00:00+08:00
 updated: 2027-01-02
-description: "AI 与 Agent 三阶体系第 ② 站总览：13 个实战章节覆盖 SSE 流式链路、多会话状态机、过程可视化、编排画布性能治理、现代协议对照（AG-UI / Vercel AI SDK / MCP Apps）与工作台总装验收。"
+description: "AI 与 Agent 三阶体系第 ② 站总览：13 个实战章节 + 全书排雷速查附录，覆盖 SSE 流式链路、多会话状态机、过程可视化、编排画布性能治理、现代协议对照（AG-UI / Vercel AI SDK / MCP Apps）与工作台总装验收。"
 tags: ["AI Agent", "前端", "SSE", "学习路线", "版本基线"]
 category: "AI Agent前端学习路线"
 draft: false
@@ -10,7 +10,7 @@ draft: false
 
 > [!NOTE]
 > **全路线定位（AI 与 Agent 三阶体系 · 第 ② 站）**：
-> 面向想把「简单聊天气泡」打磨成**企业级高响应 Agent 工作台**的前端与全栈工程师。全路线按「**流式链路 → 对话状态建模 → 过程可视化与审批 → 编排画布与性能 → 工作台总装与现代协议生态**」编排为 **5 阶段 13 章**，每章都遵循「真实事故场景 → 底层原理 → 逐行代码 → 可跑示例 → 验收清单 → 动手任务」。
+> 面向想把「简单聊天气泡」打磨成**企业级高响应 Agent 工作台**的前端与全栈工程师。全路线按「**流式链路 → 对话状态建模 → 过程可视化与审批 → 编排画布与性能 → 工作台总装与现代协议生态**」编排为 **5 阶段 13 章 + 速查附录**，每章都遵循「真实事故场景 → 底层原理 → 逐行代码 → 选型对照 → 可跑示例 → 验收清单 → 动手任务」。
 
 > [!TIP]
 > 本路线与 [Haolo Space 交互学习中心](https://haolo.cloud/learn/languages/agent-frontend) 双向同步：你可以在博客连贯精读，也可以前往学习中心打卡进度、记笔记并完成每节 4 道随堂自测。
@@ -38,7 +38,7 @@ draft: false
 
 ---
 
-## 三、五阶段完整章节索引（共 13 章）
+## 三、五阶段完整章节索引（共 13 章 + 附录）
 
 | 序号 | 章节主题 | 所属阶段 | 预计耗时 |
 | :---: | --- | --- | :---: |
@@ -55,6 +55,7 @@ draft: false
 | 11 | [节点图与撤销：环检测、类型校验、命令模式](/blog/posts/agent-frontend-roadmap-11-node-graph-and-undo/) | 阶段 4 · 编排画布与性能 | 约 47 分钟 |
 | 12 | [长列表与渲染调度：把 1000 条消息做顺](/blog/posts/agent-frontend-roadmap-12-long-list-and-scheduling/) | 阶段 4 · 编排画布与性能 | 约 48 分钟 |
 | 13 | [前端工作台总装、现代协议生态（AG-UI / Vercel AI SDK / MCP Apps）与向全栈跃迁](/blog/posts/agent-frontend-roadmap-13-workbench-capstone-and-protocols/) | 阶段 5 · 总装与协议生态 | 约 60 分钟 |
+| 附 | [附录 · AI Agent 前端实战全书速查手册与高频排雷 TOP 20](/blog/posts/agent-frontend-roadmap-appendix-quick-reference/) | 案头速查 · 排雷与面试索引 | 随时查阅 |
 
 ---
 

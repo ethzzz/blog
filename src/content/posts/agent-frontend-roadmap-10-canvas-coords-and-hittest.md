@@ -2,7 +2,7 @@
 title: "10 · 画布地基：三层坐标、缩放平移与命中测试"
 published: 2026-12-14T14:00:00+08:00
 updated: 2027-01-02
-description: "第一版拖拽是这样的：onMouseMove 里用 e.clientX 直接设置节点位置。"
+description: "夯实可视化工作流编排画布地基：理清视口/画布/节点三层坐标系变换、以鼠标为中心缩放平移（Zoom-to-Cursor）、空间索引命中测试与 DPR 清晰度。"
 tags: ["AI Agent", "编排画布与性能", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
@@ -111,6 +111,14 @@ console.log(hitTest(nodes, { x: 110, y: 50 })?.id) // n2（后绘制在上层）
 console.log(hitTest(nodes, { x: 10, y: 10 })?.id)  // n1
 console.log(hitTest(nodes, { x: 400, y: 400 }))    // null
 ```
+
+### 核心对照：编排画布三层坐标系与职责边界
+
+| 坐标系 | 原点与单位 | 典型用途 | 常见错位雷区 |
+| --- | --- | --- | --- |
+| 屏幕 / 视口坐标（Screen） | 浏览器窗口左上角（CSS px） | 鼠标事件 `e.clientX / e.clientY` | 直接拿来加减节点位置，缩放后拖拽必漂移 |
+| 世界 / 画布坐标（World） | 逻辑画布原点，与缩放无关 | 持久化保存节点 `(x, y)` 与连线端点 | 错把 `scale` 乘进持久化数据导致越拖越歪 |
+| 物理像素坐标（Canvas DPR） | 乘以 `window.devicePixelRatio` | Canvas 2D 绘制清晰度与像素对齐 | 未按 DPR 缩放导致 Retina 屏文字与贝塞尔曲线发糊 |
 
 ## 四、三个常见误区
 

@@ -2,7 +2,7 @@
 title: "02 · 增量渲染：token 到屏幕之间要过几道闸"
 published: 2026-12-14T10:00:00+08:00
 updated: 2027-01-02
-description: "第一个版本通常是「收到一个 token 就 setState」："
+description: "拆解流式 token 到屏幕渲染的四道闸门：按帧节流合并（rAF/throttle）、Markdown 稳定前缀防围栏闪屏、粘底不抢滚动手势，以及 NDJSON 增量结构化解析。"
 tags: ["AI Agent", "流式链路", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
@@ -26,7 +26,7 @@ onFrame((f) => setMessages((prev) => updateLast(prev, (m) => m.text + f.data)))
 
 第二个场景更难看：**半截 Markdown 把整页样式带崩**。回复里正在输出一段代码块：
 
-```
+````markdown
 这里是说明文字
 
 ```ts
@@ -34,7 +34,7 @@ const a = 1
 ```
 
 后面的解释……
-```
+````
 
 当流到 ```` ```ts ```` 而还没到收尾的 ```` ``` ```` 时，整段后续内容都被当成代码块 —— 页面突然变成一大块等宽灰底，等流完再「啪」地恢复。如果这时用户正在往上看历史消息，布局高度已经变了，滚动位置会跳。
 
@@ -151,6 +151,15 @@ setTimeout(() => {
   console.log('总字符', merger.text.length, '期望 800', 'flush 次数', flushes, '耗时约', Date.now() - t0, 'ms')
 }, tokens.length * 5 + 200)
 ```
+
+### 核心对照：流式高频更新的四种调度策略
+
+| 策略 | 适用场景 | 吞吐表现 | 典型翻车点 |
+| --- | --- | --- | --- |
+| 每 token 直接 `setState` | 仅限 1–2 句短提示 | 800 字触发上千次 React Commit，低端机掉帧 | 滚动卡成 PPT、主线程被 Markdown 重解析占满 |
+| `debounce` 防抖 | 搜索框联想输入（**不适合流式**） | 持续吐字期间永远不触发，结束才整段闪现 | 用户误以为卡死，流式体验归零 |
+| `requestAnimationFrame` / 16–50ms 节流合批 | **主流对话与工作台（推荐）** | 1200 次 token 压成 20–60 次帧提交，体感匀速丝滑 | 流结束 `done` 必须同步 `flush()`，防吞掉尾字 |
+| 稳定前缀缓存 + 尾部纯文本 | 含长代码块/表格的深度技术回答 | 已闭合段落零重解析，未闭合围栏不闪屏 | 需正确统计奇数个 ```` ``` ```` 回退到行首 |
 
 ## 四、三个常见误区
 

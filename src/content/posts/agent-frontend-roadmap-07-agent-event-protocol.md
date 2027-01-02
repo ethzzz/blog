@@ -2,7 +2,7 @@
 title: "07 · 事件协议：别把过程塞进正文"
 published: 2026-12-14T12:30:00+08:00
 updated: 2027-01-02
-description: "[调用 search_docs(query=\"退款政策\")]"
+description: "设计清晰的 Agent 前端事件协议：把思考步骤、工具入参/出参、检索引用与正文回复解耦为带序号和 callId 的结构化事件，告别往正文硬拼提示串。"
 tags: ["AI Agent", "过程可视化", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
@@ -130,6 +130,15 @@ console.log(final.items.map((i) => (i.kind === 'text' ? `text(${i.text.length})`
 console.log('摘要：', summarize(final))
 console.log('是否结束：', final.finished, final.reason)
 ```
+
+### 核心对照：正文拼接提示 vs 结构化 Agent 事件协议
+
+| 事件类别 | 推荐字段契约 | 前端渲染归宿 | 不可省略的工程字段 |
+| --- | --- | --- | --- |
+| 生命周期事件 | `run_start` / `run_done` / `error` | 驱动会话 FSM 状态迁移与汇总耗时/Token | `runId`、`seq`（单调递增序号） |
+| 思考与步骤事件 | `step` / `reasoning_delta` | 可折叠时间线步骤条，默认不抢正文视觉权重 | `stepId`、`status`（`running`/`done`） |
+| 工具调用事件 | `tool_call_start` / `tool_call_end` | 独立工具卡片，支持并行多调用精准配对 | `callId`（关联起止，防止并发乱配） |
+| 正文与引用事件 | `text_delta` / `sources` | 主回答 Markdown 流 + 合法范围角标联动抽屉 | `messageId`、`sourceIndex` |
 
 ## 四、三个常见误区
 

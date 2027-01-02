@@ -15,9 +15,10 @@ const overviewPost = allPosts.find((p) => p.slug.includes("00-overview"));
 const chapters = allPosts
 	.filter((p) => p !== overviewPost)
 	.map((post) => {
+		const isAppendix = post.slug.includes("-appendix-");
 		const rawNum = post.slug.match(/agent-frontend-roadmap-(\d+)/)?.[1] ?? "99";
-		const stage = Number.parseInt(rawNum, 10);
-		const label = rawNum.padStart(2, "0");
+		const stage = isAppendix ? 99 : Number.parseInt(rawNum, 10);
+		const label = isAppendix ? "附" : rawNum.padStart(2, "0");
 		return { post, stage, label };
 	})
 	.sort((a, b) => a.stage - b.stage);
@@ -53,10 +54,10 @@ const groups = [
 		chapters: pickByStages([10, 11, 12]),
 	},
 	{
-		title: "阶段 5 · 工作台总装与现代协议生态",
+		title: "阶段 5 · 工作台总装、现代协议生态与速查附录",
 		description:
-			"把前 12 节拼成完整 Agent 前端工作台，横向拆解 AG-UI、Vercel AI SDK UIMessage 与 MCP Apps（SEP-1865）沙箱交互协议，并完成 12 条硬验收向全栈跃迁。",
-		chapters: pickByStages([13]),
+			"把前 12 节拼成完整 Agent 前端工作台，横向拆解 AG-UI、Vercel AI SDK UIMessage 与 MCP Apps（SEP-1865）沙箱交互协议，并配全书排雷 TOP 20 与面试速查附录。",
+		chapters: pickByStages([13, 99]),
 	},
 ].filter((g) => g.chapters.length > 0);
 ---
@@ -93,7 +94,7 @@ const groups = [
 					Agent
 				</div>
 				<div class="flex-1">
-					<h2 class="text-lg font-bold text-90 mb-1">AI Agent 前端 核心路线（5 阶段 13 章）</h2>
+					<h2 class="text-lg font-bold text-90 mb-1">AI Agent 前端 核心路线（5 阶段 13 章 + 附录）</h2>
 					<p class="text-75 text-sm mb-2">照着 AI Agent 前端 JD 长的课：流式链路 → 对话状态 → 过程可视化 → 编排画布与性能 → 工作台总装与现代协议生态，每节都停在「能跑出问题」和「能证明改对了」之间。</p>
 					<div class="flex flex-wrap gap-2 text-xs">
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">SSE 流式</span>

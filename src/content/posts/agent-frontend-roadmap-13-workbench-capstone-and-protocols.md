@@ -122,6 +122,11 @@ export function normalizeAgUiFrame(raw: Record<string, unknown>): WorkbenchEvent
    - 前端先做类型与体积拦截并展示上传进度，服务端必须二次校验文件魔数（Magic Bytes）；
    - 附件随消息入 `Message Parts` 存为缩略图 URL / 文件句柄，**绝不把几 MB 的 Base64 塞进 `localStorage` 撑爆 5MB 配额**。
 
+### 必做「反例踩坑实验」（上线工作台前亲手验证）
+
+1. **反例 1 · 给 Artifact `iframe` 同时开 `allow-scripts allow-same-origin`**：在本地用测试 HTML 在 `iframe` 内运行 `console.log(window.parent.localStorage.length)`，立刻能观察到子页直接穿透读取了主站存储——删掉 `allow-same-origin` 后立刻被浏览器安全沙箱拦截。
+2. **反例 2 · 把 4MB 粘贴截图的 Base64 直接存进 `localStorage`**：连续发送 2 张未压缩截图后立刻触发 `QuotaExceededError`，导致会话草稿与设置全部写入失败；改为 Canvas 端侧压缩 + 服务端 URL 句柄后彻底根治。
+
 ---
 
 ## 四、前端工作台 12 条端到端硬验收清单
@@ -153,4 +158,4 @@ export function normalizeAgUiFrame(raw: Record<string, unknown>): WorkbenchEvent
 ## 随堂自测与章节导航
 
 - 🎯 回到总览与交互打卡：[前往 Haolo Space 交互阅读器 ↗](https://haolo.cloud/learn/languages/agent-frontend)
-- 🧭 章节导航：[← 上一篇：12 · 长列表与渲染调度：把 1000 条消息做顺](/blog/posts/agent-frontend-roadmap-12-long-list-and-scheduling/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [进阶下一站：③ Agent 全栈开发路线 →](/blog/agent-fullstack-roadmap/)
+- 🧭 章节导航：[← 上一篇：12 · 长列表与渲染调度：把 1000 条消息做顺](/blog/posts/agent-frontend-roadmap-12-long-list-and-scheduling/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [下一篇：附录 · 全书速查与高频排雷 TOP 20 →](/blog/posts/agent-frontend-roadmap-appendix-quick-reference/)

@@ -2,7 +2,7 @@
 title: "03 · 竞态、取消与断点续写：让一条流只属于一个请求"
 published: 2026-12-14T10:30:00+08:00
 updated: 2027-01-02
-description: "用户在同一个问题上连点了两次「重新生成」。你的代码很朴素：每次点击 abort() 上一个请求，然后开新的。结果是新回复的开头几个字被旧请求的尾巴覆盖了："
+description: "攻克流式对话中的连点竞态、旧请求迟到覆盖、客户端/服务端双端真取消，以及基于序列号与 Last-Event-ID 的断线断点续写机制。"
 tags: ["AI Agent", "流式链路", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
@@ -140,6 +140,15 @@ s.send()
 setTimeout(() => s.send(), 5) // 第二个请求在第一个还没结束时开始
 setTimeout(() => console.log('final text =', s.text, '（应为 ABC，不带重复 B）'), 200)
 ```
+
+### 核心对照：流式取消与竞态防护四道防线
+
+| 失效场景 | 常见错误写法 | 生产级正解 | 验收观测点 |
+| --- | --- | --- | --- |
+| 连点「重新生成」旧尾帧覆写新回复 | 只调 `abort()`，不校验请求代次 | 递增 `requestId` 令牌，所有回调与 `finally` 先比对代次 | 只有最新 `requestId` 允许写状态或切回 `idle` |
+| 前端点停止但后端仍在烧 Token | 仅调用 `controller.abort()` | 同时发 `POST /cancel` 或监听服务端连接断开立即停流 | 网关日志显示上游模型连接 `< 300ms` 内中止 |
+| `AbortError` 被当成报错弹窗 | `catch (err) { toast.error(err) }` | 单独识别 `err.name === "AbortError"`，归为正常中断 | 点击停止后保留已输出正文，零红色报错 |
+| 弱网刷新或断线续传重复拼字 | 无游标直接重连重新追加 | 持久化 `runId + lastSeq`，续传按 `seq > lastSeq` 去重 | 刷新后自动接上剩余帧，不重字、不缺字 |
 
 ## 四、三个常见误区
 

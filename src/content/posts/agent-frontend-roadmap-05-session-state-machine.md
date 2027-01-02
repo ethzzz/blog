@@ -2,7 +2,7 @@
 title: "05 · 会话各自一台状态机：多会话并发流怎么不串味"
 published: 2026-12-14T11:30:00+08:00
 updated: 2027-01-02
-description: "产品加上左栏多会话之后，一个全局 loading 布尔立刻不够用了："
+description: "用「每会话独立有限状态机」替代全局 loading 布尔，根治多会话并发流串味、切会话丢进度、审批挂起态丢失等复杂状态 Bug。"
 tags: ["AI Agent", "对话状态建模", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
@@ -125,6 +125,14 @@ setTimeout(() => {
   console.log('b 未被污染：', state.sessions.b.messages.length === 0) // true
 }, 500)
 ```
+
+### 核心对照：全局布尔态 vs 按 `sessionId` 隔离的有限状态机
+
+| 状态维度 | 全局 `isLoading` + `currentSession` 写法 | `Record<SessionId, SessionState>` 独立 FSM（推荐） | 常见事故对照 |
+| --- | --- | --- | --- |
+| 后台会话继续流式输出 | 切去会话 B 后，会话 A 的增量被写进 B | 每条流闭包绑定发起时的 `sessionId`，按 ID 精准写入 | 彻底杜绝跨会话串流污染 |
+| 审批挂起 / 中断 / 报错共存 | 5 个布尔组合出 32 种非法状态（如既 `loading` 又 `error`） | 显式状态枚举 `idle / streaming / waiting_approval / error` | 仅允许合法状态迁移表，杜绝“停止按钮卡死” |
+| 切换会话时的 UI 响应 | 每次切换强制中止正在运行的流 | 仅切换 `activeSessionId` 指针，各会话流在后台独立推进 | 支持多任务并发，侧栏可实时显示运行中红点 |
 
 ## 四、三个常见误区
 

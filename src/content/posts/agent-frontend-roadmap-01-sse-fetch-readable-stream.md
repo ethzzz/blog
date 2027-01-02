@@ -2,7 +2,7 @@
 title: "01 · SSE 不是 EventSource：用 fetch + ReadableStream 手搓一条可靠的流"
 published: 2026-12-14T09:30:00+08:00
 updated: 2027-01-02
-description: "const es = new EventSource('/api/chat?q=' + encodeURIComponent(q))"
+description: "摒弃 EventSource 的 GET 与无鉴权局限，用 fetch + ReadableStream + TextDecoder({ stream: true }) 手写抗半包、抗 UTF-8 跨块截断与可控取消的 SSE 流式消费层。"
 tags: ["AI Agent", "流式链路", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
@@ -145,6 +145,15 @@ console.log(frames.map((f) => f.data).join('|'))
 // 你好|世界|{"reason":"stop"}
 console.log('帧数', frames.length) // 3
 ```
+
+### 核心对照：EventSource vs fetch + ReadableStream
+
+| 维度 | 浏览器原生 `EventSource` | `fetch` + `ReadableStream`（推荐） | 工程决策点 |
+| --- | --- | --- | --- |
+| 请求方法与体量 | 仅支持 `GET`，长 Prompt 触发 `414` | 支持 `POST` JSON 请求体，长度无 URL 限制 | 对话与工具上下文必须用 `POST` |
+| 鉴权与自定义头 | 不支持 `Authorization` / `X-Trace-Id` | 任意自定义 Header + 同域 Cookie | 企业 SSO 与网关追踪刚需 |
+| 断线重连行为 | 浏览器静默自动重放，极易重复扣费/拼重字 | 显式管理 `AbortController` 与 `Last-Event-ID` | 不支持断点续传时宁可报错重来，绝不盲目重放 |
+| UTF-8 多字节边界 | 浏览器内部处理 | 必须复用单个 `TextDecoder` 且传 `{ stream: true }` | 漏传 `{ stream: true }` 会随机出现 `锟斤拷` |
 
 ## 四、三个常见误区
 

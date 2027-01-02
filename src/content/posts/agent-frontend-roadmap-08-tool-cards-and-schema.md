@@ -2,7 +2,7 @@
 title: "08 · 工具卡片：JSON Schema 到表单，结果到渲染器"
 published: 2026-12-14T13:00:00+08:00
 updated: 2027-01-02
-description: "if (tool.name === 'send_email') return <EmailForm ... />"
+description: "摒弃为每个工具硬编码 if/else 组件，建立基于 JSON Schema 的动态参数表单、注册表模式与安全降级渲染器，优雅承接任意 MCP 与自定义工具。"
 tags: ["AI Agent", "过程可视化", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
@@ -144,6 +144,14 @@ console.log(validate(schema, { retries: 1 }))                    // [ 'channel �
 console.log([pickRenderer('image/svg+xml'), pickRenderer('application/pdf')])
 // [ '图片', '未知类型 application/pdf：等宽文本 + 复制按钮' ]
 ```
+
+### 核心对照：硬编码工具分支 vs 注册表 + JSON Schema 兜底架构
+
+| 工具渲染层级 | 实现方式 | 适用场景 | 工程兜底原则 |
+| --- | --- | --- | --- |
+| 高频核心工具（20%） | 在 `ToolCardRegistry` 注册专属精调组件 | 检索证据卡、代码 Diff、SQL 图表、闪卡审批 | 按 `toolName` 查表，支持按需懒加载 |
+| 常规与动态 MCP 工具（80%） | 基于 JSON Schema 自动生成参数表与表单 | 新增内部工具、外部接入的未知 MCP Server | **零前端发版即可渲染**，绝不因新工具白屏 |
+| 异常与超大返回体 | 通用结构化 JSON 折叠树 + Artifact 抽屉 | 返回 > 5KB 数据、非预期字段或工具报错 | 错误态清晰展示错误码与重试/忽略操作，表单草稿独立于 Store |
 
 ## 四、三个常见误区
 
