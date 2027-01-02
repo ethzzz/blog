@@ -1,7 +1,7 @@
 ---
 title: '第 03 章 · 触摸交互、复杂表单与键盘防遮挡实战'
 published: 2026-12-31T11:00:00+08:00
-updated: 2026-12-31
+updated: 2027-01-02
 description: '第一篇交互与表单章：吃透 Pressable 热区与按压反馈、TextInput 焦点链与多行对齐、KeyboardAvoidingView 双端差异与 keyboardShouldPersistTaps 陷阱，动手做出体验媲美原生的「新建随记编辑器」。'
 tags: [React Native, Pressable, TextInput, 表单, 键盘适配, 交互]
 category: React Native学习路线
@@ -85,7 +85,7 @@ draft: false
 在项目内新建目录 `src/features/notes/`，创建完整文件：
 
 ```tsx title="src/features/notes/NoteEditorModal.tsx"
-import { useEffect, useRef, useState } from "react";
+import { type ComponentRef, useEffect, useRef, useState } from "react";
 import {
   Alert,
   Keyboard,
@@ -137,8 +137,9 @@ export function NoteEditorModal({
   const [contentHeight, setContentHeight] = useState(140);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
 
-  const titleInputRef = useRef<TextInput>(null);
-  const contentInputRef = useRef<TextInput>(null);
+  // 使用 ComponentRef<typeof TextInput> 兼容新旧两代 RN 类型定义（RN 0.87+ 也可直接用 TextInputInstance）
+  const titleInputRef = useRef<ComponentRef<typeof TextInput>>(null);
+  const contentInputRef = useRef<ComponentRef<typeof TextInput>>(null);
 
   // 监听双端键盘显示/隐藏事件：iOS 用 Will 更跟手，Android 仅触发 Did
   useEffect(() => {
@@ -633,6 +634,13 @@ const styles = StyleSheet.create({
 });
 ```
 
+> [!NOTE]
+> **新版 RN（0.87+ / 0.88）vs 旧版 RN 的 `useRef` 类型差异（Strict TypeScript API）**
+> 如果你在老教程里见过 `useRef<TextInput>(null)`，在 **React Native 0.87+**（默认启用由 Flow 自动生成的 **Strict TypeScript API**）里会直接报 `TextInputType 不能赋值给 _TextInputInstance | null`：
+> - **旧版 RN（0.86 及以前手工 `.d.ts`）**：`TextInput` 声明为 `class TextInput extends Component`，在 TS 中类名同时代表组件实例类型，所以 `useRef<TextInput>(null)` 合法；
+> - **新版 RN（0.87+ / 0.88 严格类型）**：`TextInput`、`View`、`FlatList` 等改为导出函数组件类型（`TextInputType`），而 `<TextInput ref={...} />` 期望的是底层实例类型 `TextInputInstance`（含 `.focus()`、`.clear()` 等方法）；
+> - **推荐写法**：用 React 标准工具类型 **`useRef<ComponentRef<typeof TextInput>>(null)`**，新旧版本通吃且零报错；若项目已锁定 RN 0.87+，也可直接导入 `import type { TextInputInstance } from "react-native"` 并写 `useRef<TextInputInstance>(null)`。
+
 ### 2. 把编辑器接入第 02 章的 `HomeLayoutDemo.tsx`
 
 在 `src/screens/HomeLayoutDemo.tsx` 中只需三步改动，就能把「＋ 记一条」按钮升级为完整编辑器：
@@ -677,6 +685,7 @@ const [editorOpen, setEditorOpen] = useState(false);
 | 键盘开着时点击按钮不触发 `onPress` | `ScrollView` 默认 `keyboardShouldPersistTaps="never"` | 改为 `keyboardShouldPersistTaps="handled"` |
 | iOS 标题按“下一项”键盘先收下去再弹出来 | 默认回车触发失焦 | 配置 `submitBehavior="submit"` + `onSubmitEditing` 切焦点 |
 | 多行输入框文字越写越长被裁切 | 固定了死 `height` | 用 `onContentSizeChange` 在 `[min, max]` 区间内动态更新高度 |
+| `useRef<TextInput>(null)` 报 `TextInputType` 不能赋值给 `_TextInputInstance \| null` | RN 0.87+ Strict TS API 下 `TextInput` 不再是 class，而是函数组件类型 | 改用跨版本通用的 `useRef<ComponentRef<typeof TextInput>>(null)`（或 RN 0.87+ 专用的 `TextInputInstance`） |
 | 复杂表单有十几个输入框不想自己写全套校验 | 手写 `useState` 逐字段校验会变臃肿 | 工程项目可配合 `react-hook-form` + `zod` + `<Controller>`（第 06 章后端表单提交会用到） |
 
 ---

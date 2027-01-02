@@ -1,7 +1,7 @@
 ---
 title: '第 04 章 · 高性能长列表：ScrollView、FlatList、SectionList 与 FlashList'
 published: 2026-12-31T12:00:00+08:00
-updated: 2026-12-31
+updated: 2027-01-02
 description: '第一篇收官章：从底层拆解 ScrollView、FlatList 虚拟窗口与 FlashList 单元格复用三代列表机制，吃透 6 条掉帧铁律与复用脏状态暗坑，亲手实现「1,000 条时间轴随记流」（支持吸顶分组、下拉刷新、触底分页与回到顶部）。'
 tags: [React Native, FlatList, SectionList, FlashList, 列表性能优化, 学习路线]
 category: React Native学习路线
@@ -290,7 +290,7 @@ const styles = StyleSheet.create({
 - 下拉刷新 `RefreshControl`、触底分页防重锁 `loadingMoreRef`、滚动超过 600dp 出现「↑ 顶部」悬浮按钮。
 
 ```tsx title="src/screens/TimelineFeedScreen.tsx"
-import { useCallback, useMemo, useRef, useState } from "react";
+import { type ComponentRef, useCallback, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   FlatList,
@@ -345,9 +345,10 @@ export function TimelineFeedScreen({
   const [showBackTop, setShowBackTop] = useState(false);
 
   // 用 ref 充当同步并发锁，彻底防止快速触底时重复触发分页
+  // 列表 Ref 用 ComponentRef<typeof ...> 兼容旧版 class 类型与 RN 0.87+ Strict TS API（FlatListInstance / SectionListInstance）
   const loadingMoreRef = useRef(false);
-  const flatListRef = useRef<FlatList<TimelineNote>>(null);
-  const sectionListRef = useRef<SectionList<TimelineNote, TimelineSection>>(null);
+  const flatListRef = useRef<ComponentRef<typeof FlatList>>(null);
+  const sectionListRef = useRef<ComponentRef<typeof SectionList>>(null);
 
   const filteredNotes = useMemo(() => {
     const q = keyword.trim().toLowerCase();

@@ -1,7 +1,7 @@
 ---
 title: 'React Native 从入门到精通 · 全书导读、技术选型与环境配置'
 published: 2026-12-31T08:00:00+08:00
-updated: 2027-01-01
+updated: 2027-01-02
 description: '按 5 篇 16 章 + 附录严格顺排的 React Native 系统教材：以 Expo + 新架构（Hermes / JSI / Fabric / TurboModules）为主线，每章配套真实可跑的移动端功能例子，从零基础走到原生模块、性能调优与双端上架。'
 tags: [React Native, Expo, 跨端开发, 学习路线, 教材]
 category: React Native学习路线
@@ -41,7 +41,8 @@ draft: false
 
 | 核心组件 / 库 | 本书对齐基线 | 相对老教程的关键变化（避坑重点） |
 | --- | --- | --- |
-| **Expo SDK & RN** | **Expo SDK 54–55 / RN 0.81–0.83 / React 19** | SDK 55 彻底移除旧架构（不再需要 `newArchEnabled`）；默认模板已切到 Expo Router `app/`，第 01–04 章建项目**必须带 `--template blank-typescript`** |
+| **Expo SDK & RN** | **Expo SDK 54–58+ / RN 0.81–0.88+ / React 19** | SDK 55 起彻底移除旧架构（不再需要 `newArchEnabled`）；默认模板已切到 Expo Router `app/`，第 01–04 章建项目**必须带 `--template blank-typescript`** |
+| **Strict TS API（RN 0.87+）** | **Flow 自动生成严格类型（默认开启）** | `TextInput`、`View`、`FlatList` 等不再声明为 `class`，而是函数组件类型；写 `useRef` 统一用 **`ComponentRef<typeof TextInput>`**（新旧版通用）或专用 `TextInputInstance` / `ViewInstance`，不再写旧版 `useRef<TextInput>(null)` |
 | **运行环境** | **Node.js 22 LTS** + JDK 17（Android） | 依赖统一用 `npx expo install <pkg>` 自动锁定与当前 SDK 兼容的版本 |
 | **安全区适配** | **`react-native-safe-area-context`** | RN 0.81+ 已正式废弃内置 `SafeAreaView`（`@deprecated`），从第 01 章起直接用 `SafeAreaProvider` + `SafeAreaView` / `useSafeAreaInsets` |
 | **高性能长列表** | **`@shopify/flash-list` v2** | v2 专为新架构重写，不再需要手填 v1 的 `estimatedItemSize` |

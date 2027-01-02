@@ -1,7 +1,7 @@
 ---
 title: '第 11 章 · 深度剖析新架构：Hermes、JSI、Fabric、TurboModules 与 Bridgeless'
 published: 2026-12-31T19:00:00+08:00
-updated: 2027-01-01
+updated: 2027-01-02
 description: '第四篇底层精通开篇：从旧 Bridge 异步序列化瓶颈出发，逐层拆解 Hermes 字节码、JSI 零拷贝调用、Fabric 三棵树与同步测量、TurboModules + Codegen 强类型契约，并配「首帧零闪烁智能气泡」与 Spec 契约实战。'
 tags: [React Native, 新架构, Hermes, JSI, Fabric, TurboModules, Codegen]
 category: React Native学习路线
@@ -106,7 +106,7 @@ Fabric 把原本在 iOS（ObjC）和 Android（Java）各自写了一遍的渲�
 在 Fabric 新架构下，我们在 `useLayoutEffect` 中结合元素测量即可优雅实现首帧精准定位与自动翻转：
 
 ```tsx title="src/components/SmartTooltip.tsx"
-import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import { type ComponentRef, type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import {
   Modal,
   Pressable,
@@ -129,7 +129,8 @@ const EDGE_PADDING = 12;
 
 export function SmartTooltip({ tipText, children }: SmartTooltipProps) {
   const { width: screenW, height: screenH } = useWindowDimensions();
-  const anchorRef = useRef<View>(null);
+  // ComponentRef<typeof Pressable> 兼容新旧两代 RN 类型（RN 0.87+ Strict TS API 下等价于 ViewInstance，不再用旧版 useRef<View>）
+  const anchorRef = useRef<ComponentRef<typeof Pressable>>(null);
 
   const [open, setOpen] = useState(false);
   const [anchor, setAnchor] = useState<AnchorRect | null>(null);

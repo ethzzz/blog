@@ -1,7 +1,7 @@
 ---
 title: '附录 · React Native 全书速查手册与高频排雷清单'
 published: 2026-12-31T23:55:00+08:00
-updated: 2027-01-01
+updated: 2027-01-02
 description: '全书案头速查手册：收录 Web vs RN 终极对照表、Yoga Flexbox 与样式属性速查、Expo/EAS/ADB/Maestro 高频命令、Metro/CocoaPods/Gradle/新架构排雷 TOP 25 与移动端面试题索引。'
 tags: [React Native, 速查手册, 排雷清单, 面试索引, Expo]
 category: React Native学习路线
@@ -19,6 +19,7 @@ draft: false
 | 块容器 / 文本 | `<div>` / `<span>` / `<p>` | `<View>` / `<Text>`（文字必包 `<Text>`） | [第 01 章](/blog/posts/react-native-roadmap-01-env-and-first-screen/) |
 | 安全区避让 | `env(safe-area-inset-*)` | **`react-native-safe-area-context`**（RN 0.81+ 已废弃内置 `SafeAreaView`） | [第 01](/blog/posts/react-native-roadmap-01-env-and-first-screen/)、[02 章](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/) |
 | 按钮交互 | `<button onClick>` + `:active` | `<Pressable onPress style={({ pressed }) => ...}>` + `hitSlop` | [第 03 章](/blog/posts/react-native-roadmap-03-touch-forms-keyboard/) |
+| 组件 Ref（TS） | `useRef<HTMLInputElement>(null)` | **`useRef<ComponentRef<typeof TextInput>>(null)`**（RN 0.87+ Strict TS 也可用 `TextInputInstance` / `ViewInstance`） | [第 03](/blog/posts/react-native-roadmap-03-touch-forms-keyboard/)、[04](/blog/posts/react-native-roadmap-04-lists-flatlist-flashlist/)、[11 章](/blog/posts/react-native-roadmap-11-new-architecture-jsi-fabric/) |
 | 默认 Flex 主轴 | `flex-direction: row` | **`flexDirection: "column"`** | [第 02 章](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/) |
 | 样式继承 | CSS 级联向下继承 | **无继承**（仅 `<Text>` 嵌套 `<Text>` 例外） | [第 02 章](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/) |
 | 尺寸与细线 | `16px` / `1px` | 纯数字 `16`（dp/pt） / `StyleSheet.hairlineWidth` | [第 02 章](/blog/posts/react-native-roadmap-02-core-components-yoga-styles/) |
