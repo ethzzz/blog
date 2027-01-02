@@ -8,10 +8,10 @@ category: AI应用开发学习路线
 draft: false
 ---
 
-> **教材学习卡 · 第四阶：团队知识库助手（收官毕业验收）**
+> **教材学习卡 · 第四阶：团队知识库助手（收官毕业验收 + 脱手挑战 + 速查）**
 > - **先修要求**：已完成 [实战 00 · 工作坊总览](/blog/posts/ai-app-workshop-00-overview/) 及后端 01–03、前端 01–02 双系列实操。
-> - **预计学时**：1.5–2 小时（含双账号实测、评测脚本回归与回滚演练）。
-> - **本章目标**：① 用 Alice / Bob 两套身份完成 12 条端到端硬验收；② 对照 mock 与真实模型形成交付记录；③ 明确通关后进入「② Agent 前端」与「③ Agent 全栈」的衔接路线。
+> - **预计学时**：2–3 小时（含双账号 12 条验收、脱手微挑战设计与高频排雷复盘）。
+> - **本章目标**：① 用完整架构图总装前 13 篇全部原理与工作坊模块；② 用 Alice / Bob 双账号跑完 12 条端到端硬验收；③ 接受「脱手独立实战微挑战」检验真实独立交付力；④ 收藏一页式「入门排雷 TOP 12」并平滑迈入 ② / ③ 路线。
 
 > [!NOTE]
 > [工作坊总览](/blog/posts/ai-app-workshop-00-overview/) · [后端 03：评测与部署](/blog/posts/ai-app-workshop-be-03-eval-quota-deploy/) · [前端 02：业务交互](/blog/posts/ai-app-workshop-fe-02-rag-agent-media-ops/) · [路线合集](/blog/ai-app-roadmap/)
@@ -20,7 +20,29 @@ draft: false
 
 ---
 
-## 一、演示前准备
+## 一、全路线能力总装图：13 篇原理如何在工作坊里各就各位
+
+学完一整条路线最怕「每篇单看都懂，合起来不知道怎么组织目录」。下面这张总装图把 `01–12` 与 `14` 篇的全部工程部件一次性落回团队知识库助手架构里：
+
+```text
+team-kb-assistant/
+├── server.mjs / src/server/
+│   ├── llmClient.mjs          # 01、02 篇：统一报文、Key 池冷却、429 抖动退避与 finish_reason 检查
+│   ├── prompts/registry.mjs   # 03、05 篇：版本化 Prompt、Structured Output + 校验自修复
+│   ├── streamSse.mjs          # 04 篇：SSE 推流、心跳保活与客户端断开级联 AbortSignal
+│   ├── ragEngine.mjs          # 06 篇：重叠切块、tenant/owner 前置过滤、混合检索与低分拒答
+│   ├── agentLoop.mjs          # 07 篇：maxSteps 硬闸门、只读直跑、写操作草案 + 幂等确认事务
+│   ├── mcpServer.mjs          # 14 篇：stdio 只读 MCP 工具暴露（stderr 打日志，stdout 纯 JSON-RPC）
+│   ├── mediaGuard.mjs         # 08 篇：Magic Bytes 魔数预检、413/415 拦截与多模态转写
+│   └── quotaAndAudit.mjs      # 09、11、12 篇：按内容哈希缓存、配额 429 熔断、隐私脱敏与用量台账
+├── public/ (前端工作台)        # 04、08、09 篇：抗半包 SSE 解码、引用高亮、草案确认与上传复核
+├── evaluate.mjs               # 10 篇：独立评测库回归集 + 非零退出码 CI 门禁
+└── smoke.mjs                  # 全链路自动化冒烟验收（Stage 1 → 5）
+```
+
+---
+
+## 二、演示前准备
 
 1. 在练习目录运行 `node setup.mjs 5` 补齐源码，启动 MySQL 8.4，并运行 `node --env-file=.env server.mjs 5`。
 2. 打开两个独立浏览器隐私窗口，分别以 `alice-local` 与 `bob-local` 登录工作台；准备好一份脱敏发布手册、一张截图和一段 WAV 音频。
@@ -28,7 +50,7 @@ draft: false
 
 ---
 
-## 二、12 条端到端硬验收清单
+## 三、12 条端到端硬验收清单
 
 全部打勾即算真正跑通「① AI 应用开发」全链路：
 
@@ -47,7 +69,45 @@ draft: false
 
 ---
 
-## 三、毕业自测（合上代码回答这 5 个工程问题）
+## 四、脱手独立实战挑战（不给参考代码，验证真正毕业！）
+
+跑完带源码的工作坊后，用 **3–5 天**独立从空目录做出下面这个小而完整的生产级应用——**全程不抄参考源码，只查官方文档与本路线笔记**，能独立跑通全部 8 条硬标准即代表真正吃透了 ① AI 应用开发：
+
+### 挑战命题：个人技术剪藏问答助手（ClipKB）
+- **业务定位**：支持用户导入本地 Markdown/网页剪藏，进行带来源角标的多轮流式问答，并允许通过 Agent 草案一键整理出「本周复习清单（待办）」。
+- **技术栈任选**：Node.js / Python FastAPI / Java Spring Boot + React / Vue 均可，数据存 SQLite 或 MySQL。
+- **8 条硬交付验收标准**：
+  - [ ] 导入 15 篇以上技术文章并切块入库，支持按标签或用户隔离检索，跨用户零泄露。
+  - [ ] 聊天流式接口使用 `POST` + SSE，支持点击「停止」同时取消前端读流与后端上游请求，已生成文字保留落库。
+  - [ ] 每个库内问答结论带 `[1]`、`[2]` 真实角标，点击可定位原文切片；提问库外问题（如今日天气）明确拒答不瞎编。
+  - [ ] 至少实现 1 个结构化输出接口（如自动提取文章 3 个核心要点 + 标签 JSON），带 Schema 校验与最多 2 次错误自修复重试。
+  - [ ] 至少实现 1 个写操作 Agent 工具（「生成复习待办」），必须先呈现可编辑草案待用户点击确认，且连点确认只落库 1 条。
+  - [ ] 独立实现一个只读 `stdio` MCP Server 暴露剪藏检索能力，接入任意 MCP 客户端验证零 `stdout` 污染。
+  - [ ] 准备 10 条本地自动化回归评测用例（含 3 条库外拒答题），运行单条命令输出通过率并在跌破阈值时返回非零退出码。
+  - [ ] 配置每日 Token/请求配额上限与密钥出站扫描，确认前端网络面板与仓库历史零明文 API Key。
+
+---
+
+## 五、一页速查：AI 应用开发高频排雷 TOP 12
+
+| # | 线上/开发高频现象 | 根因定位 | 一句话解法 | 回查章节 |
+| --- | --- | --- | --- | --- |
+| 1 | 返回 HTTP `200` 但内容空或半截腰斩 | `finish_reason` 为 `length` 或 `content_filter` | 解析响应必查 `finish_reason`，显式调大 `max_tokens` | [01 篇](/blog/posts/ai-app-roadmap-01-llm-api-basics/) |
+| 2 | 429 限流越重试越崩、拖垮全局 | 固定间隔同步重试触发惊群效应 | 仅对 `429/5xx` 用 Full Jitter 指数退避 + Key 池冷却 | [02 篇](/blog/posts/ai-app-roadmap-02-client-engineering/) |
+| 3 | 改好新 Prompt 却把老场景改坏 | 提示词散落无版本且缺回归测试 | 集中注册版本号 + 改动前跑 10–30 条格式/事实回归 | [03 篇](/blog/posts/ai-app-roadmap-03-prompt-engineering/) |
+| 4 | SSE 中文乱码或反代下卡 10 秒一起吐 | 漏传 `TextDecoder({ stream: true })` / Nginx 缓冲 | 复用解码器传 `stream: true`，反代配 `proxy_buffering off` | [04 篇](/blog/posts/ai-app-roadmap-04-streaming-sse/) |
+| 5 | `JSON.parse` 偶发报错炸掉接口 | 仅靠 Prompt 祈祷输出 JSON，未走 Schema 校验 | 开启 JSON Mode/Structured Output + Zod 校验 + 有上限自修复 | [05 篇](/blog/posts/ai-app-roadmap-05-structured-output/) |
+| 6 | RAG 查出别人的私有文档或专有名词漏召回 | 漏做前置租户过滤或仅用纯向量检索 | 入口强制带 `tenant/owner` 前置过滤 + 词项/向量 RRF 混合 | [06 篇](/blog/posts/ai-app-roadmap-06-embeddings-and-rag/) |
+| 7 | Agent 陷入死循环烧光额度或误写库 | 无 `maxSteps` 上限，写工具直接放行 | 设步数/预算硬熔断，写工具一律先拟草案 + 幂等确认 | [07 篇](/blog/posts/ai-app-roadmap-07-agent-basics/) |
+| 8 | `stdio` MCP Server 一连就协议解析失败 | 代码里写了 `console.log` 污染了 `stdout` | 所有日志改打 `stderr`，`stdout` 严格留给 JSON-RPC | [14 篇](/blog/posts/ai-app-roadmap-14-mcp-tools/) |
+| 9 | 伪造后缀文件绕过校验 / 异步生图挂死 | 只检扩展名，轮询无总超时上限 | 校验二进制 Magic Bytes + 指数轮询加硬超时 | [08 篇](/blog/posts/ai-app-roadmap-08-multimodal/) |
+| 10 | 升级 Prompt 后线上仍吐旧结果 | 缓存键漏拼 `promptVersion` 与模型版本 | 缓存键固定包含 `promptVersion + model + contentHash` | [09 篇](/blog/posts/ai-app-roadmap-09-product-integration/) |
+| 11 | 评测总分没降但上线出现致命幻觉 | 均值掩盖了关键拒答/安全用例的翻转退化 | 门禁盯死翻转明细 + 高危项 0 退化 + 失败返回非零码 | [10 篇](/blog/posts/ai-app-roadmap-10-eval-and-quality/) |
+| 12 | API Key 泄露或敏感数据直接发给公网模型 | Key 打包进前端或出站未做隐私脱敏 | Key 严禁进前端，出站加确定性脱敏器 + 提交前密钥扫描 | [11 篇](/blog/posts/ai-app-roadmap-11-gateway-and-infra/)、[12 篇](/blog/posts/ai-app-roadmap-12-security-and-compliance/) |
+
+---
+
+## 六、毕业自测（合上代码回答这 5 个工程问题）
 
 1. 调高召回阈值后，拒答准确率和引用命中率会怎样反向拉扯？如何用评测样本判断改动是否值得？
 2. 浏览器按停止后，哪个信号一路传给了上游模型？连接断在最后一个增量和 `[DONE]` 之间时界面应如何展示？
@@ -57,11 +117,11 @@ draft: false
 
 ---
 
-## 四、通关本站后的平滑进阶路线（① → ② → ③）
+## 七、通关本站后的平滑进阶路线（① → ② → ③）
 
 恭喜跑完 AI 应用开发的完整地基！接下来按你的目标方向无缝衔接到后两阶：
 
-1. **偏前端 / 交互体验工程师 → 立刻进入 [② AI Agent 前端实战（13 章）](/blog/agent-frontend-roadmap/)**：
+1. **偏前端 / 交互体验工程师 → 立刻进入 [② AI Agent 前端实战（5 阶段 13 章 + 附录）](/blog/agent-frontend-roadmap/)**：
    把本项目的原生流式聊天框，升级成支持多会话并发状态机、`Message Parts`、JSON Schema 动态工具卡、参数 Diff 审批、工作流画布与 AG-UI / MCP Apps 现代协议的专业前端工作台。
 2. **冲刺 Agent 全栈 / 后端架构岗位 → 立刻进入 [③ Agent 全栈开发路线（5 篇 15 章 + 附录）](/blog/agent-fullstack-roadmap/)**：
    系统突破底层推理物理学、KV Cache 稳定前缀、零孤儿压缩、持久化 Checkpoint、前置 ACL + 重排生产 RAG、LangGraph / 无状态远程 MCP / A2A、Multi-Agent、代码沙箱、Trajectory `pass^3` 红蓝安全与 C/B 端落地，并配合站内真上线项目 [Haolo Space AI 伴学导师（M0–M6，13 篇）](/blog/study-copilot/) 一起练透！

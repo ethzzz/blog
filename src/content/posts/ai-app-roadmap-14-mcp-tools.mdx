@@ -2,7 +2,7 @@
 title: '14 · MCP 与工具生态：让模型安全地调用你的系统（扩展篇）'
 published: 2026-11-05T13:00:00+08:00
 updated: 2027-01-02
-description: '毕业项目之后的扩展篇：讲清 MCP（Model Context Protocol）解决什么问题、Host/Client/Server 与 JSON-RPC 传输、tools/resources/prompts 三类原语，用 TypeScript SDK 写一个可用 Server，并给出权限、注入防护与生产化清单。'
+description: '紧接 07 篇工具循环的能力扩展：讲清 MCP（Model Context Protocol）解决什么问题、Host/Client/Server 与 JSON-RPC 传输、tools/resources/prompts 三类原语，用 TypeScript SDK 写一个可用 Server，并给出权限、注入防护与生产化清单。'
 tags: [AI应用, MCP, Agent, 工具调用, 安全, TypeScript]
 category: AI应用开发学习路线
 draft: false
@@ -317,6 +317,11 @@ printf '%s\n' \
 ```
 
 预期 `stdout` 仅输出三条合法 JSON-RPC 响应，且 `id: 3` 只返回 `alice` 的待办，看不到 `bob` 的数据。
+
+### 必做「反例踩坑实验」
+
+1. **实验 A · 亲手用 `console.log` 搞崩 `stdio` MCP Server**：在上面最小 `stdio` Server 处理 `tools/call` 时故意加一句 `console.log("debug: incoming call")`，再喂入三条 JSON-RPC 请求——立刻观察到 `stdout` 协议流被非 JSON 调试日志污染，宿主解析直接崩溃！把所有调试日志统一改用 `console.error` 输出到 `stderr` 后立刻恢复正常。
+2. **实验 B · 验证透传模型自填 `userId` 的越权漏洞**：在 `tools/call` 请求参数里用 `alice` 的连接故意传入 `userId: "bob"`——若工具直接信任模型传入的 `userId` 就会把 `bob` 的待办全部吐出来；改为由服务端/宿主会话上下文强制覆盖 `userId` 后越权立刻失效。
 
 ## 常见坑速查表
 

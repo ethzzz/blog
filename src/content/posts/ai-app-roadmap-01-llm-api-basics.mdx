@@ -286,6 +286,11 @@ console.log("解析结果:", parsed);
 console.log("估算单次费用（元）:", estimateCostCNY(parsed.usage));
 ```
 
+### 必做「反例踩坑实验」
+
+1. **实验 A · 复现 `HTTP 200` 静默截断**：把 `mockResp.choices[0].finish_reason` 改为 `"content_filter"`，或对真实接口把 `max_tokens` 故意设为 `8` 跑一遍——确认 HTTP 状态码依然是 `200`，若业务代码不检查 `finish_reason` 会直接把半截残句或空串存进数据库。
+2. **实验 B · 验证历史裁剪漏留 `system` 的灾难**：把 `truncateMessages` 里的 `system` 过滤逻辑临时删掉、把预算降到 `60`——观察第 0 条系统规则被一起裁掉后，模型输出风格瞬间失控。恢复保留 `system` 并始终保留最新一条 `user` 后重新验证。
+
 ## 常见坑速查表
 
 | 现象 | 根因 | 解法 |

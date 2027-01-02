@@ -374,6 +374,11 @@ console.log({ merged, doneSeen });
 server.close();
 ```
 
+### 必做「反例踩坑实验」
+
+1. **实验 A · 亲手触发中文流式 `锟斤拷` 乱码**：在 Demo 客户端里把 `decoder.decode(value, { stream: true })` 的 `{ stream: true }` 临时删掉，并让模拟服务端按 2 字节一片发送中文 SSE——立刻就能看到汉字在字节边界被切碎成替换字符；加回 `{ stream: true }` 后零乱码恢复。
+2. **实验 B · 复现按 chunk 直接 `JSON.parse` 崩盘**：去掉缓冲区 `\n\n` 切帧逻辑，直接对每个 TCP chunk 做 `JSON.parse`——当一条 `data: {...}` 被拆成两包送达时立即抛出 `SyntaxError: Unexpected end of JSON input`，直观验证为什么分帧层与业务解析层必须彻底分离。
+
 ## 常见坑速查表
 
 | 现象 | 根因 | 解法 |

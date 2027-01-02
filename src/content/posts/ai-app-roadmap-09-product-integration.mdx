@@ -226,6 +226,11 @@ console.log("第 3 次（升版 miss，触发预算前最后一次）:", await s
 console.log("第 4 次（新内容超预算，自动降级）:", await summarizeProduct({ uid: targetUid, content: "这是一篇全新的文章内容，用于触发日预算熔断。" }));
 ```
 
+### 必做「反例踩坑实验」
+
+1. **实验 A · 缓存键漏拼 Prompt 版本号导致“改了 Prompt 线上却没生效”**：把 Demo 里缓存键计算中的 `promptVersion` 临时去掉，升级摘要 Prompt 后再次请求同一段内容——立刻看到命中的仍是旧版脏缓存！把 `promptVersion + modelId + contentHash` 全部纳入缓存键后发版即自动失效刷新。
+2. **实验 B · 验证随机抽样灰度导致同一用户界面反复横跳**：把按 `hash(uid)` 稳定分桶临时改成 `Math.random() < 0.2`，同一用户刷新 5 次——观察一会儿开 AI 功能一会儿消失；切回稳定哈希分桶后用户体验完全一致。
+
 ## 常见坑速查表
 
 | 现象 | 根因 | 解法 |
