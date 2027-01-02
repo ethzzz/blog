@@ -1,6 +1,7 @@
 ---
 title: '后端 01 · Spring Boot Agent Runtime、三道硬闸门与可续传 SSE 事件流'
 published: 2026-12-23T21:15:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '搭建 AgentDesk 后端底座：用 Flyway 建立会话/运行/事件日志表，基于 Java 21 虚拟线程实现受控 ReAct 循环与三道硬闸门，落地先落库再推 SSE、Last-Event-ID 断线追平与服务端真取消。'
 tags: [后端, AgentDesk, Agent, Java, Spring Boot, SSE, MySQL]
 category: AgentDesk全栈实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [项目总览与事件协议](/blog/posts/agent-desk-00-overview/) · [下一篇：后端 02 Checkpoint 与 HITL 审批](/blog/posts/agent-desk-be-02-checkpoint-and-hitl/) · [对应前端 01](/blog/posts/agent-desk-fe-01-stream-and-session-fsm/) · [项目合集](/blog/agent-desk/)
+> [项目总览与事件协议](/blog/posts/agent-desk-00-overview/) · [下一篇：后端 02 Checkpoint 与 HITL 审批](/blog/posts/agent-desk-be-02-checkpoint-and-hitl/) · [对应前端 01](/blog/posts/agent-desk-fe-01-stream-and-session-fsm/) · [项目合集](/blog/agent-desk/) · [理论对照：③ 03 Loop 工程与故障控制](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/)
 
 把普通 Spring Boot 接口升级成 **Agent Runtime（运行时）**，第一个思维转换是：**一次用户提问不再对应一次 200ms 的同步 HTTP 响应，而是一次持续 10~90 秒、跨越多步模型推理与外部工具调用的长生命周期异步任务（Run）**。
 

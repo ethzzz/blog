@@ -1,6 +1,7 @@
 ---
 title: '00 · 项目总览：AI 模型网关（架构、双协议与共享契约）'
 published: 2026-12-17T13:15:00+08:00
+updated: 2027-01-02T21:35:00+08:00
 description: '用零外部运行时依赖的 Node.js 24 TypeScript + SQLite + React 19 打造企业级 AI 模型网关：对齐双协议代理、共享管理契约，并按后端 4 篇与前端 3 篇拆开讲透。'
 tags: [模型网关, AI全栈, 项目实战, 总览, TypeScript]
 category: 模型网关实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> 这是「模型网关实战」的共享总览（v1 架构基线）。合集页：[模型网关实战](/blog/model-gateway/) · [开源仓库（GitHub）](https://github.com/ethzzz/AI-Model-Gateway) · [项目实践](/blog/projects/)
+> 这是「模型网关实战」的共享总览（v1 架构基线）。合集页：[模型网关实战](/blog/model-gateway/) · [开源仓库（GitHub）](https://github.com/ethzzz/AI-Model-Gateway) · [项目实践](/blog/projects/) · [理论对照：① 11 网关与基础设施](/blog/posts/ai-app-roadmap-11-gateway-and-infra/) · [③ 14 Agent 安全与模型运维](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)
 
 团队里只要同时跑着两三个 AI 应用，很快就会撞上同一组麻烦：每家业务代码都硬编码了不同的模型供应商 API Key；切模型要改代码发版；主上游偶发 `429` 或超时直接把线上功能拖垮；月底看到供应商账单却不知道是哪个项目、哪条路由烧掉了预算；想把新旧模型做一轮 A/B 回归评测还得临时写脚本。
 
@@ -98,4 +99,4 @@ draft: false
 - 后续每落地一个独立里程碑并同步开源版本时，以 `model-gateway-iteration-NN-*` 追加到合集页下方的「项目迭代」区，并同步更新本文目录：
   - [迭代 01 · 面向 Agent 场景升级：Run 级成本聚合、死循环熔断与 Tool Call 健康监控](/blog/posts/model-gateway-iteration-01-agent-observability/)
 
-[进入后端 01](/blog/posts/model-gateway-be-01-foundation-and-auth/) · [进入前端 01](/blog/posts/model-gateway-fe-01-console-and-contracts/) · [返回项目合集](/blog/model-gateway/)
+[进入后端 01](/blog/posts/model-gateway-be-01-foundation-and-auth/) · [进入前端 01](/blog/posts/model-gateway-fe-01-console-and-contracts/) · [返回项目合集](/blog/model-gateway/) · [理论深化：① 11 网关与基础设施](/blog/posts/ai-app-roadmap-11-gateway-and-infra/) · [③ 14 Agent 安全与模型运维](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)

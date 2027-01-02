@@ -1,6 +1,7 @@
 ---
 title: '前端 02 · Message Parts 模型、细粒度订阅与 JSON Schema 动态工具卡片'
 published: 2026-12-23T21:45:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '彻底告别把所有内容塞进一坨字符串的聊天渲染：将 Assistant 回复拆解为有序 MessagePart 数组，用 Zustand 单 Part 细粒度订阅消除整页卡顿，并落地工具卡片注册表与大 Artifact 懒加载抽屉。'
 tags: [前端, AgentDesk, Agent, React, TypeScript, 状态管理, 性能优化]
 category: AgentDesk全栈实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：前端 01 流式消费与多会话状态机](/blog/posts/agent-desk-fe-01-stream-and-session-fsm/) · [下一篇：前端 03 审批 Diff 与纠偏交互](/blog/posts/agent-desk-fe-03-hitl-and-steer-ui/) · [对应后端 03](/blog/posts/agent-desk-be-03-context-and-memory/) · [对应后端 04](/blog/posts/agent-desk-be-04-mcp-client-and-sandbox/)
+> [上一篇：前端 01 流式消费与多会话状态机](/blog/posts/agent-desk-fe-01-stream-and-session-fsm/) · [下一篇：前端 03 审批 Diff 与纠偏交互](/blog/posts/agent-desk-fe-03-hitl-and-steer-ui/) · [对应后端 03](/blog/posts/agent-desk-be-03-context-and-memory/) · [对应后端 04](/blog/posts/agent-desk-be-04-mcp-client-and-sandbox/) · [理论对照：② 04 Message Parts](/blog/posts/agent-frontend-roadmap-04-message-parts-model/) · [② 08 工具卡片](/blog/posts/agent-frontend-roadmap-08-tool-cards-and-schema/)
 
 普通聊天应用的每条消息只有 `{ role, content: string }`；可一旦做 Agent 工作台，单次回答内部可能依次包含：**第 1 步思考 → 调用知识库检索 → 调用 Python 沙箱 → 第 2 步思考 → 发起工单审批卡 → 审批后的工具结果 → 最终带引用的 Markdown 总结**。
 

@@ -1,14 +1,18 @@
 ---
 title: '前端 04 · M4 工作台：学习者长期记忆抽屉、冲突历史审计、延迟无感刷新与缓存命中监控条'
 published: 2027-01-01T00:45:00+08:00
+updated: 2027-01-02T21:25:00+08:00
 description: '拆解 Haolo Space 伴学导师 M4 前端工作台实战（React + TypeScript + Vite）：设计可折叠的长期记忆管理抽屉（4 分类色标、内联手动添加、一键软遗忘与已覆盖历史审计）、针对异步后台抽取的 3.5 秒无感延迟刷新机制，以及回答卡片顶部的 KV Cache 命中率与上下文治理监控条。'
 tags: [前端, Study Copilot, React, TypeScript, 长期记忆, Context Engineering, CSS]
 category: 伴学Agent实战
 draft: false
 ---
 
-> [!NOTE]
-> [上一篇：前端 03 HITL 审批面板与同源同步](/blog/posts/study-copilot-fe-03-hitl-approval-and-local-sync/) · [下一篇：前端 05 多会话导出与学习中心抽屉](/blog/posts/study-copilot-fe-05-streaming-ux-and-learn-drawer/) · [对应后端篇：后端 04 KV Cache 前缀治理与长期记忆引擎](/blog/posts/study-copilot-be-04-context-governance-and-memory/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [!TIP]
+> **教材学习卡 · 伴学前端 04（M4 长期记忆抽屉与缓存监控条）**
+> - **前置依赖**：[前端 03：HITL 审批面板与同源同步](/blog/posts/study-copilot-fe-03-hitl-approval-and-local-sync/) · [并行后端 04：KV Cache 前缀治理与长期记忆引擎](/blog/posts/study-copilot-be-04-context-governance-and-memory/)
+> - **本篇产出**：可控可遗忘的长期记忆管理抽屉、冲突历史审计视图、异步抽取 3.5 秒无感延迟刷新机制与回答卡顶部缓存监控条。
+> - **理论对照**：[② 06 订阅粒度与渲染优化](/blog/posts/agent-frontend-roadmap-06-subscription-granularity/) · [③ 02 Prompt 与 Context 工程](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) · [③ 13 记忆系统与个性化](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/)
 
 很多 AI 应用在做「长期记忆」和「上下文压缩」时，习惯把它们完全藏在后端黑盒里。但在真实的产品体验中，**看不见、管不了的“长期记忆”反而最容易引发用户的反感与不信任**：
 
@@ -144,7 +148,7 @@ case 'done': {
 
 - **类型检查与 Vite 生产构建**：
   ```bash
-  cd e:\code\NoteLab\ai-lab\frontend
+  cd ai-lab/frontend
   npx tsc --noEmit && npm run build
   # ✓ 78 modules transformed.
   # ../app/static/dist/assets/index-J48Vdkgo.css   51.84 kB │ gzip:   9.30 kB
@@ -156,6 +160,18 @@ case 'done': {
 
 到这里，M4「上下文工程 + 长期学习者记忆」的前后端双线实战就全部收口了。下一阶段 **M5**，我们将转向学习体验纵深与生态联动——让用户在学习路线正文阅读时一键唤起携带当前章节上下文的伴学导师，把「看教材 → 问导师 → 记薄弱点 → 写速查卡复习」串成一条零摩擦闭环。
 
+### 典型排错反例提醒
+
+- **反例 · `done` 瞬间同步拉取导致“记忆抽屉看不到刚抽出的画像”**：M4 后端的记忆抽取在主回答完成后以异步后台任务执行（耗时通常 1–3 秒）；若前端只在收到 `done` 时立刻 `fetch('/api/study/memories')` 一次，用户刚聊完打开抽屉会误以为抽取失败。增加 3.5 秒防抖延迟无感刷新即可消除这段竞态窗口。
+
+### M4 前端过关验收清单
+
+- [ ] **记忆透明可控**：长期记忆抽屉按 4 分类色标展示，支持内联手动新增、一键软遗忘与展开「已覆盖历史」审计链。
+- [ ] **异步无感刷新**：问答结束后自动在 3.5 秒窗口静默刷新记忆列表，且组件卸载或新提问时正确清理定时器防止竞态覆写。
+- [ ] **上下文治理可视化**：回答卡片顶部清晰呈现 `KV Cache` 命中率、挂载记忆条数、遮蔽工具输出段数与压缩状态，数字使用 `tabular-nums` 对齐。
+- [ ] **亮/暗双主题语义一致**：全部新增抽屉、徽章与表单复用全局语义 CSS 变量，无硬编码浅色/深色值。
+- [ ] **构建零报错**：`npx tsc --noEmit && npm run build` 0 报错通过。
+
 ---
 
 ## 路线导航
@@ -163,5 +179,6 @@ case 'done': {
 - 上一篇（前端）：[前端 03 · M3 工作台：Agent 工具轨迹卡、交互式自测卡、可编辑 HITL 审批面板与同源 LocalStorage 同步](/blog/posts/study-copilot-fe-03-hitl-approval-and-local-sync/)
 - 下一篇（前端）：[前端 05 · M5 工作台与跨站联动：多会话侧栏导出、rAF 流式防抖与学习中心阅读器 AI 伴学抽屉](/blog/posts/study-copilot-fe-05-streaming-ux-and-learn-drawer/)
 - 对应后端篇：[后端 04 · M4 实战：KV Cache 稳定前缀治理、Observation 遮蔽、零孤儿原子块压缩与学习者长期记忆软覆盖](/blog/posts/study-copilot-be-04-context-governance-and-memory/)
-- 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
-- 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
+- 项目总览：[00 · 项目总览：Haolo Space AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
+- 项目合集：[Haolo Space AI 伴学导师实战](/blog/study-copilot/)
+- 理论深化：[② 06 订阅粒度与渲染优化](/blog/posts/agent-frontend-roadmap-06-subscription-granularity/) · [③ 13 记忆系统与个性化](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/)

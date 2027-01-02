@@ -1,20 +1,24 @@
 ---
 title: '后端 03 · M3 实战：LangGraph 1.3 状态图、SQLite Checkpoint 重启续跑、HITL 审批与 LWW 幂等写闪卡'
 published: 2026-12-30T19:00:00+08:00
-description: '拆解 NoteLab 伴学导师 M3 后端架构（ai-lab 提交 e217914 → 3645bef）：用 LangGraph 1.3.6 与独立 SQLite Checkpoint 落盘实现跨进程重启续跑，严格拆分只读工具与 interrupt() 写审批节点，叠加乐观锁 CAS、幂等键与 LWW+墓碑无损合并写入跨端 SM-2 速查卡，并复盘 3 个真实线上踩坑。'
+updated: 2027-01-02T21:25:00+08:00
+description: '拆解 Haolo Space 伴学导师 M3 后端架构（ai-lab 提交 e217914 → 3645bef）：用 LangGraph 1.3.6 与独立 SQLite Checkpoint 落盘实现跨进程重启续跑，严格拆分只读工具与 interrupt() 写审批节点，叠加乐观锁 CAS、幂等键与 LWW+墓碑无损合并写入跨端 SM-2 速查卡，并复盘 3 个真实线上踩坑。'
 tags: [后端, Study Copilot, LangGraph, HITL, SQLite, LWW, FastAPI]
 category: 伴学Agent实战
 draft: false
 ---
 
-> [!NOTE]
-> [上一篇：后端 02 多轮改写、Multi-RRF 与黄金评测](/blog/posts/study-copilot-be-02-hybrid-rrf-and-eval/) · [下一篇：后端 04 KV Cache 前缀治理与长期记忆](/blog/posts/study-copilot-be-04-context-governance-and-memory/) · [并行前端篇：前端 03 HITL 审批面板与同源同步](/blog/posts/study-copilot-fe-03-hitl-approval-and-local-sync/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [!TIP]
+> **教材学习卡 · 伴学后端 03（M3 LangGraph 状态图与 HITL 写审批）**
+> - **前置依赖**：[后端 02：多轮改写与黄金评测](/blog/posts/study-copilot-be-02-hybrid-rrf-and-eval/) · [并行前端 03：HITL 审批面板与同源同步](/blog/posts/study-copilot-fe-03-hitl-approval-and-local-sync/)
+> - **本篇产出**：独立 SQLite Checkpointer 跨重启续跑、只读/写入节点物理拆分、Cookie 零落盘传递、CAS + 幂等键与 LWW+墓碑无损合并写闪卡。
+> - **理论对照**：[① 07 Agent 基础](/blog/posts/ai-app-roadmap-07-agent-basics/) · [③ 03 Loop 工程与故障控制](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/) · [③ 05 主流框架与 LangGraph 选型](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/)
 
-做完 M1 和 M2 后，NoteLab AI 伴学导师已经是一个「答得准、不乱编、有数据托底」的增强版 RAG 问答引擎，但它还停留在**只读查资料**的阶段：
+做完 M1 和 M2 后，Haolo Space AI 伴学导师已经是一个「答得准、不乱编、有数据托底」的增强版 RAG 问答引擎，但它还停留在**只读查资料**的阶段：
 
-- 它不知道用户在 NoteLab 学习中心（`/learn`）里已经学完哪些章、卡在哪一节；
+- 它不知道用户在 Haolo Space 学习中心（`/learn`）里已经学完哪些章、卡在哪一节；
 - 它没法按用户的要求围绕指定知识点出 3 道交互式随堂测验卡；
-- 最关键的是，用户看完一段排查讲解后想说「把虚拟线程 Pinning 排查参数生成 2 张速查卡帮我存起来复习」时，如果让大模型**不经确认直接往云端写库**，不仅容易写进垃圾卡片，更可能一脚踩爆 NoteLab 既有 `memory` 存档的整库覆盖风险。
+- 最关键的是，用户看完一段排查讲解后想说「把虚拟线程 Pinning 排查参数生成 2 张速查卡帮我存起来复习」时，如果让大模型**不经确认直接往云端写库**，不仅容易写进垃圾卡片，更可能一脚踩爆 Haolo Space 既有 `memory` 存档的整库覆盖风险。
 
 M3 的目标就是跨过「RAG 问答」到「生产级自主 Agent」的分水岭：**用显式 LangGraph 状态图接管工具调用循环，用 SQLite Checkpoint 让高危写操作挂起等待人类审批且重启进程不丢状态，用乐观锁 CAS + 幂等表 + LWW 墓碑合并守住跨端零覆盖底线**。
 
@@ -233,6 +237,15 @@ cd /root/ai-lab && .venv/bin/python -m unittest discover -s tests/study -v
   - 鉴权后 `GET /api/study/status` → `200 OK`（`agent_enabled: true`、`548` 篇博客、`12,352` 切片）；
   - `https://haolo.cloud/ailab/` → `302` SSO 门禁正常，`pm2 logs ai-lab` 启动零异常。
 
+## M3 后端过关验收清单
+
+- [ ] **跨进程重启续跑**：在 `interrupt()` 挂起等待审批期间重启 `ai-lab` 进程，恢复后仍可通过 `POST /api/study/runs/{id}/resume` 无缝续跑。
+- [ ] **只读节点零重放**：混合调用只读工具与写提案后触发 `resume`，验证只读工具不会被重复执行（调用次数严格等于 1）。
+- [ ] **凭据零落盘**：扫描 `study-checkpoints.db` 二进制内容，确认不存在 `notelab_c_session` 等用户敏感 Cookie。
+- [ ] **并发双击零双写**：对同一 `approval_id` 并发发送两次审批请求，CAS 乐观锁与幂等键保证仅写入一次。
+- [ ] **既有数据零丢失**：写入新速查卡后核对云端存档，原有的摘录、片段、习惯与墓碑记录 100% 完整保留；遇到损坏 JSON 时主动熔断拒写。
+- [ ] **单测回归全绿**：M1–M3 共 15 项服务端单测全部通过，匿名调用 `/resume` 返回 `401`。
+
 ---
 
 ## 路线导航
@@ -240,5 +253,6 @@ cd /root/ai-lab && .venv/bin/python -m unittest discover -s tests/study -v
 - 上一篇（后端）：[后端 02 · M2 实战：多轮改写、Multi-RRF 精排、30 题黄金评测与 429 容灾](/blog/posts/study-copilot-be-02-hybrid-rrf-and-eval/)
 - 下一篇（后端）：[后端 04 · M4 实战：KV Cache 稳定前缀治理、Observation 遮蔽、零孤儿原子块压缩与学习者长期记忆软覆盖](/blog/posts/study-copilot-be-04-context-governance-and-memory/)
 - 并行前端篇：[前端 03 · M3 工作台：Agent 工具轨迹卡、交互式自测卡、可编辑 HITL 审批面板与同源 LocalStorage 同步](/blog/posts/study-copilot-fe-03-hitl-approval-and-local-sync/)
-- 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
-- 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
+- 项目总览：[00 · 项目总览：Haolo Space AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
+- 项目合集：[Haolo Space AI 伴学导师实战](/blog/study-copilot/)
+- 理论深化：[③ 03 Loop 工程与故障控制](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/) · [③ 05 主流框架与 LangGraph 选型](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/)

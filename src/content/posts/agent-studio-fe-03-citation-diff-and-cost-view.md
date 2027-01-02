@@ -1,6 +1,7 @@
 ---
 title: '前端 03 · 报告逐段证据溯源、返工 Diff 审阅与多角色成本看板'
 published: 2026-12-23T22:35:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '完成 Multi-Agent 交付审阅闭环：为最终研究报告挂载可点击证据角标直达子 Agent 原始工具产物，构建 Critic 返工前后与人工接管后的版本 Diff 审阅视图，并实现按五类角色拆分的耗时与费用看板。'
 tags: [前端, AgentStudio, Multi-Agent, React, TypeScript, 可视化, Diff]
 category: MultiAgent协同实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：前端 02 单节点人工接管与黑板浏览](/blog/posts/agent-studio-fe-02-takeover-and-blackboard-ui/) · [对应后端 04：分层归因评测与协同调优](/blog/posts/agent-studio-be-04-eval-and-cost-attribution/) · [项目总览](/blog/posts/agent-studio-00-overview/) · [项目合集](/blog/agent-studio/)
+> [上一篇：前端 02 单节点人工接管与黑板浏览](/blog/posts/agent-studio-fe-02-takeover-and-blackboard-ui/) · [对应后端 04：分层归因评测与协同调优](/blog/posts/agent-studio-be-04-eval-and-cost-attribution/) · [项目总览](/blog/posts/agent-studio-00-overview/) · [项目合集](/blog/agent-studio/) · [理论对照：② 13 工作台总装与现代协议](/blog/posts/agent-frontend-roadmap-13-workbench-capstone-and-protocols/) · [③ 15 毕业验收与独立挑战](/blog/posts/agent-fullstack-roadmap-15-capstone-and-challenge/)
 
 多 Agent 跑完 40 秒，最后交到架构师和团队手里的是一份 3,000 字的深度研究报告。能不能让团队真正采信这份报告、并且向上级讲清楚「花这笔钱值不值」，全看最后交付界面有没有把三件事做透：
 
@@ -81,5 +82,5 @@ interface GroundedReportData {
 ---
 
 > **恭喜走完全套 Agent 全栈项目实践体系！**
-> 从 **L0 模型网关**（[模型网关实战](/blog/model-gateway/)）→ **L1 应用与 Copilot**（[AI 应用工作坊](/blog/ai-app-workshop/) / [AI 运营物料投放](/blog/ai-ops-workshop/)）→ **L2 混合编排与演进**（[AI 工作流平台](/blog/ai-workflow/) / [AI 日志排障](/blog/ai-log-workshop/)）→ **L3 单 Agent 全链路**（[AgentDesk](/blog/agent-desk/)）→ **L4 多 Agent 协同**（[AgentStudio](/blog/agent-studio/)），你已经完整掌握了一名 Agent 全栈开发工程师从选型、协议、运行时、安全、交互到量化迭代的核心工程闭环。
-> [返回 AgentStudio 合集](/blog/agent-studio/) · [返回项目实践](/blog/projects/)
+> 从 **L0 模型网关**（[模型网关实战](/blog/model-gateway/)）→ **L1 应用与 Copilot**（[AI 应用工作坊](/blog/ai-app-workshop/) / [AI 运营物料投放](/blog/ai-ops-workshop/)）→ **L2 混合编排与演进**（[AI 工作流平台](/blog/ai-workflow/) / [AI 日志排障](/blog/ai-log-workshop/)）→ **L3 单 Agent 全链路**（[AgentDesk](/blog/agent-desk/) / [Haolo Space AI 伴学导师实战](/blog/study-copilot/)）→ **L4 多 Agent 协同**（[AgentStudio](/blog/agent-studio/)），你已经完整掌握了一名 Agent 全栈开发工程师从选型、协议、运行时、安全、交互到量化迭代的核心工程闭环。
+> [返回 AgentStudio 合集](/blog/agent-studio/) · [完成毕业挑战：③ 15 ReleaseCopilot 脱手挑战](/blog/posts/agent-fullstack-roadmap-15-capstone-and-challenge/) · [返回项目实践](/blog/projects/)

@@ -1,7 +1,7 @@
 ---
 title: '实战 00 · 团队知识库助手总览（后端/前端双系列与接口契约）'
 published: 2026-11-27T08:55:00+08:00
-updated: 2026-12-15T21:00:00+08:00
+updated: 2027-01-02T21:35:00+08:00
 description: '团队知识库助手项目总览：先定义 13 个同源接口与 SSE 帧协议，再拆分为后端 3 篇（对话/RAG/Agent/MCP/多模态/评测部署）与前端 2 篇（SSE 增量解码/状态机/引用与确认流）。'
 tags: [AI应用, 项目实战, 总览, RAG, SSE, MCP]
 category: AI应用开发学习路线
@@ -9,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> 这是「AI 应用工作坊（团队知识库助手）」的共享总览。合集页：[AI 应用工作坊](/blog/ai-app-workshop/) · [AI 应用开发路线](/blog/ai-app-roadmap/) · [毕业验收](/blog/posts/ai-app-roadmap-13-project-ai-app/)
+> 这是「AI 应用工作坊（团队知识库助手）」的共享总览。合集页：[AI 应用工作坊](/blog/ai-app-workshop/) · [① AI 应用开发路线](/blog/ai-app-roadmap/) · [毕业验收](/blog/posts/ai-app-roadmap-13-project-ai-app/) · [进阶路线：② AI Agent 前端](/blog/agent-frontend-roadmap/) · [③ Agent 全栈](/blog/agent-fullstack-roadmap/)
 
 团队成员登录工作台后，可以在同一个应用里完成五件事：可中断的多轮流式对话、导入团队文档并带原文引用问答、让 Agent 查询或起草待办（并经 MCP 给外部客户端复用读取）、上传截图或 WAV 语音把识别结果填回对话，以及查看配额用量、提交质量反馈和跑回归评测。
 
@@ -79,4 +79,4 @@ draft: false
 - 后端每完成一块立即运行 `node --env-file=.env smoke.mjs <stage>` 在独立测试库回归；前端在浏览器 DevTools Network 面板对照校验 SSE 帧、错误码与跨用户隔离。
 - 全部 5 篇完成后，按[毕业验收 · 交付团队知识库助手](/blog/posts/ai-app-roadmap-13-project-ai-app/)用 Alice 与 Bob 两套身份完成端到端演示。
 
-[进入后端 01](/blog/posts/ai-app-workshop-be-01-chat-and-rag/) · [进入前端 01](/blog/posts/ai-app-workshop-fe-01-shell-and-streaming/) · [返回工作坊合集](/blog/ai-app-workshop/)
+[进入后端 01](/blog/posts/ai-app-workshop-be-01-chat-and-rag/) · [进入前端 01](/blog/posts/ai-app-workshop-fe-01-shell-and-streaming/) · [返回工作坊合集](/blog/ai-app-workshop/) · [继续进阶：② AI Agent 前端实战](/blog/agent-frontend-roadmap/)

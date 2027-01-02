@@ -1,6 +1,7 @@
 ---
 title: '前端 01 · 可编辑规划图确认与多泳道并发 SSE 渲染治理'
 published: 2026-12-23T22:25:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '拆解 Multi-Agent 前端最核心的两个界面挑战：执行前的可编辑子任务规划确认面板，以及 4 路 Sub-Agent 并行推流下如何靠按 laneId 隔离订阅 + 跨泳道合帧批处理守住 60fps 零卡顿。'
 tags: [前端, AgentStudio, Multi-Agent, React, TypeScript, SSE, 性能优化]
 category: MultiAgent协同实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [项目总览与多泳道协议](/blog/posts/agent-studio-00-overview/) · [下一篇：前端 02 单节点人工接管与黑板浏览](/blog/posts/agent-studio-fe-02-takeover-and-blackboard-ui/) · [对应后端 01](/blog/posts/agent-studio-be-01-patterns-and-planner/) · [对应后端 03](/blog/posts/agent-studio-be-03-concurrency-critic-and-budget/)
+> [项目总览与多泳道协议](/blog/posts/agent-studio-00-overview/) · [下一篇：前端 02 单节点人工接管与黑板浏览](/blog/posts/agent-studio-fe-02-takeover-and-blackboard-ui/) · [对应后端 01](/blog/posts/agent-studio-be-01-patterns-and-planner/) · [对应后端 03](/blog/posts/agent-studio-be-03-concurrency-critic-and-budget/) · [理论对照：② 06 订阅粒度](/blog/posts/agent-frontend-roadmap-06-subscription-granularity/) · [② 12 长列表与调度](/blog/posts/agent-frontend-roadmap-12-long-list-and-scheduling/)
 
 单 Agent 的前端本质上是一条线性时间流；而到了 **Multi-Agent 工作台**，前端立刻面临两个全新的交互与性能挑战：
 

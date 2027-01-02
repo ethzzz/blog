@@ -1,6 +1,7 @@
 ---
 title: '后端 04 · MCP Client 动态工具路由、受限执行沙箱与间接提示注入防线'
 published: 2026-12-23T21:30:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '把 AgentDesk 从封闭 Demo 升级为安全开放的工程平台：实现 Spring Boot MCP Client 动态发现与分组工具路由、无公网 Docker 代码执行沙箱，以及防间接提示注入、防 SSRF 与防越权的纵深安全防线。'
 tags: [后端, AgentDesk, Agent, MCP, Sandbox, 安全, Java, Spring Boot]
 category: AgentDesk全栈实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：后端 03 上下文工程与双层记忆](/blog/posts/agent-desk-be-03-context-and-memory/) · [下一篇：后端 05 Trace、Eval 与迭代闭环](/blog/posts/agent-desk-be-05-trace-eval-and-iteration/) · [对应前端 02](/blog/posts/agent-desk-fe-02-parts-and-tool-cards/) · [项目合集](/blog/agent-desk/)
+> [上一篇：后端 03 上下文工程与双层记忆](/blog/posts/agent-desk-be-03-context-and-memory/) · [下一篇：后端 05 Trace、Eval 与迭代闭环](/blog/posts/agent-desk-be-05-trace-eval-and-iteration/) · [对应前端 02](/blog/posts/agent-desk-fe-02-parts-and-tool-cards/) · [项目合集](/blog/agent-desk/) · [理论对照：③ 09 MCP 与 Skills](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/) · [③ 11 代码沙箱](/blog/posts/agent-fullstack-roadmap-11-code-sandbox-and-computer-use/)
 
 当 Agent 从「写死 3 个本地 Java 方法」走向真实团队落地，你立刻会遇到三个硬骨头：
 

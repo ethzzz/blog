@@ -1,14 +1,18 @@
 ---
 title: '前端 01 · M1 工作台：SSE 流式状态机、来源角标引用抽屉与 UI 排版实战调优'
 published: 2026-12-29T15:40:00+08:00
-description: '拆解 NoteLab 伴学导师 M1 前端实战代码（React + TypeScript + Vite）：相对路径抗半包 SSE 消费层、五态流式状态机与 AbortController 中断、防伪造 [1] 角标联动证据抽屉，以及上线后真实暴露的侧栏 hover 抖动与 Markdown 排版对齐修复复盘。'
+updated: 2027-01-02T21:25:00+08:00
+description: '拆解 Haolo Space 伴学导师 M1 前端实战代码（React + TypeScript + Vite）：相对路径抗半包 SSE 消费层、五态流式状态机与 AbortController 中断、防伪造 [1] 角标联动证据抽屉，以及上线后真实暴露的侧栏 hover 抖动与 Markdown 排版对齐修复复盘。'
 tags: [前端, Study Copilot, React, TypeScript, SSE, CSS, UI调优]
 category: 伴学Agent实战
 draft: false
 ---
 
-> [!NOTE]
-> [项目总览与 M0 契约](/blog/posts/study-copilot-00-overview/) · [对应后端 01：M1 入库检索与 SSE 接口](/blog/posts/study-copilot-be-01-rag-ingest-and-sse/) · [项目合集](/blog/study-copilot/) · [前端机制专题：AI Agent 前端实战](/blog/agent-frontend-roadmap/)
+> [!TIP]
+> **教材学习卡 · 伴学前端 01（M1 流式工作台与 UI 排障）**
+> - **前置依赖**：[00 项目总览与 M0 契约](/blog/posts/study-copilot-00-overview/) · [并行后端 01：M1 入库检索与 SSE 接口](/blog/posts/study-copilot-be-01-rag-ingest-and-sse/)
+> - **本篇产出**：抗半包 SSE 消费层、五态流式状态机 + `AbortController` 立即打断、`[1]` 角标联动证据抽屉与两起真实线上 UI 排版排障复盘。
+> - **理论对照**：[② 01 SSE 与 ReadableStream](/blog/posts/agent-frontend-roadmap-01-sse-fetch-readable-stream/) · [② 02 增量渲染](/blog/posts/agent-frontend-roadmap-02-incremental-rendering/) · [② 03 竞态与中断取消](/blog/posts/agent-frontend-roadmap-03-race-cancel-and-resume/)
 
 RAG 后端跑通只是半场球。用户真正每天面对的，是浏览器里的伴学工作台：发出问题后 200ms 内能不能看到「正在检索 → 命中 5 段原文」的进度反馈？正文里的 `[1]`、`[2]` 能不能随手一点就定位右侧博客原文并一键跳进对应章节？中途想停下能不能立刻掐断流？
 
@@ -184,12 +188,20 @@ M1 第一次部署上线后，我们在真实桌面浏览器逐项点检时发�
 - **下一阶段 M2** 接入混合检索 + 30 题黄金评测后，前端检索徽章会自动点亮 `HYBRID (Vector+BM25)`，几乎零改动即可展示双路召回分数；
 - **M3 接入 LangGraph + HITL** 时，只需在 `switch (ev.type)` 里新增 `tool_call` / `approval_required` 两个分支并挂载可编辑闪卡审批卡片，现有流式底座完全复用。
 
+### M1 前端过关验收清单
+
+- [ ] **抗半包与子路径安全**：在 `/ailab/` 子路径下使用相对 API 路径消费 SSE，TCP 分包截断 JSON 或换行符时不丢字、不抛解析异常。
+- [ ] **五态流式状态机可控**：覆盖 `idle / retrieving / streaming / done / error` 五态；点击「停止」触发 `AbortController` 立即掐断连接并保留已输出正文。
+- [ ] **角标严格联动抽屉**：正文中的 `[1]`、`[2]` 仅对有效范围内的来源渲染为可点击角标，点击后精准高亮并滚动定位右侧原文切片。
+- [ ] **UI 稳定性回归**：左侧历史会话栏 hover 时零水平/垂直位移抖动；表格、标题、代码块与角标在亮/暗主题与窄屏抽屉下对齐无溢出。
+- [ ] **构建零报错**：`npx tsc --noEmit && npm run build` 0 报错通过。
+
 ---
 
 ## 路线导航
 
 - 上一篇（后端）：[后端 01 · M1 闭环：543 篇博客父子块增量入库、双通道检索拒答与 SSE 问答接口](/blog/posts/study-copilot-be-01-rag-ingest-and-sse/)
 - 下一篇（前端）：[前端 02 · M2 工作台：多轮追问线程、改写过程透出、双精排切换与评测基线面板](/blog/posts/study-copilot-fe-02-multiturn-and-eval-panel/)
-- 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
-- 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
-- 前端机制深化：[AI Agent 前端实战](/blog/agent-frontend-roadmap/)
+- 项目总览：[00 · 项目总览：Haolo Space AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
+- 项目合集：[Haolo Space AI 伴学导师实战](/blog/study-copilot/)
+- 前端机制深化：[② 01 SSE 流式消费](/blog/posts/agent-frontend-roadmap-01-sse-fetch-readable-stream/) · [② 03 竞态与中断](/blog/posts/agent-frontend-roadmap-03-race-cancel-and-resume/) · [AI Agent 前端实战](/blog/agent-frontend-roadmap/)

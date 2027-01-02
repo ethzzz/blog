@@ -1,13 +1,19 @@
 ---
 title: "00 · 05 AI 电商智能客服平台，从一副耳机的售后开始"
 published: 2026-12-23T21:00:00+08:00
+updated: 2027-01-02T21:30:00+08:00
 description: "用同一笔订单串起消费者、客服与运营，先完成一次三端演练，再沿着真实请求拆解前后端。"
 tags: [项目实战, AI全栈, Java, React, Docker]
 category: AI电商智能客服实战
 draft: false
 ---
 
-[电商智能客服目录](/blog/ai-support/) · [在线演练](https://haolo.cloud/ai-support/) · [下载源码与订单样本](/blog/ai-support/source.tar.gz)
+> [!TIP]
+> **教材学习卡 · C 端三端联动智能客服实战总览**
+> - **前置建议**：建议先完成 [① AI 应用开发](/blog/ai-app-roadmap/)，并结合 [③ 06 C 端 Agent 实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) 理解「AI 只读辅助 + 人工无缝接管 + 事务资金链与模型解耦」设计原则。
+> - **本篇目标**：在同一浏览器跑通买家端 / 客服工作台 / 管理后台三端联动演练，理清 SSE、WebSocket、pgvector 只读工具与 Outbox + RabbitMQ 退款状态链的职责边界。
+> - **直达入口**：[电商智能客服目录](/blog/ai-support/) · [在线演练](https://haolo.cloud/ai-support/) · [下载源码与订单样本](/blog/ai-support/source.tar.gz)
+> - **理论对照**：[① 07 Agent 基础](/blog/posts/ai-app-roadmap-07-agent-basics/) · [② 05 多会话状态机](/blog/posts/agent-frontend-roadmap-05-session-state-machine/) · [② 09 信任、审批与控制](/blog/posts/agent-frontend-roadmap-09-trust-approval-and-control/) · [③ 06 C 端 Agent 实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/)
 
 林夏下单三天了，耳机还在上海转运中心。她先问「今天能到吗」，随后说「颜色选错了，能退吗」。机器人能查到最近一次扫描，却无法保证派送时间。第二句话也只是咨询。真正创建申请之前，还差一次带有商品、金额和原因的确认。
 
@@ -44,6 +50,16 @@ curl http://127.0.0.1:8798/api/health
 
 从[后端造数](/blog/posts/ai-support-be-01-data/)开始，可以练习从数据建模到并发验收。想先改界面，保留 Docker 后端，从[前端入口](/blog/posts/ai-support-fe-01-shell/)启动 Vite。最后用[上线检查](/blog/posts/ai-support-ops-02-check/)确认代理后的长连接与本地一致。
 
+## 与核心理论路线的对照地图
+
+| 本项目关键环节 | 对应实战篇目 | 对应理论深化章节 |
+| --- | --- | --- |
+| 售后知识库向量检索（pgvector） | [后端 05 · 知识库](/blog/posts/ai-support-be-05-knowledge/) | [① 06 Embedding 与 RAG](/blog/posts/ai-app-roadmap-06-embeddings-and-rag/) · [③ 04 生产级 RAG](/blog/posts/agent-fullstack-roadmap-04-production-rag/) |
+| Spring AI 只读工具 & 客服 Agent 路由 | [后端 06 · 只读工具](/blog/posts/ai-support-be-06-tools/) · [后端 07 · 模型接入](/blog/posts/ai-support-be-07-model/) · [后端 09 · 客服协同](/blog/posts/ai-support-be-09-agent/) | [① 07 Agent 基础](/blog/posts/ai-app-roadmap-07-agent-basics/) · [③ 06 C 端 Agent 实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) |
+| Outbox 事务 + RabbitMQ 异步退款 | [后端 10 · Outbox](/blog/posts/ai-support-be-10-outbox/) · [后端 11 · 异步队列](/blog/posts/ai-support-be-11-queue/) | [③ 14 Agent 安全与模型运维](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/) |
+| 三端状态同步、流式聊天与人工接管 | [前端 03 · 实时同步](/blog/posts/ai-support-fe-03-sync/) · [前端 05 · 买家对话](/blog/posts/ai-support-fe-05-chat/) · [前端 08 · 客服辅助](/blog/posts/ai-support-fe-08-assist/) | [② 05 多会话状态机](/blog/posts/agent-frontend-roadmap-05-session-state-machine/) · [② 09 信任、审批与控制](/blog/posts/agent-frontend-roadmap-09-trust-approval-and-control/) |
+| 子路径反代、WS/SSE 与全链路验收 | [部署 02 · 上线验收](/blog/posts/ai-support-ops-02-check/) | [③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) |
+
 ---
 
-[回到三端实战目录](/blog/ai-support/) · [下一篇](/blog/posts/ai-support-be-01-data/)
+[回到三端实战目录](/blog/ai-support/) · [下一篇](/blog/posts/ai-support-be-01-data/) · [理论对照：③ 06 C 端 Agent 实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/)

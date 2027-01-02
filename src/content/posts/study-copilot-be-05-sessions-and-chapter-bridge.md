@@ -1,14 +1,18 @@
 ---
 title: '后端 05 · M5 实战：多会话线程与历史无损迁回、章节上下文零漂移尾部注入及指代补全'
 published: 2027-01-01T02:15:00+08:00
+updated: 2027-01-02T21:25:00+08:00
 description: '拆解 Haolo Space 伴学导师 M5 后端实战（ai-lab 提交 9c93bb3）：升级多轮 study_sessions 会话表并幂等无损迁回 M1–M4 历史单轮记录，设计严格停留在 Layer 3 尾部的学习中心章节上下文标签与指代检索补全，在保护 M4 KV Cache 静态前缀零漂移的同时打通站内未索引课时的精准答疑。'
 tags: [后端, Study Copilot, 多会话, SQLite, Context Engineering, FastAPI, LangGraph]
 category: 伴学Agent实战
 draft: false
 ---
 
-> [!NOTE]
-> [上一篇：后端 04 KV Cache 前缀治理与长期记忆](/blog/posts/study-copilot-be-04-context-governance-and-memory/) · [下一篇：后端 06 Trajectory 评测与 5 项红蓝安全护栏](/blog/posts/study-copilot-be-06-eval-trace-and-guardrails/) · [并行前端篇：前端 05 多会话导出、rAF 流式防抖与学习中心抽屉](/blog/posts/study-copilot-fe-05-streaming-ux-and-learn-drawer/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [!TIP]
+> **教材学习卡 · 伴学后端 05（M5 多会话线程与章节上下文桥接）**
+> - **前置依赖**：[后端 04：KV Cache 前缀治理与长期记忆](/blog/posts/study-copilot-be-04-context-governance-and-memory/) · [并行前端 05：多会话导出与学习中心抽屉](/blog/posts/study-copilot-fe-05-streaming-ux-and-learn-drawer/)
+> - **本篇产出**：`study_sessions` 多会话无损迁回、严格位于 Layer 3 尾部的 `<active_chapter>` 零漂移注入与未索引课时免误拒答机制。
+> - **理论对照**：[③ 02 Prompt 与 Context 工程](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) · [③ 06 C 端 Agent 实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) · [③ 08 产品 Sense 与数据迭代](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/)
 
 走到 M4 收官时，伴学导师的内核能力（混合检索、LangGraph 工具与 HITL 写闪卡、KV Cache 治理与长期记忆软覆盖）已经很扎实了，但在“每天真实使用”的工程体验上，后端仍留着两块明显的短板：
 
@@ -123,6 +127,19 @@ cd /root/ai-lab && .venv/bin/python -m unittest discover -s tests/study -v
 - **全量回归（27/27 全绿）**：M1 5 项 + M2 4 项 + M3 6 项 + M4 8 项 + **M5 4 项**（含真实 LangGraph 在无 KB 命中时依靠 `<active_chapter>` 正常接地、触发 `chapter` 步骤且不污染 `_AGENT_SYSTEM_PROMPT` 的端到端断言）；
 - **生产库平滑迁移与探活**：`/root/ai-lab/data/ai-lab.db` 自动建出 `study_sessions` 表并回填历史记录；`http://127.0.0.1:8002/` → `200`，匿名 `GET /api/study/sessions` → `401 Unauthorized`，`pm2 logs ai-lab` 启动零报错。
 
+### 典型排错反例提醒
+
+- **反例 · 把当前章节拼进 `SYSTEM_PROMPT`**：如果为了图省事把 `<active_chapter>` 正文插在系统提示词里，用户每翻一节教材就会彻底击穿 M4 建立的 KV Cache 前缀，输入成本翻倍；正确做法是严格限定在 Layer 3 用户消息尾部并做好长度截断。
+
+### M5 后端过关验收清单
+
+- [ ] **历史单轮无损迁回**：服务启动自动建出 `study_sessions` 表，且把 M1–M4 旧 `study_runs` 幂等归组，重复重启不产生重复会话。
+- [ ] **前缀零漂移守恒**：携带 `<active_chapter>` 提问时，`_AGENT_SYSTEM_PROMPT` 与静态前缀哈希保持 100% 不变。
+- [ ] **章节指代补全**：在学习中心直接问「总结一下本节核心」，检索器自动补全章节标题与知识点，不出现漂移检索。
+- [ ] **未索引课时免误拒**：对尚未入库的交互式课时携带正文提问时，凭借 `<active_chapter>` 正常触发 `chapter` 接地步骤而非误拒。
+- [ ] **接口 Fail-Closed**：匿名调用 `GET /api/study/sessions` 或删除他人会话返回 `401` / `404`。
+- [ ] **单测回归全绿**：M1–M5 共 27 项服务端单测全部通过。
+
 ---
 
 ## 路线导航
@@ -130,5 +147,6 @@ cd /root/ai-lab && .venv/bin/python -m unittest discover -s tests/study -v
 - 上一篇（后端）：[后端 04 · M4 实战：KV Cache 稳定前缀治理、Observation 遮蔽、零孤儿原子块压缩与学习者长期记忆软覆盖](/blog/posts/study-copilot-be-04-context-governance-and-memory/)
 - 下一篇（后端）：[后端 06 · M6 收官实战：Trajectory pass^3 轨迹评测、Trace 成本引擎、5 项红蓝安全护栏与 M0–M6 全链路复盘](/blog/posts/study-copilot-be-06-eval-trace-and-guardrails/)
 - 并行前端篇：[前端 05 · M5 工作台与跨站联动：多会话侧栏导出、rAF 流式防抖与学习中心阅读器 AI 伴学抽屉](/blog/posts/study-copilot-fe-05-streaming-ux-and-learn-drawer/)
-- 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
-- 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
+- 项目总览：[00 · 项目总览：Haolo Space AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
+- 项目合集：[Haolo Space AI 伴学导师实战](/blog/study-copilot/)
+- 理论深化：[③ 02 Prompt 与 Context 工程](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) · [③ 06 C 端 Agent 实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/)

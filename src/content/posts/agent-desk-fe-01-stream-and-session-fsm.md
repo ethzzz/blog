@@ -1,6 +1,7 @@
 ---
 title: '前端 01 · fetch + ReadableStream 消费层、Last-Event-ID 断线续传与多会话状态机'
 published: 2026-12-23T21:40:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '搭建 AgentDesk React 19 前端底座：用 fetch + ReadableStream 实现抗半包与 UTF-8 截断的 SSE 消费层，落地帧级批量提交、Last-Event-ID 刷新续传、双端真取消，以及多会话并发不串流的状态机。'
 tags: [前端, AgentDesk, Agent, React, TypeScript, SSE, 状态机]
 category: AgentDesk全栈实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [项目总览与事件协议](/blog/posts/agent-desk-00-overview/) · [下一篇：前端 02 Message Parts 与工具卡片](/blog/posts/agent-desk-fe-02-parts-and-tool-cards/) · [对应后端 01](/blog/posts/agent-desk-be-01-runtime-and-sse/) · [配套前端机制专题](/blog/agent-frontend-roadmap/)
+> [项目总览与事件协议](/blog/posts/agent-desk-00-overview/) · [下一篇：前端 02 Message Parts 与工具卡片](/blog/posts/agent-desk-fe-02-parts-and-tool-cards/) · [对应后端 01](/blog/posts/agent-desk-be-01-runtime-and-sse/) · [理论对照：② 01 SSE 消费](/blog/posts/agent-frontend-roadmap-01-sse-fetch-readable-stream/) · [② 03 竞态与中断](/blog/posts/agent-frontend-roadmap-03-race-cancel-and-resume/) · [② 05 多会话状态机](/blog/posts/agent-frontend-roadmap-05-session-state-machine/)
 
 写普通 ChatGPT 套壳页，一个 `useState("")` 加 `EventSource` 好像就能跑起来；可一接到 AgentDesk 这种多步、多会话、带鉴权、可中断可审批的真实工作台，这套玩具写法会立刻露出四个硬伤：
 

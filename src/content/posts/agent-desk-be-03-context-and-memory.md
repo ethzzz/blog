@@ -1,6 +1,7 @@
 ---
 title: '后端 03 · 上下文工程与双层记忆：工具裁剪、预算压缩与长期记忆治理'
 published: 2026-12-23T21:25:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '攻克长任务 Agent 最常见的变傻、失忆与 Token 爆炸：落地 Artifact 大输出落盘分页回读、四区 Token 预算管理、保护审批与近期轮次的 Compaction 摘要压缩，以及可去重可删除的用户长期记忆体系。'
 tags: [后端, AgentDesk, Agent, 上下文工程, Memory, Java, Spring Boot]
 category: AgentDesk全栈实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：后端 02 Checkpoint 与 HITL 审批](/blog/posts/agent-desk-be-02-checkpoint-and-hitl/) · [下一篇：后端 04 MCP Client 与沙箱安全](/blog/posts/agent-desk-be-04-mcp-client-and-sandbox/) · [对应前端 02](/blog/posts/agent-desk-fe-02-parts-and-tool-cards/) · [项目合集](/blog/agent-desk/)
+> [上一篇：后端 02 Checkpoint 与 HITL 审批](/blog/posts/agent-desk-be-02-checkpoint-and-hitl/) · [下一篇：后端 04 MCP Client 与沙箱安全](/blog/posts/agent-desk-be-04-mcp-client-and-sandbox/) · [对应前端 02](/blog/posts/agent-desk-fe-02-parts-and-tool-cards/) · [项目合集](/blog/agent-desk/) · [理论对照：③ 02 Context 工程](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) · [③ 13 记忆系统](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/)
 
 跑通前两篇后，3 步以内的短任务已经非常顺滑。但一旦让 Agent 处理真实研发任务（读一份 800 行代码、查 30 条日志、连跑 7 步工具、跨越 6 轮追问），马上会出现业内统称的 **上下文腐烂（Context Rot）** 现象：
 

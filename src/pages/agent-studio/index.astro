@@ -39,6 +39,8 @@ const totalPosts =
 			<div class="flex flex-wrap gap-4 mt-3 text-sm">
 				<a href={url("/agent-desk/")} class="link text-[var(--primary)]">前置旗舰：AgentDesk 单 Agent 工作台</a>
 				<a href={url("/model-gateway/")} class="link text-[var(--primary)]">配套底座：模型网关实战</a>
+				<a href={url("/posts/agent-fullstack-roadmap-10-multi-agent-architecture/")} class="link text-[var(--primary)]">理论深化：多 Agent 架构与编排</a>
+				<a href={url("/agent-frontend-roadmap/")} class="link text-[var(--primary)]">前端机制：AI Agent 前端实战</a>
 			</div>
 		</header>
 
@@ -166,7 +168,7 @@ const totalPosts =
 		<div class="card-base card-shadow p-5 text-sm text-75">
 			<p class="font-bold text-90 mb-2">前置建议与联调衔接</p>
 			<p>
-				建议先完成 <a class="link text-[var(--primary)]" href={url("/agent-desk/")}>AgentDesk 单 Agent 工作台</a> 掌握单循环 SSE、Checkpoint 审批、上下文压缩与 Trajectory Eval，再进入本系列学习多 Agent 并发调度、共享黑板与 Critic 仲裁；所有子 Agent 调用均透传 <code>X-Agent-Parent-Run</code> 直连 <a class="link text-[var(--primary)]" href={url("/model-gateway/")}>模型网关实战</a> 统一控成本。
+				建议先完成 <a class="link text-[var(--primary)]" href={url("/agent-desk/")}>AgentDesk 单 Agent 工作台</a> 掌握单循环 SSE、Checkpoint 审批、上下文压缩与 Trajectory Eval，再进入本系列学习多 Agent 并发调度、共享黑板与 Critic 仲裁；所有子 Agent 调用均透传 <code>X-Agent-Parent-Run</code> 直连 <a class="link text-[var(--primary)]" href={url("/model-gateway/")}>模型网关实战</a> 统一控成本。系统原理可回查 <a class="link text-[var(--primary)]" href={url("/posts/agent-fullstack-roadmap-10-multi-agent-architecture/")}>③ 10 多 Agent 架构</a> 与 <a class="link text-[var(--primary)]" href={url("/posts/agent-frontend-roadmap-13-workbench-capstone-and-protocols/")}>② 13 工作台总装与现代协议</a>。
 			</p>
 		</div>
 	</div>

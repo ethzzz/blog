@@ -1,7 +1,7 @@
 ---
 title: '00 · 项目总览：AI 日志排障工作台（后端/前端双系列）'
 published: 2026-12-01T09:00:00+08:00
-updated: 2026-12-15T20:55:00+08:00
+updated: 2027-01-02T21:35:00+08:00
 description: '用 React、TypeScript 和 Spring Boot 打造自然语言日志排障工作台：按共享契约拆成后端 3 篇与前端 2 篇双系列，先定协议再分端实现与联调。'
 tags: [项目实战, AI全栈, 总览, React, Java, Docker]
 category: AI日志排障实战
@@ -9,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> 这是「AI 日志排障实战」共享总览。合集页：[AI 日志排障实战](/blog/ai-log-workshop/) · [打开在线演练](https://haolo.cloud/ai-log-workbench/) · [下载完整源码](/blog/ai-log-workshop/source.tar.gz)
+> 这是「AI 日志排障实战」共享总览。合集页：[AI 日志排障实战](/blog/ai-log-workshop/) · [打开在线演练](https://haolo.cloud/ai-log-workbench/) · [下载完整源码](/blog/ai-log-workshop/source.tar.gz) · [理论对照：③ 03 Loop 工程](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/) · [③ 07 B 端企业级 Agent](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/)
 
 接口返回 502 时，研发通常先确认时间和环境，再看网关，找到请求标识后去下游服务继续查。这个项目把整套排障动作搬到一个同源工作台里：输入「最近 30 分钟，创建订单接口为什么返回 502」，系统先查网关，拿到 `traceId` 后自动追查授权范围内的下游服务，再输出带可点击证据按钮的诊断报告。
 
@@ -76,4 +76,4 @@ draft: false
 3. **打包合流与回归**：通过后端 01 的 Docker 多阶段构建将 Vite 产物嵌入 Spring Boot `static` 目录，最后按后端 03 运行 `node smoke.mjs` 完成全链路交付验收。
 4. **向自主 Agent 演进**：跑通 v1 受控两轮固定管线后，继续阅读 [迭代 01 · 从固定两轮管线演进到受控自主调查 Agent（Spring Boot v1→v2 实录）](/blog/posts/ai-log-workshop-iteration-01-fixed-pipeline-to-agent/)，对照量化数据理解何时保留固定管线、何时升级多工具 Agent。
 
-[进入后端 01](/blog/posts/ai-log-workshop-be-01-setup-and-sources/) · [进入前端 01](/blog/posts/ai-log-workshop-fe-01-app-and-auth/) · [返回项目合集](/blog/ai-log-workshop/)
+[进入后端 01](/blog/posts/ai-log-workshop-be-01-setup-and-sources/) · [进入前端 01](/blog/posts/ai-log-workshop-fe-01-app-and-auth/) · [返回项目合集](/blog/ai-log-workshop/) · [理论深化：③ 03 Loop 工程](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/) · [③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/)

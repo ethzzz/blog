@@ -1,6 +1,7 @@
 ---
 title: '后端 05 · Trace 树可观测、Trajectory Eval 评测体系与 v1→v3 真实迭代闭环'
 published: 2026-12-23T21:35:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '打通 Agent 工程最关键的怎么迭代问题：设计 Span 级 Trace 树与六类故障归因码，基于 JUnit 5 与 Mock 沙箱搭建确定性 Trajectory Eval 回归引擎，完整复盘 30 题真实评测集驱动 v1→v2→v3 的量化演进。'
 tags: [后端, AgentDesk, Agent, Trace, Eval, 迭代, Java, Spring Boot]
 category: AgentDesk全栈实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：后端 04 MCP Client 与沙箱安全](/blog/posts/agent-desk-be-04-mcp-client-and-sandbox/) · [对应前端 04：Trace 与 Eval 控制台](/blog/posts/agent-desk-fe-04-trace-and-eval-console/) · [项目总览](/blog/posts/agent-desk-00-overview/) · [项目合集](/blog/agent-desk/)
+> [上一篇：后端 04 MCP Client 与沙箱安全](/blog/posts/agent-desk-be-04-mcp-client-and-sandbox/) · [对应前端 04：Trace 与 Eval 控制台](/blog/posts/agent-desk-fe-04-trace-and-eval-console/) · [项目总览](/blog/posts/agent-desk-00-overview/) · [项目合集](/blog/agent-desk/) · [理论对照：③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) · [③ 08 产品 Sense 与迭代](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/)
 
 几乎所有团队把 Agent 做上线后都会撞上同一堵墙：**改完一句 Prompt、加了一把新工具、换了一个模型，自己手测两条感觉「好像变聪明了」，结果上线两天收到一堆工单反馈老场景全崩了。**
 

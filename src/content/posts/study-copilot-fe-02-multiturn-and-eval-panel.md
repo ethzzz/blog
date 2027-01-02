@@ -1,14 +1,18 @@
 ---
 title: '前端 02 · M2 工作台：多轮追问线程、改写过程透出、双精排切换与评测基线面板'
 published: 2026-12-30T17:45:00+08:00
-description: '拆解 NoteLab 伴学导师 M2 前端升级（React + TypeScript + Vite）：把单轮状态机演进为多轮追问线程，实现轮次级证据抽屉联动、改写词与四阶段耗时透出、规则/LLM 双精排切换以及懒加载评测基线对比面板。'
+updated: 2027-01-02T21:25:00+08:00
+description: '拆解 Haolo Space 伴学导师 M2 前端升级（React + TypeScript + Vite）：把单轮状态机演进为多轮追问线程，实现轮次级证据抽屉联动、改写词与四阶段耗时透出、规则/LLM 双精排切换以及懒加载评测基线对比面板。'
 tags: [前端, Study Copilot, React, TypeScript, SSE, 状态机, 多轮对话]
 category: 伴学Agent实战
 draft: false
 ---
 
-> [!NOTE]
-> [上一篇：前端 01 M1 流式工作台与排版调优](/blog/posts/study-copilot-fe-01-workbench-and-typography/) · [对应后端篇：后端 02 多轮改写、Multi-RRF 与黄金评测](/blog/posts/study-copilot-be-02-hybrid-rrf-and-eval/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [!TIP]
+> **教材学习卡 · 伴学前端 02（M2 多轮线程与评测对比面板）**
+> - **前置依赖**：[前端 01：M1 流式工作台与排版调优](/blog/posts/study-copilot-fe-01-workbench-and-typography/) · [并行后端 02：多轮改写与黄金评测](/blog/posts/study-copilot-be-02-hybrid-rrf-and-eval/)
+> - **本篇产出**：多轮追问线程 `StudyTurn[]`、轮次级证据抽屉联动、`rewrite` 改写胶囊透出、规则/LLM 双精排切换与懒加载评测面板。
+> - **理论对照**：[② 04 Message Parts 数据模型](/blog/posts/agent-frontend-roadmap-04-message-parts-model/) · [② 05 多会话状态机](/blog/posts/agent-frontend-roadmap-05-session-state-machine/) · [③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/)
 
 后端上了多轮改写、Multi-RRF、LLM Listwise 精排和 30 题黄金评测，如果前端还停留在 M1 的「一问一答、再问就清空上轮」，用户根本感知不到系统变聪明了——甚至连「追问一句『那它怎么排查？』」都无从下手。
 
@@ -110,7 +114,19 @@ export interface StudyTurn {
   - 连续多轮追问正确触发 `rewrite` 步骤并展示改写词胶囊，点击不同轮次右侧证据抽屉无缝切换；
   - 未登录访问 `GET /api/study/eval/latest` 依然被 Fail-Closed 门禁拦回 `401`。
 
-下一阶段 **M3**，前端将直接复用这套稳定的 `StudySseEvent` 与多轮线程结构，增量挂载 LangGraph 工具调用卡片与**可编辑 HITL 闪卡审批卡片**，实现审批通过后同源写入 NoteLab SM-2 速查卡。
+下一阶段 **M3**，前端将直接复用这套稳定的 `StudySseEvent` 与多轮线程结构，增量挂载 LangGraph 工具调用卡片与**可编辑 HITL 闪卡审批卡片**，实现审批通过后同源写入 Haolo Space SM-2 速查卡。
+
+### 典型排错反例提醒
+
+- **反例 · 全局单一 `sources` 导致多轮角标错位**：如果把检索命中的 `sources` 仍旧挂在顶层状态而非每个 `StudyTurn` 内，用户在第 3 轮去点第 1 轮回答里的 `[1]` 角标时，右侧抽屉会错误展示第 3 轮的证据。必须按 `activeTurnId` 绑定轮次级证据列表。
+
+### M2 前端过关验收清单
+
+- [ ] **轮次级证据隔离**：连续追问 3 轮后，点击任意历史轮次的 `[1]` 角标，右侧原文抽屉立即切换到该轮独立证据集。
+- [ ] **检索过程透明可见**：触发多轮追问时界面清晰展示 `rewrite` 改写词胶囊与检索/精排/生成四阶段耗时。
+- [ ] **双精排模式可控**：顶栏可一键切换「规则精排 / LLM 精排」，请求体正确透传参数且切换后不清空当前线程。
+- [ ] **评测基线按需懒加载**：点击 `📊 评测基线` 才请求 `/api/study/eval/latest` 并缓存结果，不拖慢首屏加载。
+- [ ] **构建与门禁通过**：`npx tsc --noEmit && npm run build` 0 报错，未登录请求评测接口返回 `401`。
 
 ---
 
@@ -119,5 +135,6 @@ export interface StudyTurn {
 - 上一篇（前端）：[前端 01 · M1 工作台：SSE 流式状态机、来源角标引用抽屉与 UI 排版实战调优](/blog/posts/study-copilot-fe-01-workbench-and-typography/)
 - 下一篇（前端）：[前端 03 · M3 工作台：Agent 工具轨迹卡、交互式自测卡、可编辑 HITL 审批面板与同源 LocalStorage 同步](/blog/posts/study-copilot-fe-03-hitl-approval-and-local-sync/)
 - 对应后端篇：[后端 02 · M2 实战：多轮改写、Multi-RRF 精排、30 题黄金评测与 429 容灾](/blog/posts/study-copilot-be-02-hybrid-rrf-and-eval/)
-- 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
-- 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
+- 项目总览：[00 · 项目总览：Haolo Space AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
+- 项目合集：[Haolo Space AI 伴学导师实战](/blog/study-copilot/)
+- 前端机制深化：[② 04 Message Parts](/blog/posts/agent-frontend-roadmap-04-message-parts-model/) · [② 05 多会话状态机](/blog/posts/agent-frontend-roadmap-05-session-state-machine/)

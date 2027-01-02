@@ -27,6 +27,7 @@ const agentFullstackPath = [
 		summary:
 			"掌握流式传输、原文引用核验、受控写操作草案确认与只读 MCP，先建立确定性边界意识。",
 		links: [
+			{ label: "AI 应用开发路线（入门）", href: url("/ai-app-roadmap/") },
 			{ label: "AI 应用工作坊", href: url("/ai-app-workshop/") },
 			{ label: "AI 运营物料投放", href: url("/ai-ops-workshop/") },
 		],
@@ -58,8 +59,16 @@ const agentFullstackPath = [
 			"先用 AgentDesk 吃透单 Agent 全链路（流式事件、审批续跑、上下文压缩、MCP 沙箱与 Eval），再进阶 AgentStudio 攻克多 Agent 上下文隔离、共享黑板、Critic 熔断与多泳道并发交互。",
 		links: [
 			{
-				label: "Agent 全栈开发路线（15 篇）",
+				label: "Agent 全栈开发路线（15 章 + 附录）",
 				href: url("/agent-fullstack-roadmap/"),
+			},
+			{
+				label: "AI Agent 前端实战（13 章）",
+				href: url("/agent-frontend-roadmap/"),
+			},
+			{
+				label: "Haolo Space AI 伴学导师实战（13 篇）",
+				href: url("/study-copilot/"),
 			},
 			{
 				label: "AgentDesk 自主 Agent 工作台（10 篇）",
@@ -68,10 +77,6 @@ const agentFullstackPath = [
 			{
 				label: "AgentStudio 多 Agent 协同（8 篇）",
 				href: url("/agent-studio/"),
-			},
-			{
-				label: "AI Agent 前端实战（12 篇）",
-				href: url("/agent-frontend-roadmap/"),
 			},
 			{
 				label: "Java 24 章 · Spring AI Agent",
@@ -160,7 +165,7 @@ const groupedProjectSeries = PROJECT_GROUPS.map((group) => ({
 						Agent 全栈工程师能力版图（L0 → L4 推荐顺序）
 					</h2>
 					<p class="text-xs text-50 mt-0.5">
-						先读 <a href={url("/agent-fullstack-roadmap/")} class="link text-[var(--primary)] font-medium">Agent 全栈开发路线</a> 补齐原理、框架与产品 Sense，再按「底座治理 → 应用与 Copilot → 混合编排 → 自主/多 Agent」落地项目。
+						先按 <a href={url("/ai-app-roadmap/")} class="link text-[var(--primary)] font-medium">① AI 应用开发</a> → <a href={url("/agent-frontend-roadmap/")} class="link text-[var(--primary)] font-medium">② AI Agent 前端实战</a> → <a href={url("/agent-fullstack-roadmap/")} class="link text-[var(--primary)] font-medium">③ Agent 全栈开发路线</a> 补齐原理、交互与架构，再按「底座治理 → 应用与 Copilot → 混合编排 → 自主/多 Agent」落地项目。
 					</p>
 				</div>
 				<span class="text-xs text-50">4 个进阶层级</span>

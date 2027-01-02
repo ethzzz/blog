@@ -1,14 +1,18 @@
 ---
 title: '后端 02 · M2 实战：多轮改写、Multi-RRF 精排、30 题黄金评测与 429 容灾'
 published: 2026-12-30T17:40:00+08:00
-description: '拆解 NoteLab 伴学导师 M2 后端升级（ai-lab 提交 4582f73、9013099）：用 30 题黄金评测集驱动检索迭代，落地多轮指代改写、Multi-RRF、四模式精排与快模型 429 冷却容灾，并完整复盘自污染与覆盖率分母两起真实压测坑。'
+updated: 2027-01-02T21:25:00+08:00
+description: '拆解 Haolo Space 伴学导师 M2 后端升级（ai-lab 提交 4582f73、9013099）：用 30 题黄金评测集驱动检索迭代，落地多轮指代改写、Multi-RRF、四模式精排与快模型 429 冷却容灾，并完整复盘自污染与覆盖率分母两起真实压测坑。'
 tags: [后端, Study Copilot, RAG, RRF, Rerank, Eval, FastAPI]
 category: 伴学Agent实战
 draft: false
 ---
 
-> [!NOTE]
-> [上一篇：后端 01 M1 闭环](/blog/posts/study-copilot-be-01-rag-ingest-and-sse/) · [并行前端篇：前端 02 多轮追问与评测面板](/blog/posts/study-copilot-fe-02-multiturn-and-eval-panel/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [!TIP]
+> **教材学习卡 · 伴学后端 02（M2 混合检索与黄金评测）**
+> - **前置依赖**：[后端 01：M1 闭环](/blog/posts/study-copilot-be-01-rag-ingest-and-sse/) · [并行前端 02：多轮追问与评测面板](/blog/posts/study-copilot-fe-02-multiturn-and-eval-panel/)
+> - **本篇产出**：30 题黄金评测基线、多轮指代改写、Multi-RRF、规则/LLM 双精排与快模型 429 冷却熔断。
+> - **理论对照**：[③ 04 生产级 RAG](/blog/posts/agent-fullstack-roadmap-04-production-rag/) · [③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) · [① 10 评测与质量](/blog/posts/ai-app-roadmap-10-eval-and-quality/)
 
 M1 跑通后，我们很快遇到所有 RAG 项目在第二周都会碰到的瓶颈：**「感觉调得还行」和「生产真的稳」之间隔着一条鸿沟**。
 
@@ -166,6 +170,15 @@ async def call_fast_llm(messages, *, fast_provider=None, timeout_sec=8.0):
 
 这组数据给了线上默认配置最硬的依据：默认用 **50.5ms、0 额外 Token** 的 `M2 规则改写 + Multi-RRF + 精排` 拿走绝大部分收益，把耗时 `~2.8s` 的 `LLM 精排` 做成前端一键开关供深度疑难场景按需开启。
 
+## M2 后端过关验收清单
+
+- [ ] **评测先行**：建立覆盖直答、口语同义、多轮指代与库外拒答的 30 题黄金集，任何检索改动先跑对比数据再上线。
+- [ ] **多轮指代消解**：第二轮提问包含「它 / 上面那个 / 怎么排查」时，改写器正确拼入前轮核心技术词并透出 `rewrite` 步骤。
+- [ ] **双精排性能取舍**：默认规则精排满足 `Recall@5 >= 95%`、`MRR >= 0.90` 且检索延迟 `< 100ms`；LLM 精排可按需切换。
+- [ ] **覆盖率防自污染**：确认改写扩展词不会稀释核心词覆盖率分母，也不会把库外问题的拒答率拉低（库外拒答保持 `100%`）。
+- [ ] **429 冷却熔断**：上游快模型触发限流后自动进入冷却窗口并回退到规则改写/精排，不阻塞主问答链路。
+- [ ] **单测回归全绿**：M1 + M2 共 9 项服务端单测全部通过。
+
 ---
 
 ## 路线导航
@@ -173,5 +186,6 @@ async def call_fast_llm(messages, *, fast_provider=None, timeout_sec=8.0):
 - 上一篇（后端）：[后端 01 · M1 闭环：543 篇博客父子块增量入库、双通道检索拒答与 SSE 问答接口](/blog/posts/study-copilot-be-01-rag-ingest-and-sse/)
 - 下一篇（后端）：[后端 03 · M3 实战：LangGraph 1.3 状态图、SQLite Checkpoint 重启续跑、HITL 审批与 LWW 幂等写闪卡](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/)
 - 并行前端篇：[前端 02 · M2 工作台：多轮追问线程、改写过程透出、双精排切换与评测基线面板](/blog/posts/study-copilot-fe-02-multiturn-and-eval-panel/)
-- 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
-- 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
+- 项目总览：[00 · 项目总览：Haolo Space AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
+- 项目合集：[Haolo Space AI 伴学导师实战](/blog/study-copilot/)
+- 理论深化：[③ 04 生产级 RAG](/blog/posts/agent-fullstack-roadmap-04-production-rag/) · [③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/)

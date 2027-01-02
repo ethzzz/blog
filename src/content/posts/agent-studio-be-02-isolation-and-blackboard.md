@@ -1,6 +1,7 @@
 ---
 title: '后端 02 · 子 Agent 上下文隔离、版本化共享黑板与并发写冲突治理'
 published: 2026-12-23T22:10:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '解决多 Agent 协同中最致命的上下文爆炸与信息传真失真问题：落地 SubAgentContextFactory 短窗口隔离装配、强制带证据引用的黑板产物 Schema，以及基于 baseVersion 乐观锁 CAS 的并发写冲突治理。'
 tags: [后端, AgentStudio, Multi-Agent, 上下文隔离, 黑板模式, Java, Spring Boot]
 category: MultiAgent协同实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：后端 01 协同模式与规划闸门](/blog/posts/agent-studio-be-01-patterns-and-planner/) · [下一篇：后端 03 并发调度、Critic 仲裁与熔断](/blog/posts/agent-studio-be-03-concurrency-critic-and-budget/) · [对应前端 02](/blog/posts/agent-studio-fe-02-takeover-and-blackboard-ui/) · [项目合集](/blog/agent-studio/)
+> [上一篇：后端 01 协同模式与规划闸门](/blog/posts/agent-studio-be-01-patterns-and-planner/) · [下一篇：后端 03 并发调度、Critic 仲裁与熔断](/blog/posts/agent-studio-be-03-concurrency-critic-and-budget/) · [对应前端 02](/blog/posts/agent-studio-fe-02-takeover-and-blackboard-ui/) · [项目合集](/blog/agent-studio/) · [理论对照：③ 02 Context 工程](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) · [③ 10 多 Agent 架构](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/)
 
 许多第一次写 Multi-Agent 的工程师都会犯一个经典错误：**把主会话的全部历史消息原封不动地喂给每一个子 Agent，或者让子 Agent 干完活后把自己的 20 条工具调用对话全部贴回主上下文**。
 

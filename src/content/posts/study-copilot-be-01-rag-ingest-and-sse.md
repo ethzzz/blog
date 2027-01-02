@@ -1,14 +1,18 @@
 ---
 title: '后端 01 · M1 闭环：543 篇博客父子块增量入库、双通道检索拒答与 SSE 问答接口'
 published: 2026-12-29T15:35:00+08:00
-description: '拆解 NoteLab 伴学导师 M1 后端真实落地代码：用零外部依赖 Python 实现 MDX 原子切分（护住代码块与表格）、CJK Bigram + 英文标识符分词、双 SQLite 增量同步（110ms）、RRF 双通道检索与 37ms 低置信度确定性拒答。'
+updated: 2027-01-02T21:25:00+08:00
+description: '拆解 Haolo Space 伴学导师 M1 后端真实落地代码：用零外部依赖 Python 实现 MDX 原子切分（护住代码块与表格）、CJK Bigram + 英文标识符分词、双 SQLite 增量同步（110ms）、RRF 双通道检索与 37ms 低置信度确定性拒答。'
 tags: [后端, Study Copilot, FastAPI, SQLite, FTS5, RAG, SSE]
 category: 伴学Agent实战
 draft: false
 ---
 
-> [!NOTE]
-> [项目总览与 M0 契约](/blog/posts/study-copilot-00-overview/) · [对应前端 01：流式工作台与排版调优](/blog/posts/study-copilot-fe-01-workbench-and-typography/) · [项目合集](/blog/study-copilot/) · [理论对照：生产级 RAG](/blog/posts/agent-fullstack-roadmap-04-production-rag/)
+> [!TIP]
+> **教材学习卡 · 伴学后端 01（M1 最小 RAG 闭环）**
+> - **前置依赖**：[00 项目总览与 M0 契约](/blog/posts/study-copilot-00-overview/) · [并行前端 01：流式工作台与排版调优](/blog/posts/study-copilot-fe-01-workbench-and-typography/)
+> - **本篇产出**：零重型中间件完成 MDX 原子父子块入库、FTS5/向量 RRF 双通道检索、37ms 库外确定性拒答与 Fail-Closed SSE 问答接口。
+> - **理论对照**：[① 04 流式 SSE](/blog/posts/ai-app-roadmap-04-streaming-sse/) · [① 06 Embedding 与 RAG](/blog/posts/ai-app-roadmap-06-embeddings-and-rag/) · [③ 04 生产级 RAG](/blog/posts/agent-fullstack-roadmap-04-production-rag/)
 
 做 RAG 后端最容易走进两个极端：要么用 `text.split("\n\n")` 按 500 字硬切一通，结果把 Java 代码块和对比表格拦腰劈成两半，模型读到半截代码只能胡说八道；要么一上来就上三套中间件（向量库 + Elasticsearch + Reranker 容器），结果 2.2 GiB 内存的小机器还没来得及跑第一条问答就 OOM 重启了。
 
@@ -159,12 +163,21 @@ python -m unittest tests/study/test_m1_rag.py -v
 - **库外拒答**：提问「今天上海实时气温多少度」→ `grounded=false`，耗时 `37ms`，0 Token 消耗；
 - **库内流式问答**：提问「Java 21 虚拟线程为什么会发生 Pinning？」→ 精准命中 Java 路线第 25 章原文章节，首字 `~1.2s`，总计 `~4.6s`，返回带 `[1]`、`[2]` 真实角标的完整排查与规避方案。
 
+### M1 后端过关验收清单
+
+- [ ] **原子切分零截断**：运行入库脚本后抽检含长代码块与 Markdown 表格的文章，确认没有任何围栏代码块被拦腰切断。
+- [ ] **秒级增量入库**：连续执行两次 `python -m app.study.ingest`，第二次未改文件时全量 `skipped`，耗时 `< 200ms`。
+- [ ] **库外确定性拒答**：提问实时天气/股票等库外问题，不发起上游大模型调用（0 Token 消耗），`< 50ms` 返回 `grounded=false`。
+- [ ] **角标严格接地**：针对库内技术问题返回 `[1]`、`[2]` 角标，且所有角标序号与 `sources` 数组长度严格匹配。
+- [ ] **租户与鉴权隔离**：匿名请求 `/api/study/status` 与 `/api/study/runs` 返回 `401`；用户 A 无法读取或删除用户 B 的历史运行记录。
+- [ ] **单测回归全绿**：M1 5 项服务端单测全部通过。
+
 ---
 
 ## 路线导航
 
-- 上一篇：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
+- 上一篇：[00 · 项目总览：Haolo Space AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
 - 下一篇（后端）：[后端 02 · M2 实战：多轮改写、Multi-RRF 精排、30 题黄金评测与 429 容灾](/blog/posts/study-copilot-be-02-hybrid-rrf-and-eval/)
 - 并行前端篇：[前端 01 · M1 工作台：SSE 流式状态机、来源角标引用抽屉与 UI 排版实战调优](/blog/posts/study-copilot-fe-01-workbench-and-typography/)
-- 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
-- 上游网关底座：[模型网关实战](/blog/model-gateway/)
+- 项目合集：[Haolo Space AI 伴学导师实战](/blog/study-copilot/)
+- 理论深化：[① 06 Embedding 与 RAG](/blog/posts/ai-app-roadmap-06-embeddings-and-rag/) · [③ 04 生产级 RAG](/blog/posts/agent-fullstack-roadmap-04-production-rag/) · [上游网关底座：模型网关实战](/blog/model-gateway/)

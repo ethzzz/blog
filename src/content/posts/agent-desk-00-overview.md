@@ -1,6 +1,7 @@
 ---
 title: '00 · 项目总览：AgentDesk 自主 Agent 工作台（Spring Boot + React 双系列与事件协议）'
 published: 2026-12-23T21:10:00+08:00
+updated: 2027-01-02T21:35:00+08:00
 description: '用 Java 21 + Spring Boot 3.5 + MySQL 8.4 + React 19 打造生产级自主 Agent 工作台：对齐 10 个 REST 接口与 9 类 SSE 事件协议，拆分为后端 5 篇与前端 4 篇，完整覆盖运行时、审批续跑、记忆压缩、MCP 沙箱与 Eval 迭代闭环。'
 tags: [AgentDesk, AI全栈, Agent, Spring Boot, React, MCP, 总览]
 category: AgentDesk全栈实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> 这是「AgentDesk 自主 Agent 工作台」的共享总览（L3 自主 Agent 旗舰项目）。合集页：[AgentDesk 全栈实战](/blog/agent-desk/) · [下载完整 Docker 源码包](/blog/agent-desk/source.tar.gz) · [配套模型网关](/blog/model-gateway/) · [前端机制专题](/blog/agent-frontend-roadmap/)
+> 这是「AgentDesk 自主 Agent 工作台」的共享总览（L3 自主 Agent 旗舰项目）。合集页：[AgentDesk 全栈实战](/blog/agent-desk/) · [下载完整 Docker 源码包](/blog/agent-desk/source.tar.gz) · [配套模型网关](/blog/model-gateway/) · [前端机制专题](/blog/agent-frontend-roadmap/) · [理论深化：Agent 全栈开发路线](/blog/agent-fullstack-roadmap/)
 
 ## 0. 五行命令把完整工程跑起来
 
@@ -139,4 +140,18 @@ data: {"runId":"run_01J...","seq":12,"step":2,"partId":"tc_02","tool":"mcp.ticke
 2. **再补工程深度（后端 03–04 + 前端 02）**：把长任务上下文压缩、长期记忆、MCP 动态工具和沙箱安全接进来，让 Agent 能处理真实生产复杂度而不翻车。
 3. **最后立住迭代飞轮（后端 05 + 前端 04）**：搭起 Trace 树与 Trajectory Eval 回归台，学会拿数据而不是靠感觉迭代 Agent。
 
-[进入后端 01](/blog/posts/agent-desk-be-01-runtime-and-sse/) · [进入前端 01](/blog/posts/agent-desk-fe-01-stream-and-session-fsm/) · [返回项目合集](/blog/agent-desk/)
+## 6. 与核心理论路线的逐章对照表
+
+| 实战篇目 | 攻克的工程模块 | 对应理论深化章节 |
+| --- | --- | --- |
+| [后端 01 · Runtime 与 SSE](/blog/posts/agent-desk-be-01-runtime-and-sse/) | 自主循环、步数/预算闸门与 SSE 推流 | [③ 03 Loop 工程与故障控制](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/) |
+| [后端 02 · Checkpoint 与 HITL](/blog/posts/agent-desk-be-02-checkpoint-and-hitl/) | 零线程占用审批挂起、改参续跑与幂等 | [③ 05 主流框架与状态图编排](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/) |
+| [后端 03 · 上下文与记忆](/blog/posts/agent-desk-be-03-context-and-memory/) | KV Cache 前缀治理、上下文压缩与长期记忆 | [③ 02 Context 工程](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) · [③ 13 记忆系统](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/) |
+| [后端 04 · MCP Client 与沙箱](/blog/posts/agent-desk-be-04-mcp-client-and-sandbox/) | 动态工具发现、隔离沙箱与权限分级 | [③ 09 MCP 与 Skills 协议](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/) · [③ 11 代码沙箱](/blog/posts/agent-fullstack-roadmap-11-code-sandbox-and-computer-use/) |
+| [后端 05 · Trace 与 Eval 迭代](/blog/posts/agent-desk-be-05-trace-eval-and-iteration/) | Trace 树、Trajectory 回归与数据驱动迭代 | [③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) · [③ 08 产品 Sense 与迭代](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/) |
+| [前端 01 · 流式与会话状态机](/blog/posts/agent-desk-fe-01-stream-and-session-fsm/) | 抗半包 SSE、取消竞态与多会话隔离 | [② 01 SSE 消费](/blog/posts/agent-frontend-roadmap-01-sse-fetch-readable-stream/) · [② 05 多会话状态机](/blog/posts/agent-frontend-roadmap-05-session-state-machine/) |
+| [前端 02 · Message Parts 与工具卡](/blog/posts/agent-desk-fe-02-parts-and-tool-cards/) | 分片消息渲染与结构化工具卡片 | [② 04 Message Parts](/blog/posts/agent-frontend-roadmap-04-message-parts-model/) · [② 08 工具卡片](/blog/posts/agent-frontend-roadmap-08-tool-cards-and-schema/) |
+| [前端 03 · HITL 审批与纠偏 UI](/blog/posts/agent-desk-fe-03-hitl-and-steer-ui/) | 审批改参、人机协同纠偏与防连点 | [② 09 信任、审批与控制](/blog/posts/agent-frontend-roadmap-09-trust-approval-and-control/) |
+| [前端 04 · Trace 与 Eval 控制台](/blog/posts/agent-desk-fe-04-trace-and-eval-console/) | 调试工作台总装与回归对比看板 | [② 13 工作台总装与现代协议](/blog/posts/agent-frontend-roadmap-13-workbench-capstone-and-protocols/) |
+
+[进入后端 01](/blog/posts/agent-desk-be-01-runtime-and-sse/) · [进入前端 01](/blog/posts/agent-desk-fe-01-stream-and-session-fsm/) · [返回项目合集](/blog/agent-desk/) · [进阶 L4：AgentStudio 多 Agent 协同](/blog/agent-studio/)

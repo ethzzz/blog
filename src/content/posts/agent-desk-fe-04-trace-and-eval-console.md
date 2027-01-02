@@ -1,6 +1,7 @@
 ---
 title: '前端 04 · Trace 时间轴调试台、Badcase 一键入库与 Eval 回归对比看板'
 published: 2026-12-23T21:55:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '为 AgentDesk 补上工程迭代的最后一公里界面：实现按步拆解耗时与上下文占用的 Trace 调试抽屉、从对话点踩一键沉淀评测集的 Badcase 闭环表单，以及多版本通过率/步数/成本回归对比看板。'
 tags: [前端, AgentDesk, Agent, Trace, Eval, React, TypeScript]
 category: AgentDesk全栈实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：前端 03 审批 Diff 与纠偏交互](/blog/posts/agent-desk-fe-03-hitl-and-steer-ui/) · [对应后端 05：Trace 与 Eval 引擎](/blog/posts/agent-desk-be-05-trace-eval-and-iteration/) · [项目总览](/blog/posts/agent-desk-00-overview/) · [项目合集](/blog/agent-desk/)
+> [上一篇：前端 03 审批 Diff 与纠偏交互](/blog/posts/agent-desk-fe-03-hitl-and-steer-ui/) · [对应后端 05：Trace 与 Eval 引擎](/blog/posts/agent-desk-be-05-trace-eval-and-iteration/) · [项目总览](/blog/posts/agent-desk-00-overview/) · [项目合集](/blog/agent-desk/) · [理论对照：② 13 工作台总装与现代协议](/blog/posts/agent-frontend-roadmap-13-workbench-capstone-and-protocols/) · [③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/)
 
 只把聊天和审批界面做漂亮，充其量算「把 Agent 交给了用户」；可真正决定团队能不能把 Agent 从 60 分迭代到 93 分的，是研发和产品每天打开的**调试与回归界面**。如果查一次跑偏要连 SSH 翻 4 个容器日志，再手写 JSON 往评测库里插数据，上线两周后就没人愿意维护评测集了。
 
@@ -85,4 +86,4 @@ export interface TraceSpan {
 ---
 
 > **AgentDesk 全套 10 篇完结！** 回看从 [L0 模型网关](/blog/model-gateway/) → [L1 AI 应用/运营工作坊](/blog/ai-app-workshop/) → [L2 混合编排工作流与日志排障演进](/blog/ai-workflow/) → [L3 AgentDesk 自主 Agent 工作台](/blog/agent-desk/) 的整条实践链，你已经具备完整讲通 **Agent 全栈做什么、会踩什么坑、前后端如何协同解决、以及如何用 Trace 与 Eval 持续迭代** 的工程闭环。
-> [返回 AgentDesk 合集](/blog/agent-desk/) · [返回项目实践](/blog/projects/)
+> [返回 AgentDesk 合集](/blog/agent-desk/) · [进阶 L4：AgentStudio 多 Agent 协同](/blog/agent-studio/) · [理论对照：③ Agent 全栈开发路线](/blog/agent-fullstack-roadmap/) · [返回项目实践](/blog/projects/)

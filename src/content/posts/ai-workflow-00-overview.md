@@ -1,13 +1,15 @@
 ---
 title: '00 · AI 工作流自动化平台，从一条工单到可回放的流程'
 published: 2026-12-22T21:20:00+08:00
+updated: 2027-01-02T21:35:00+08:00
 description: '运行两个完整案例，先用最小流程约定图结构、接口与状态，再按前后端两条路线开发。'
 tags: [项目实战, AI全栈, Java, React, Docker]
 category: AI工作流实战
 draft: false
 ---
 
-[AI 工作流实战目录](/blog/ai-workflow/) · [在线演练](https://haolo.cloud/ai-workflow/) · [下载完整源码](/blog/ai-workflow/source.tar.gz)
+> [!NOTE]
+> 这是「AI 工作流自动化平台（Flowdesk）」的共享总览（L2 混合编排实战）。[AI 工作流实战目录](/blog/ai-workflow/) · [在线演练](https://haolo.cloud/ai-workflow/) · [下载完整源码](/blog/ai-workflow/source.tar.gz) · [理论对照：② 10/11 编排画布](/blog/posts/agent-frontend-roadmap-10-canvas-coords-and-hittest/) · [③ 05 主流框架与图编排](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/)
 
 客服收到两条消息。一条是“支付页面报错，所有用户都无法提交订单”，另一条是“如何更改账户头像？”。前者需要尽快通知值班工程师，后者可以进入常规队列。要让客服调整规则、让开发复盘一次误判，需要同时保存流程长什么样、当时收到了什么、每一步给出了什么答案。
 
@@ -103,4 +105,4 @@ JS
 
 ---
 
-[后端 01 · 搭建 Spring Boot 服务与版本库](/blog/posts/ai-workflow-be-01-setup/) · [前端 01 · 用 React 和 TypeScript 建立画布模型](/blog/posts/ai-workflow-fe-01-model/)
+[后端 01 · 搭建 Spring Boot 服务与版本库](/blog/posts/ai-workflow-be-01-setup/) · [前端 01 · 用 React 和 TypeScript 建立画布模型](/blog/posts/ai-workflow-fe-01-model/) · [理论深化：② 11 节点图与撤销栈](/blog/posts/agent-frontend-roadmap-11-node-graph-and-undo/) · [③ 05 主流框架与图编排](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/)

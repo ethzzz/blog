@@ -309,9 +309,9 @@ export const PROJECT_GROUPS: RoadmapGroup[] = [
 		desc: "由轻到重对标企业招聘加分场景：先跟做真实上线的 C 端伴学 Agent，再练结构化投放与运维排障，最后攻坚 B 端智能问数 BI 与 C 端三端联动智能客服。",
 		modules: [
 			{
-				title: "NoteLab AI 伴学导师实战",
+				title: "Haolo Space AI 伴学导师实战",
 				abbr: "伴学",
-				desc: "Python FastAPI + LangGraph + React/Vite 真实线上伴学 Agent（M0–M6 已全线完结，13 篇双系列）：覆盖 576+ 篇博客 RAG 评测、LangGraph HITL 写闪卡、KV Cache 与长期记忆、学习中心联动抽屉及红蓝安全与成本看板。",
+				desc: "Python FastAPI + LangGraph + React/Vite 真实线上伴学 Agent（M0–M6 已全线完结，13 篇双系列）：覆盖 580+ 篇博客 RAG 评测、LangGraph HITL 写闪卡、KV Cache 与长期记忆、学习中心联动抽屉及红蓝安全与成本看板。",
 				url: "/study-copilot/",
 				category: "伴学Agent实战",
 				slugPrefix: "study-copilot-",

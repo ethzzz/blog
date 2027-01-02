@@ -1,14 +1,18 @@
 ---
 title: '后端 06 · M6 收官实战：Trajectory pass^3 轨迹评测、Trace 成本引擎、5 项红蓝安全护栏与 M0–M6 全链路复盘'
 published: 2027-01-01T12:40:00+08:00
+updated: 2027-01-02T21:25:00+08:00
 description: '拆解 Haolo Space 伴学导师 M6 收官后端实战（ai-lab 提交 8c461c7）：在代码层落地 5 项红蓝安全护栏与代码块感知的输出引用校验，构建按 DeepSeek 阶梯单价折算的 Trace/成本诊断引擎与 Trajectory pass^3 评测套件，并给出 M0→M6 完整工程演进复盘数据表。'
 tags: [后端, Study Copilot, Eval, 红蓝对抗, 安全护栏, 可观测性, FastAPI]
 category: 伴学Agent实战
 draft: false
 ---
 
-> [!NOTE]
-> [上一篇：后端 05 多会话线程与章节上下文注入](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/) · [并行前端篇：前端 06 只读 Trace 成本看板与红蓝安全面板](/blog/posts/study-copilot-fe-06-diagnostics-and-security-panel/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [!TIP]
+> **教材学习卡 · 伴学后端 06（M6 评测、可观测与红蓝安全收官）**
+> - **前置依赖**：[后端 05：多会话线程与章节上下文注入](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/) · [并行前端 06：只读 Trace 成本看板与红蓝安全面板](/blog/posts/study-copilot-fe-06-diagnostics-and-security-panel/)
+> - **本篇产出**：代码层 5 项红蓝安全护栏、代码块感知的输出角标校验、Trace 成本折算引擎与 Trajectory `pass^3` 评测套件。
+> - **理论对照**：[③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) · [③ 14 Agent 安全与模型运维](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/) · [③ 15 毕业验收与独立挑战](/blog/posts/agent-fullstack-roadmap-15-capstone-and-challenge/)
 
 走到 M5，Haolo Space AI 伴学导师已经完成了功能上的“大满贯”：576 篇博客混合检索、LangGraph 1.3 状态图与 HITL 审批写速查卡、KV Cache 前缀治理与长期记忆软覆盖、多会话管理以及学习中心阅读器右侧抽屉。
 
@@ -106,11 +110,20 @@ cd /root/ai-lab && .venv/bin/python -m unittest discover -s tests/study -v
 | **M5** | `study_sessions` 多会话无损迁回、`rAF` 流式防抖与 `/learn` 跨站伴学抽屉 | `< 16ms` 乐观反馈、`ArchGuard` 0 error、`@notelab/learn` 5 秒静态发布 | 27/27 通过 |
 | **M6** | 5 项红蓝安全护栏、代码块感知引用校验、Trace 成本看板与 `pass^3` 评测 | `Tool F1 100%` · `pass^3 100%` · 5/5 红蓝对抗代码层拦截 · P95/成本透明 | **32/32 全绿** |
 
+### M6 后端收官验收清单
+
+- [ ] **5/5 红蓝代码层拦截**：提示词泄露诱导、`<active_chapter>` 闭合标签逃逸、越权伪造审批、工具参数注入与超额消耗均由确定性代码护栏拦截，而非依赖模型自觉。
+- [ ] **代码块感知引用校验**：正文里虚构的越界角标（如 `[9]`）会被精准清洗或标记，而代码块内部的数组下标（如 `arr[9]`）不会被误伤。
+- [ ] **Trace 与成本可追溯**：`/api/study/diagnostics` 准确输出 P50/P95 延迟、缓存命中省费折算与当日剩余额度，且匿名请求严格返回 `401`。
+- [ ] **Trajectory `pass^3` 评测落盘**：连续 3 次轨迹评测的 `Tool F1` 与 `pass^3` 达标并持久化记录，可作为后续改 Prompt 或切模型的回归门禁。
+- [ ] **全量单测收官**：M1–M6 共 **32/32** 项服务端自动化单测全部通过。
+
 ---
 
 ## 路线导航
 
 - 上一篇（后端）：[后端 05 · M5 实战：多会话线程与历史无损迁回、章节上下文零漂移尾部注入及指代补全](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/)
 - 并行前端篇：[前端 06 · M6 收官工作台：只读 Trace 成本看板、红蓝安全绿灯卡、抽屉互斥治理与全栈演进复盘](/blog/posts/study-copilot-fe-06-diagnostics-and-security-panel/)
-- 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
-- 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
+- 项目总览：[00 · 项目总览：Haolo Space AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
+- 项目合集：[Haolo Space AI 伴学导师实战](/blog/study-copilot/)
+- 理论深化：[③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) · [③ 14 Agent 安全与模型运维](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/) · [③ 15 毕业验收与独立挑战](/blog/posts/agent-fullstack-roadmap-15-capstone-and-challenge/)

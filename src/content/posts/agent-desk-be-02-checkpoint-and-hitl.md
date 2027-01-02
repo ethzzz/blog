@@ -1,6 +1,7 @@
 ---
 title: '后端 02 · Checkpoint 状态机与 Human-in-the-loop 挂起、改参审批与中途纠偏'
 published: 2026-12-23T21:20:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '拆解自主 Agent 写操作安全的核心机制：按工具风险分级触发无线程占用 Checkpoint 挂起，实现原样批准、改参再校验放行、驳回注因继续探索三种裁决，用数据库 CAS 防止并发重复执行，并支持运行中 Steer 插话纠偏。'
 tags: [后端, AgentDesk, Agent, HITL, Checkpoint, Java, Spring Boot]
 category: AgentDesk全栈实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：后端 01 Runtime 与可续传 SSE](/blog/posts/agent-desk-be-01-runtime-and-sse/) · [下一篇：后端 03 上下文工程与双层记忆](/blog/posts/agent-desk-be-03-context-and-memory/) · [对应前端 03](/blog/posts/agent-desk-fe-03-hitl-and-steer-ui/) · [项目合集](/blog/agent-desk/)
+> [上一篇：后端 01 Runtime 与可续传 SSE](/blog/posts/agent-desk-be-01-runtime-and-sse/) · [下一篇：后端 03 上下文工程与双层记忆](/blog/posts/agent-desk-be-03-context-and-memory/) · [对应前端 03](/blog/posts/agent-desk-fe-03-hitl-and-steer-ui/) · [项目合集](/blog/agent-desk/) · [理论对照：③ 05 框架与状态图编排](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/)
 
 只读工具（查文档、查日志、算公式）可以让 Agent 放手连跑 5 步；一旦涉及**写副作用**（创建工单、提交 PR 评论、改配置、发告警消息），直接放行就是生产事故的倒计时。
 

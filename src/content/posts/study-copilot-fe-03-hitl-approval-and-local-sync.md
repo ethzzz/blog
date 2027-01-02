@@ -1,18 +1,22 @@
 ---
 title: '前端 03 · M3 工作台：Agent 工具轨迹卡、交互式自测卡、可编辑 HITL 审批面板与同源 LocalStorage 同步'
 published: 2026-12-30T19:05:00+08:00
-description: '拆解 NoteLab 伴学导师 M3 前端实战（React + TypeScript + Vite）：零推翻复用 M0 统一 SSE 契约，增量落地智能路由/Agent 切换、工具轨迹卡、即点判题随堂自测卡、支持跨刷新恢复的可编辑 HITL 闪卡审批面板，以及与 NoteLab 速查卡工具完全对齐的同源 LWW LocalStorage 同步。'
+updated: 2027-01-02T21:25:00+08:00
+description: '拆解 Haolo Space 伴学导师 M3 前端实战（React + TypeScript + Vite）：零推翻复用 M0 统一 SSE 契约，增量落地智能路由/Agent 切换、工具轨迹卡、即点判题随堂自测卡、支持跨刷新恢复的可编辑 HITL 闪卡审批面板，以及与 Haolo Space 速查卡工具完全对齐的同源 LWW LocalStorage 同步。'
 tags: [前端, Study Copilot, React, TypeScript, HITL, LocalStorage, SSE]
 category: 伴学Agent实战
 draft: false
 ---
 
-> [!NOTE]
-> [上一篇：前端 02 多轮追问与评测基线面板](/blog/posts/study-copilot-fe-02-multiturn-and-eval-panel/) · [下一篇：前端 04 长期记忆抽屉与缓存监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/) · [对应后端篇：后端 03 LangGraph 1.3 状态图与 HITL 审批](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [!TIP]
+> **教材学习卡 · 伴学前端 03（M3 工具卡片、HITL 审批与同源同步）**
+> - **前置依赖**：[前端 02：多轮追问与评测基线面板](/blog/posts/study-copilot-fe-02-multiturn-and-eval-panel/) · [并行后端 03：LangGraph 1.3 状态图与 HITL 审批](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/)
+> - **本篇产出**：零推翻扩展 SSE 状态机承接工具轨迹卡、即点判题自测卡、跨刷新恢复的可编辑 HITL 审批卡及同源 LWW LocalStorage 同步器。
+> - **理论对照**：[② 07 Agent 事件协议](/blog/posts/agent-frontend-roadmap-07-agent-event-protocol/) · [② 08 工具卡片与 Schema](/blog/posts/agent-frontend-roadmap-08-tool-cards-and-schema/) · [② 09 信任、审批与控制](/blog/posts/agent-frontend-roadmap-09-trust-approval-and-control/)
 
 很多 Agent 项目做到「接工具 + 人工审批（HITL）」这一步时，前端往往会迎来一次惨烈重写：原先按普通 Chat 写的流式状态机根本塞不下「挂起中」「审批表单」「恢复流式输出」「跨页刷新继续审批」这些新状态。
 
-而在 **NoteLab AI 伴学导师 M3** 中，由于我们在 M0 就把 8 类统一 SSE 帧契约定好了，M2 又把多轮线程收拢成了清晰的 `StudyTurn[]`，这一次我们只新增了 1 个同源同步模块（`notelabMemorySync.ts`），并在既有 5 个文件上增量扩展，就干净利落地承接了全部 LangGraph + HITL 交互体验。
+而在 **Haolo Space AI 伴学导师 M3** 中，由于我们在 M0 就把 8 类统一 SSE 帧契约定好了，M2 又把多轮线程收拢成了清晰的 `StudyTurn[]`，这一次我们只新增了 1 个同源同步模块（`notelabMemorySync.ts`），并在既有 5 个文件上增量扩展，就干净利落地承接了全部 LangGraph + HITL 交互体验。
 
 ---
 
@@ -96,7 +100,7 @@ case 'approval_required':
 
 这一步看似不起眼，却是区分「Demo 能跑」和「线上真好用」的分水岭。
 
-NoteLab 的主站（`notelab-c`）和 AI 试验场（`ai-lab`）都部署在同一主域名 `https://haolo.cloud` 下，共享同一个浏览器的 `localStorage`。NoteLab 速查卡工具（`/tools/flashcards`）为了做到毫秒级首屏与离线可用，把全部个人记忆条目缓存在 `localStorage("notelab.memory.v1")` 里，并监听 `notelab:memory-changed` 事件。
+Haolo Space 的主站（`notelab-c`）和 AI 试验场（`ai-lab`）都部署在同一主域名 `https://haolo.cloud` 下，共享同一个浏览器的 `localStorage`。Haolo Space 速查卡工具（`/tools/flashcards`）为了做到毫秒级首屏与离线可用，把全部个人记忆条目缓存在 `localStorage("notelab.memory.v1")` 里，并监听 `notelab:memory-changed` 事件。
 
 如果不做前端同源同步，会发生什么？
 > 用户在 `/ailab/#/study` 批准写入了 2 张新闪卡（云端 MySQL 已经更新），随后切到隔壁标签页早已打开的 `/tools/flashcards` 复习——如果隔壁页没刷新直接编辑了一张老卡，它可能会拿着旧的本地 `localStorage` 快照做同步，甚至让用户觉得「刚刚存的卡怎么没马上看到？」
@@ -114,7 +118,7 @@ window.localStorage.setItem(
 window.dispatchEvent(new Event('notelab:memory-changed'))
 ```
 
-4. 回答卡片底部同步亮出绿色提示条：「✅ 已同步云端与本机记忆库（当前共 N 条） · [打开 NoteLab 速查卡开始复习 ↗](/tools/flashcards)」，真正打通「学 → 测 → 审 → 存 → SM-2 复习」的闭环。
+4. 回答卡片底部同步亮出绿色提示条：「✅ 已同步云端与本机记忆库（当前共 N 条） · [打开 Haolo Space 速查卡开始复习 ↗](/tools/flashcards)」，真正打通「学 → 测 → 审 → 存 → SM-2 复习」的闭环。
 
 ---
 
@@ -129,6 +133,18 @@ window.dispatchEvent(new Event('notelab:memory-changed'))
 
 下一阶段 **M4**，我们将把注意力转向 **Context Engineering 与长期记忆**：治理多轮 Prompt 前缀缓存命中率（`cached_tokens`）、对历史大段工具输出做 Observation 遮蔽，并构建支持软覆盖与一键遗忘的个人薄弱点长期画像。
 
+### 典型排错反例提醒
+
+- **反例 · 只写云端不同步同源 `localStorage`**：如果审批通过后仅依赖后端写入云端存档、前端未通过 `notelabMemorySync.ts` 执行本地 LWW 合并并广播 `notelab:memory-changed`，用户顺手点开 `/tools/flashcards` 时不仅看不到刚存的闪卡，旧标签页的离线缓存还可能反向把新卡覆盖掉。
+
+### M3 前端过关验收清单
+
+- [ ] **工具轨迹结构化渲染**：Agent 调用只读/写提案工具时，工作台按统一卡片展示工具名称、耗时与摘要结果，而不是把原始 JSON 倾倒进正文。
+- [ ] **随堂自测即时判题**：点击选项立即高亮正误与解析，不触发多余网络请求。
+- [ ] **HITL 审批可编辑且防连点**：用户在审批面板修改闪卡标题/正文或勾选剔除条目后提交，按钮立刻进入提交中禁用态，确认/拒绝两条路径均正常续跑 SSE。
+- [ ] **跨页面刷新恢复审批**：在待审批挂起态下刷新浏览器，重新拉取历史详情仍能还原审批面板并继续提交。
+- [ ] **同源 LWW 零覆盖同步**：审批入库后立即更新 `localStorage("notelab.memory.v1")` 并广播事件，跳转 `/tools/flashcards` 可即刻看到新卡且老摘录零丢失。
+
 ---
 
 ## 路线导航
@@ -136,5 +152,6 @@ window.dispatchEvent(new Event('notelab:memory-changed'))
 - 上一篇（前端）：[前端 02 · M2 工作台：多轮追问线程、改写过程透出、双精排切换与评测基线面板](/blog/posts/study-copilot-fe-02-multiturn-and-eval-panel/)
 - 下一篇（前端）：[前端 04 · M4 工作台：学习者长期记忆抽屉、冲突历史审计、延迟无感刷新与缓存命中监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/)
 - 对应后端篇：[后端 03 · M3 实战：LangGraph 1.3 状态图、SQLite Checkpoint 重启续跑、HITL 审批与 LWW 幂等写闪卡](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/)
-- 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
-- 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
+- 项目总览：[00 · 项目总览：Haolo Space AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
+- 项目合集：[Haolo Space AI 伴学导师实战](/blog/study-copilot/)
+- 前端机制深化：[② 08 工具卡片与 Schema](/blog/posts/agent-frontend-roadmap-08-tool-cards-and-schema/) · [② 09 信任、审批与控制](/blog/posts/agent-frontend-roadmap-09-trust-approval-and-control/)

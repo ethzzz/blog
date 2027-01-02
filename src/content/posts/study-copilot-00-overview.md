@@ -1,14 +1,19 @@
 ---
-title: '00 · 项目总览：NoteLab AI 伴学导师实战（M0 环境审计、双库隔离与统一 SSE 契约）'
+title: '00 · 项目总览：Haolo Space AI 伴学导师实战（M0 环境审计、双库隔离与统一 SSE 契约）'
 published: 2026-12-29T15:30:00+08:00
-description: '从 0 到 1 打造真实运行在 NoteLab 生产环境的 AI 伴学导师（Study Copilot）：开工前先做 6 项真实服务器与仓库审计，在 2.2 GiB 内存约束下确定双 SQLite 物理隔离、统一 8 类 SSE 契约、LWW 闪卡安全合并与 M1–M6 六阶段演进路线。'
+updated: 2027-01-02T21:25:00+08:00
+description: '从 0 到 1 打造真实运行在 Haolo Space 生产环境的 AI 伴学导师（Study Copilot）：开工前先做 6 项真实服务器与仓库审计，在 2.2 GiB 内存约束下确定双 SQLite 物理隔离、统一 8 类 SSE 契约、LWW 闪卡安全合并与 M1–M6 六阶段演进路线。'
 tags: [Study Copilot, Agent实战, FastAPI, React, RAG, SSE, 总览]
 category: 伴学Agent实战
 draft: false
 ---
 
-> [!NOTE]
-> 这是「NoteLab AI 伴学导师实战」的共享总览与 M0 架构蓝图。合集页：[NoteLab AI 伴学导师实战](/blog/study-copilot/) · [后端 01：M1 入库检索与 SSE 接口](/blog/posts/study-copilot-be-01-rag-ingest-and-sse/) · [前端 01：M1 流式工作台与排版调优](/blog/posts/study-copilot-fe-01-workbench-and-typography/) · [理论对照：Agent 全栈开发路线](/blog/agent-fullstack-roadmap/)
+> [!TIP]
+> **教材学习卡 · 实战项目共享总览（M0）**
+> - **前置建议**：建议先读完 [① AI 应用开发路线](/blog/ai-app-roadmap/)（或有任意 Web 全栈开发经验），并在实战过程中随时回查 [② AI Agent 前端实战](/blog/agent-frontend-roadmap/) 与 [③ Agent 全栈开发路线](/blog/agent-fullstack-roadmap/) 对应章节。
+> - **本篇目标**：先做真实线上资源与数据契约审计，锁定「双 SQLite 隔离 + 统一 8 类 SSE 契约 + LWW 无损合并」三条架构红线，确保从 M1 一路演进到 M6 零推翻重写。
+> - **直达入口**：[项目合集](/blog/study-copilot/) · [后端 01：M1 入库检索与 SSE 接口](/blog/posts/study-copilot-be-01-rag-ingest-and-sse/) · [前端 01：M1 流式工作台与排版调优](/blog/posts/study-copilot-fe-01-workbench-and-typography/)
+> - **理论对照**：[② 07 Agent 事件协议](/blog/posts/agent-frontend-roadmap-07-agent-event-protocol/) · [③ 04 生产级 RAG](/blog/posts/agent-fullstack-roadmap-04-production-rag/) · [③ 06 C 端 Agent 实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/)
 
 很多学习 Agent 开发的同学都有过同样的困惑：理论文章看了十几篇，LangGraph、RAG、MCP、HITL、Eval 概念全背得出来，可一旦要自己从 0 到 1 在真实生产服务器上落一个能天天用的 Agent 产品，立刻会被一连串现实问题拦住：
 
@@ -16,7 +21,7 @@ draft: false
 - 线上已经有成熟的 SSO 门禁、模型网关和 C 端速查卡云同步，新 Agent 怎么无缝融入而**不把老数据写丢、不把已有服务打挂**？
 - 前后端如何先签好一套**从 M1 最小 RAG 一路用到 M6 LangGraph + 人工审批都不需要推倒重来**的 SSE 协议？
 
-**NoteLab AI 伴学导师（Study Copilot）** 就是为了正面回答这些问题而做的真实生产项目——它直接部署在 `https://haolo.cloud/ailab/#/study`，覆盖本站 540+ 篇系统技术博客，按 **M0 架构审计 → M1 最小 RAG 闭环 → M2 混合检索评测 → M3 LangGraph + HITL 跨端写闪卡 → M4 上下文与长期记忆 → M5 体验与学习中心联动 → M6 评测看板与红蓝安全** 一步步迭代。
+**Haolo Space AI 伴学导师（Study Copilot）** 就是为了正面回答这些问题而做的真实生产项目——它直接部署在 `https://haolo.cloud/ailab/#/study`，覆盖本站 580+ 篇系统技术博客，按 **M0 架构审计 → M1 最小 RAG 闭环 → M2 混合检索评测 → M3 LangGraph + HITL 跨端写闪卡 → M4 上下文与长期记忆 → M5 体验与学习中心联动 → M6 评测看板与红蓝安全** 一步步迭代。
 
 本系列坚持一个铁律：**每一个里程碑先写代码、过自动化单测、真上线实测踩坑，再把真实源码、实测指标和修复复盘沉淀为前后端双系列文章**。
 
@@ -127,11 +132,22 @@ draft: false
 | **M5** | 多会话线程管理、rAF 流式防抖与 Haolo Space 学习中心 `/learn` 无缝联动 | 27/27 服务端单测绿、ArchGuard 0 error、16ms 首帧反馈与 `/learn` 侧栏抽屉上线 | [后端 05](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/) · [前端 05](/blog/posts/study-copilot-fe-05-streaming-ux-and-learn-drawer/) |
 | **M6** | Trajectory `pass^3` 评测、Trace 成本诊断看板与 5 项红蓝安全护栏 | 32/32 服务端单测全绿、`Tool F1 / pass^3 100%`、5/5 红蓝对抗代码层拦截与只读诊断面板上线 | [后端 06](/blog/posts/study-copilot-be-06-eval-trace-and-guardrails/) · [前端 06](/blog/posts/study-copilot-fe-06-diagnostics-and-security-panel/) |
 
+## M0 开工前审计验收清单
+
+在动手写 M1 代码前，逐项打勾确认你已经锁住了全部生产约束：
+
+- [ ] **资源红线清晰**：明确目标机器可用内存与进程数上限，确认零新增重型向量库/本地大模型容器也能稳定承载。
+- [ ] **数据物理隔离**：知识库索引（`study-kb.db`）、业务记录（`ai-lab.db`）与状态图检查点（`study-checkpoints.db`）分库分文件，互不抢写锁。
+- [ ] **写入安全前置**：已经审计目标业务表的覆盖写语义，明确所有写入必须走「拉取 → LWW+墓碑合并 → 审批确认 → 幂等落库」。
+- [ ] **协议一次定型**：前后端签好统一的 8 类 SSE 帧结构，确保从 M1 简单流式问答演进到 M6 工具轨迹与人工审批无需重构消费层。
+- [ ] **鉴权零旁路**：确认所有伴学 API 强制走同域 SSO / Fail-Closed 校验，匿名请求统一返回 `401`。
+- [ ] **模型路由收口**：明确上游模型与 Embedding 均通过统一模型网关转发，不在业务代码里散落硬编码供应商 API Key。
+
 ---
 
 ## 路线导航
 
-- 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
+- 项目合集：[Haolo Space AI 伴学导师实战](/blog/study-copilot/)
 - 下一篇（后端）：[后端 01 · M1 闭环：543 篇博客父子块增量入库、双通道检索拒答与 SSE 问答接口](/blog/posts/study-copilot-be-01-rag-ingest-and-sse/)
 - 下一篇（前端）：[前端 01 · M1 工作台：SSE 流式状态机、来源角标引用抽屉与 UI 排版实战调优](/blog/posts/study-copilot-fe-01-workbench-and-typography/)
-- 理论深化：[Agent 全栈开发路线 · 04 生产级 RAG](/blog/posts/agent-fullstack-roadmap-04-production-rag/)
+- 理论深化：[① AI 应用开发](/blog/ai-app-roadmap/) · [② AI Agent 前端 · 07 事件协议](/blog/posts/agent-frontend-roadmap-07-agent-event-protocol/) · [③ Agent 全栈 · 04 生产级 RAG](/blog/posts/agent-fullstack-roadmap-04-production-rag/) · [③ Agent 全栈 · 06 C 端 Agent 实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/)

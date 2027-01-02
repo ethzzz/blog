@@ -1,6 +1,7 @@
 ---
 title: '后端 04 · 多 Agent 分层归因评测、成本拆分与 v1→v3 协同调优'
 published: 2026-12-23T22:20:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '攻克多 Agent 系统最棘手的归因与成本失控难题：建立 Planner/Sub-Agent/Critic/Synthesizer 四层归因评测体系与按角色拆分的成本账本，复盘 20 题深度研究集从 v1 到 v3 降本 71% 且质量升至 91% 的实测演进。'
 tags: [后端, AgentStudio, Multi-Agent, Eval, 成本优化, Java, Spring Boot]
 category: MultiAgent协同实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：后端 03 并发调度、Critic 仲裁与熔断](/blog/posts/agent-studio-be-03-concurrency-critic-and-budget/) · [对应前端 03：证据溯源与成本看板](/blog/posts/agent-studio-fe-03-citation-diff-and-cost-view/) · [项目总览](/blog/posts/agent-studio-00-overview/) · [项目合集](/blog/agent-studio/)
+> [上一篇：后端 03 并发调度、Critic 仲裁与熔断](/blog/posts/agent-studio-be-03-concurrency-critic-and-budget/) · [对应前端 03：证据溯源与成本看板](/blog/posts/agent-studio-fe-03-citation-diff-and-cost-view/) · [项目总览](/blog/posts/agent-studio-00-overview/) · [项目合集](/blog/agent-studio/) · [理论对照：③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/)
 
 多 Agent 系统上线后，团队最常遇到的灵魂拷问有两个：
 

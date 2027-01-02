@@ -39,11 +39,13 @@ const tracks = [
 			<a href={url("/projects/")} class="link text-sm text-[var(--primary)]">项目实践</a>
 			<h1 class="text-3xl font-bold text-90 mt-2 mb-2">{project.title}</h1>
 			<p class="text-75">在同一浏览器打开三个标签页，用 24 笔模拟订单练习查物流、转人工、审核退款与评价。共 {posts.length} 篇，含前端、后端和部署验收。</p>
-			<div class="flex flex-wrap gap-4 mt-4">
-				<a href="https://haolo.cloud/ai-support/" target="_blank" rel="noopener noreferrer" class="link text-[var(--primary)]">打开消费者端</a>
-				<a href="https://haolo.cloud/ai-support/#agent" target="_blank" rel="noopener noreferrer" class="link text-[var(--primary)]">客服工作台</a>
-				<a href="https://haolo.cloud/ai-support/#admin" target="_blank" rel="noopener noreferrer" class="link text-[var(--primary)]">管理后台</a>
+			<div class="flex flex-wrap gap-4 mt-4 text-sm">
+				<a href="https://haolo.cloud/ai-support/" target="_blank" rel="noopener noreferrer" class="link text-[var(--primary)] font-medium">打开消费者端 ↗</a>
+				<a href="https://haolo.cloud/ai-support/#agent" target="_blank" rel="noopener noreferrer" class="link text-[var(--primary)]">客服工作台 ↗</a>
+				<a href="https://haolo.cloud/ai-support/#admin" target="_blank" rel="noopener noreferrer" class="link text-[var(--primary)]">管理后台 ↗</a>
 				<a href={url("/ai-support/source.tar.gz")} class="link text-[var(--primary)]" data-no-swup download="ai-support.tar.gz">下载源码、模拟数据和 Docker 配置</a>
+				<a href={url("/posts/agent-fullstack-roadmap-06-c-end-agent-practice/")} class="link text-[var(--primary)]">理论对照：C 端 Agent 实践</a>
+				<a href={url("/agent-frontend-roadmap/")} class="link text-[var(--primary)]">前端机制：AI Agent 前端实战</a>
 			</div>
 		</header>
 		{overview && <a href={getPostUrlBySlug(overview.slug)} class="block card-base card-shadow p-6 mb-6 hover:shadow-lg transition-all">
@@ -83,5 +85,11 @@ const tracks = [
 				</div>
 			</section>
 		)}
+		<div class="card-base card-shadow p-5 text-sm text-75">
+			<p class="font-bold text-90 mb-2">理论路线对照与延伸</p>
+			<p>
+				本项目是 <a class="link text-[var(--primary)]" href={url("/posts/agent-fullstack-roadmap-06-c-end-agent-practice/")}>③ Agent 全栈 · 06 C 端 Agent 实践</a>（智能客服、人机无缝接管与只读/写操作强隔离）的完整三端落地：pgvector 售后知识检索与只读工具可对照 <a class="link text-[var(--primary)]" href={url("/posts/ai-app-roadmap-06-embeddings-and-rag/")}>① 06 RAG</a> 与 <a class="link text-[var(--primary)]" href={url("/posts/ai-app-roadmap-07-agent-basics/")}>① 07 Agent 基础</a>，客服侧人工接管与状态同步可对照 <a class="link text-[var(--primary)]" href={url("/posts/agent-frontend-roadmap-05-session-state-machine/")}>② 05 多会话状态机</a> 与 <a class="link text-[var(--primary)]" href={url("/posts/agent-frontend-roadmap-09-trust-approval-and-control/")}>② 09 信任、审批与控制</a>，资金退款 Outbox + RabbitMQ 幂等边界可延伸阅读 <a class="link text-[var(--primary)]" href={url("/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/")}>③ 14 Agent 安全与模型运维</a>。
+			</p>
+		</div>
 	</div>
 </MainGridLayout>

@@ -1,14 +1,18 @@
 ---
 title: '前端 05 · M5 工作台与跨站联动：多会话侧栏导出、rAF 流式防抖与学习中心阅读器 AI 伴学抽屉'
 published: 2027-01-01T02:20:00+08:00
+updated: 2027-01-02T21:25:00+08:00
 description: '拆解 Haolo Space 伴学导师 M5 前端双仓实战（ai-lab 提交 9c93bb3 + notelab-c 提交 afced76）：在伴学工作台落地多会话回放、批量导出 Markdown、16ms 乐观进度反馈、60fps rAF 流式渲染与步骤折叠，并在独立静态子应用 @notelab/learn 阅读器右侧集成同域直连 SSO 感知的 AI 伴学抽屉。'
 tags: [前端, Study Copilot, React, TypeScript, SSE, Monorepo, 跨站联动]
 category: 伴学Agent实战
 draft: false
 ---
 
-> [!NOTE]
-> [上一篇：前端 04 长期记忆抽屉与缓存监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/) · [下一篇：前端 06 只读 Trace 成本看板与红蓝安全面板](/blog/posts/study-copilot-fe-06-diagnostics-and-security-panel/) · [对应后端篇：后端 05 多会话线程与章节上下文尾部注入](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [!TIP]
+> **教材学习卡 · 伴学前端 05（M5 多会话导出、rAF 调度与学习中心联动）**
+> - **前置依赖**：[前端 04：长期记忆抽屉与缓存监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/) · [并行后端 05：多会话线程与章节上下文尾部注入](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/)
+> - **本篇产出**：多会话侧栏切换与一键导出 Markdown、60fps `rAF` 帧合批流式渲染、以及跨仓集成到 `/learn` 阅读器右侧的 SSO 感知 AI 伴学抽屉。
+> - **理论对照**：[② 02 增量渲染](/blog/posts/agent-frontend-roadmap-02-incremental-rendering/) · [② 12 长列表与调度](/blog/posts/agent-frontend-roadmap-12-long-list-and-scheduling/) · [② 13 工作台总装与现代协议](/blog/posts/agent-frontend-roadmap-13-workbench-capstone-and-protocols/)
 
 Agent 产品做到中后期，决定用户是「打开尝鲜一次就关」还是「每天学习都顺手挂着」的，往往不再是又多接了几个模型，而是两件非常具体的前端体验细节：
 
@@ -129,6 +133,14 @@ if (res.type === 'opaqueredirect' || res.status === 401 || res.status === 302) {
 
 接下来进入整个项目的收官阶段 **M6**：落地 Trajectory 轨迹评测、Trace/成本诊断看板与 5 项红蓝安全护栏闭环，让这套伴学 Agent 真正达到“可量化、可诊断、抗对抗”的生产级交付标准。
 
+### M5 前端过关验收清单
+
+- [ ] **60fps 帧合批不掉帧**：长回答高速流式输出时通过 `requestAnimationFrame` 合批提交状态，滚动与打断响应顺畅无卡顿。
+- [ ] **16ms 乐观进度反馈**：点击发送后首帧立刻展示提问气泡与检索骨架状态，不再出现空白卡顿。
+- [ ] **多会话切换与一键导出**：侧栏支持按会话完整回放多轮对话、一键导出带来源引用的 Markdown 笔记及删除清理。
+- [ ] **学习中心跨站同域联动**：在 `/learn` 阅读器打开右侧 `✨ AI 伴学` 抽屉，自动携带当前章节正文并支持独立滚动；未登录时用 `redirect: 'manual'` 识别 SSO `302` 并展示清晰登录引导而非报错白屏。
+- [ ] **双仓门禁全绿**：`ai-lab/frontend` 与 `notelab-c`（`ArchGuard 0 error`）构建与增量发布均一次通过。
+
 ---
 
 ## 路线导航
@@ -136,5 +148,6 @@ if (res.type === 'opaqueredirect' || res.status === 401 || res.status === 302) {
 - 上一篇（前端）：[前端 04 · M4 工作台：学习者长期记忆抽屉、冲突历史审计、延迟无感刷新与缓存命中监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/)
 - 下一篇（前端）：[前端 06 · M6 收官工作台：只读 Trace 成本看板、红蓝安全绿灯卡、抽屉互斥治理与全栈演进复盘](/blog/posts/study-copilot-fe-06-diagnostics-and-security-panel/)
 - 对应后端篇：[后端 05 · M5 实战：多会话线程与历史无损迁回、章节上下文零漂移尾部注入及指代补全](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/)
-- 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
-- 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
+- 项目总览：[00 · 项目总览：Haolo Space AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
+- 项目合集：[Haolo Space AI 伴学导师实战](/blog/study-copilot/)
+- 前端机制深化：[② 12 长列表与调度](/blog/posts/agent-frontend-roadmap-12-long-list-and-scheduling/) · [② 13 工作台总装与现代协议](/blog/posts/agent-frontend-roadmap-13-workbench-capstone-and-protocols/)

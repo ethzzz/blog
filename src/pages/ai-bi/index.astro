@@ -35,9 +35,11 @@ const tracks = [
 			<a href={url("/projects/")} class="link text-sm text-[var(--primary)]">项目实践</a>
 			<h1 class="text-3xl font-bold text-90 mt-2 mb-2">{project.title}</h1>
 			<p class="text-75">用两家店铺的 37,950 笔模拟订单，从自然语言提问到核对销售变化。共 {posts.length} 篇，含前端、后端和部署验收。</p>
-			<div class="flex flex-wrap gap-4 mt-4">
-				<a href="https://haolo.cloud/ai-bi/" target="_blank" rel="noopener noreferrer" class="link text-[var(--primary)]">打开 Prism BI 在线演练</a>
+			<div class="flex flex-wrap gap-4 mt-4 text-sm">
+				<a href="https://haolo.cloud/ai-bi/" target="_blank" rel="noopener noreferrer" class="link text-[var(--primary)] font-medium">打开 Prism BI 在线演练 ↗</a>
 				<a href={url("/ai-bi/source.tar.gz")} class="link text-[var(--primary)]" data-no-swup download="ai-bi.tar.gz">下载完整 Docker 源码</a>
+				<a href={url("/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/")} class="link text-[var(--primary)]">理论对照：B 端企业级 Agent</a>
+				<a href={url("/agent-frontend-roadmap/")} class="link text-[var(--primary)]">前端机制：AI Agent 前端实战</a>
 			</div>
 		</header>
 		{overview && <a href={getPostUrlBySlug(overview.slug)} class="block card-base card-shadow p-6 mb-6 hover:shadow-lg transition-all">
@@ -77,5 +79,11 @@ const tracks = [
 				</div>
 			</section>
 		)}
+		<div class="card-base card-shadow p-5 text-sm text-75">
+			<p class="font-bold text-90 mb-2">理论路线对照与延伸</p>
+			<p>
+				本项目是 <a class="link text-[var(--primary)]" href={url("/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/")}>③ Agent 全栈 · 07 B 端企业级 Agent</a>（受控 Text2SQL、只读权限隔离与指标口径治理）的完整工程落地：结构化分析计划与参数绑定可对照 <a class="link text-[var(--primary)]" href={url("/posts/ai-app-roadmap-05-structured-output/")}>① 05 结构化输出</a>，pgvector 指标字典检索可对照 <a class="link text-[var(--primary)]" href={url("/posts/ai-app-roadmap-06-embeddings-and-rag/")}>① 06 Embedding 与 RAG</a>，SSE 进度流与追问看板可对照 <a class="link text-[var(--primary)]" href={url("/posts/agent-frontend-roadmap-01-sse-fetch-readable-stream/")}>② 01 SSE 流式消费</a>，CSV 独立复算验收思路可延伸阅读 <a class="link text-[var(--primary)]" href={url("/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/")}>③ 12 Agent 评测与可观测</a>。
+			</p>
+		</div>
 	</div>
 </MainGridLayout>

@@ -1,6 +1,7 @@
 ---
 title: '后端 01 · Multi-Agent 架构选型、任务规划图与计划确认闸门'
 published: 2026-12-23T22:05:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '对比 Supervisor、Handoff、Pipeline 与 Reflection 四种多 Agent 协同模式的工程取舍，落地 Spring Boot 任务规划器、DAG 环检测与上限校验，以及执行前挂起等待人类审阅修改的计划确认闸门。'
 tags: [后端, AgentStudio, Multi-Agent, Java, Spring Boot, Planner]
 category: MultiAgent协同实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [项目总览与多泳道协议](/blog/posts/agent-studio-00-overview/) · [下一篇：后端 02 上下文隔离与共享黑板](/blog/posts/agent-studio-be-02-isolation-and-blackboard/) · [对应前端 01](/blog/posts/agent-studio-fe-01-plan-and-multilane-stream/) · [项目合集](/blog/agent-studio/)
+> [项目总览与多泳道协议](/blog/posts/agent-studio-00-overview/) · [下一篇：后端 02 上下文隔离与共享黑板](/blog/posts/agent-studio-be-02-isolation-and-blackboard/) · [对应前端 01](/blog/posts/agent-studio-fe-01-plan-and-multilane-stream/) · [项目合集](/blog/agent-studio/) · [理论对照：③ 10 多 Agent 架构与编排](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/)
 
 落地 Multi-Agent 系统，最容易踩的第一个大坑不是代码写不出来，而是**上来就照搬「自由群聊」框架**——把 4 个角色丢进一个群里轮流发言，谁都能 `@` 谁。跑 3 次实验你就会发现：
 

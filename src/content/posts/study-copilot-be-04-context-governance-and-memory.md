@@ -1,14 +1,18 @@
 ---
 title: '后端 04 · M4 实战：KV Cache 稳定前缀治理、Observation 遮蔽、零孤儿原子块压缩与学习者长期记忆软覆盖'
 published: 2027-01-01T00:40:00+08:00
+updated: 2027-01-02T21:25:00+08:00
 description: '拆解 Haolo Space 伴学导师 M4 后端实战（ai-lab 提交 85895f7 → de5144c）：从 KV Cache 稳定前缀指纹与 OpenAI/DeepSeek 双协议 cached_tokens 计量入手，落地 Observation 遮蔽、70% 预算原子块结构化压缩与零孤儿 tool 协议防线，并构建基于 SQLite 软覆盖审计链的异步学习者长期记忆引擎。'
 tags: [后端, Study Copilot, Context Engineering, KV Cache, 长期记忆, FastAPI, SQLite]
 category: 伴学Agent实战
 draft: false
 ---
 
-> [!NOTE]
-> [上一篇：后端 03 LangGraph 1.3 状态图与 HITL 审批](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) · [下一篇：后端 05 多会话线程与章节上下文注入](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/) · [并行前端篇：前端 04 长期记忆抽屉与缓存监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [!TIP]
+> **教材学习卡 · 伴学后端 04（M4 上下文工程与长期记忆）**
+> - **前置依赖**：[后端 03：LangGraph 1.3 与 HITL 审批](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) · [并行前端 04：长期记忆抽屉与缓存监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/)
+> - **本篇产出**：KV Cache 静态前缀零漂移指纹、Observation 遮蔽、70% 预算零孤儿原子块压缩与 SQLite 软覆盖长期记忆审计链。
+> - **理论对照**：[③ 01 LLM 底层原理与 KV Cache](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/) · [③ 02 Prompt 与 Context 工程](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) · [③ 13 记忆系统与个性化](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/)
 
 M3 上线后，伴学导师已经具备「查博客 + 查学习进度 + 出随堂测验 + 审批后无损写速查卡」的完整 Agent 工具闭环。但只要把这样一个多步工具型 Agent 真正放到线上连续跑上几天，三个在 Demo 阶段几乎看不见的生产级问题就会立刻冒头：
 
@@ -246,6 +250,20 @@ cd /root/ai-lab && .venv/bin/python -m unittest discover -s tests/study -v
   - 本机探活 `http://127.0.0.1:8002/` → `200`，匿名 `GET /api/study/memories` 与 `/api/study/status` 均返回 `401 Unauthorized`（Fail-Closed）；
   - `pm2 logs ai-lab` 启动与运行日志零异常。
 
+### 典型排错反例提醒
+
+- **反例 1 · 缓存前缀被 1 字节打穿**：把当前时间戳或「用户长期记忆列表」顺手插在 `SYSTEM_PROMPT` 开头，结果每换一条记忆或跨天对话，整段前缀哈希都会改变，DeepSeek / OpenAI 的 `cached_tokens` 直接跌回 0。解法是把动态信息全部压到 Layer 3 尾部。
+- **反例 2 · 滑动窗口硬切制造“孤儿 `tool`”**：按固定条数 `messages[-8:]` 截断历史时，若恰巧切掉 `assistant(tool_calls)` 却保留其后的 `role="tool"`，上游接口必返 `HTTP 400`。必须以「`assistant(tool_calls)` + 对应全部 `tool` 返回」作为不可分割的原子块整体裁切并跑 `assert_no_orphan_tools`。
+
+### M4 后端过关验收清单
+
+- [ ] **前缀指纹 100% 稳定**：变动动态记忆、历史轮次或用户问题时，静态前缀 `prefix_hash` 保持完全不变。
+- [ ] **双协议缓存计量**：能同时正确解析 OpenAI（`prompt_tokens_details.cached_tokens`）与 DeepSeek（`prompt_cache_hit_tokens`）缓存命中字段并落盘。
+- [ ] **旧工具结果遮蔽**：超过保留窗口的早期超长 `role="tool"` 输出被替换为摘要占位符，保留关键元数据而不丢失工具调用链语义。
+- [ ] **零孤儿原子块压缩**：触发 70% 预算压缩后，消息序列通过 `assert_no_orphan_tools` 校验且无上游 `400` 报错。
+- [ ] **软覆盖冲突审计与租户隔离**：同类知识点从 `weak_point` 更新为 `mastered` 时旧记录标 `superseded_by` 而非硬删，跨 `uid` 查询/遗忘均返回 `404`/`403`。
+- [ ] **单测回归全绿**：M1–M4 共 23 项服务端单测全部通过。
+
 ---
 
 ## 路线导航
@@ -253,5 +271,6 @@ cd /root/ai-lab && .venv/bin/python -m unittest discover -s tests/study -v
 - 上一篇（后端）：[后端 03 · M3 实战：LangGraph 1.3 状态图、SQLite Checkpoint 重启续跑、HITL 审批与 LWW 幂等写闪卡](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/)
 - 下一篇（后端）：[后端 05 · M5 实战：多会话线程与历史无损迁回、章节上下文零漂移尾部注入及指代补全](/blog/posts/study-copilot-be-05-sessions-and-chapter-bridge/)
 - 并行前端篇：[前端 04 · M4 工作台：学习者长期记忆抽屉、冲突历史审计、延迟无感刷新与缓存命中监控条](/blog/posts/study-copilot-fe-04-memory-drawer-and-cache-monitor/)
-- 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
-- 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
+- 项目总览：[00 · 项目总览：Haolo Space AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
+- 项目合集：[Haolo Space AI 伴学导师实战](/blog/study-copilot/)
+- 理论深化：[③ 02 Prompt 与 Context 工程](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) · [③ 13 记忆系统与个性化](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/)

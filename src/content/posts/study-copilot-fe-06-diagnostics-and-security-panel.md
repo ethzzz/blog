@@ -1,14 +1,18 @@
 ---
 title: '前端 06 · M6 收官工作台：只读 Trace 成本看板、红蓝安全绿灯卡、抽屉互斥治理与全栈演进复盘'
 published: 2027-01-01T12:45:00+08:00
+updated: 2027-01-02T21:25:00+08:00
 description: '拆解 Haolo Space 伴学导师 M6 收官前端实战（ai-lab 提交 8c461c7）：在工作台顶栏增量落地只读「诊断与安全」看板（4 项自适应 KPI、Trajectory pass^3 与 5/5 红蓝防线绿灯卡、分阶段 Trace 成本明细表），复盘三大信息抽屉互斥治理与 M1→M6 零推翻前端演进心法。'
 tags: [前端, Study Copilot, React, TypeScript, 可观测性, 看板, CSS]
 category: 伴学Agent实战
 draft: false
 ---
 
-> [!NOTE]
-> [上一篇：前端 05 多会话导出、rAF 流式防抖与学习中心抽屉](/blog/posts/study-copilot-fe-05-streaming-ux-and-learn-drawer/) · [对应后端篇：后端 06 Trajectory pass^3 评测与 5 项红蓝安全护栏](/blog/posts/study-copilot-be-06-eval-trace-and-guardrails/) · [项目总览](/blog/posts/study-copilot-00-overview/) · [项目合集](/blog/study-copilot/)
+> [!TIP]
+> **教材学习卡 · 伴学前端 06（M6 诊断看板、安全面板与全栈收官）**
+> - **前置依赖**：[前端 05：多会话导出与学习中心抽屉](/blog/posts/study-copilot-fe-05-streaming-ux-and-learn-drawer/) · [并行后端 06：Trajectory pass^3 评测与 5 项红蓝安全护栏](/blog/posts/study-copilot-be-06-eval-trace-and-guardrails/)
+> - **本篇产出**：顶栏只读「诊断与安全」看板、三大右侧信息抽屉互斥状态治理，以及从 M1 到 M6 零推翻扩展的前端演进复盘。
+> - **理论对照**：[② 13 工作台总装与现代协议](/blog/posts/agent-frontend-roadmap-13-workbench-capstone-and-protocols/) · [③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) · [③ 14 Agent 安全与模型运维](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)
 
 绝大多数团队做完 Agent 可观测性之后，都会把 Trace 日志和费用指标塞进一个单独的 Grafana 或后台 SQL 视图里——开发者平时懒得切过去看，普通用户更完全不知道系统背后在怎样保护自己。
 
@@ -86,11 +90,20 @@ draft: false
 
 至此，**Haolo Space AI 伴学导师（Study Copilot）M0 → M6 全部 6 个里程碑（13 篇前后端双系列实录 + 真实上线代码 + 32 项自动化回归）正式圆满收官！**
 
+### M6 前端收官验收清单
+
+- [ ] **三大抽屉互斥治理**：证据抽屉、长期记忆抽屉、诊断与安全面板由统一单一状态枚举驱动，切换时自动收起其他面板，绝不重叠挤压主内容区。
+- [ ] **4 项 KPI 与明细表对齐**：P50/P95 延迟、KV Cache 省费、今日剩余额度与 Trace 耗时表全量使用 `tabular-nums`，窄屏下自适应折行不溢出。
+- [ ] **安全与评测状态清晰可视**：Trajectory `pass^3` 指标与 5/5 红蓝防线绿灯状态直接面向使用者透明呈现。
+- [ ] **零写操作只读边界**：诊断看板保持纯只读拉取且走同域 SSO，未登录返回 `401`。
+- [ ] **全栈 M0–M6 收官**：前端构建零报错、线上工作台与学习中心抽屉双端联调通过，服务端 32/32 单测全绿。
+
 ---
 
 ## 路线导航
 
 - 上一篇（前端）：[前端 05 · M5 工作台与跨站联动：多会话侧栏导出、rAF 流式防抖与学习中心阅读器 AI 伴学抽屉](/blog/posts/study-copilot-fe-05-streaming-ux-and-learn-drawer/)
 - 对应后端篇：[后端 06 · M6 收官实战：Trajectory pass^3 轨迹评测、Trace 成本引擎、5 项红蓝安全护栏与 M0–M6 全链路复盘](/blog/posts/study-copilot-be-06-eval-trace-and-guardrails/)
-- 项目总览：[00 · 项目总览：NoteLab AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
-- 项目合集：[NoteLab AI 伴学导师实战](/blog/study-copilot/)
+- 项目总览：[00 · 项目总览：Haolo Space AI 伴学导师实战](/blog/posts/study-copilot-00-overview/)
+- 项目合集：[Haolo Space AI 伴学导师实战](/blog/study-copilot/)
+- 理论深化：[② 13 工作台总装与现代协议](/blog/posts/agent-frontend-roadmap-13-workbench-capstone-and-protocols/) · [③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) · [③ 14 Agent 安全与模型运维](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)

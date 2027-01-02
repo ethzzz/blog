@@ -1,13 +1,19 @@
 ---
 title: '00 · 从一条电商问题到可复核的经营报告'
 published: 2026-12-23T18:20:00+08:00
+updated: 2027-01-02T21:30:00+08:00
 description: '搭建 Prism BI，带着 37,950 笔模拟订单走完提问、核对 SQL、追问、导出和复盘。'
 tags: [项目实战, AI全栈, Java, React, Docker]
 category: AI智能数据分析实战
 draft: false
 ---
 
-[智能数据分析实战目录](/blog/ai-bi/) · [在线打开 Prism BI](https://haolo.cloud/ai-bi/) · [下载完整源码和电商 CSV](/blog/ai-bi/source.tar.gz)
+> [!TIP]
+> **教材学习卡 · B 端智能问数实战总览（Prism BI）**
+> - **前置建议**：建议具备 Java / React 基础，并搭配 [③ 07 B 端企业级 Agent](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/) 一起理解受控 Text2SQL 与只读权限边界。
+> - **本篇目标**：用 5 分钟跑通完整 Docker 演练，看清「自然语言 → 指标检索 → 受控分析计划 → 参数化只读 SQL → 图表与独立 CSV 复算」的端到端职责切分。
+> - **直达入口**：[智能数据分析实战目录](/blog/ai-bi/) · [在线打开 Prism BI](https://haolo.cloud/ai-bi/) · [下载完整源码和电商 CSV](/blog/ai-bi/source.tar.gz)
+> - **理论对照**：[① 05 结构化输出](/blog/posts/ai-app-roadmap-05-structured-output/) · [① 06 Embedding 与 RAG](/blog/posts/ai-app-roadmap-06-embeddings-and-rag/) · [② 01 SSE 流式消费](/blog/posts/agent-frontend-roadmap-01-sse-fetch-readable-stream/) · [③ 07 B 端企业级 Agent](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/)
 
 旗舰店最近 30 天的销售额增长了约 1.8%，深圳却少卖了 8 万多元。全国增长和局部下滑同时发生时，运营应该先查流量、订单还是价格？
 
@@ -75,6 +81,16 @@ React 19 + Ant Design → POST /api/ask → Spring Boot / Java 21
 
 前后端可以独立学习。后端 10 篇从模拟订单一直写到定时任务。前端 8 篇直接连接 Docker API，完成问数、图表、追问、看板和导出。最后两篇用全新数据卷和独立对照计算验证交付。
 
+## 5. 与核心理论路线的对照地图
+
+| 本项目关键环节 | 对应实战篇目 | 对应理论深化章节 |
+| --- | --- | --- |
+| 指标字典向量召回（pgvector） | [后端 04 · 指标向量检索](/blog/posts/ai-bi-be-04-vector/) | [① 06 Embedding 与 RAG](/blog/posts/ai-app-roadmap-06-embeddings-and-rag/) · [③ 04 生产级 RAG](/blog/posts/agent-fullstack-roadmap-04-production-rag/) |
+| 自然语言转受控分析计划 & 纠错 | [后端 05 · 分析计划](/blog/posts/ai-bi-be-05-plan/) · [后端 06 · 模型接入](/blog/posts/ai-bi-be-06-model/) | [① 05 结构化输出](/blog/posts/ai-app-roadmap-05-structured-output/) · [③ 07 B 端企业级 Agent](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/) |
+| AST 只读校验与参数化 SQL | [后端 07 · SQL 编译](/blog/posts/ai-bi-be-07-sql/) | [③ 14 Agent 安全与模型运维](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/) |
+| SSE 进度流、证据展开与追问状态 | [前端 03 · 流式交互](/blog/posts/ai-bi-fe-03-stream/) · [前端 06 · 证据核验](/blog/posts/ai-bi-fe-06-evidence/) | [② 01 SSE 与 ReadableStream](/blog/posts/agent-frontend-roadmap-01-sse-fetch-readable-stream/) · [② 09 信任、审批与控制](/blog/posts/agent-frontend-roadmap-09-trust-approval-and-control/) |
+| 独立 CSV 复算与回归门禁 | [验收 02 · 原始订单回归](/blog/posts/ai-bi-ops-02-check/) | [③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) |
+
 ---
 
-[后端 01 · 用固定种子构造两家店铺的订单](/blog/posts/ai-bi-be-01-seed/) · [前端 01 · 搭建 React 数据分析工作区](/blog/posts/ai-bi-fe-01-state/) · [部署 01 · Docker 一键构建与子路径发布](/blog/posts/ai-bi-ops-01-docker/)
+[后端 01 · 用固定种子构造两家店铺的订单](/blog/posts/ai-bi-be-01-seed/) · [前端 01 · 搭建 React 数据分析工作区](/blog/posts/ai-bi-fe-01-state/) · [部署 01 · Docker 一键构建与子路径发布](/blog/posts/ai-bi-ops-01-docker/) · [理论对照：B 端企业级 Agent](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/)

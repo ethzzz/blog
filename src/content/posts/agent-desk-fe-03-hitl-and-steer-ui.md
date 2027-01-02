@@ -1,6 +1,7 @@
 ---
 title: '前端 03 · 信任与控制流：高危审批参数 Diff、拒批纠偏、中途插话与记忆管理'
 published: 2026-12-23T21:50:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '把 Agent 的可控性落到每一处交互细节：构建基于 JSON Schema 的可编辑审批卡与参数 Diff 高亮、409 冲突同步、续跑流无缝接回、运行中 Steer 插话条，以及实时预算条与透明长期记忆面板。'
 tags: [前端, AgentDesk, Agent, HITL, React, TypeScript, 交互设计]
 category: AgentDesk全栈实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：前端 02 Message Parts 与工具卡片](/blog/posts/agent-desk-fe-02-parts-and-tool-cards/) · [下一篇：前端 04 Trace 与 Eval 控制台](/blog/posts/agent-desk-fe-04-trace-and-eval-console/) · [对应后端 02](/blog/posts/agent-desk-be-02-checkpoint-and-hitl/) · [对应后端 03](/blog/posts/agent-desk-be-03-context-and-memory/)
+> [上一篇：前端 02 Message Parts 与工具卡片](/blog/posts/agent-desk-fe-02-parts-and-tool-cards/) · [下一篇：前端 04 Trace 与 Eval 控制台](/blog/posts/agent-desk-fe-04-trace-and-eval-console/) · [对应后端 02](/blog/posts/agent-desk-be-02-checkpoint-and-hitl/) · [对应后端 03](/blog/posts/agent-desk-be-03-context-and-memory/) · [理论对照：② 09 信任、审批与控制](/blog/posts/agent-frontend-roadmap-09-trust-approval-and-control/)
 
 决定用户敢不敢把真实工作交给 Agent 的，往往不是模型多聪明，而是**出岔子前人类能不能看得清、改得动、停得住**。
 

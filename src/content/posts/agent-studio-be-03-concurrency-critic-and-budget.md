@@ -1,6 +1,7 @@
 ---
 title: '后端 03 · 虚拟线程并发调度、Critic 反思仲裁与防踢皮球熔断'
 published: 2026-12-23T22:15:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '实现 AgentStudio 核心编排引擎：用 Java 21 虚拟线程按依赖层并发调度子 Agent，透传 X-Agent-Parent-Run 联动网关熔断，处理单路超时降级、Critic 定向返工收敛闸门，以及人工接管后的局部下游重跑。'
 tags: [后端, AgentStudio, Multi-Agent, 并发, Critic, Java, Spring Boot]
 category: MultiAgent协同实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：后端 02 上下文隔离与共享黑板](/blog/posts/agent-studio-be-02-isolation-and-blackboard/) · [下一篇：后端 04 分层归因评测与协同调优](/blog/posts/agent-studio-be-04-eval-and-cost-attribution/) · [对应前端 01](/blog/posts/agent-studio-fe-01-plan-and-multilane-stream/) · [模型网关父子熔断](/blog/posts/model-gateway-iteration-01-agent-observability/)
+> [上一篇：后端 02 上下文隔离与共享黑板](/blog/posts/agent-studio-be-02-isolation-and-blackboard/) · [下一篇：后端 04 分层归因评测与协同调优](/blog/posts/agent-studio-be-04-eval-and-cost-attribution/) · [对应前端 01](/blog/posts/agent-studio-fe-01-plan-and-multilane-stream/) · [模型网关父子熔断](/blog/posts/model-gateway-iteration-01-agent-observability/) · [理论对照：③ 03 Loop 工程](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/) · [③ 14 安全与模型运维](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)
 
 把规划图和共享黑板立住后，真正让多 Agent 系统在生产环境稳稳跑起来的，是中间层的**调度与仲裁引擎**：
 

@@ -1,7 +1,7 @@
 ---
 title: '00 · 项目总览：AI 运营物料投放工作台（后端/前端双系列）'
 published: 2026-11-28T09:00:00+08:00
-updated: 2026-12-15T20:58:00+08:00
+updated: 2027-01-02T21:35:00+08:00
 description: '围绕 App 首页 Banner 投放后台，按共享 API 契约拆成后端 3 篇（MySQL/规则引擎/事务锁/AI 评测）与前端 2 篇（双角色表单/六人预演对比/AI 建议与审计回溯）。'
 tags: [项目实战, 运营后台, AI应用, MySQL, 总览]
 category: AI运营投放实战
@@ -9,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> 这是「AI 运营物料投放」共享总览。合集页：[AI 运营物料投放](/blog/ai-ops-workshop/) · [项目实践](/blog/projects/)
+> 这是「AI 运营物料投放」共享总览。合集页：[AI 运营物料投放](/blog/ai-ops-workshop/) · [项目实践](/blog/projects/) · [理论对照：① 05 结构化输出](/blog/posts/ai-app-roadmap-05-structured-output/) · [③ 06 C 端 Agent 实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) · [③ 08 产品 Sense 与数据迭代](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/)
 
 运营同学输入「只给已经激活 Link 2、还没完成新手引导的用户展示教程，App 至少 2.5.0，本周五下线」。系统先由 AI 生成附带原文证据和待确认项的投放建议，运营补全后对六名典型模拟用户做命中与获胜预演，再交由审核员审批发布，确保同一投放位不因并发发布冲突、线上模拟客户端始终只读已发布快照。
 
@@ -79,4 +79,4 @@ draft: false
 
 参考源码位于博客仓库 `lab/ai-ops-workshop/`，也可以在独立练习目录运行安装脚本拉取，随后先按后端 01 启动 MySQL 与 `:8790` 服务，再对照前端两篇核对每一条表单提交、预演与审核交互。
 
-[进入后端 01](/blog/posts/ai-ops-workshop-be-01-schema-and-rules/) · [进入前端 01](/blog/posts/ai-ops-workshop-fe-01-workbench-and-form/) · [返回项目合集](/blog/ai-ops-workshop/)
+[进入后端 01](/blog/posts/ai-ops-workshop-be-01-schema-and-rules/) · [进入前端 01](/blog/posts/ai-ops-workshop-fe-01-workbench-and-form/) · [返回项目合集](/blog/ai-ops-workshop/) · [理论深化：① 05 结构化输出](/blog/posts/ai-app-roadmap-05-structured-output/) · [③ 08 产品 Sense 与数据迭代](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/)

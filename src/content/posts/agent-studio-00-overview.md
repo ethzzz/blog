@@ -1,6 +1,7 @@
 ---
 title: '00 · 项目总览：AgentStudio 多 Agent 深度研究与协同交付系统（Spring Boot + React 双系列）'
 published: 2026-12-23T22:00:00+08:00
+updated: 2027-01-02T21:35:00+08:00
 description: '用 Java 21 + Spring Boot 3.5 + React 19 打造受控 Multi-Agent 深度研究与协同交付平台：先立清何时该用多 Agent 的三条硬判据，对齐多泳道 SSE 事件与共享黑板契约，再拆成后端 4 篇与前端 3 篇讲透并发协同、Critic 熔断与人工接管。'
 tags: [AgentStudio, Multi-Agent, AI全栈, Spring Boot, React, 架构, 总览]
 category: MultiAgent协同实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> 这是「AgentStudio 多 Agent 协同系统」的共享总览（L4 高阶多 Agent 旗舰项目）。合集页：[AgentStudio 多 Agent 协同](/blog/agent-studio/) · [前置单 Agent 旗舰：AgentDesk](/blog/agent-desk/) · [模型网关底座](/blog/model-gateway/)
+> 这是「AgentStudio 多 Agent 协同系统」的共享总览（L4 高阶多 Agent 旗舰项目）。合集页：[AgentStudio 多 Agent 协同](/blog/agent-studio/) · [前置单 Agent 旗舰：AgentDesk](/blog/agent-desk/) · [模型网关底座](/blog/model-gateway/) · [理论深化：③ 10 多 Agent 架构](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/) · [前端机制：AI Agent 前端实战](/blog/agent-frontend-roadmap/)
 
 市面上很多 Multi-Agent 演示看起来很炫——四五个角色在屏幕里互相寒暄聊天，结果跑完一看：**Token 花了单 Agent 的 6 倍、耗时长了 3 倍、角色之间还在传话中把关键数字传丢了**。
 
@@ -105,4 +106,16 @@ data: {"studyId":"st_01J...","seq":42,"laneId":"task_verify_cost","role":"verifi
 | [前端 02 · 单节点人工接管、共享黑板版本浏览与局部重跑](/blog/posts/agent-studio-fe-02-takeover-and-blackboard-ui/) | 子任务跑偏或降级时人工改写黑板产物（带 `baseVersion` 冲突提示）并仅重跑受影响下游节点 | `features/takeover/TakeoverDrawer.tsx`、`features/blackboard/BlackboardInspector.tsx` |
 | [前端 03 · 报告逐段证据溯源、返工 Diff 审阅与多角色成本看板](/blog/posts/agent-studio-fe-03-citation-diff-and-cost-view/) | 结论角标一键回溯到对应子 Agent 与工具证据、Critic 返工前后 Diff 对比、五角色 Token 与耗时拆解条 | `features/report/GroundedReportViewer.tsx`、`ReportDiffView.tsx` |
 
-[进入后端 01](/blog/posts/agent-studio-be-01-patterns-and-planner/) · [进入前端 01](/blog/posts/agent-studio-fe-01-plan-and-multilane-stream/) · [返回项目合集](/blog/agent-studio/)
+## 与核心理论路线的逐章对照表
+
+| 实战篇目 | 协同核心机制 | 对应理论深化章节 |
+| --- | --- | --- |
+| [后端 01 · 协同模式与规划闸门](/blog/posts/agent-studio-be-01-patterns-and-planner/) | 选型判据、Planner DAG 与人工确认闸门 | [③ 10 多 Agent 架构与编排](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/) |
+| [后端 02 · 上下文隔离与共享黑板](/blog/posts/agent-studio-be-02-isolation-and-blackboard/) | 子 Agent 独立短窗口与版本化 CAS 黑板 | [③ 02 Context 工程](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) · [③ 10 多 Agent 架构](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/) |
+| [后端 03 · 并发调度、Critic 与预算](/blog/posts/agent-studio-be-03-concurrency-critic-and-budget/) | 虚拟线程并发、反思返工上限与全局预算熔断 | [③ 03 Loop 工程与故障控制](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/) · [③ 14 安全与模型运维](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/) |
+| [后端 04 · 归因评测与成本核算](/blog/posts/agent-studio-be-04-eval-and-cost-attribution/) | 多角色 Token 归因与多 Agent 评测基线 | [③ 12 Agent 评测与可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) |
+| [前端 01 · 规划编辑与多泳道并发流](/blog/posts/agent-studio-fe-01-plan-and-multilane-stream/) | 按 `laneId` 粒度订阅与 60fps 帧合批渲染 | [② 06 订阅粒度](/blog/posts/agent-frontend-roadmap-06-subscription-granularity/) · [② 12 长列表与调度](/blog/posts/agent-frontend-roadmap-12-long-list-and-scheduling/) |
+| [前端 02 · 单节点接管与黑板审阅](/blog/posts/agent-studio-fe-02-takeover-and-blackboard-ui/) | 人工改写产物、版本冲突保护与局部重跑 | [② 09 信任、审批与控制](/blog/posts/agent-frontend-roadmap-09-trust-approval-and-control/) |
+| [前端 03 · 证据溯源、Diff 与成本视图](/blog/posts/agent-studio-fe-03-citation-diff-and-cost-view/) | 引用回溯、Critic 返工 Diff 与多角色成本拆解 | [② 13 工作台总装与现代协议](/blog/posts/agent-frontend-roadmap-13-workbench-capstone-and-protocols/) |
+
+[进入后端 01](/blog/posts/agent-studio-be-01-patterns-and-planner/) · [进入前端 01](/blog/posts/agent-studio-fe-01-plan-and-multilane-stream/) · [返回项目合集](/blog/agent-studio/) · [理论深化：③ 10 多 Agent 架构](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/)

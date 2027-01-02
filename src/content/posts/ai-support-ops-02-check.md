@@ -1,11 +1,18 @@
 ---
 title: "部署 02 · 把三端发布到 HTTPS 子路径并完成验收"
 published: 2026-12-23T21:24:00+08:00
+updated: 2027-01-02T21:30:00+08:00
 description: "处理路径尾斜杠、WebSocket 升级、SSE 缓冲，使用同一套脚本对比本地和公网。"
 tags: [项目实战, AI全栈, Docker, Nginx]
 category: AI电商智能客服实战
 draft: false
 ---
+
+> [!TIP]
+> **教材学习卡 · 智能客服三端上线与终局验收**
+> - **前置依赖**：已完成后端 01–12、前端 01–10 与 [部署 01](/blog/posts/ai-support-ops-01-docker/)。
+> - **核心目标**：打通 HTTPS 子路径下的静态资源、SSE 零缓冲与 WebSocket 升级，并用自动化脚本 + 业务四步法完成本地与公网双端一致性回归。
+> - **理论对照**：[③ 06 C 端 Agent 实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) · [③ 14 Agent 安全与模型运维](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)
 
 [电商智能客服目录](/blog/ai-support/) · [在线演练](https://haolo.cloud/ai-support/) · [下载源码与订单样本](/blog/ai-support/source.tar.gz)
 
@@ -80,6 +87,24 @@ await new Promise((ok, fail) => {
 
 公开演练仅适合虚构订单。用于真实商店之前需要接入登录、店铺权限、操作审计及支付对账。部署变更时先保留旧镜像和配置，若健康检查或长连接失败，恢复原代理与上个应用版本，保留数据卷用于排查。
 
+## C 端智能客服上线最容易踩的两个反例
+
+- **反例 1 · 把退款执行工具直接开放给大模型调用**：一旦买家在对话里诱导「我赶时间直接给我全额退吧」，让 LLM 直接触发资金流转就是生产事故。本项目将 AI 严格限定在**只读查询 + 回复建议**，而真正改钱的状态链（买家显式确认 → 管理员审核 → Outbox 事务 + RabbitMQ 幂等消费）完全不依赖大模型是否在线。
+- **反例 2 · Nginx 漏配 `proxy_buffering off` 或 `Upgrade/Connection`**：本地 `8798` 跑得丝滑，一上 HTTPS 子路径就变成进度条卡住最后一口气吐完（SSE 被缓存），或者客服端必须手动 F5 才能看到新消息（WebSocket 升级头被吞）。上线后务必在浏览器 Network 面板同时确认 `EventStream` 与 `101 Switching Protocols`。
+
+## 三端端到端交付验收清单
+
+- [ ] **子路径资源与重定向正确**：访问无尾斜杠 `/ai-support` 精确返回 `308` 到 `/ai-support/`，静态资源相对路径无 404 白屏。
+- [ ] **SSE 流式进度实时到达**：买家提问后流式进度逐帧渲染，Nginx 代理层未缓冲攒包。
+- [ ] **WebSocket 双向刷新在线**：客户端连上 `wss://.../api/events` 成功握手并收到 `refresh` 信号，客服端与管理端无需手动刷新。
+- [ ] **查单与知识库只读边界**：买家查询 `QJ23454` 物流准确显示上海节点；AI 回复只给依据，不凭空承诺派送时间，也不越权创建退款单。
+- [ ] **人机无缝接管与内部备注隔离**：客服接管会话后 AI 自动静默，客服保存的内部备注仅处理端可见、买家端严格不可见。
+- [ ] **退款审批冲突保护**：两个管理标签页同时操作同一笔待审售后时，乐观锁/状态机防止重复审批与重复入队。
+- [ ] **Outbox + RabbitMQ 一次到账**：审核通过后经异步队列完成最终一致的模拟到账，重复投递消费保持幂等不双退。
+- [ ] **评价闭环与缓存刷新**：退款完成后买家可打分，管理页评分立即同步且无旧缓存脏读。
+- [ ] **本地与公网脚本双通过**：`node smoke.mjs http://127.0.0.1:8798/` 与公网地址运行全部断言通过。
+- [ ] **生产上线前置清点**：对照 [③ 06 C 端 Agent 实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) 与 [③ 14 Agent 安全与模型运维](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)，明确接入真实业务前需补齐的鉴权、店铺隔离与支付对账回滚预案。
+
 ---
 
-[上一篇](/blog/posts/ai-support-ops-01-docker/) · [回到三端实战目录](/blog/ai-support/)
+[上一篇](/blog/posts/ai-support-ops-01-docker/) · [回到三端实战目录](/blog/ai-support/) · [理论对照：③ 06 C 端 Agent 实践](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) · [② 09 信任、审批与控制](/blog/posts/agent-frontend-roadmap-09-trust-approval-and-control/)

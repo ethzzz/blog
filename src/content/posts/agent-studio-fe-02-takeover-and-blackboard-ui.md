@@ -1,6 +1,7 @@
 ---
 title: '前端 02 · 单节点人工接管、共享黑板版本浏览与局部重跑'
 published: 2026-12-23T22:30:00+08:00
+updated: 2027-01-02T21:40:00+08:00
 description: '赋予用户在多 Agent 协同中的外科手术式控制权：搭建共享黑板版本抽屉与单节点人工接管表单，处理 baseVersion 乐观锁 409 冲突合并，并在提交后精准触发下游局部重跑而不浪费已完成的泳道。'
 tags: [前端, AgentStudio, Multi-Agent, React, TypeScript, 黑板模式, 交互设计]
 category: MultiAgent协同实战
@@ -8,7 +9,7 @@ draft: false
 ---
 
 > [!NOTE]
-> [上一篇：前端 01 规划图确认与多泳道并发流](/blog/posts/agent-studio-fe-01-plan-and-multilane-stream/) · [下一篇：前端 03 证据溯源、返工 Diff 与成本看板](/blog/posts/agent-studio-fe-03-citation-diff-and-cost-view/) · [对应后端 02](/blog/posts/agent-studio-be-02-isolation-and-blackboard/) · [对应后端 03](/blog/posts/agent-studio-be-03-concurrency-critic-and-budget/)
+> [上一篇：前端 01 规划图确认与多泳道并发流](/blog/posts/agent-studio-fe-01-plan-and-multilane-stream/) · [下一篇：前端 03 证据溯源、返工 Diff 与成本看板](/blog/posts/agent-studio-fe-03-citation-diff-and-cost-view/) · [对应后端 02](/blog/posts/agent-studio-be-02-isolation-and-blackboard/) · [对应后端 03](/blog/posts/agent-studio-be-03-concurrency-critic-and-budget/) · [理论对照：② 09 信任、审批与控制](/blog/posts/agent-frontend-roadmap-09-trust-approval-and-control/)
 
 Multi-Agent 系统最让用户绝望的瞬间是：**4 个泳道跑了 40 秒，其中 3 个都拿回了非常扎实的证据，唯独第 4 个 `verifier` 因为外部数据源波动降级了或者口径算偏了——如果产品只提供一个「重新生成」按钮，前面 3 个泳道的时间和钱全打了水漂。**
 
