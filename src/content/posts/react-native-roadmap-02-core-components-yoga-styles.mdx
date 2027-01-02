@@ -1,7 +1,7 @@
 ---
 title: '第 02 章 · 核心组件、Yoga Flexbox 与双端样式系统'
 published: 2026-12-31T10:00:00+08:00
-updated: 2027-01-01
+updated: 2027-01-02
 description: '第一篇核心布局章：彻底打破 6 个致命 Web CSS 惯性，吃透 Yoga Flexbox、SafeArea、设备像素密度与双端阴影差异，并动手实现「拾刻首页概览 + 双列灵感卡片 + 悬浮按钮 + 深浅色 Token 切换」。'
 tags: [React Native, Yoga, Flexbox, 样式系统, SafeArea, 暗黑模式]
 category: React Native学习路线
@@ -557,6 +557,8 @@ export function HomeLayoutDemo({ mode, onToggleMode }: HomeLayoutDemoProps) {
       {/* 底部悬浮新建按钮（FAB）：停在底部手势条上方 20dp */}
       <Pressable
         onPress={handleQuickCreate}
+        hitSlop={8}
+        pressRetentionOffset={20}
         style={({ pressed }) => [
           styles.fab,
           {
@@ -596,8 +598,10 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   modeBtn: {
-    paddingHorizontal: 12,
-    paddingVertical: 7,
+    minHeight: 38,
+    justifyContent: "center",
+    paddingHorizontal: 14,
+    paddingVertical: 8,
     borderRadius: 999,
     borderWidth: StyleSheet.hairlineWidth,
   },

@@ -1,7 +1,7 @@
 ---
 title: '第 08 章 · 系统能力与硬件接口：权限闭环、相机相册、定位与本地推送'
 published: 2026-12-31T16:00:00+08:00
-updated: 2027-01-01
+updated: 2027-01-02
 description: '第二篇收官章：吃透双端动态权限三态机与永久拒绝跳转设置页闭环，配置合规隐私声明，亲手为拾刻接通「拍照/选图端侧压缩防 OOM + 一键逆地理编码定位标签 + 每日定时打卡推送直达路由」。'
 tags: [React Native, 权限管理, 相机相册, 定位, 本地通知, Expo]
 category: React Native学习路线
@@ -538,7 +538,9 @@ export function HardwareToolkitDemo() {
             await cancelAllReminders();
             setReminderStatus("已关闭全部定时提醒");
           }}
-          style={styles.linkBtn}
+          hitSlop={12}
+          pressRetentionOffset={20}
+          style={({ pressed }) => [styles.linkBtn, pressed && { opacity: 0.65 }]}
         >
           <Text style={styles.linkBtnText}>取消全部已排期提醒</Text>
         </Pressable>
@@ -562,6 +564,8 @@ const styles = StyleSheet.create({
   row: { flexDirection: "row", gap: 10 },
   btnPrimary: {
     flex: 1,
+    minHeight: 42,
+    justifyContent: "center",
     backgroundColor: "#2563EB",
     paddingVertical: 11,
     borderRadius: 10,
@@ -570,6 +574,8 @@ const styles = StyleSheet.create({
   btnPrimaryText: { color: "#FFFFFF", fontSize: 13, fontWeight: "700" },
   btnSecondary: {
     flex: 1,
+    minHeight: 42,
+    justifyContent: "center",
     backgroundColor: "#EFF6FF",
     paddingVertical: 11,
     borderRadius: 10,
@@ -579,7 +585,12 @@ const styles = StyleSheet.create({
   photoBox: { gap: 6 },
   preview: { width: "100%", height: 180, borderRadius: 12 },
   caption: { fontSize: 12, color: "#475569", lineHeight: 18 },
-  linkBtn: { alignSelf: "flex-start", paddingTop: 2 },
+  linkBtn: {
+    alignSelf: "flex-start",
+    minHeight: 36,
+    justifyContent: "center",
+    paddingVertical: 6,
+  },
   linkBtnText: { fontSize: 12, color: "#DC2626", fontWeight: "600" },
 });
 ```

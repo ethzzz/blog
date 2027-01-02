@@ -26,16 +26,21 @@ draft: false
 | `<TouchableOpacity>` | 老版本常用，只能固定做透明度衰减，不支持更细粒度的状态反馈 |
 | **`<Pressable>`（推荐）** | 官方现代统一原语：支持函数式 `style={({ pressed }) => ...}`、`onLongPress`、Android 原生水波纹 `android_ripple` 与可点击热区扩展 `hitSlop` |
 
-### 90% 新手忽略的手感细节：`hitSlop`（扩大手指热区）
+### 90% 新手忽略的手感细节：`hitSlop` + `pressRetentionOffset`（真机热区三件套）
 
-手机屏幕是拿手指点的，不是拿 1px 尖头的鼠标指针点的。苹果人机界面规范（HIG）建议**任何可点击控件的有效触摸热区不应小于 `44 × 44 dp`**。
+手机屏幕是拿手指点的，不是拿 1px 尖头的鼠标指针点的。苹果人机界面规范（HIG）要求**任何可点击控件的有效触摸热区不应小于 `44 × 44 pt`**（Android Material 为 `48 × 48 dp`）。
 
-如果右上角“关闭 ×”图标视觉上只有 `20 × 20`，强行给它加 `padding` 会撑乱顶部栏排版。用 **`hitSlop`** 可以不改变任何视觉大小，直接把四周可响应点击的隐形热区向外扩一圈：
+如果右上角“关闭 ×”或“发布 / 切换主题”胶囊视觉上只有 `24–32pt` 高，在 iPhone 真机（尤其是右上角控制中心边缘与 `pageSheet` 弹窗顶部）常常出现「**连点多次只偶发触发一两次**」。必须把下面**真机热区三件套**焊进肌肉记忆：
+
+1. **物理热区下限**：顶栏与胶囊按钮尽量给到 `minHeight: 38`（并居中对齐），别只靠 1 行裸 `<Text>` 撑大小；
+2. **`hitSlop`（扩大初始命中区）**：不改变任何视觉排版，把四周可响应点击的隐形热区向外扩一圈（常用 `hitSlop={12}`）。⚠️ **铁律**：`hitSlop` **绝不会超出父容器边界**——父容器要留足 `padding`，且不要给父容器乱加 `overflow: "hidden"` 把外扩热区切掉；
+3. **`pressRetentionOffset`（防止手指微抖取消 `onPress`）**：真机手指按下到抬起的几十毫秒内天然会微滑几像素；加上 `pressRetentionOffset={20}` 后，只要初始命中了按钮，抬手前在周围 `20pt` 内微抖都不会被 `Pressable` 静默取消。同时，**顶栏边缘小按钮按压态优先用 `opacity`，少用 `transform: [{ scale: 0.9x }]`**（瞬间缩小按钮可能把边缘触点挤出矩形）。
 
 ```tsx
 <Pressable
   onPress={onClose}
-  hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }} // 简写 hitSlop={12}
+  hitSlop={12}                 // 等价于 { top: 12, bottom: 12, left: 12, right: 12 }
+  pressRetentionOffset={20}    // 按下后手指微滑 20pt 内仍正常触发 onPress
   android_ripple={{ color: "rgba(0,0,0,0.08)", borderless: true }}
   style={({ pressed }) => [styles.iconBtn, pressed && { opacity: 0.6 }]}
 >
@@ -250,8 +255,8 @@ export function NoteEditorModal({
           style={[
             styles.header,
             {
-              // iOS pageSheet 自带顶部圆角距，非全屏无需叠加 insets.top；Android 需避让状态栏
-              paddingTop: Platform.OS === "ios" ? 16 : insets.top + 12,
+              // iOS pageSheet 顶部留足 20pt 避开原生下拉关闭手势区；Android 需避让状态栏
+              paddingTop: Platform.OS === "ios" ? 20 : insets.top + 12,
               backgroundColor: theme.surface,
               borderBottomColor: theme.border,
             },
@@ -260,7 +265,8 @@ export function NoteEditorModal({
           <Pressable
             onPress={handleRequestClose}
             hitSlop={12}
-            style={({ pressed }) => [pressed && { opacity: 0.6 }]}
+            pressRetentionOffset={20}
+            style={({ pressed }) => [styles.cancelBtn, pressed && { opacity: 0.6 }]}
           >
             <Text style={[styles.cancelText, { color: theme.textSecondary }]}>
               取消
@@ -273,11 +279,13 @@ export function NoteEditorModal({
 
           <Pressable
             onPress={handlePublish}
-            hitSlop={8}
+            // 右上角主提交按钮：拉满物理高度 + hitSlop + pressRetentionOffset，且不做按压缩放防边缘抖出热区
+            hitSlop={12}
+            pressRetentionOffset={24}
             style={({ pressed }) => [
               styles.publishBtn,
               { backgroundColor: theme.accent },
-              pressed && { opacity: 0.85, transform: [{ scale: 0.97 }] },
+              pressed && { opacity: 0.78 },
             ]}
           >
             <Text style={styles.publishBtnText}>发布</Text>
@@ -309,6 +317,8 @@ export function NoteEditorModal({
                 <Pressable
                   key={tag}
                   onPress={() => setSelectedTag(tag)}
+                  hitSlop={6}
+                  pressRetentionOffset={16}
                   android_ripple={{ color: "rgba(37,99,235,0.12)" }}
                   style={({ pressed }) => [
                     styles.tagChip,
@@ -430,7 +440,8 @@ export function NoteEditorModal({
           <View style={styles.toolbarActions}>
             <Pressable
               onPress={() => handleInsertSnippet("☐ ")}
-              hitSlop={8}
+              hitSlop={10}
+              pressRetentionOffset={20}
               style={[styles.toolChip, { backgroundColor: theme.surfaceAlt }]}
             >
               <Text style={[styles.toolChipText, { color: theme.textPrimary }]}>
@@ -440,7 +451,8 @@ export function NoteEditorModal({
 
             <Pressable
               onPress={() => handleInsertSnippet(`[${getTimeLabel()}] `)}
-              hitSlop={8}
+              hitSlop={10}
+              pressRetentionOffset={20}
               style={[styles.toolChip, { backgroundColor: theme.surfaceAlt }]}
             >
               <Text style={[styles.toolChipText, { color: theme.textPrimary }]}>
@@ -462,7 +474,8 @@ export function NoteEditorModal({
             {keyboardVisible ? (
               <Pressable
                 onPress={() => Keyboard.dismiss()}
-                hitSlop={10}
+                hitSlop={12}
+                pressRetentionOffset={20}
                 style={[
                   styles.dismissBtn,
                   { backgroundColor: theme.surfaceAlt },
@@ -494,6 +507,11 @@ const styles = StyleSheet.create({
     paddingBottom: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
+  cancelBtn: {
+    minWidth: 48,
+    minHeight: 38,
+    justifyContent: "center",
+  },
   cancelText: {
     fontSize: 15,
     fontWeight: "500",
@@ -503,8 +521,12 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
   publishBtn: {
-    paddingHorizontal: 16,
-    paddingVertical: 7,
+    minWidth: 68,
+    minHeight: 38,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 18,
+    paddingVertical: 9,
     borderRadius: 999,
   },
   publishBtnText: {
@@ -545,6 +567,8 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   tagChip: {
+    minHeight: 34,
+    justifyContent: "center",
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: 999,
@@ -605,6 +629,8 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   toolChip: {
+    minHeight: 34,
+    justifyContent: "center",
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 8,
@@ -623,6 +649,8 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   dismissBtn: {
+    minHeight: 34,
+    justifyContent: "center",
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 8,
@@ -682,6 +710,7 @@ const [editorOpen, setEditorOpen] = useState(false);
 
 | 现象 | 原因 | 解法 |
 | --- | --- | --- |
+| 右上角或 `pageSheet` 顶栏按钮连点多次才偶发触发 | 按钮物理高度小于 44pt + 紧贴系统/弹窗手势边缘 + 真机手指微抖退出热区（或按压缩放把触点挤出） | 给按钮配 `minHeight >= 38` + `hitSlop={12}` + `pressRetentionOffset={20}`，父容器留足顶边距且避免对边缘小按钮做 `scale` 缩小 |
 | 键盘开着时点击按钮不触发 `onPress` | `ScrollView` 默认 `keyboardShouldPersistTaps="never"` | 改为 `keyboardShouldPersistTaps="handled"` |
 | iOS 标题按“下一项”键盘先收下去再弹出来 | 默认回车触发失焦 | 配置 `submitBehavior="submit"` + `onSubmitEditing` 切焦点 |
 | 多行输入框文字越写越长被裁切 | 固定了死 `height` | 用 `onContentSizeChange` 在 `[min, max]` 区间内动态更新高度 |

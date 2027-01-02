@@ -1,7 +1,7 @@
 ---
 title: '第 12 章 · 原生模块开发、自定义原生视图与混合栈（Brownfield）'
 published: 2026-12-31T20:00:00+08:00
-updated: 2027-01-01
+updated: 2027-01-02
 description: '第四篇原生桥接实战章：掌握何时必须下沉写原生代码，亲手用 Expo Modules API（纯 Swift + 纯 Kotlin）编写双端原生模块 PocketDeviceModule（同步查存储 + 精准触觉 + 省电模式事件推送），并拆解存量原生 App 嵌入 RN 的 Brownfield 混合栈架构。'
 tags: [React Native, 原生模块, Swift, Kotlin, Expo Modules, Brownfield]
 category: React Native学习路线
@@ -329,7 +329,9 @@ export function NativeDevicePanel() {
           <Pressable
             key={lv}
             onPress={() => handleHaptic(lv)}
-            style={styles.btn}
+            hitSlop={6}
+            pressRetentionOffset={16}
+            style={({ pressed }) => [styles.btn, pressed && { opacity: 0.75 }]}
           >
             <Text style={styles.btnText}>触觉 · {lv}</Text>
           </Pressable>
@@ -354,6 +356,8 @@ const styles = StyleSheet.create({
   btnRow: { flexDirection: "row", gap: 8, marginTop: 6 },
   btn: {
     flex: 1,
+    minHeight: 40,
+    justifyContent: "center",
     paddingVertical: 10,
     borderRadius: 10,
     backgroundColor: "#EFF6FF",

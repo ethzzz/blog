@@ -190,7 +190,8 @@ export const TimelineNoteRow = memo(function TimelineNoteRow({
         <Pressable
           onPress={() => onToggleStar(item.id)}
           hitSlop={12}
-          style={({ pressed }) => [pressed && { opacity: 0.6 }]}
+          pressRetentionOffset={20}
+          style={({ pressed }) => [styles.starBtn, pressed && { opacity: 0.6 }]}
         >
           <Text style={styles.starIcon}>{item.starred ? "★" : "☆"}</Text>
         </Pressable>
@@ -200,7 +201,11 @@ export const TimelineNoteRow = memo(function TimelineNoteRow({
         {item.title}
       </Text>
 
-      <Pressable onPress={() => onToggleExpand(item.id)}>
+      <Pressable
+        onPress={() => onToggleExpand(item.id)}
+        hitSlop={6}
+        pressRetentionOffset={16}
+      >
         <Text
           numberOfLines={expanded ? undefined : 2}
           style={[styles.content, { color: theme.textSecondary }]}
@@ -253,6 +258,12 @@ const styles = StyleSheet.create({
   },
   timeText: {
     fontSize: 12,
+  },
+  starBtn: {
+    minWidth: 32,
+    minHeight: 32,
+    alignItems: "center",
+    justifyContent: "center",
   },
   starIcon: {
     fontSize: 18,
@@ -510,7 +521,14 @@ export function TimelineFeedScreen({
           </View>
           <Pressable
             onPress={onToggleMode}
-            style={[styles.modeBtn, { backgroundColor: theme.surfaceAlt }]}
+            // 右上角圆钮必配 hitSlop + pressRetentionOffset，避免 iPhone 控制中心边缘点不中
+            hitSlop={12}
+            pressRetentionOffset={20}
+            style={({ pressed }) => [
+              styles.modeBtn,
+              { backgroundColor: theme.surfaceAlt },
+              pressed && { opacity: 0.72 },
+            ]}
           >
             <Text style={[styles.modeBtnText, { color: theme.textPrimary }]}>
               {mode === "dark" ? "☀️" : "🌙"}
@@ -552,6 +570,7 @@ export function TimelineFeedScreen({
               <Pressable
                 key={tab.key}
                 onPress={() => setViewMode(tab.key)}
+                pressRetentionOffset={16}
                 style={[
                   styles.segmentBtn,
                   active && { backgroundColor: theme.surface },
@@ -643,12 +662,15 @@ export function TimelineFeedScreen({
       {showBackTop ? (
         <Pressable
           onPress={handleBackToTop}
-          style={[
+          hitSlop={10}
+          pressRetentionOffset={20}
+          style={({ pressed }) => [
             styles.backTopBtn,
             {
               bottom: insets.bottom + 22,
               backgroundColor: theme.fabBg,
             },
+            pressed && { opacity: 0.8 },
           ]}
         >
           <Text style={[styles.backTopText, { color: theme.fabText }]}>
@@ -684,9 +706,9 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   modeBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -709,6 +731,8 @@ const styles = StyleSheet.create({
   },
   segmentBtn: {
     flex: 1,
+    minHeight: 38,
+    justifyContent: "center",
     paddingVertical: 7,
     borderRadius: 8,
     alignItems: "center",
@@ -761,6 +785,8 @@ const styles = StyleSheet.create({
   backTopBtn: {
     position: "absolute",
     right: 18,
+    minHeight: 40,
+    justifyContent: "center",
     paddingHorizontal: 14,
     paddingVertical: 10,
     borderRadius: 999,

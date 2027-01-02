@@ -1,7 +1,7 @@
 ---
 title: '第 06 章 · 状态分层与网络请求：Zustand、TanStack Query 与鉴权闭环'
 published: 2026-12-31T14:00:00+08:00
-updated: 2026-12-31
+updated: 2027-01-02
 description: '第二篇数据流核心章：用黄金二分法拆解 Zustand 与 TanStack Query 职责，补齐 AppState 切前后台与 NetInfo 断网重连，亲手实现「并发 401 无感刷新单飞锁」与「0ms 点赞乐观更新自动回滚」。'
 tags: [React Native, Zustand, TanStack Query, 网络请求, Token刷新, 乐观更新]
 category: React Native学习路线
@@ -465,8 +465,13 @@ export function OptimisticDemoCard() {
           </View>
           <Pressable
             onPress={() => likeMutation.mutate(item.id)}
-            hitSlop={10}
-            style={[styles.likeBtn, item.liked && styles.likeBtnActive]}
+            hitSlop={12}
+            pressRetentionOffset={20}
+            style={({ pressed }) => [
+              styles.likeBtn,
+              item.liked && styles.likeBtnActive,
+              pressed && { opacity: 0.72 },
+            ]}
           >
             <Text style={[styles.likeText, item.liked && styles.likeTextActive]}>
               {item.liked ? "♥" : "♡"} {item.likeCount}
@@ -476,12 +481,20 @@ export function OptimisticDemoCard() {
       ))}
 
       <View style={styles.actionRow}>
-        <Pressable onPress={() => refetch()} style={styles.secBtn}>
+        <Pressable
+          onPress={() => refetch()}
+          pressRetentionOffset={16}
+          style={styles.secBtn}
+        >
           <Text style={styles.secBtnText}>
             {isFetching ? "同步中..." : "手动重拉"}
           </Text>
         </Pressable>
-        <Pressable onPress={runSingleFlightTest} style={styles.priBtn}>
+        <Pressable
+          onPress={runSingleFlightTest}
+          pressRetentionOffset={16}
+          style={styles.priBtn}
+        >
           <Text style={styles.priBtnText}>压测 3 并发单飞刷新锁</Text>
         </Pressable>
       </View>
@@ -517,6 +530,8 @@ const styles = StyleSheet.create({
   noteTitle: { fontSize: 14, fontWeight: "700", color: "#0F172A" },
   noteDesc: { fontSize: 12, color: "#475569", marginTop: 4, lineHeight: 17 },
   likeBtn: {
+    minHeight: 36,
+    justifyContent: "center",
     paddingHorizontal: 12,
     paddingVertical: 8,
     borderRadius: 999,
@@ -528,6 +543,8 @@ const styles = StyleSheet.create({
   actionRow: { flexDirection: "row", gap: 10 },
   secBtn: {
     flex: 1,
+    minHeight: 42,
+    justifyContent: "center",
     paddingVertical: 11,
     borderRadius: 10,
     backgroundColor: "#E2E8F0",
@@ -536,6 +553,8 @@ const styles = StyleSheet.create({
   secBtnText: { fontSize: 13, fontWeight: "700", color: "#0F172A" },
   priBtn: {
     flex: 2,
+    minHeight: 42,
+    justifyContent: "center",
     paddingVertical: 11,
     borderRadius: 10,
     backgroundColor: "#2563EB",

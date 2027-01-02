@@ -1,7 +1,7 @@
 ---
 title: '第 10 章 · 平台差异治理、多屏适配、无障碍与国际化'
 published: 2026-12-31T18:00:00+08:00
-updated: 2026-12-31
+updated: 2027-01-02
 description: '第三篇收官章：告别“一套粗糙界面硬塞两台手机”，掌握平台后缀文件自动分支、iOS HIG vs Android Material 3 交互差异、平板/折叠屏双栏主从布局、系统大字号防爆版、无障碍语义与中英国际化。'
 tags: [React Native, 跨端适配, 折叠屏, 无障碍, i18n, Platform]
 category: React Native学习路线
@@ -370,6 +370,8 @@ const styles = StyleSheet.create({
 ```tsx
 <Pressable
   onPress={onToggleStar}
+  hitSlop={12}
+  pressRetentionOffset={20}
   accessible
   accessibilityRole="button"
   accessibilityLabel={starred ? "取消收藏这条随记" : "收藏这条随记"}

@@ -1,7 +1,7 @@
 ---
 title: '第 05 章 · 路由与导航体系：Expo Router、堆栈模型与 Deep Link'
 published: 2026-12-31T13:00:00+08:00
-updated: 2027-01-01
+updated: 2027-01-02
 description: '第二篇开篇：彻底厘清移动端「页面压栈不卸载」与 Web 路由的本质差异，将拾刻平滑升级至 Expo Router 文件路由，亲手搭出「4 Tab + 详情堆栈 + 原生模态页 + Deep Link 直达与登录回跳」完整导航骨架。'
 tags: [React Native, Expo Router, React Navigation, 路由, Deep Link, 学习路线]
 category: React Native学习路线
@@ -401,7 +401,12 @@ export default function NoteDetailScreen() {
           headerRight: () => (
             <Pressable
               onPress={() => router.push("/modal/new-note")}
-              hitSlop={10}
+              hitSlop={12}
+              pressRetentionOffset={20}
+              style={({ pressed }) => [
+                styles.headerActionBtn,
+                pressed && { opacity: 0.6 },
+              ]}
             >
               <Text style={styles.headerAction}>再记一条</Text>
             </Pressable>
@@ -457,6 +462,12 @@ const styles = StyleSheet.create({
     borderRadius: 10,
   },
   backBtnText: { color: "#FFFFFF", fontWeight: "700" },
+  headerActionBtn: {
+    minHeight: 36,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    justifyContent: "center",
+  },
   headerAction: { color: "#2563EB", fontSize: 15, fontWeight: "600" },
   deepLinkBanner: {
     backgroundColor: "#EFF6FF",

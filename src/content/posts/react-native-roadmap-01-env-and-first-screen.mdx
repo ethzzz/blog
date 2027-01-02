@@ -1,7 +1,7 @@
 ---
 title: '第 01 章 · 环境搭建、运行链路与第一个移动端页面'
 published: 2026-12-31T09:00:00+08:00
-updated: 2027-01-01
+updated: 2027-01-02
 description: '第一篇开篇：5 分钟用 Expo Go 在自己手机上点亮第一个 React Native 页面，拆解 TSX → Metro → Hermes → Fabric 原生视图的完整运行链路，并通过「今日专注打卡卡片」与两个必踩红屏实验建立移动端开发第一直觉。'
 tags: [React Native, Expo, 入门, Metro, 学习路线]
 category: React Native学习路线
@@ -222,6 +222,8 @@ export function DailyCheckInCard() {
             <Pressable
               key={goal.id}
               onPress={() => setSelectedGoalId(goal.id)}
+              hitSlop={6}
+              pressRetentionOffset={16}
               style={({ pressed }) => [
                 styles.goalChip,
                 isSelected && styles.goalChipActive,
@@ -256,6 +258,7 @@ export function DailyCheckInCard() {
       {/* 主操作按钮：使用 Pressable 的函数式 style 做真实手指按压反馈 */}
       <Pressable
         onPress={handleToggleCheckIn}
+        pressRetentionOffset={20}
         style={({ pressed }) => [
           styles.primaryBtn,
           checkedToday && styles.primaryBtnDone,
@@ -329,6 +332,8 @@ const styles = StyleSheet.create({
     marginTop: 16,
   },
   goalChip: {
+    minHeight: 36,
+    justifyContent: "center",
     paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: 999,

@@ -168,7 +168,8 @@ export function SmartTooltip({ tipText, children }: SmartTooltipProps) {
       <Pressable
         ref={anchorRef}
         onPress={() => setOpen(true)}
-        hitSlop={10}
+        hitSlop={12}
+        pressRetentionOffset={20}
         accessibilityRole="button"
         accessibilityLabel="查看提示说明"
       >
