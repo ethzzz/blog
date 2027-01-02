@@ -45,10 +45,10 @@ export const ROADMAP_GROUPS: RoadmapGroup[] = [
 			{
 				title: "Agent 全栈开发路线",
 				abbr: "全栈",
-				desc: "架构与业务精通（5 篇 15 章）：LLM 底层原理、Context/Loop、生产 RAG/GraphRAG、LangGraph、MCP/A2A、多 Agent、沙箱、评测安全与 C/B 端落地",
+				desc: "架构与业务精通（5 篇 15 章 + 附录）：LLM 底层原理、Context/Loop、生产 RAG/GraphRAG、LangGraph、MCP/A2A、多 Agent、沙箱、评测安全、C/B 端落地与毕业独立挑战",
 				url: "/agent-fullstack-roadmap/",
 				category: "Agent全栈学习路线",
-				chips: ["Context/Loop", "LangGraph", "Multi-Agent", "C/B 端落地"],
+				chips: ["Context/Loop", "LangGraph", "Multi-Agent", "毕业挑战"],
 				badge: "③ 全栈精通",
 			},
 		],

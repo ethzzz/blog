@@ -1,12 +1,13 @@
 /**
- * 「Agent 全栈开发路线」唯一排序真相源（不改文章 slug，保持既有 URL 零断链）。
+ * 「Agent 全栈开发路线」唯一排序真相源（不改历史文章 slug，保持既有 URL 零断链）。
  *
- * 循序渐进 5 篇 14 章（由浅入深）：
+ * 循序渐进 5 篇 15 章 + 附录（由浅入深，共 17 篇）：
  *   第一篇（01–03）：模型底层原理 → Prompt/Context 工程 → Loop 状态机与 Checkpoint
  *   第二篇（04–06）：生产级 RAG → 主流框架对照（LangGraph/LlamaIndex/CrewAI）→ 工具协议生态（MCP/Skills/A2A）
  *   第三篇（07–09）：长期记忆与 GraphRAG → 多 Agent 架构 → 代码沙箱与 Browser/Computer Use
  *   第四篇（10–11）：Trajectory 评测与可观测 → 安全红蓝攻防与多模型路由/微调降本
- *   第五篇（12–14）：C 端行业落地 → B 端企业级系统集成 → 产品 Sense、ROI 与数据驱动迭代
+ *   第五篇（12–15）：C 端行业落地 → B 端企业级系统集成 → 产品 Sense 与 ROI 迭代 → 毕业综合总装与脱手挑战
+ *   附录：全书速查手册与高频排雷 TOP 25
  */
 
 export const AGENT_FULLSTACK_CATEGORY = "Agent全栈学习路线";
@@ -27,6 +28,8 @@ export const AGENT_FULLSTACK_SLUG_ORDER = [
 	"agent-fullstack-roadmap-06-c-end-agent-practice",
 	"agent-fullstack-roadmap-07-b-end-enterprise-agent",
 	"agent-fullstack-roadmap-08-product-sense-and-iteration",
+	"agent-fullstack-roadmap-15-capstone-and-challenge",
+	"agent-fullstack-roadmap-appendix-quick-reference",
 ] as const;
 
 const ORDER_BY_SLUG = new Map<string, number>(
@@ -79,13 +82,20 @@ export const AGENT_FULLSTACK_PARTS = [
 		],
 	},
 	{
-		title: "第五篇 · C/B 端行业落地与产品 Sense 收口（12–14）",
+		title: "第五篇 · C/B 端行业落地、产品闭环与毕业实战（12–15）",
 		description:
-			"将前四篇全部工程能力综合落地到 C 端高并发助手/客服/搜索投放与 B 端法务/财务/风控企业集成，最后以产品 Sense、单笔经济账与数据迭代飞轮形成全栈闭环。",
+			"将前四篇全部工程能力综合落地到 C 端高并发助手/客服/搜索投放与 B 端法务/财务/风控企业集成，以产品 Sense 与数据飞轮收口，最后通过全栈总装 20 条验收与脱手独立实战挑战检验交付成色。",
 		slugs: [
 			"agent-fullstack-roadmap-06-c-end-agent-practice",
 			"agent-fullstack-roadmap-07-b-end-enterprise-agent",
 			"agent-fullstack-roadmap-08-product-sense-and-iteration",
+			"agent-fullstack-roadmap-15-capstone-and-challenge",
 		],
+	},
+	{
+		title: "附录 · 全书速查手册与高频排雷清单",
+		description:
+			"传统全栈 vs Agent 终极对照表、延迟/成本/熔断公式与 OTel 属性卡片、高频调试 CLI、线上事故排雷 TOP 25 及一线面试索引。",
+		slugs: ["agent-fullstack-roadmap-appendix-quick-reference"],
 	},
 ] as const;

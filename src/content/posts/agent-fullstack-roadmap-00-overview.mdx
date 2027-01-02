@@ -1,82 +1,151 @@
 ---
-title: '00 · Agent 全栈工程师学习总览与 JD 能力矩阵'
+title: '00 · Agent 全栈工程师学习总览、版本基线与 JD 能力矩阵'
 published: 2026-12-28T15:00:00+08:00
-description: '逐条拆解一线 AI Agent 全栈开发工程师 JD 的 8 项任职要求与 3 项加分项，以 5 篇 15 章完整覆盖 LLM 原理、Context/Loop、生产 RAG、主流框架、C/B 端落地、MCP/Skills/A2A、多 Agent、沙箱执行、评测可观测、长期记忆与安全降本。'
-tags: [Agent全栈, AI工程, 学习路线, JD拆解, 系统设计]
+updated: 2027-01-02
+description: '按 5 篇 15 章 + 附录严格顺排的 Agent 全栈系统教材导读：给出 2026–2027 实测技术版本基线、①/②/③ 三阶路线去重对照、按主语言选配套实战项目地图、分批装环境指南与一线 JD 能力矩阵。'
+tags: [Agent全栈, AI工程, 学习路线, 版本基线, JD拆解, 系统设计]
 category: Agent全栈学习路线
 draft: false
 ---
 
 > [!NOTE]
-> **为什么单开一条「Agent 全栈开发路线」？**
-> 过去「写个套壳聊天页 + 调一次 OpenAI API」就能叫 AI 应用开发；而今天企业招聘的 **AI Agent 全栈开发工程师**，要求你同时站稳三条腿：**全栈工程交付（前后端 + 中间件）**、**Agent 底层与核心工程（LLM 原理 + Prompt/Context/Loop + RAG + 主流框架）**、以及 **C/B 端真实业务集成与产品 Sense**。
-> 本路线就是按这份完整能力模型量身打造的主干教材，并把站内所有前后端与 AI 项目串成一张清晰地图。
+> **全书定位**：这是一本面向**准备转岗或深耕一线 AI Agent 全栈开发工程师**的体系化架构与实战教材，按 **5 篇 15 章 + 1 份案头速查附录（共 17 篇）** 严格由浅入深编排，从「大模型推理物理学」一路贯通到「Context/Loop、生产 RAG、LangGraph/MCP/A2A、多 Agent、沙箱、评测安全、C/B 端落地与毕业独立实战挑战」。
+>
+> **真实源码双锚点（边读理论、边看线上真代码）**：全书并非纯纸上谈兵，关键工程章节均双向锚定了站内两套完整双系列项目——
+> 1. **Python 全栈真上线实录**：[Haolo Space AI 伴学导师（M0–M6 已全线完结，13 篇）](/blog/study-copilot/)（FastAPI + LangGraph 1.3 + SQLite FTS5/Checkpoint + React/Vite，真实服务本站 578 篇博客）；
+> 2. **Java + React 企业旗舰实录**：[AgentDesk 单 Agent 工作台（10 篇）](/blog/agent-desk/) 与 [AgentStudio 多 Agent 协同（8 篇）](/blog/agent-studio/)（Spring Boot + React 19 + SSE + HITL + 黑板模式）。
 
 ---
 
-## 一、一线 Agent 全栈 JD 能力矩阵与站内落点对照
+## 一、全书学习地图：按你的当前基础选起点
 
-把真实招聘 JD 拆成 6 个核心象限，你可以直接按短板查漏补缺：
+| 你的当前基础 | 推荐起跳位置 | 本阶段通关标志 |
+| --- | --- | --- |
+| **零 AI 开发经验（会 Web/后端）** | 先通读 [① AI 应用开发](/blog/ai-app-roadmap/) 打通最小 API/RAG 闭环 → 再回本路线从 [01 章](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/) 顺读 | 能手写标准 Chat Completions、SSE 流与基础检索，再进入底层原理不吃力 |
+| **前端背景转 Agent 全栈** | 先精读 [② AI Agent 前端实战](/blog/agent-frontend-roadmap/)（12 节流式/状态机/工具卡）→ 顺读本路线 `01–15` → 挑 [Node.js](/blog/node-roadmap/) 或 [Python](/blog/python-roadmap/) 落地 [伴学导师](/blog/study-copilot/) | 能从前端 SSE 增量渲染与审批卡片一路讲透后端 Runtime、Checkpoint 与成本熔断 |
+| **Java / Go / Python 后端转 Agent 全栈** | 直接从 [01 章](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/) 顺读至 `11` 夯实核心与高阶工程 → 补齐 [② AI Agent 前端实战](/blog/agent-frontend-roadmap/) 核心 `01–09` → 结合 `12–15` 落地 [AgentDesk](/blog/agent-desk/) 或 [BI 问数](/blog/ai-bi/) | 能讲透 LangGraph vs Spring AI 选型、前置 ACL 混合检索、多 Agent 隔离与流式联调 |
+| **已有 AI Demo，冲刺中高级 Agent 岗位** | 重点深挖 `02–04`（Context/Loop/RAG）、`06–11`（MCP/记忆/多 Agent/沙箱/评测/安全）与 `12–15`，直接拿 [第 15 章脱手挑战](/blog/posts/agent-fullstack-roadmap-15-capstone-and-challenge/) 验成色 | 能拿 TTFT、Recall@5、`pass^3`、单笔成本与 5 层 Bad Case 归因讲清真实迭代闭环 |
 
-| JD 能力象限 | 面试官真正考察的硬问题 | 本路线核心章节 | 配套路线与项目实战 |
+### 关键去重指南：本路线（③）与 ① AI 应用开发、② Agent 前端有什么区别？
+
+很多读者看到「SSE、RAG、MCP、评测、安全」在三条路线里都出现，担心重复学。下面这张**深浅分工表**帮你一键看清边界——**绝不重复炒冷饭，而是逐阶加深**：
+
+| 同名主题 | ① AI 应用开发（入门能跑通） | ② AI Agent 前端（端侧交互深挖） | ③ 本路线 · Agent 全栈（生产规模与架构精通） |
 | --- | --- | --- | --- |
-| **1. 全栈交付与中间件底座** | 能否独立完成 React/Vue + Java/Go/Python/Node 全栈开发、数据库/Redis/MQ 架构与线上排障？ | 贯穿各章架构设计 | [React](/blog/react-roadmap/) · [Vue 3](/blog/vue-roadmap/) · [Java从入门到精通](/blog/java-roadmap/) · [Python](/blog/python-roadmap/) · [SQL](/blog/sql-roadmap/) · [Docker](/blog/docker-roadmap/) |
-| **2. 大模型底层原理** | 为什么首字延迟 TTFT 飙高？Prompt Caching 为什么能省 70% 费用？JSON Schema 约束如何生效？ | [01 · 大语言模型工程原理](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/) | [模型网关实战](/blog/model-gateway/) |
-| **3. Prompt / Context / Loop Engineering** | 上下文塞满变傻怎么治理？多轮工具调用死循环、报错自愈、人工审批断点续跑怎么做？ | [02 · Prompt 与 Context 工程](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) · [03 · Loop 工程与状态机](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/) | [AI Agent 前端实战](/blog/agent-frontend-roadmap/) · [AgentDesk 旗舰](/blog/agent-desk/) · [AgentStudio 多 Agent](/blog/agent-studio/) |
-| **4. 生产级 RAG、框架与协议生态** | HNSW/pgvector/Qdrant 怎么选？切分/混合召回/重排怎么提准？LangGraph/LlamaIndex/CrewAI 怎么选型？MCP/Skills/A2A 怎么协同？ | [04 · 生产级 RAG](/blog/posts/agent-fullstack-roadmap-04-production-rag/) · [05 · 主流框架实战](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/) · [06 · MCP/Skills/A2A 协议](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/) | [AI 应用开发](/blog/ai-app-roadmap/) · [AI 智能数据分析 BI](/blog/ai-bi/) |
-| **5. 高阶记忆、多 Agent 与沙箱隔离** | 长期记忆冲突怎么合并？何时拆 Multi-Agent、如何防通信爆炸？代码沙箱与 Browser Use 怎么隔离？ | [07 · 长期记忆与 GraphRAG](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/) · [08 · 多 Agent 架构](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/) · [09 · 沙箱与 Browser Use](/blog/posts/agent-fullstack-roadmap-11-code-sandbox-and-computer-use/) | [AgentDesk](/blog/agent-desk/) · [AgentStudio](/blog/agent-studio/) |
-| **6. 评测可观测与安全降本** | Trajectory 轨迹怎么测？OpenTelemetry/Langfuse 怎么串联？间接提示注入、SSRF 防护与级联路由/微调怎么做？ | [10 · 评测与全链路可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) · [11 · 安全攻防与降本](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/) | [模型网关](/blog/model-gateway/) · [AI 工程面试题](/blog/posts/interview-guide-22-ai-engineering/) |
-| **7. C/B 端行业落地与产品 Sense** | C 端智能客服/投放/搜索推荐怎么控延迟提留存？B 端风控/合规/财务/法务怎么做权限审计？如何算单笔毛利与数据飞轮？ | [12 · C 端 AI Agent 实战](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) · [13 · B 端企业级 Agent](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/) · [14 · 产品 Sense 与迭代闭环](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/) | [AI 运营投放](/blog/ai-ops-workshop/) · [AI 日志排障](/blog/ai-log-workshop/) · [AI 电商智能客服](/blog/ai-support/) |
+| **SSE 流式与协议** | `04`：跑通单轮文本 SSE 输出 | `01–07`：半包解码、rAF 批渲染、竞态取消、多会话状态机、Message Parts | `03` + `06` + `12`：后端可续传事件流、`Last-Event-ID`、高并发 TTFT 压降 |
+| **RAG 知识检索** | `06`：切块 + Embedding + 基础相似度查询 | `07–08`：引用角标、原文抽屉与过程卡片渲染 | `04` + `07`：复杂 PDF/表格解析、父子块、HNSW/pgvector、BM25+Dense RRF、Cross-Encoder 重排、**前置 ACL 权限**、Agentic/GraphRAG |
+| **Agent 与审批** | `07`：基础 3 轮工具循环与简单待办确认 | `08–09`：JSON Schema 动态表单、参数 Diff 审批、中止控制 | `03` + `05` + `08`：四类错误分级自愈、四道死循环熔断、SQLite/PG Checkpoint、LangGraph `interrupt()`、Multi-Agent 防通信爆炸 |
+| **MCP 与工具生态** | `14`：本地 `stdio` 只读 MCP 跑通 | `08`：工具入参/出参渲染器 | `06` + `09`：无状态 Streamable HTTP 远程 MCP、OAuth 2.1 鉴权、Skills 渐进披露、A2A 协议、四级代码/浏览器沙箱 |
+| **评测与安全降本** | `10` / `12`：固定样本脚本与基础防注入 | `12`：长列表渲染性能预算与流式 E2E | `10` + `11` + `14`：Step/Trajectory/Outcome 三层评测、`pass^k`、OTel GenAI/Langfuse、红蓝攻防纵深护栏、级联路由与微调 ROI |
 
 ---
 
-## 二、全路线 5 篇 14 章核心导览（严格由浅入深）
+## 二、全书实测版本基线（2026–2027 现代 Agent 生态）
+
+Agent 框架和协议每半年就会大改一次 API，照着 2024 年的老教程写极易踩到废弃接口。本路线所有原理、架构与代码均对齐以下 **2026–2027 现代基线**：
+
+| 生态组件 | 本书对齐基线 | 相对老教程的关键演进（避坑重点） |
+| --- | --- | --- |
+| **Python 运行时 & 编排** | **Python 3.12+ / `uv` / FastAPI / LangGraph 1.x** | 人工审批统一用 `interrupt()` + `Command(resume=...)` 配合持久化 Checkpointer（`SqliteSaver` / `AsyncPostgresSaver`），淘汰旧版手写回调中断；恢复时节点会从首行重跑，副作用必须放在 `interrupt()` 之后 |
+| **Java 企业栈** | **Java 21（虚拟线程）/ Spring Boot 3.x–4.x / Spring AI 1.x–2.x** | Spring AI 2.x 原生基于 Spring Boot 4（Spring Boot 3 对应 Spring AI 1.x），内置 OpenTelemetry GenAI 语义约定，生产工具循环仍推荐自控状态机 + 确定性事务边界 |
+| **前端与网关栈** | **Node.js 24 LTS / TypeScript 5.x / React 19** | 浏览器消费 POST 流式响应统一用 `fetch` + `ReadableStream` + `TextDecoder({ stream: true })`，淘汰 `EventSource`；网关层独立承担多供应商容灾与 Run 级死循环熔断 |
+| **工具与协作协议** | **MCP 规范 `2026-07-28`（Streamable HTTP）+ A2A** | 远程 MCP 演进为无状态 Streamable HTTP（弱化/移除旧版有状态 HTTP+SSE 与会话粘滞，支持 `server/discover`、`subscriptions/listen` 与 OAuth 2.1 / RFC 9728），水平协作互补采用 A2A |
+| **检索与状态存储** | **PostgreSQL + `pgvector` / Qdrant / SQLite FTS5+WAL / Redis** | 中小规模生产优先 PostgreSQL 事务表 + `pgvector`（天然支持行级 ACL 联合查询）；轻量单机/边端（如伴学导师）用 SQLite FTS5 + WAL 即可跑出高性价比混合检索 |
+| **评测与可观测** | **OpenTelemetry GenAI 语义约定 + Langfuse / Phoenix** | 统一上报 `gen_ai.operation.name`、`gen_ai.usage.input_tokens`、`gen_ai.usage.cache_read.input_tokens`、`gen_ai.usage.reasoning.output_tokens`，用 `pass^k` 而非单次成功评估 Agent 稳定性 |
+
+---
+
+## 三、按主语言选配套实战项目（告别 10 个项目里迷路）
+
+站内 10 个 AI 实战项目覆盖不同技术栈。**不需要全做完**——按你的主语言挑一条主线配本路线精读即可：
+
+| 你的技术主栈 | 必做主线项目（由浅入深） | 进阶加分项目 |
+| --- | --- | --- |
+| **Python 全栈 / AI 工程师** | **[Haolo Space AI 伴学导师（M0–M6，13 篇）](/blog/study-copilot/)**（真上线：RAG 评测 → LangGraph 1.3 HITL → KV Cache 与长期记忆 → 跨站联动 → 红蓝安全与成本看板） | [模型网关实战（L0）](/blog/model-gateway/)（补强多供应商容灾与熔断） |
+| **Java Spring Boot 全栈** | [L2 AI 工作流（12 篇）](/blog/ai-workflow/) → **[L3 AgentDesk 旗舰（10 篇）](/blog/agent-desk/)** → [L4 AgentStudio 多 Agent（8 篇）](/blog/agent-studio/) | C 端选 [AI 电商智能客服](/blog/ai-support/)，B 端选 [AI 智能数据分析 BI](/blog/ai-bi/) 或 [AI 日志排障](/blog/ai-log-workshop/) |
+| **前端 / Node.js 全栈** | [L0 模型网关（9 篇）](/blog/model-gateway/) + [L1 AI 应用工作坊（6 篇）](/blog/ai-app-workshop/) + [② AI Agent 前端实战（13 篇）](/blog/agent-frontend-roadmap/) | 精读 [AgentDesk 前端 01–04](/blog/agent-desk/) 与 [伴学前端 M1–M6](/blog/study-copilot/) 补全端侧工程化 |
+
+---
+
+## 四、分批环境准备（绝不在第一天堆砌重型基础设施）
+
+1. **第 1 批（读第 01–03 章，5 分钟起步）**：
+   - 一把兼容 OpenAI 协议的模型 API Key（DeepSeek / Qwen / OpenAI 均可，或先起本地 [模型网关](/blog/model-gateway/) 统一代理并做费用上限拦截）；
+   - 安装你主栈的轻量运行环境：Python 3.12+（推荐 `uv`）或 Node.js 24 LTS（或 JDK 21）。
+2. **第 2 批（读第 04–07 章，进入 RAG / Checkpoint / 记忆）**：
+   - SQLite（零安装，Python/Node 均可跑 FTS5 与 LangGraph `SqliteSaver`）；
+   - Docker Desktop（一条 Compose 拉起 PostgreSQL + `pgvector` 与 Redis，做生产级向量检索与幂等锁）。
+3. **第 3 批（读第 09–11 章，沙箱与可观测）**：
+   - 本地容器沙箱（Docker `--network=none --read-only`）与自部署开源 Langfuse（或直接用 SQLite/ClickHouse 落 Trace 账本做成本与评测分析）。
+
+---
+
+## 五、新手救命指南：Agent 线上事故 3 步快速分层定位
+
+Agent 出问题最怕把一切甩锅给「模型变傻了」。遇到回答乱编、死循环或前端卡死时，按 **3 步分层排查**：
+
+1. **先切开三层现场**：
+   - **看原始 Prompt + 上下文（模型/Context 层）**：打印实际发给模型的 `messages` 和 `usage`——90% 的“变傻”不是模型不行，而是历史工具输出塞爆了窗口、前缀时间戳击穿了 KV Cache、或压缩时留下了孤儿 `tool` 消息导致 400 报错；
+   - **看检索 Top-K 与工具返回（数据/工具层）**：如果检索出来的 Top-5 文档里压根没有答案，再调 Prompt 也救不了幻觉；如果工具返回了 40 行异常堆栈或含糊错误码，模型就会反复胡乱重试；
+   - **看状态机、SSE 帧与预算账本（Runtime/协议层）**：查 `run_id` / `trace_id` 对应每一步耗时与状态迁移，确认是上游 429 超时、Nginx 开了 `proxy_buffering` 攒包、还是缺少调用指纹检测引发死循环。
+2. **所有问题先用「最小确定性脚本」复现**：把失败的 `messages` 或检索 query 抽成 1 条最小单测 / 回归样本，确保修完能量化证明没再复发。
+3. **动任何 Prompt / 切分 / 模型路由前先跑 Golden Eval**：至少保留 30 条黄金题跑一遍前后对比，绝不凭“体感好像变好了”上线。
+
+---
+
+## 六、全书章节总目录（5 篇 15 章 + 附录，附真实实战锚点）
 
 ### 第一篇 · 模型底层与单 Agent 核心工程（01–03）
-1. **[01 · 大语言模型工程原理：Attention、Token、KV Cache 与延迟成本模型](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/)** — 从推理引擎视角看透 Prefill/Decode、Token 计费、Prompt Caching、受限解码与长上下文注意力衰减。
-2. **[02 · Prompt 与 Context Engineering：KV Cache 稳定前缀、动态工具加载与记忆分层](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/)** — 把有限上下文窗口当「内存」管理：前缀稳定性、Observation 遮蔽压缩、工具动态加载、多级记忆路由与防污染隔离。
-3. **[03 · Loop Engineering：Agent 执行循环、状态机收口、自愈与 Checkpoint 恢复](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/)** — 吃透 ReAct / Plan-and-Execute / Critic / 状态机混合循环、错误分级自愈、三预算死循环熔断与持久化断点续跑。
+| 章号 | 章节标题 | 核心掌握点 | 对应真实项目实录 |
+| :-: | --- | --- | --- |
+| 01 | [大语言模型工程原理：Attention、Token、KV Cache 与延迟成本模型](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/) | Prefill/Decode、TTFT/TPOT、KV Cache 计费、受限解码与长上下文衰减 | [模型网关实战](/blog/model-gateway/) |
+| 02 | [Prompt 与 Context Engineering：KV Cache 稳定前缀、动态工具加载与记忆分层](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) | 三层稳定前缀、Observation 遮蔽、零孤儿原子压缩、工具动态加载 | [伴学 M4 · 上下文与缓存](/blog/posts/study-copilot-be-04-context-governance-and-memory/) · [AgentDesk 后端 03](/blog/posts/agent-desk-be-03-context-and-memory/) |
+| 03 | [Loop Engineering：Agent 执行循环、状态机收口、自愈与 Checkpoint 恢复](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/) | 五大拓扑、四类错误自愈、四道死循环熔断、持久化 Checkpoint 与 HITL | [伴学 M3 · 状态图与 HITL](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) · [AgentDesk 后端 01–02](/blog/posts/agent-desk-be-01-runtime-and-sse/) |
 
 ### 第二篇 · 知识检索、主流框架与协议生态（04–06）
-4. **[04 · 生产级 RAG 与知识检索工程：文档解析、切分、向量索引、混合召回与重排](/blog/posts/agent-fullstack-roadmap-04-production-rag/)** — 复杂 PDF/表格解析、父子块与上下文前缀增强、HNSW/IVF 索引与向量库选型、BM25+Dense 混合检索与 RRF、Cross-Encoder 重排、ACL 权限过滤与分层评测。
-5. **[05 · 主流 Agent 与 LLM 框架实战：LangChain、LangGraph、LlamaIndex、CrewAI 与自研取舍](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/)** — 四大框架源码级心智模型与完整可运行代码对照（含 LangGraph Checkpointer + `interrupt()` 审批恢复、LlamaIndex 混合检索引擎），以及 Python 框架 vs Java Spring AI vs Node 轻量自研的架构选型矩阵。
-6. **[06 · 工具协议生态：远程 MCP、Agent Skills 与 A2A 跨体协作](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/)** — Streamable HTTP 远程 MCP 鉴权与租户隔离、Agent Skills 渐进式披露、A2A 跨团队异步协作与企业统一工具网关。
+| 章号 | 章节标题 | 核心掌握点 | 对应真实项目实录 |
+| :-: | --- | --- | --- |
+| 04 | [生产级 RAG 与知识检索工程：文档解析、切分、向量索引、混合召回与重排](/blog/posts/agent-fullstack-roadmap-04-production-rag/) | PDF/表格解析、父子块、HNSW/pgvector、BM25+Dense RRF、重排与前置 ACL | [伴学 M1–M2 · 检索与 RRF](/blog/posts/study-copilot-be-02-hybrid-rrf-and-eval/) · [AI 智能数据分析](/blog/ai-bi/) |
+| 05 | [主流 Agent 与 LLM 框架实战：LangChain、LangGraph、LlamaIndex、CrewAI 与自研取舍](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/) | 四大框架心智与代码对照、LangGraph `interrupt()` 审批、框架 vs 自研选型 | [伴学 M3 · LangGraph 1.3](/blog/posts/study-copilot-be-03-langgraph-hitl-and-lww-sync/) |
+| 06 | [工具协议生态：远程 MCP、Agent Skills 与 A2A 跨体协作](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/) | 无状态 Streamable HTTP MCP、OAuth 2.1 租户隔离、Skills 渐进披露与 A2A | [AgentDesk 后端 04 · MCP](/blog/posts/agent-desk-be-04-mcp-client-and-sandbox/) |
 
 ### 第三篇 · 高阶能力演进：记忆、多 Agent 与沙箱（07–09）
-7. **[07 · 长期记忆引擎、个性化与 Agentic RAG / GraphRAG 演进](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/)** — Agentic RAG 自修正、轻量实体图 + 向量折中方案，以及带 ADD/UPDATE/DELETE 冲突合并与时间衰减的长期记忆引擎。
-8. **[08 · 多 Agent 系统架构设计：Supervisor、Handoff、黑板模式与防通信爆炸](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/)** — 何时该拆多 Agent 的四条判据、四大生产拓扑对比、攻克传话失真、Token 乘法爆炸、Handoff 死循环与黑板并发写冲突。
-9. **[09 · 代码执行沙箱、Browser/Computer Use 与高危工具隔离](/blog/posts/agent-fullstack-roadmap-11-code-sandbox-and-computer-use/)** — AST/WASM/gVisor/Firecracker 四级沙箱选型与加固代码骨架，以及 ARIA 树 vs 视觉定位和不可逆动作人工接管。
+| 章号 | 章节标题 | 核心掌握点 | 对应真实项目实录 |
+| :-: | --- | --- | --- |
+| 07 | [长期记忆引擎、个性化与 Agentic RAG / GraphRAG 演进](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/) | 软覆盖冲突合并（ADD/UPDATE/DELETE）、时间衰减、Agentic/轻量 GraphRAG | [伴学 M4 · 长期记忆引擎](/blog/posts/study-copilot-be-04-context-governance-and-memory/) |
+| 08 | [多 Agent 系统架构设计：Supervisor、Handoff、黑板模式与防通信爆炸](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/) | 拆分四判据、四大拓扑、传话失真/Token 乘法/黑板并发写冲突治理 | [AgentStudio 多 Agent 协同](/blog/agent-studio/) |
+| 09 | [代码执行沙箱、Browser/Computer Use 与高危工具隔离](/blog/posts/agent-fullstack-roadmap-11-code-sandbox-and-computer-use/) | 四级沙箱加固、ARIA 树 vs 视觉定位、Coding Agent 补丁闭环与高危接管 | [AgentDesk 后端 04 · 沙箱](/blog/posts/agent-desk-be-04-mcp-client-and-sandbox/) |
 
 ### 第四篇 · 规模化生产防线：评测、可观测与安全降本（10–11）
-10. **[10 · Agent 工程评测、Trajectory 评估与全链路可观测性（OpenTelemetry / Langfuse）](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/)** — Step/Trajectory/Outcome 三层评估、`pass@k` vs `pass^k`、防偏见 LLM 裁判、CI 录制回放单测与 OTel GenAI 追踪告警。
-11. **[11 · Agent 安全攻防红蓝对抗、纵深护栏与多模型路由/微调降本](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)** — OWASP LLM/Agent 攻防防御、防 SSRF 与并行低延迟护栏，以及模型级联路由、安全语义缓存与微调/蒸馏（SFT/LoRA）ROI 决策。
+| 章号 | 章节标题 | 核心掌握点 | 对应真实项目实录 |
+| :-: | --- | --- | --- |
+| 10 | [Agent 工程评测、Trajectory 评估与全链路可观测性（OpenTelemetry / Langfuse）](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) | Step/Trajectory/Outcome 三层评估、`pass^k`、CI 回放与 OTel GenAI 追踪 | [伴学 M6 · 轨迹评测与诊断](/blog/posts/study-copilot-be-06-eval-trace-and-guardrails/) · [模型网关迭代 01](/blog/posts/model-gateway-iteration-01-agent-observability/) |
+| 11 | [Agent 安全攻防红蓝对抗、纵深护栏与多模型路由/微调降本](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/) | OWASP 红蓝攻防、防间接注入与 SSRF、级联路由、语义缓存与 SFT/LoRA ROI | [伴学 M6 · 5 项红蓝防线](/blog/posts/study-copilot-be-06-eval-trace-and-guardrails/) |
 
-### 第五篇 · C/B 端行业落地与产品 Sense 收口（12–14）
-12. **[12 · C 端 AI Agent 研发实战：AI 助手、智能客服、搜索推荐、AIGC 与增长投放](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/)** — C 端高并发与体验压降（TTFT、意图预判、流式卡片、无缝转人工）、搜索推荐与生成混排、投放物料审核预演与线上 A/B 指标体系。
-13. **[13 · B 端企业级 AI Agent 架构：风控、合规、财务、法务、人力场景与系统集成](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/)** — 法务合同审查、财务报销稽核、风控合规调查与人力问答的确定性架构，ERP/OA/钉钉飞书审批集成、行级 RBAC/ABAC、PII 脱敏与不可篡改审计。
-14. **[14 · AI Agent 产品 Sense、ROI 评估与数据驱动迭代闭环](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/)** — 需求诊断四象限、单次任务 Unit Economics 算账模板、建立用户信任的交互设计，以及把线上反馈收敛成 Eval 回归集的完整飞轮。
+### 第五篇 · C/B 端行业落地、产品闭环与毕业实战（12–15）
+| 章号 | 章节标题 | 核心掌握点 | 对应真实项目实录 |
+| :-: | --- | --- | --- |
+| 12 | [C 端 AI Agent 研发实战：AI 助手、智能客服、搜索推荐、AIGC 与增长投放](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) | 感知延迟压降、三级流量漏斗、卡片混排与无缝转人工 | [AI 电商智能客服](/blog/ai-support/) · [AI 运营投放](/blog/ai-ops-workshop/) |
+| 13 | [B 端企业级 AI Agent 架构：风控、合规、财务、法务、人力场景与系统集成](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/) | ERP/OA/钉钉飞书审批集成、行级 RBAC/ABAC、PII 脱敏与不可篡改审计 | [AI 智能数据分析 BI](/blog/ai-bi/) · [AI 日志排障](/blog/ai-log-workshop/) |
+| 14 | [AI Agent 产品 Sense、ROI 评估与数据驱动迭代闭环](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/) | 四维需求诊断、四级克制阶梯、单笔经济账与 5 层 Bad Case 数据飞轮 | [伴学 M5–M6 全链路复盘](/blog/posts/study-copilot-fe-06-diagnostics-and-security-panel/) |
+| 15 | [毕业综合项目总装与脱手独立实战挑战](/blog/posts/agent-fullstack-roadmap-15-capstone-and-challenge/) | 生产级全栈架构总装 20 条验收 + 脱手独立挑战「ReleaseCopilot」12 条硬指标 | 全栈综合收官验收 |
 
----
-
-## 三、三类背景读者的推荐学习路线
-
-| 你的当前背景 | 推荐 4–6 周推进节奏 | 产出可直接写进简历的代表作 |
-| --- | --- | --- |
-| **前端背景转 Agent 全栈** | 先过 [① AI 应用开发](/blog/ai-app-roadmap/) + [② AI Agent 前端实战](/blog/agent-frontend-roadmap/) → 顺读本路线 `01–14` → 补齐后端（[Node.js](/blog/node-roadmap/) 或 [Java](/blog/java-roadmap/)）并落地 [AgentDesk](/blog/agent-desk/) | 能从流式 UI 渲染、多会话状态机一路讲透后端 Runtime、Checkpoint 审批与模型网关成本熔断 |
-| **Java / Go / Python 后端转 Agent 全栈** | 顺读本路线 `01–11` 夯实核心与高阶工程 → 补齐 [React 实战](/blog/react-roadmap/) 与 [AI Agent 前端实战](/blog/agent-frontend-roadmap/) → 结合 `12–14` 落地 [AI 电商智能客服](/blog/ai-support/)（C 端）或 [AI 智能数据分析](/blog/ai-bi/)（B 端） | 能讲清 Python LangGraph / Java Spring AI 取舍、生产级 RAG 召回重排与高并发流式前端联调 |
-| **已有 AI Demo，冲刺中高级 Agent 全栈岗位** | 重点深挖 `02–04`（Context/Loop/RAG）、`06–11`（MCP/记忆/多 Agent/沙箱/评测/安全）与 `12–14`（C/B 端与产品 ROI 飞轮），配合 [AI 工程面试题](/blog/posts/interview-guide-22-ai-engineering/) 模拟复盘 | 能用量化指标（TTFT、Recall@5、采纳率、单笔成本、坏例归因）讲清线上真实迭代闭环 |
-
----
-
-## 四、面试作品集怎么讲才不像「套壳 Demo」
-
-准备 1–2 个能演示、能讲透架构取舍的端到端项目，按下面四段式组织讲述，远比堆砌名词更有说服力：
-
-1. **业务痛点与方案克制**：为什么这个环节需要 Agent，哪些子流程反而故意用确定性规则/工作流收口（对应 [第 14 章](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/)）。
-2. **最难的工程事故与解法**：比如上下文膨胀导致工具乱调、向量检索漏掉专有名词与越权文档、SSE 断线丢增量、或写操作未做人工确认直接改库——讲清现象、根因与代码级防线（对应 `02` / `03` / `04` / `13` 章）。
-3. **跨端协同与中间件设计**：前端如何做流式增量渲染与审批交互，后端如何用 PostgreSQL/MySQL 事务、Redis 限流/锁、MQ/Outbox 异步任务把不确定推理关进确定性笼子。
-4. **量化指标与迭代飞轮**：改版前后 Recall@5、任务完成率、首字延迟 TTFT、单次任务成本和人工接管率分别变化了多少。
+### 附录 · 全书案头速查手册
+| 编号 | 标题 | 定位说明 |
+| :-: | --- | --- |
+| 附录 | [Agent 全栈全书速查手册与高频排雷 TOP 25](/blog/posts/agent-fullstack-roadmap-appendix-quick-reference/) | 传统全栈 vs Agent 对照表、延迟/成本/熔断公式、高频调试 CLI、线上排雷 TOP 25 与面试索引 |
 
 ---
 
-> **路线导航**：[返回路线合集](/blog/agent-fullstack-roadmap/) · [进入项目实践 L0→L4](/blog/projects/) · [下一章：01 · 大语言模型工程原理 →](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/)
+## 七、一线 JD 能力矩阵与面试四段式讲法
+
+准备 1–2 个能现场演示、能讲透架构取舍的端到端项目（例如 [伴学导师](/blog/study-copilot/) 或 [AgentDesk](/blog/agent-desk/)），按下面四段式组织简历与面试讲述，远比堆砌名词更有说服力：
+
+1. **业务痛点与方案克制**：说明为什么需要 Agent，哪些确定性环节反而故意用规则/工作流收口（对应 [第 14 章](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/)）。
+2. **最难的工程事故与解法**：挑 2 个真实坑讲清现象、根因与代码级防线——例如 KV Cache 前缀被时间戳击穿、后置权限过滤导致召回变空、零孤儿原子压缩、或写操作 Checkpoint + 幂等键防双写（对应 `02` / `03` / `04` / `13` 章）。
+3. **跨端协同与中间件设计**：前端如何做 `fetch` SSE 解码、rAF 批渲染、Message Parts 与可编辑审批卡（对应 [② AI Agent 前端实战](/blog/agent-frontend-roadmap/)），后端如何用数据库事务、Redis 限流/锁与异步队列把概率推理关进确定性笼子。
+4. **量化指标与迭代飞轮**：亮出改版前后的硬数据——`Recall@5`、`pass^3` 轨迹稳定性、首字 TTFT、缓存命中率、单笔成本与人工接管率（对应 `10` / `11` / `14` 章，并配合 [AI 工程高频面试题](/blog/posts/interview-guide-22-ai-engineering/) 复盘）。
+
+---
+
+> **路线导航**：[返回路线合集](/blog/agent-fullstack-roadmap/) · [查看真实伴学实战](/blog/study-copilot/) · [下一章：01 · 大语言模型工程原理 →](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/)

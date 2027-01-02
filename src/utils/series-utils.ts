@@ -168,7 +168,9 @@ export function buildSeriesBySlug(
 				order,
 				badge:
 					name === AGENT_FULLSTACK_CATEGORY
-						? String(order).padStart(2, "0")
+						? e.slug.includes("-appendix-")
+							? "附"
+							: String(order).padStart(2, "0")
 						: badgeOf(e.slug, order, idx),
 			};
 		});

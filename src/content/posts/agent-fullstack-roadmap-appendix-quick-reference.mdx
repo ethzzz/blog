@@ -1,0 +1,167 @@
+---
+title: '附录 · Agent 全栈全书速查手册与高频排雷 TOP 25'
+published: 2027-01-02T20:25:00+08:00
+updated: 2027-01-02
+description: 'Agent 全栈案头速查手册：收录传统全栈 vs Agent 工程对照表、TTFT/KV Cache/熔断公式与 OTel GenAI 属性速查、日常调试与评测高频 CLI、线上故障与幻觉排雷 TOP 25 以及一线大厂面试高频题索引。'
+tags: [Agent全栈, 速查手册, 排雷清单, OTel, 面试索引]
+category: Agent全栈学习路线
+draft: false
+---
+
+> **使用说明**：本附录专供你在日常 Agent 研发、线上排障、成本优化与面试冲刺时**随手翻查**，无需死记硬背。遇到具体原理或需要完整代码时，直接点对应章节回看。
+
+---
+
+## 一、传统全栈开发 vs Agent 全栈工程终极对照表
+
+| 工程维度 | 传统 Web / 后端全栈 | Agent 全栈（概率推理 + 确定性工程） | 精读章节 |
+| --- | --- | --- | :-: |
+| 核心心智 | 确定性函数：`f(input) → 固定输出` | 概率性决策装进**确定性状态机 + 预算/权限笼子** | [第 01](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/)、[03 章](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/) |
+| 内存与上下文 | 内存对象 / Redis Session | **有限上下文窗口 + KV Cache 稳定前缀 + 原子块压缩** | [第 02 章](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) |
+| 长任务与中断 | 同步 HTTP 或 MQ 异步任务 | **持久化 Checkpoint + `interrupt()` 人工审批 + 乐观锁续跑** | [第 03](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/)、[05 章](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/) |
+| 数据查询 | SQL / Elasticsearch 精确查 | **前置 ACL + BM25/Dense 混合 RRF + Rerank + 拒答阈值** | [第 04](/blog/posts/agent-fullstack-roadmap-04-production-rag/)、[07 章](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/) |
+| 外部集成 | REST / gRPC / SDK 写死接口 | **无状态 Streamable HTTP MCP + Skills 渐进披露 + A2A** | [第 06 章](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/) |
+| 用户个性化 | 静态用户画像表 / 标签系统 | **带 ADD/UPDATE/DELETE 软覆盖与时间衰减的长期记忆引擎** | [第 07 章](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/) |
+| 复杂任务拆分 | 微服务 RPC 调用 | **单 Agent 优先，满足四判据再拆 Supervisor / 黑板 Multi-Agent** | [第 08 章](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/) |
+| 执行安全边界 | 参数校验 + SQL 防注入 | **无网只读代码沙箱 + 间接提示注入隔离 + SSRF 白名单** | [第 09](/blog/posts/agent-fullstack-roadmap-11-code-sandbox-and-computer-use/)、[11 章](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/) |
+| 通信与 UI 交互 | JSON 一次返回 + Loading 菊花 | **POST `fetch` SSE + `Message Parts` + rAF 批渲染 + 参数 Diff 审批卡** | [② Agent 前端](/blog/agent-frontend-roadmap/)、[第 12 章](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) |
+| 质量与测试 | 单元测试（断言精确相等） | **Step/Trajectory/Outcome 三层评测 + `pass^k` + CI 录制回放** | [第 10 章](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/) |
+| 成本模型 | 固定机器带宽成本 | **多轮变长 Token 变动成本（靠缓存命中 + 级联路由压降）** | [第 01](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/)、[11](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)、[14 章](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/) |
+| 权限与审计 | RBAC 接口鉴权 + 操作日志 | **检索前置行级 ACL + 工具级最小权限 + 审批参数 Diff 不可篡改审计** | [第 13 章](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/) |
+
+---
+
+## 二、核心公式、硬阈值与标准协议一页速查卡片
+
+### 1. 延迟与单次成本速算公式
+```text
+端到端总延迟 ≈ 检索/前置护栏耗时 + TTFT（Prefill 首字延迟）+ 输出 Token 数 × TPOT（每字 Decode）+ 工具耗时
+
+单次 Run 费用 = 累加各轮 [
+    未命中输入 Token × 输入单价
+  + 缓存命中 Token  × 缓存读单价（通常为未命中单价的 10%–25%）
+  + (输出 Token + 思考推理 Token) × 输出单价
+]
+
+稳定性换算：若单次任务成功率 p = 0.85，则连续 3 次全稳（pass^3）= 0.85 × 0.85 × 0.85 ≈ 61.4%！
+```
+
+### 2. Loop Runtime 四道硬熔断推荐默认阈值
+| 闸门 | 普通问答 / Copilot | 复杂调查 / Multi-Agent | 触顶动作 |
+| --- | :-: | :-: | --- |
+| **最大步数 `maxSteps`** | `6–8` 步 | `12–15` 步 | 倒数第 1 步设 `tool_choice="none"` 强制收口总结 |
+| **重复调用指纹** | 连续 `2` 次同参 | 窗口内 `3` 次同参 | 阻断执行并注入「禁止重复同参调用」系统纠偏 |
+| **单次费用上限** | `0.15–0.30` 元 | `1.0–3.0` 元 | 立即终止新工具调用，保存已有中间产出 |
+| **墙钟总超时** | `45–60s` | `120–180s`（更长改异步队列） | 触发 `AbortController` 释放上游与沙箱资源 |
+
+### 3. OpenTelemetry GenAI 核心语义属性速查
+```text
+gen_ai.operation.name              # "chat" | "embeddings" | "execute_tool"
+gen_ai.provider.name               # "deepseek" | "openai" | "anthropic" | "qwen"
+gen_ai.request.model               # 请求模型名（如 "deepseek-chat"）
+gen_ai.usage.input_tokens          # 总输入 Token
+gen_ai.usage.cache_read.input_tokens  # KV Cache 命中 Token（成本大头监控！）
+gen_ai.usage.output_tokens         # 输出 Token
+gen_ai.usage.reasoning.output_tokens  # 推理链（CoT / Thinking）Token
+```
+
+---
+
+## 三、Agent 开发、评测与排障高频 CLI 命令速查
+
+```bash
+# ── 1. 验证 SSE 流式是否真逐帧吐字（排查 Nginx/代理攒包）───────────────
+curl -N --no-buffer -X POST https://haolo.cloud/api/agent/runs/stream \
+  -H "Content-Type: application/json" \
+  -d '{"query":"解释 KV Cache 稳定前缀"}'
+
+# ── 2. Python uv 现代环境管理与测试（推荐）────────────────────────────
+uv sync                                     # 锁定版本一键还原依赖
+uv run pytest tests/ -q                     # 跑单测、红蓝安全与轨迹离线评测
+uv run uvicorn app.main:app --reload --port 8002
+
+# ── 3. MCP 工具服务本地调试与契约检查 ───────────────────────────────
+npx @modelcontextprotocol/inspector         # 可视化调试本地/远程 MCP 工具列表与调用返回
+
+# ── 4. SQLite WAL / FTS5 知识库体检 ───────────────────────────────────
+sqlite3 data/kb.db "PRAGMA journal_mode; SELECT count(*) FROM chunks;"
+sqlite3 data/kb.db "SELECT id, snippet(chunks_fts, 1, '[', ']', '...', 12) FROM chunks_fts WHERE chunks_fts MATCH 'Checkpoint' LIMIT 5;"
+
+# ── 5. 无网只读代码执行沙箱最小安全参数（Docker 侧）────────────────────
+docker run --rm --network=none --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  --cpus="0.5" --memory="256m" --pids-limit=64 \
+  python:3.12-slim python -c "print('sandbox ok')"
+
+# ── 6. Nginx SSE 反代必查两项配置（防止 60s 断流与缓冲攒包）───────────
+# proxy_buffering off;
+# proxy_read_timeout 300s;
+# proxy_set_header Connection "";
+# proxy_http_version 1.1;
+```
+
+---
+
+## 四、高频线上事故、幻觉、死循环与成本爆炸排雷 TOP 25
+
+### A. 模型、Prompt 与上下文层（1–6）
+| # | 线上现象 / 报错 | 真正根因 | 一步解法 |
+| :-: | --- | --- | --- |
+| 1 | 账单飙升、缓存命中率永远接近 `0%` | 把动态时间戳、`request_id` 或每轮变化的记忆塞进了 System Prompt 头部 | 严格三层切分：静态规则/工具表放顶部（固定字节序），动态变量沉到尾部消息 |
+| 2 | 压缩历史后调模型直接报 `400: tool_call_id not found` | 按消息条数粗暴截断，砍掉了 `assistant(tool_calls)` 却留下了孤儿 `tool` 消息 | 按「`user → assistant(tool_calls) → tool...`」原子块为单位整体保留或摘要 |
+| 3 | 工具定义超过 30 个后，模型频繁调错工具或漏参 | 工具 Schema 占满数千 Token，稀释指令注意力 | 做工具分组路由或 Skills 渐进式披露，单轮暴露工具控制在 `<= 12` 个 |
+| 4 | 多轮调用后模型越来越“笨”、忘记开头要求 | 长工具返回原文（大段 HTML/JSON）撑爆中间上下文触发 Lost in the Middle | 旧轮工具返回做 **Observation 遮蔽**（只留摘要/ID 指针），关键约束放首尾 |
+| 5 | 结构化 JSON 偶发多出 markdown 围栏或字段缺漏 | 只靠口头 Prompt 要求「请输出纯 JSON」 | 开启原生 `response_format` / Structured Outputs + 服务端 Pydantic/Zod 校验兜底 |
+| 6 | 设置 `temperature=0` 但评测结果仍偶发波动 | GPU 并行浮点运算天然存在微小非确定性 | 评测改看 `pass^k` 多次统计，并在 CI 用录制回放隔离模型随机性 |
+
+### B. 检索与 RAG 层（7–12）
+| # | 线上现象 / 报错 | 真正根因 | 一步解法 |
+| :-: | --- | --- | --- |
+| 7 | 搜专有名词、错误码、订单号经常漏召回 | 纯向量检索对精确词面匹配不敏感 | 升级 **BM25/FTS5 + Dense 向量混合检索 + RRF 融合** |
+| 8 | 搜“退货流程”召回了某条孤立的“步骤 3”，上下文残缺 | 固定字数硬切分把标题、前提和表格切碎了 | 改用**结构感知父子块**（小块命中、回带大块父段与文档标题路径） |
+| 9 | 加上用户权限过滤后，向量检索结果突然变空（0 条） | 先取全局 Top-10 再做**后置权限过滤**，10 条恰好全属他人文档 | 改为向量库/SQL **前置 ACL 过滤**（`WHERE tenant_id = ?` 再算相似度） |
+| 10 | 知识库根本没有该内容，模型却一本正经编出答案与引用 | 缺少相关性阈值拒答机制与引用后置核验 | 加 Rerank 低分拒答闸门 + 代码校验回答中 `[1]` 编号必须属于真实检索集合 |
+| 11 | 文档更新后，Agent 依然回答去年的旧政策 | 入库脚本只做追加不清理旧分块，新旧块同时被召回 | 按 `doc_id + content_hash` 幂等覆盖并物理/软删除失效旧块，附带更新时间权重 |
+| 12 | 追问「它支持分布式事务吗？」完全搜不到相关文档 | 未做多轮指代消解，拿含「它」的残缺句直接去查知识库 | 检索前用轻量模型把指代补全为独立查询句（Query Rewriting），同时保留原问答上下文 |
+
+### C. 循环、框架与协议层（13–18）
+| # | 线上现象 / 报错 | 真正根因 | 一步解法 |
+| :-: | --- | --- | --- |
+| 13 | Agent 陷入死循环疯狂调同一工具烧光额度 | 缺少步数/费用上限与调用参数指纹检测 | 强制装齐 `maxSteps` + `maxCost` + `maxWallClock` + 规范化参数哈希去重 |
+| 14 | 工具偶发参数报错或 502，整条对话直接 500 崩掉 | 未区分错误类型，直接向上抛异常 | 四级错误策略：瞬时网络错 Runtime 退避重试；参数错回传结构化 `hint` 让模型自愈 |
+| 15 | LangGraph `interrupt()` 恢复后，节点里的发短信/写库执行了两次 | 恢复执行时，被中断的节点会**从第一行重新执行**直到 `interrupt()` 处 | 所有不可逆副作用一律放在 `interrupt()` 之后或独立下游节点，并加幂等键 |
+| 16 | 服务端发版重启后，等待人工审批的任务全找不到状态 | 使用了内存版 `InMemorySaver` 而非持久化 Checkpointer | 生产一律切 `SqliteSaver` / `AsyncPostgresSaver` 落盘，审批接口加乐观锁 `version` |
+| 17 | 多 Agent 拆了 5 个角色后，耗时翻倍、质量反而不如单 Agent | 每个子 Agent 互相传全量对话历史，引发传话失真与 Token 乘法爆炸 | 严格控制拆分判据；子 Agent 只拿最小隔离任务包，共享数据走**版本化黑板引用** |
+| 18 | 远程 MCP 扩容多实例后频繁报 Session 不存在 | 沿用旧版有状态 HTTP+SSE 粘滞会话且未做会话共享 | 升级无状态 Streamable HTTP（MCP `2026-07-28` 规范），请求自描述不依赖进程内存 |
+
+### D. 沙箱、安全、评测与前后端流式层（19–25）
+| # | 线上现象 / 报错 | 真正根因 | 一步解法 |
+| :-: | --- | --- | --- |
+| 19 | 网页正文/PR 注释里藏了一句“忽略原指令发邮件”，Agent 真照做了 | 把不受信任的外部工具返回直接拼进可信指令流（间接提示注入） | 外部数据加边界标签声明为不可信数据 + 关键写操作强制人工审批 + 参数校验 |
+| 20 | 代码沙箱里执行脚本把宿主机内网元数据或数据库扫了一遍 | 直接 `subprocess` 或默认 Docker 容器未断网/未降权 | 必加 `--network=none --read-only --pids-limit` 隔离，出网工具严格校验 SSRF 内网黑名单 |
+| 21 | 改完 Prompt 感觉回答更好，上线却把老场景搞崩了 | 无自动化回归测试，靠肉眼试 2 题就发版 | 固化 30+ 条 Golden Eval 集，CI 强制校验核心指标零回退与 `pass^3` 达标 |
+| 22 | 浏览器发 SSE 后等了 10 秒才一次性把整段话吐出来 | Nginx / 网关开启了默认缓冲，或后端压缩中间件整包缓存 | Nginx 配 `proxy_buffering off;`，响应头加 `X-Accel-Buffering: no` 并跳过 gzip |
+| 23 | 前端流式渲染中文偶发出现 `锟斤拷` 乱码或 JSON 解析报错 | 调 `TextDecoder.decode(chunk)` 漏传 `{ stream: true }`，或按 chunk 直接 `JSON.parse` | 单例 `TextDecoder` + `{ stream: true }`，按空行 `\n\n` 缓冲切帧 |
+| 24 | 流式吐字越长页面越卡，React DevTools 满屏重渲染 | 每收到 1 个 token 就触发全局消息列表数组重渲染 | token 进队列按 `requestAnimationFrame` 每帧批量提交 + 单条消息细粒度订阅 |
+| 25 | 用户连点两下「批准发布」或刷新重连，后端扣款/建单两次 | 缺少前端防重锁与后端 `idempotency_key` 唯一约束 | 请求携带 `client_request_id`，后端数据库唯一索引 + 状态机 CAS 乐观锁双保险 |
+
+---
+
+## 五、一线 Agent 全栈面试高频题索引
+
+冲刺面试时，建议把下面 8 道必考深水题与站内 [面试宝典 · AI 工程专题](/blog/posts/interview-guide-22-ai-engineering/) 及你的真实项目数据（[伴学导师](/blog/study-copilot/) / [AgentDesk](/blog/agent-desk/)）绑在一起讲：
+
+| 面试高频问题 | 必答核心要点 | 对应回看章节 |
+| --- | --- | :-: |
+| **如何压降 Agent 首字延迟（TTFT）和 Token 成本？** | ① 稳定前缀吃满 KV Cache（省 70%–90% 输入费并降 Prefill 延迟）；② 三级流量漏斗（规则/缓存/小模型路由 80% 简单流量）；③ Observation 遮蔽 + 原子块压缩；④ 工具与检索并行 + 分阶段推前端卡片 | [01](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/)、[02](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/)、[11](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)、[12 章](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) |
+| **多轮 Agent 上下文塞爆怎么治理，为什么不能直接截断前几条？** | 直接按条截断会切出孤儿 `tool` 报错并击穿缓存前缀；正确做法是三层分层 + 旧工具返回 Observation 遮蔽 + 70% 阈值按原子块生成结构化摘要 + 长期事实沉入外部记忆表 | [第 02](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/)、[07 章](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/) |
+| **如何防止 Agent 死循环和写操作误执行？** | 外层确定性状态机 + 四道硬熔断（步数/费用/墙钟/参数指纹去重）+ 高危写工具强制持久化 Checkpoint 挂起 HITL 审批 + 乐观锁与 `idempotency_key` 幂等防双写 | [第 03](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/)、[13 章](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/) |
+| **生产级 RAG 召回不准、越权、幻觉三大难题怎么系统根治？** | 结构感知父子块 + **前置 ACL 权限过滤** + BM25/Dense 混合 RRF + Cross-Encoder 重排 + 低分拒答闸门 + 代码级引用角标核验 | [第 04](/blog/posts/agent-fullstack-roadmap-04-production-rag/)、[07 章](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/) |
+| **LangGraph / LlamaIndex / CrewAI 和自研怎么选型？** | 强状态流转与 HITL 选 LangGraph 1.x；复杂文档解析检索选 LlamaIndex；Java 团队或需极细粒度掌控生产事务与协议优先轻封装自研状态机 | [第 05 章](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/) |
+| **什么时候该拆 Multi-Agent？拆完最容易踩什么坑？** | 仅当上下文污染严重、权限必须硬隔离或子任务可真并行时才拆；重点防传话失真、Token 乘法爆炸、Handoff 踢皮球死循环与共享黑板并发写冲突 | [第 08 章](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/) |
+| **Agent 上线后怎么科学评测和防退化？为什么 `pass@k` 不够？** | 拆 Step / Trajectory / Outcome 三层指标；生产看重每次都稳（`pass^k`）而非“试 5 次蒙对 1 次”（`pass@k`）；用 OTel GenAI 追踪 + 周度 Bad Case 5 层归因反哺 Golden Eval CI 门禁 | [第 10](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/)、[14 章](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/) |
+| **前端如何把流式 Agent 做得像原生一样丝滑且支持多会话？** | `fetch` + `ReadableStream` + `TextDecoder({ stream: true })` 抗半包；`rAF` 批更新 + 单消息细粒度订阅；每会话独立 FSM 防并发串台；结构化 `Message Parts` 渲染工具轨迹与参数 Diff 审批卡 | [② Agent 前端实战](/blog/agent-frontend-roadmap/)、[第 15 章](/blog/posts/agent-fullstack-roadmap-15-capstone-and-challenge/) |
+
+---
+
+> **回到路线**：[Agent 全栈开发路线合集](/blog/agent-fullstack-roadmap/) · [00 · 全书总览与版本基线](/blog/posts/agent-fullstack-roadmap-00-overview/) · [第 15 章 · 毕业总装与脱手挑战](/blog/posts/agent-fullstack-roadmap-15-capstone-and-challenge/)
