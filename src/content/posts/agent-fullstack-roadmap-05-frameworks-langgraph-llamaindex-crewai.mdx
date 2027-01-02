@@ -261,6 +261,11 @@ CrewAI 通过 `Agent(role, goal, backstory)` + `Task(description, expected_outpu
 - [ ] 在本地跑通上面的 LangGraph 示例，亲眼验证进程在 `interrupt()` 挂起后，传入 `Command(resume=...)` 能从 Checkpoint 恢复并带入修改后的参数继续执行。
 - [ ] 能画出「Java/Node 主站 BFF + Python Agent Sidecar」的调用与权限边界图，说清为什么业务写操作必须回到主站事务执行。
 
+### 合书巩固与改造题
+
+1. **改造 LangGraph 节点满足幂等恢复**：给本章 LangGraph 审批节点增加「驳回并附理由（`decision = "reject", reason = "..."`）」分支，确保人工驳回时流程能平滑回流到规划节点重新生成方案，且前面已执行的只读查询节点不重复触发。
+2. **多语言选型辩护（合书口述）**：团队主站是 Spring Boot，现在要做一个带人工审批与长期记忆的客服 Agent，老板问「为什么不把全套框架直接全换 Python，或者全在 Java 里硬搓？」。请从「生态迭代速度、事务一致性、租户权限边界、运维复杂度」四个维度给出清晰架构裁决。
+
 ---
 
 > **路线导航**：[← 上一章：04 · 生产级 RAG 与知识检索工程](/blog/posts/agent-fullstack-roadmap-04-production-rag/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：06 · 工具协议生态：远程 MCP、Agent Skills 与 A2A 跨体协作 →](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/)

@@ -225,6 +225,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number, tag: string): Promise<T
 - [ ] 在本地用 `Promise.allSettled` 模拟 3 个并发子 Agent，刻意让其中 1 个超时报错，验证协调器记录降级信息且其余 2 路事实正常写入黑板完成交付。
 - [ ] 给你的 Critic 审查闭环加上 `maxRevisions = 2` 和全局 `globalTokenBudget` 熔断测试，验证绝不会陷入无限返工。
 
+### 合书巩固与改造题
+
+1. **给协调器黑板增加「乐观锁冲突（409）」重试机制**：在共享黑板 `writeArtifact(key, expectedVersion, payload)` 里模拟两个子 Agent 同时基于 `v1` 写入，验证仅第一个成功升级为 `v2`，第二个捕获版本冲突后合并最新事实再写入，不覆盖前者成果。
+2. **多 Agent 拆分辩护（合书口述）**：同事提出做一个 5 角色自由群聊（产品经理 + 架构师 + 前端 + 后端 + 测试）来生成周报。用本章 4 条硬判据指出这套设计会立刻遭遇哪 3 个线上灾难，并给出更优的简化拓扑。
+
 ---
 
 > **路线导航**：[← 上一章：07 · 长期记忆引擎与 Agentic/GraphRAG](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：09 · 代码执行沙箱、Browser/Computer Use 与高危工具隔离 →](/blog/posts/agent-fullstack-roadmap-11-code-sandbox-and-computer-use/)

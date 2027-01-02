@@ -234,6 +234,11 @@ function estimateTokens(text: string): number {
 - [ ] 给你的工具执行层加上「超大返回截断 + 落盘句柄」逻辑，并在测试中确认单条 tool 返回不会超过预算上限。
 - [ ] 在裁剪历史消息时写一条单元测试，确保绝不会出现「保留了 `role: tool` 却删掉了配对的 `assistant(tool_calls)`」导致的 400 协议错误。
 
+### 合书巩固与改造题
+
+1. **给 `ContextBudgetManager` 增加「原子块守卫」单元测试**：构造包含 3 组 `assistant(tool_calls)` + `role: tool` 的长历史消息，刻意把预算收紧到刚好卡在某组中间，验证裁剪器要么整组保留、要么整组摘要替换，绝不留下任何孤儿 `tool` 消息。
+2. **动态工具排序稳定性改造**：写一个 `canonicalizeTools(tools)` 函数，对动态加载的工具数组按 `name` 稳定排序并剥离易变描述字段，确保相同工具集每次生成的 JSON 字节前缀哈希 `100%` 一致。
+
 ---
 
 > **路线导航**：[← 上一章：01 · 大语言模型工程原理](/blog/posts/agent-fullstack-roadmap-01-llm-fundamentals/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：03 · Loop Engineering 与状态机恢复 →](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/)

@@ -160,6 +160,25 @@ export type AgentFeedbackTelemetry = {
   explicitThumb?: "UP" | "DOWN";
   failureTag?: "RETRIEVAL_MISS" | "TOOL_ERROR" | "HALLUCINATION" | "SLOW" | "UX_CONFUSING";
 };
+
+export function triageWeeklyTelemetry(rows: AgentFeedbackTelemetry[]) {
+  const total = Math.max(1, rows.length);
+  const byTag: Record<string, number> = {};
+  let accepted = 0;
+  let totalCost = 0;
+  for (const r of rows) {
+    totalCost += r.totalCostCny;
+    if (r.outcome === "ACCEPTED" || r.outcome === "EDITED_AND_ACCEPTED") accepted++;
+    if (r.failureTag) byTag[r.failureTag] = (byTag[r.failureTag] ?? 0) + 1;
+  }
+  const topBottlenecks = Object.entries(byTag).sort((a, b) => b[1] - a[1]);
+  return {
+    sampleSize: rows.length,
+    effectiveResolutionRate: Number((accepted / total).toFixed(4)),
+    avgCostPerResolvedCny: Number((totalCost / Math.max(1, accepted)).toFixed(4)),
+    topBottlenecks,
+  };
+}
 ```
 
 ---
@@ -189,6 +208,11 @@ export type AgentFeedbackTelemetry = {
 - [ ] 选一个你正在做或计划做的 AI 功能，完成一遍「四维优先级诊断表」与「单次任务 Unit Economics 算账」。
 - [ ] 在你自己的 Agent 项目中埋入至少 3 个业务级隐性指标（如采纳率、修改比例、中途放弃/转人工率），而不是只看 HTTP 200 状态码。
 - [ ] 把最近遇到的 5 条线上/本地 Bad Case 按 `检索 / 工具 / 上下文与循环 / Prompt 与模型 / 产品交互` 5 层归因，并转化为 5 条自动化回归测试用例。
+
+### 合书巩固与改造题
+
+1. **用 `evaluateAgentRoi` 与 `triageWeeklyTelemetry` 写一页真实立项评审单**：为你所在团队构想 1 个 AI 场景，分别填入「Level 1 固定管线」「Level 2 Copilot 草案确认」「Level 3 自主 Agent」三档估算参数，算出各自回本周期（`paybackDays`）并给出最终克制选型理由。
+2. **面试 3 分钟脱稿演练**：合上本文，掐表 3 分钟按「业务目标与克制立项 → 2 个硬核踩坑深水区 → 跨端协同体验 → 量化指标与数据飞轮」口述你做过的一个 Agent 项目（或伴学 / AgentDesk 项目），录音回听是否删掉了空泛概念、全用真实数字与工程取舍说话。
 
 ---
 

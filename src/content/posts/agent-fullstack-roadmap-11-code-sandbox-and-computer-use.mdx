@@ -240,6 +240,11 @@ CREATE TABLE async_agent_events (
 - [ ] 能画清 Coding Agent「导航 → worktree 隔离 → 局部补丁 → 测试自修复」四步闭环，并解释为何禁止整文件重写与修改既有断言。
 - [ ] 能讲清超过 60 秒的异步长任务 Agent 为何不能死绑单条 SSE，并设计出带租约心跳与 `after_seq` 断线补帧的状态表。
 
+### 合书巩固与改造题
+
+1. **给 Coding Agent 补丁校验器增加「断言防篡改守卫」**：在应用模型生成的 Unified Diff 前，写一段路径与行级校验逻辑：拦截任何修改 `tests/` 既有断言或触碰 `.env` / 密钥文件的补丁，并返回结构化拒绝原因迫使模型真正修复业务代码。
+2. **设计长任务 Worker 崩溃接管逻辑**：当执行分钟级巡检任务的 Worker 进程意外 OOM 退出时，说明基于 `lease_expires_at` 租约与幂等步骤表如何让备用 Worker 接管而**不重复执行已完成步骤**。
+
 ---
 
 > **路线导航**：[← 上一章：08 · 多 Agent 系统架构设计](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：10 · Agent 工程评测、Trajectory 评估与全链路可观测性 →](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/)

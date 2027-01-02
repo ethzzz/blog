@@ -238,11 +238,25 @@ export async function benchmarkStreamCall(opts: {
 
 ---
 
-## 7. 本章验收清单
+## 7. 必做「反例踩坑实验」
+
+1. **实验 A · 亲手打穿 Prompt Caching 前缀缓存**：
+   - 在上面 `benchmarkStreamCall` 的 `messages[0].content`（System Prompt 开头）拼入一段 2,000 字规则并连续调用 2 次，记录第 2 次的 `cachedPromptTokens` 与 `ttftMs`；随后故意在 System Prompt 第一行加上 `当前时间：${new Date().toISOString()}` 再跑 2 次——立刻观察到 `cachedPromptTokens` 直接跌回 `0`、TTFT 回弹至首次水平。把时间戳挪到最后一条 `user` 消息尾部即可恢复命中。
+2. **实验 B · 复现 `HTTP 200` 下的静默输出截断**：
+   - 把请求体里的 `max_tokens` 故意压低到 `16`，要求模型输出一份 5 字段 JSON 报告，观察响应码依然是 `200 OK` 但 JSON 半途腰斩且 `finish_reason === "length"`；在解析层显式拦截 `finish_reason !== "stop"` 并给出明确告警。
+
+---
+
+## 8. 本章验收清单
 
 - [ ] 能用 3 句话讲清楚 Prefill 与 Decode 的硬件瓶颈差异，以及它们各自对应 TTFT 和 TPOT。
 - [ ] 能说出至少 3 个导致 Prompt Caching 命中率归零的代码写法，并在本地跑通两次连续请求观察 `cached_tokens` 增长。
 - [ ] 能区分「受限解码保证语法合法」与「事实忠实度校验」，并给自己的业务 Schema 留好拒答枚举出口。
+
+### 合书巩固与改造题
+
+1. **改造 `benchmarkStreamCall` 增加 P50/P95 与缓存省费核算**：连跑 5 次同前缀请求，分别输出首轮（冷启动）与后 4 轮（热缓存）的 `TTFT` 降幅百分比以及实际节省的 `CNY` 金额。**自检**：后 4 轮缓存命中率应稳定高于 `70%`，且费用折算明确区分未命中输入与命中输入单价。
+2. **架构推演（合书口述）**：某客服 Agent 平均输入 18K token、输出 450 token，老板抱怨「首字要等 4.5 秒、月账单超支 3 倍」。请从「Prefill / KV Cache / 输出冗长 / 长上下文裁剪」四个维度给出按 ROI 从高到低的整改顺序。
 
 ---
 

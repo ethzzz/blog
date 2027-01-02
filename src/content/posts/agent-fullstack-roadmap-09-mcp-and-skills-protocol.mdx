@@ -231,6 +231,11 @@ export class McpToolGateway {
 - [ ] 检查你的 MCP Server 或工具网关：是否实现了基于当前用户身份的动态工具过滤，以及写操作字段白名单（剥离模型伪造的 `userId`/`tenantId`）。
 - [ ] 挑一个你项目里最啰嗦的 System Prompt 模块，把它改造成「索引摘要 + 按需 `load_skill` 加载」的两层结构，并测算输入 Token 降幅。
 
+### 合书巩固与改造题
+
+1. **设计 MCP 工具网关的最小权限中间件**：写一个 `authorizeToolCall(userCtx, toolName, args)` 守卫函数，强制剥离 `args` 中的 `tenantId`/`userId` 并覆盖为登录态值；对 `riskLevel === "write"` 工具要求必须携带已落库验证的 `approvalToken`，否则拒绝放行。
+2. **协议选型拆解（合书口述）**：某公司同时有内部 ERP 审批、跨团队数据工具共享和合作伙伴外部客服协同三个需求，请说明分别该用「原生 Function Calling」「远程 Streamable HTTP MCP」「Agent Skills」还是「A2A 协议」，并解释为什么不能混用。
+
 ---
 
 > **路线导航**：[← 上一章：05 · 主流 Agent 与 LLM 框架实战](/blog/posts/agent-fullstack-roadmap-05-frameworks-langgraph-llamaindex-crewai/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：07 · 长期记忆引擎、个性化与 Agentic RAG / GraphRAG 演进 →](/blog/posts/agent-fullstack-roadmap-13-memory-personalization-and-graph-rag/)

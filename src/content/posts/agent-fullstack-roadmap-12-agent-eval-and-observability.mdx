@@ -209,6 +209,11 @@ Trace: trace_id=9f3a... (由前端/BFF 生成，经 traceparent 全程透传)
 - [ ] 在单次 Agent Run 里把 `retrieval`、`llm.step`、`tool.execute` 按父子 Span 记录耗时、Token、缓存命中与成本，确认能在一个视图里定位最慢瓶颈。
 - [ ] 针对同一份 20 条评测集连续跑 3 轮，分别算出 `pass@3` 与 `pass^3`，找出最不稳定的那条用例并排查根因。
 
+### 合书巩固与改造题
+
+1. **把 CI 确定性回放单测接进你的仓库**：录制 3 条核心 Agent 场景（正常查数、工具报错自愈、越权拒答）的模型与工具回放夹具（Record-and-Replay），要求 CI 在 0 元 API 费用、`< 3` 秒内完成轨迹断言回归。
+2. **解释 `pass@k` 与 `pass^k` 的线上落差（合书口述）**：某代码/审批 Agent 的 `pass@3` 高达 92%，为什么产品经理上线试跑一周却说「极其不稳定、根本不敢放全量」？请用单次成功率 `p = 0.6` 分别算出 `pass@3` 与 `pass^3` 来说明。
+
 ---
 
 > **路线导航**：[← 上一章：09 · 代码执行沙箱与 Browser/Computer Use](/blog/posts/agent-fullstack-roadmap-11-code-sandbox-and-computer-use/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：11 · Agent 安全攻防红蓝对抗、纵深护栏与多模型路由/微调降本 →](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)

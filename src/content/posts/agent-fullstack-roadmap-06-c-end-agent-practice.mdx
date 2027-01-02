@@ -192,6 +192,11 @@ async function searchRecommendPipeline(userQuery: string, userProfile: UserProfi
 - [ ] 检查你的流式接口是否实现了「首帧状态提示 + 卡片结构化数据不靠模型口述 + 断流/取消清理」。
 - [ ] 能用数据说明：为什么衡量 C 端 Agent 商业效率要看「单次有效解决成本」，而不是盲目压低「单次模型调用费」。
 
+### 合书巩固与改造题
+
+1. **设计「情绪升级自动转人工」熔断规则**：针对 C 端智能客服，写出 3 条无需调用大模型即可在 `< 10ms` 内触发直转人工队列的确定性规则（如连续负面情绪/投诉关键词、资金受损金额阈值、同会话连续 2 轮重复追问未解决），并说明转接后如何把结构化摘要传给人工客服。
+2. **并行首屏提速改造**：将某生成式搜索接口的「意图分类 → 商品召回 → 口碑 RAG → 汇总输出」4 步串行链路重构为并行扇出 + 分段推卡，写出事件到达时间轴并估算首张商品卡提前露出的毫秒数。
+
 ---
 
 > **路线导航**：[← 上一章：11 · Agent 安全攻防红蓝对抗与多模型降本](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：13 · B 端企业级 AI Agent 架构与系统集成 →](/blog/posts/agent-fullstack-roadmap-07-b-end-enterprise-agent/)

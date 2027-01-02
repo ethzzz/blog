@@ -260,6 +260,11 @@ export async function runAgentLoop(params: {
 - [ ] 在你的 Agent Runtime 里实测触达 `maxSteps` 最后一步：确认系统关闭工具并优雅产出阶段总结，而不是直接 500 报错。
 - [ ] 模拟对同一挂起审批单并发发起两次 `POST /approve` 请求：确认乐观锁 + 幂等键拦截了第二次请求，下游写操作严格只执行 1 次。
 
+### 合书巩固与改造题
+
+1. **扩展重复调用指纹器（抗参数轻微抖动）**：在 Loop Runtime 的指纹检测里，很多模型陷入死循环时会换个等价参数顺序或多余空格（如 `{"a":1,"b":2}` 与 `{"b": 2, "a": 1}`）。实现规范化键排序哈希（Canonical JSON），使连续 2 次语义等价调用立刻被识别为死循环并注入纠偏提示。
+2. **设计「审批超时自动取消」状态迁移**：给挂起超过 24 小时的 `waiting_approval` 任务设计状态迁移与补偿策略（如定时扫表标 `expired` + 发送通知 + 释放外部锁），确保人工未审批时系统既不泄漏线程也不留僵尸单据。
+
 ---
 
 > **路线导航**：[← 上一章：02 · Prompt 与 Context Engineering](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：04 · 生产级 RAG 与知识检索工程 →](/blog/posts/agent-fullstack-roadmap-04-production-rag/)

@@ -184,6 +184,75 @@ LIMIT 30;
 | **生成层（忠实度）** | `Faithfulness`（回答里的每个断言是否都有召回片段支撑） | 防幻觉指标 | Prompt 缺拒答出口、Temperature 偏高、上下文混入无关碎片 |
 | **生成层（相关性与引用）** | `Answer Relevancy` + `Citation Accuracy` | 是否正面回答且 `[1]` 指向正确原文 | 片段拼接格式混乱、父块上下文不足 |
 
+### 可运行代码骨架：ACL 前置过滤 + RRF 混合融合 + `Recall@K` / `MRR` 离线评测
+
+保存为 `rag-rrf-eval.ts` 并执行 `npx tsx rag-rrf-eval.ts`（零外部依赖），亲手对比纯向量检索与混合 RRF 在专有名词与权限隔离下的得分差异：
+
+```ts
+// rag-rrf-eval.ts：最小可运行多租户 ACL 前置过滤 + RRF 融合 + Recall@K / MRR 评测
+type Chunk = {
+  id: string;
+  tenantId: string;
+  aclRoles: string[];
+  text: string;
+  denseRank?: number; // 模拟向量通道名次（1-based）
+  bm25Rank?: number;  // 模拟词项通道名次（1-based）
+};
+
+export function hybridRrfSearch(
+  corpus: Chunk[],
+  user: { tenantId: string; roles: string[] },
+  topK = 5,
+  k = 60,
+) {
+  // 1. 严格前置 ACL 过滤（先拦租户与角色，绝不查完 TopK 再过滤）
+  const allowed = corpus.filter(
+    (c) => c.tenantId === user.tenantId && c.aclRoles.some((r) => user.roles.includes(r)),
+  );
+  // 2. RRF 倒数排名融合：兼顾语义泛化与精确错误码/专有名词
+  return allowed
+    .map((c) => {
+      const score =
+        (c.denseRank ? 1 / (k + c.denseRank) : 0) +
+        (c.bm25Rank ? 1 / (k + c.bm25Rank) : 0);
+      return { id: c.id, score: Number(score.toFixed(6)), text: c.text };
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, topK);
+}
+
+export function evaluateRetrieval(
+  cases: Array<{ goldIds: string[]; predictedIds: string[] }>,
+  k = 5,
+) {
+  let hit = 0;
+  let mrrSum = 0;
+  for (const c of cases) {
+    const top = c.predictedIds.slice(0, k);
+    const firstIdx = top.findIndex((id) => c.goldIds.includes(id));
+    if (firstIdx >= 0) {
+      hit += 1;
+      mrrSum += 1 / (firstIdx + 1);
+    }
+  }
+  return {
+    recallAtK: Number((hit / cases.length).toFixed(4)),
+    mrr: Number((mrrSum / cases.length).toFixed(4)),
+  };
+}
+
+// 演示：专有名词 ERR_SYNC_4091 在纯向量掉到第 9 名，但在 BM25 排第 1 名
+const sampleCorpus: Chunk[] = [
+  { id: "doc-secret", tenantId: "tenant-b", aclRoles: ["hr"], text: "tenant-b 私有配置", denseRank: 1, bm25Rank: 1 },
+  { id: "doc-noise", tenantId: "tenant-a", aclRoles: ["dev"], text: "通用同步背景介绍", denseRank: 1, bm25Rank: 12 },
+  { id: "doc-gold", tenantId: "tenant-a", aclRoles: ["dev"], text: "ERR_SYNC_4091 乐观锁冲突排查", denseRank: 9, bm25Rank: 1 },
+];
+const hits = hybridRrfSearch(sampleCorpus, { tenantId: "tenant-a", roles: ["dev"] }, 2);
+console.log("ACL+RRF 召回:", hits.map((h) => `${h.id}(${h.score})`));
+console.log("评测结果:", evaluateRetrieval([{ goldIds: ["doc-gold"], predictedIds: hits.map((h) => h.id) }], 2));
+```
+
 ---
 
 ## 7. 必做「反例踩坑实验」
@@ -200,6 +269,11 @@ LIMIT 30;
 - [ ] 准备 20 条真实业务问题（含专有名词、多轮指代、无答案拒答题），对比「纯向量」与「BM25 + 向量 + RRF + Rerank」的 `Recall@5` 与 `MRR`。
 - [ ] 用两组不同部门权限账号查同一关键词，验证前置权限过滤既不泄露跨部门文档，也不会因为后置过滤导致召回条数跌空。
 - [ ] 当最高重排分数低于设定阈值时，验证系统触发明确拒答而不是凭空编造。
+
+### 合书巩固与改造题
+
+1. **给 `hybridRrfSearch` 补上「同文档去重上限（Per-Doc Cap）」与「低置信度拒答」**：当某篇超长文档有 4 个切片都排进前 5 时，限制单文档最多占 2 个席位，并在最高得分低于阈值时直接返回 `grounded: false`。**自检**：验证结果集覆盖更多独立文档且库外问题 0 误答。
+2. **故障定位推演（合书口述）**：线上用户投诉「明明知识库里有新报销制度，Agent 却还是按去年旧标准回答」。请按「入库增量/墓碑清理 → 检索召回 → 重排与时间加权 → 生成引用」四层给出 5 分钟排查顺序。
 
 ---
 

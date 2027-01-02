@@ -223,6 +223,11 @@ export function filterVerifiedFindings(
 - [ ] 画出一份「法务合同审查」或「财务报销稽核」的架构图，明确标出哪一步由确定性规则执行、哪一步由 LLM 执行、哪一步挂起等人工审批。
 - [ ] 设计一张不可篡改的 `agent_audit_logs` 表，能仅凭一个 `trace_id` 完整还原「谁在何时用了哪版 Prompt、查了哪几份文档、谁批了哪笔写操作」。
 
+### 合书巩固与改造题
+
+1. **改造工具鉴权层防止参数越权**：审查一个 `query_department_expense(deptId, month)` 工具，重构其 Schema 与服务端执行器，确保 `deptId` 默认由当前登录态的 RBAC 上下文注入；若允许跨部门查询，必须经服务端显式白名单校验并落审计日志。
+2. **设计「异步飞书/钉钉审批回调」防重放链路**：当财务报销稽核 Agent 挂起并向飞书发送审批卡片后，写出 Webhook 回调验签、基于 `approval_id` 幂等表防重放以及 Checkpoint 恢复续跑的完整时序。
+
 ---
 
 > **路线导航**：[← 上一章：12 · C 端 AI Agent 研发实战](/blog/posts/agent-fullstack-roadmap-06-c-end-agent-practice/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：14 · AI Agent 产品 Sense、ROI 评估与数据驱动迭代闭环 →](/blog/posts/agent-fullstack-roadmap-08-product-sense-and-iteration/)

@@ -174,6 +174,11 @@ export function scoreMemory(params: {
 - [ ] 用冲突合并测试用例验证：连续输入「我常驻北京」和「我上个月调岗到上海了」后，活跃记忆只保留「上海」，且旧记录「北京」被标记 `superseded_at` 而不是丢失或同时并存。
 - [ ] 检查你的长期记忆查询 SQL：确认强制带上了 `tenant_id`、`scope_id` 与 `superseded_at IS NULL` 三个条件。
 
+### 合书巩固与改造题
+
+1. **给记忆引擎增加时间衰减权重函数**：写一个 `scoreMemory(similarity, ageDays, importance)` 排序函数（如引入半衰期 `halfLifeDays = 30` 的指数衰减），验证「3 天前刚确认的新技术栈偏好」能稳稳压过「180 天前相似但已过时的旧习惯」。
+2. **GraphRAG 成本防坑辩护（合书口述）**：团队有 5,000 篇高频每天更新的技术文档，有人提议全量跑 Microsoft GraphRAG 社区摘要。请从建图 Token 成本、增量更新复杂度和查询类型分布三个角度，说明何时该退回「混合 RAG + 轻量实体关系表」。
+
 ---
 
 > **路线导航**：[← 上一章：06 · 工具协议生态：远程 MCP、Agent Skills 与 A2A](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/) · [返回路线合集](/blog/agent-fullstack-roadmap/) · [下一章：08 · 多 Agent 系统架构设计：Supervisor、Handoff、黑板模式与防通信爆炸 →](/blog/posts/agent-fullstack-roadmap-10-multi-agent-architecture/)
