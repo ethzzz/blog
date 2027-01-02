@@ -1,11 +1,18 @@
 ---
 title: '12 · 安全与合规'
 published: 2026-10-12T21:00:00+08:00
+updated: 2027-01-02
 description: 'AI 应用安全与合规：提示词注入攻击与防护、内容审核接入、隐私脱敏策略、API 密钥管理。AI 功能上线前必须过的一道闸。'
 tags: [AI应用, 安全, 合规, 提示词注入]
 category: AI应用开发学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第三阶：上线治理（4/4）**
+> - **先修要求**：已完成 [11 · 网关与基础设施](/blog/posts/ai-app-roadmap-11-gateway-and-infra/)。
+> - **预计学时**：1.5 小时。
+> - **本章目标**：① 掌握提示词注入分层防御；② 落地出站脱敏与密钥泄露清查预案；③ 做好进入第四阶团队知识库完整交付前的安全收口。
+> - **进阶预告**：企业级 OWASP 红蓝对抗、间接提示注入、防 302 绕过 SSRF 与模型级联降本，见 [③ 第 11 章 · Agent 安全攻防与降本](/blog/posts/agent-fullstack-roadmap-14-agent-security-and-model-ops/)。
 
 > [!NOTE]
 > 这是走完基本功、进阶能力与产品化之后的收尾篇（最后一篇是毕业项目），也是我建议你在上线任何 AI 功能之前重读的一篇。AI 功能的攻击面比传统功能大得多：用户可以操纵模型的输入（提示词注入）、模型可能吐出不该吐的内容、你的数据可能被第三方平台留存、你的 Key 可能已经躺在 git 历史里。四个问题，四套对策。
@@ -222,6 +229,6 @@ console.log("Diff 扫描命中行:", scanDiffForSecrets(fakeDiff));
 ---
 
 > [!TIP]
-> 把本篇的权限、限流与日志检查用到项目里。 [后端 03 · 评测基线、配额限流、可观测与生产发布回滚](/blog/posts/ai-app-workshop-be-03-eval-quota-deploy/) · [毕业验收](/blog/posts/ai-app-roadmap-13-project-ai-app/)
+> 把本篇的权限、限流与日志检查用到项目里：[实战 00 · 团队知识库工作坊总览 →](/blog/posts/ai-app-workshop-00-overview/) · [后端 03 · 评测基线与发布回滚](/blog/posts/ai-app-workshop-be-03-eval-quota-deploy/) · [毕业验收](/blog/posts/ai-app-roadmap-13-project-ai-app/)
 >
-> 返回 [AI 应用开发路线总览](/blog/posts/ai-app-roadmap-00-overview/) | [合集页](/blog/ai-app-roadmap/)
+> **路线导航**：[← 上一篇：11 · 网关与基础设施](/blog/posts/ai-app-roadmap-11-gateway-and-infra/) · [返回路线合集](/blog/ai-app-roadmap/) · [进入第四阶实战：工作坊总览 →](/blog/posts/ai-app-workshop-00-overview/)

@@ -1,15 +1,18 @@
 ---
 title: "03 · 竞态、取消与断点续写：让一条流只属于一个请求"
 published: 2026-12-14T10:30:00+08:00
+updated: 2027-01-02
 description: "用户在同一个问题上连点了两次「重新生成」。你的代码很朴素：每次点击 abort() 上一个请求，然后开新的。结果是新回复的开头几个字被旧请求的尾巴覆盖了："
 tags: ["AI Agent", "流式链路", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
 ---
 
-> [!TIP]
-> **所属路线**：[AI Agent 前端实战](/blog/agent-frontend-roadmap/) · 阶段 1（流式链路）· 预计 45 分钟
-> 想边读边记录进度与做本节 4 道随堂测验？可前往 [NoteLab 分栏阅读器](https://haolo.cloud/learn/languages/agent-frontend)。
+> **教材学习卡 · 阶段 1：流式链路（3/3）**
+> - **先修要求**：已完成 [02 · 增量渲染：token 到屏幕之间要过几道闸](/blog/posts/agent-frontend-roadmap-02-incremental-rendering/)。
+> - **预计学时**：约 45 分钟。
+> - **本章目标**：① 用 `requestId` 代次守卫消灭连点重生成导致的旧流串写；② 守住 `finally` 清理边界；③ 实现基于 `Last-Event-ID` / `seq` 的安全断点续写。
+> - **随堂自测**：前往 [Haolo Space 交互阅读器](https://haolo.cloud/learn/languages/agent-frontend) 打卡进度与作答 4 道自测题。
 
 ## 一、先看一个会出事的场景
 
@@ -180,7 +183,15 @@ requestId 守卫的成本是每个回调都要带上下文，写起来啰嗦；�
 
 ---
 
+## 过关验收清单
+
+- [ ] 连续快速点击 3 次「重新生成」，前 2 个旧请求的残留 chunk 全部被 `requestId` 拦截丢弃，绝不污染第 3 次输出。
+- [ ] 旧请求的 `finally` 块不会错误清空新请求的 `streaming` 状态。
+- [ ] 模拟网络闪断后带 `seq` 重连续写，文本无重复拼接、无丢字。
+
+---
+
 ## 随堂自测与章节导航
 
-- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 NoteLab 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
+- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 Haolo Space 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
 - 🧭 章节导航：[← 上一篇：02 · 增量渲染：token 到屏幕之间要过几道闸](/blog/posts/agent-frontend-roadmap-02-incremental-rendering/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [下一篇：04 · 消息模型：把一条消息拆成 part，而不是一坨字符串 →](/blog/posts/agent-frontend-roadmap-04-message-parts-model/)

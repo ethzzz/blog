@@ -1,26 +1,79 @@
 ---
-title: '00 · AI 应用开发实战总览：做一个团队知识库助手'
+title: '00 · AI 应用开发实战总览：原理四阶地图与团队知识库助手'
 published: 2026-10-12T09:00:00+08:00
-updated: 2026-11-27
-description: '从空目录开始，在同一个项目里实现多轮流式对话、知识库引用、Agent、MCP、图片与语音、评测和发布。每阶段提供参考源码、联调步骤和验收标准。'
-tags: [AI应用, 项目实战, 学习路线]
+updated: 2027-01-02
+description: 'AI 与 Agent 方向入门第一站总览：把 13 篇核心原理专题与 6 篇团队知识库双系列实战整合为 4 阶顺读地图，附 2026–2027 实测版本基线、两种学习路径与向 ② Agent 前端 / ③ Agent 全栈的平滑进阶指南。'
+tags: [AI应用, 项目实战, 学习路线, 版本基线]
 category: AI应用开发学习路线
 draft: false
 ---
 
-团队成员登录工作台，上传一份发布手册，就能询问「发布前要做什么」，点击引用打开原文。也可以发起多轮对话、用截图或录音补充问题、让助手拟一条待办，再手动确认。维护者能用固定问题评测回答，按请求 ID 排查异常，查看用量和反馈。
+> [!NOTE]
+> **全路线定位（AI 与 Agent 三阶体系 · 第 ① 站）**：
+> 如果你此前只写过传统前后端 CRUD，想用最短路径把「大模型 API、流式对话、RAG 检索、Agent 工具循环、MCP、多模态、评测与安全」全链条亲手跑通一遍，**这里就是你的最佳起点**。
+> 本路线包含 **13 篇循序渐进的原理专题 + 1 个贯穿式前后端双系列实战项目（团队知识库助手，6 篇）+ 1 篇毕业总验收（共 21 篇）**。
 
-整个系列只做这一个项目。第一天启动可打开的网页，后面的阶段继续用同一份代码和数据库。推荐先做一章的实战，遇到概念问题再看章末链接的专题。
+---
 
-## 开工前准备
+## 一、怎么读最顺？按你的基础选两条路径
 
-会写基本 JavaScript、能读 HTTP 请求和 JSON，即可开始。需要 Node.js 24、浏览器和 MySQL 8.4。第 1 章提供 Docker Compose 配置，也可以连接已有的 MySQL 8.0 或 8.4 实例。服务端用 `mysql2` 连接池、参数化 SQL 和 InnoDB 事务保存会话与文档，网页用 HTML 与浏览器模块。 [mysql2 Promise 接口](https://sidorares.github.io/node-mysql2/docs/documentation/promise-wrapper)
+| 你的当前基础 | 推荐阅读顺序 | 本站通关标志 |
+| --- | --- | --- |
+| **零 AI 开发经验（推荐顺读）** | 第一阶（`01–05`）→ 第二阶（`06–07`、`14 MCP`、`08`）→ 第三阶（`09–12`）→ 第四阶（团队知识库 6 篇 + 毕业验收） | 零概念倒挂，先懂协议原理再组装完整项目 |
+| **已有简单 API 经验，想先动手** | 直接进 [实战 00 · 团队知识库工作坊总览](/blog/posts/ai-app-workshop-00-overview/) 边写后端/前端代码，遇到流式、RAG、MCP 或评测卡点再点章末回查对应原理专题 | 第一天即可跑出可打开的网页，5 轮累加完整交付 |
 
-参考源码位于本仓库的 `lab/ai-app-workshop/`。每章说明新增文件写在哪里，并提供按阶段下载的命令。默认 mock 可以练联调、中断、权限、引用、工具确认和评测。接入实际支持相应能力的模型后，再验收真实回答、语义检索、工具选择、视觉与转写。真实模型会产生供应商费用。
+### 与后续两阶路线的分工路标（绝不重复学）
+- **① 本路线（入门打地基）**：把每个核心机制用零重框架（原生 Node.js 24 + MySQL 8.4 + HTML/Fetch）从原理到单机项目跑通；
+- **② [AI Agent 前端实战](/blog/agent-frontend-roadmap/)（端侧交互进阶）**：把本路线第 04 篇的 SSE 和基础聊天气泡，升级为高并发多会话状态机、Message Parts、参数 Diff 审批卡与编排画布；
+- **③ [Agent 全栈开发路线](/blog/agent-fullstack-roadmap/)（生产规模与架构精通）**：把本路线的单机 RAG / 3 轮循环 / 本地 `stdio` MCP，拉升至生产级前置 ACL + 重排、LangGraph / Checkpoint、无状态远程 MCP、多 Agent、沙箱、红蓝安全与 C/B 端落地。
 
-## 实现顺序（前后端双系列）
+---
 
-项目实战已按**共享总览 + 后端系列 + 前端系列**拆开，先对齐同源接口与 SSE 协议，再分端逐块落地：
+## 二、实测技术基线与开工准备
+
+会写基本 JavaScript、能读 HTTP 请求和 JSON 即可起步：
+
+| 依赖 / 环节 | 本路线对齐基线 | 说明 |
+| --- | --- | --- |
+| **服务端运行时** | **Node.js 24 LTS**（原生 `fetch` + `--env-file=.env`） | 零第三方重框架，专注协议本质与可调试性 |
+| **数据库** | **MySQL 8.4**（或 8.0，配 `mysql2` Promise 连接池） | 第 1 阶段提供 Docker Compose 配置，用 InnoDB 事务守住会话、配额与待办幂等 |
+| **模型协议** | **OpenAI 兼容 Chat Completions + SSE** | 兼容 DeepSeek / Qwen / OpenAI / Kimi 或本地 [模型网关](/blog/model-gateway/)；默认支持 mock 零费用练联调 |
+| **工具协议** | **本地 `stdio` MCP（只读入门）** | 入门跑通协议闭环；远程无状态 Streamable HTTP（`2026-07-28` 规范）见 [③ 第 06 章](/blog/posts/agent-fullstack-roadmap-09-mcp-and-skills-protocol/) |
+
+参考源码位于仓库 `lab/ai-app-workshop/`。浏览器始终通过同源 HTTP 调工作台，模型 API Key 严格留在服务端。
+
+---
+
+## 三、全路线四阶完整目录（严格顺排）
+
+### 第一阶 · 通信与提示基础（`01–05`）
+| 序号 | 章节 | 一句话收获 |
+| :-: | --- | --- |
+| 01 | [LLM API 基础](/blog/posts/ai-app-roadmap-01-llm-api-basics/) | 读懂 Chat Completions 报文、采样参数、Token 计费与上下文窗口 |
+| 02 | [客户端封装工程化](/blog/posts/ai-app-roadmap-02-client-engineering/) | 封装多 Key 池、指数退避重试、超时中断与四级降级 |
+| 03 | [Prompt 工程](/blog/posts/ai-app-roadmap-03-prompt-engineering/) | 把 Prompt 当一等代码资产：四段式模板、版本注册表与结构回归 |
+| 04 | [流式输出](/blog/posts/ai-app-roadmap-04-streaming-sse/) | 吃透 SSE 帧协议、UTF-8 跨块解码、`AbortController` 停止与断线续传 |
+| 05 | [结构化输出与函数调用](/blog/posts/ai-app-roadmap-05-structured-output/) | JSON Mode、Schema 校验自修复与 Function Calling 基础 |
+
+### 第二阶 · 核心能力：RAG、Agent、MCP 与多模态（`06–07 → 14 → 08`）
+| 序号 | 章节 | 一句话收获 |
+| :-: | --- | --- |
+| 06 | [RAG 检索增强](/blog/posts/ai-app-roadmap-06-embeddings-and-rag/) | Embedding、切块策略、相似度检索与带来源引用的知识库问答 |
+| 07 | [Agent 与工具循环](/blog/posts/ai-app-roadmap-07-agent-basics/) | 手写 ReAct 工具循环、最大轮数熔断，以及「什么时候别用 Agent」 |
+| 14 | [MCP 与工具生态](/blog/posts/ai-app-roadmap-14-mcp-tools/) | 从 M×N 胶水代码升级到标准化 MCP 工具服务与 Host 确认门 |
+| 08 | [多模态应用](/blog/posts/ai-app-roadmap-08-multimodal/) | 图片端侧压缩与视觉理解、语音转写与异步生图轮询恢复 |
+
+### 第三阶 · 上线治理：产品化、评测、网关与安全（`09–12`）
+| 序号 | 章节 | 一句话收获 |
+| :-: | --- | --- |
+| 09 | [AI 功能产品化](/blog/posts/ai-app-roadmap-09-product-integration/) | 场景拆解、版本化缓存键、日预算熔断与按用户灰度放量 |
+| 10 | [评估与质量保障](/blog/posts/ai-app-roadmap-10-eval-and-quality/) | 搭建最小评测集、断言门禁与锚定标准的 LLM-as-Judge |
+| 11 | [网关与基础设施](/blog/posts/ai-app-roadmap-11-gateway-and-infra/) | MaaS 计费账单拆解、统一路由台账与主备自动故障转移 |
+| 12 | [安全与合规](/blog/posts/ai-app-roadmap-12-security-and-compliance/) | 提示注入分层防护、出站脱敏、密钥审计与最小权限底线 |
+
+### 第四阶 · 贯穿实战：前后端双系列做完「团队知识库助手」
+
+先对齐 13 个同源接口与 SSE 帧契约，再按后端 3 篇 + 前端 2 篇逐块落地，最后完成双身份端到端验收：
 
 | 模块 | 篇目 | 核心内容与验证 |
 | --- | --- | --- |
@@ -30,22 +83,12 @@ draft: false
 | 后端 03 | [后端 03 · 评测基线、配额限流、可观测与生产发布回滚](/blog/posts/ai-app-workshop-be-03-eval-quota-deploy/) | 独立评测库门禁、同事务分钟/日配额、脱敏日志、Nginx SSE 反代与备份回滚 |
 | 前端 01 | [前端 01 · 工作台外壳、SSE 增量解码与可中断会话状态](/blog/posts/ai-app-workshop-fe-01-shell-and-streaming/) | 按阶段显隐面板、抗分块截断 SSE 解码器、`AbortController` 停止与会话竞态防护 |
 | 前端 02 | [前端 02 · 引用回看、Agent 确认流、媒体复用与用量反馈交互](/blog/posts/ai-app-workshop-fe-02-rag-agent-media-ops/) | 原文按需回看与级联清屏、防重确认流、WAV 兼容与人工复核回填、用量与反馈 |
-| 验收 | [毕业验收 · 交付团队知识库助手](/blog/posts/ai-app-roadmap-13-project-ai-app/) | 从 Alice 与 Bob 双身份演示完整应用、跨用户隔离、真机质量与回滚记录 |
+| 验收 | [毕业验收 · 交付团队知识库助手](/blog/posts/ai-app-roadmap-13-project-ai-app/) | Alice 与 Bob 双身份演示完整应用、跨用户隔离、真机质量与回滚记录 |
 
-## 页面、接口与数据归属
+---
 
-| 页面能力 | 后端入口 | 数据归属 |
-| --- | --- | --- |
-| 多轮聊天 | `/api/conversations`、`/api/messages`、`/api/chat` | MySQL 会话及消息，服务端从访问密钥确定用户 |
-| 知识库 | `/api/documents`、`/api/document`、`/api/ask` | MySQL 文档、分块及 JSON 向量，检索和引用都查归属 |
-| 待办助手 | `/api/agent`、`/api/tasks`、`/api/tasks/confirm` | 草案有有效期，用户确认后事务写入待办 |
-| 图片与语音 | `/api/media` | 校验后的媒体由服务端传给对应模型，结果由用户选择是否发进对话 |
-| 运营与质量 | `/api/usage`、`/api/feedback`、评测脚本 | 用量和反馈属于请求人，评测使用独立测试库 |
+## 四、从第一步开始
 
-浏览器始终通过同源 HTTP 调工作台。模型 API Key 留在服务端，模型用量和协议差异在适配层处理。服务端按单实例、少量文档设计。MySQL 持久化业务数据，每轮检索先按用户查候选，再在 Node.js 里打分。生产应用的企业登录、大规模向量索引、远程 MCP、多供应商容灾和模型训练属于后续专题方向。
-
-## 从第一步开始
-
-按顺序做完每章的「联调与验收」，保留每次验证的命令和结果。阶段编号就是运行命令里的参数。例如 `node --env-file=.env server.mjs 2` 打开前两章能力，`node --env-file=.env smoke.mjs 2` 在独立的 MySQL 测试库回归前两章。
-
-[进入工作坊总览](/blog/posts/ai-app-workshop-00-overview/) · [开始后端 01](/blog/posts/ai-app-workshop-be-01-chat-and-rag/) · [开始前端 01](/blog/posts/ai-app-workshop-fe-01-shell-and-streaming/) · [返回路线合集](/blog/ai-app-roadmap/)
+- **原理顺读入口**：[01 · LLM API 基础 →](/blog/posts/ai-app-roadmap-01-llm-api-basics/)
+- **直接动手写项目**：[实战 00 · 团队知识库工作坊总览](/blog/posts/ai-app-workshop-00-overview/) · [后端 01](/blog/posts/ai-app-workshop-be-01-chat-and-rag/) · [前端 01](/blog/posts/ai-app-workshop-fe-01-shell-and-streaming/)
+- **学完本站的下一站**：[② AI Agent 前端实战](/blog/agent-frontend-roadmap/) · [③ Agent 全栈开发路线](/blog/agent-fullstack-roadmap/) · [返回路线合集](/blog/ai-app-roadmap/)

@@ -1,15 +1,18 @@
 ---
 title: "01 · SSE 不是 EventSource：用 fetch + ReadableStream 手搓一条可靠的流"
 published: 2026-12-14T09:30:00+08:00
+updated: 2027-01-02
 description: "const es = new EventSource('/api/chat?q=' + encodeURIComponent(q))"
 tags: ["AI Agent", "流式链路", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
 ---
 
-> [!TIP]
-> **所属路线**：[AI Agent 前端实战](/blog/agent-frontend-roadmap/) · 阶段 1（流式链路）· 预计 50 分钟
-> 想边读边记录进度与做本节 4 道随堂测验？可前往 [NoteLab 分栏阅读器](https://haolo.cloud/learn/languages/agent-frontend)。
+> **教材学习卡 · 阶段 1：流式链路（1/3）**
+> - **先修要求**：已完成 [00 · AI Agent 前端实战总览](/blog/posts/agent-frontend-roadmap-00-overview/)，熟悉 `fetch` 与基础异步 JS（零基础可先过 [① AI 应用开发 04 篇](/blog/posts/ai-app-roadmap-04-streaming-sse/)）。
+> - **预计学时**：约 50 分钟。
+> - **本章目标**：① 彻底抛弃 `EventSource` 局限；② 用 `fetch` + `ReadableStream` + `TextDecoder({ stream: true })` 写出抗半包与 UTF-8 截断的 SSE 解析器；③ 正确区分 `AbortError` 正常取消与断线重连。
+> - **随堂自测**：前往 [Haolo Space 交互阅读器](https://haolo.cloud/learn/languages/agent-frontend) 打卡进度与作答 4 道自测题。
 
 ## 一、先看一个会出事的场景
 
@@ -185,7 +188,15 @@ console.log('帧数', frames.length) // 3
 
 ---
 
+## 过关验收清单
+
+- [ ] 手写的 `createSSEParser` 在汉字被拆成单字节分片时零乱码（`TextDecoder` 单例 + `{ stream: true }` + 尾部 `decode()` 冲刷）。
+- [ ] 单次 `read()` 包含半帧或 3 帧粘连时，能按 `\n\n` 准确切分且不吃掉代码块行首空格。
+- [ ] 调用 `controller.abort()` 停止生成时，能识别 `AbortError` 为正常中止而非弹红报错。
+
+---
+
 ## 随堂自测与章节导航
 
-- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 NoteLab 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
+- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 Haolo Space 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
 - 🧭 章节导航：[← 返回总览：AI Agent 前端实战总览](/blog/posts/agent-frontend-roadmap-00-overview/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [下一篇：02 · 增量渲染：token 到屏幕之间要过几道闸 →](/blog/posts/agent-frontend-roadmap-02-incremental-rendering/)

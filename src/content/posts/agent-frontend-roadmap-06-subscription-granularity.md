@@ -1,15 +1,18 @@
 ---
 title: "06 · 订阅粒度：为什么你的流式一卡一卡"
 published: 2026-12-14T12:00:00+08:00
+updated: 2027-01-02
 description: "const messages = useChatStore((s) => s.messages)"
 tags: ["AI Agent", "对话状态建模", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
 ---
 
-> [!TIP]
-> **所属路线**：[AI Agent 前端实战](/blog/agent-frontend-roadmap/) · 阶段 2（对话状态建模）· 预计 47 分钟
-> 想边读边记录进度与做本节 4 道随堂测验？可前往 [NoteLab 分栏阅读器](https://haolo.cloud/learn/languages/agent-frontend)。
+> **教材学习卡 · 阶段 2：对话状态建模（3/3）**
+> - **先修要求**：已完成 [05 · 会话各自一台状态机](/blog/posts/agent-frontend-roadmap-05-session-state-machine/)。
+> - **预计学时**：约 47 分钟。
+> - **本章目标**：① 用规范化 Store（`byId + ids`）和单消息细粒度选择器消除高频流式写入引发的整树重渲染；② 排查 `React.memo` 因内联回调失效的隐形根因。
+> - **随堂自测**：前往 [Haolo Space 交互阅读器](https://haolo.cloud/learn/languages/agent-frontend) 打卡进度与作答 4 道自测题。
 
 ## 一、先看一个会出事的场景
 
@@ -174,7 +177,14 @@ v5 已把默认浅比较移除，返回新对象必然每次重渲染。要么 `
 
 ---
 
+## 过关验收清单
+
+- [ ] 打开 React DevTools Profiler 录制 5 秒流式输出：只有正在增长的最后一条消息节点闪动，前面 20 条历史消息重渲染次数为 `0`。
+- [ ] 全量派生计算（字数统计、侧栏摘要更新）已节流或延后到流结束，不阻塞主线程帧率。
+
+---
+
 ## 随堂自测与章节导航
 
-- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 NoteLab 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
+- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 Haolo Space 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
 - 🧭 章节导航：[← 上一篇：05 · 会话各自一台状态机：多会话并发流怎么不串味](/blog/posts/agent-frontend-roadmap-05-session-state-machine/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [下一篇：07 · 事件协议：别把过程塞进正文 →](/blog/posts/agent-frontend-roadmap-07-agent-event-protocol/)

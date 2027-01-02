@@ -1,11 +1,18 @@
 ---
 title: '04 · 流式输出'
 published: 2026-10-12T13:00:00+08:00
+updated: 2027-01-02
 description: 'LLM 流式输出完整实现：SSE 协议解析、fetch 流读取、前端打字机渲染、中断 AbortController 与断线重连续传。做出 ChatGPT 级别的流式体验。'
 tags: [AI应用, SSE, 流式输出, 前端]
 category: AI应用开发学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第一阶：通信与提示基础（4/5）**
+> - **先修要求**：已完成 [03 · Prompt 工程](/blog/posts/ai-app-roadmap-03-prompt-engineering/)。
+> - **预计学时**：1.5–2 小时。
+> - **本章目标**：① 彻底读懂 SSE 行协议与 `[DONE]` 哨兵；② 写出抗 CRLF/UTF-8 截断的流式解码器；③ 联调浏览器 `AbortController` 停止与服务端级联取消。
+> - **进阶预告**：想进一步攻克前端 rAF 批渲染、多会话并发流与 Message Parts 状态建模，通关本站后直攻 [② AI Agent 前端实战（01–06 节）](/blog/agent-frontend-roadmap/)。
 
 > [!NOTE]
 > 流式输出是用户对 AI 产品体验的第一印象——等 30 秒白屏，用户走了；逐字蹦出来，用户觉得"它在思考"。这篇覆盖 SSE 协议、浏览器流读取、打字机渲染、中断和断线续传，全是我知识库聊天框里踩出来的代码。
@@ -403,3 +410,7 @@ server.close();
 - [ ] 中文 UTF-8 拆在字节中间仍能还原。
 - [ ] 收到 [DONE] 后读取器释放，缺结束标记时报告中断。
 - [ ] 浏览器取消请求时，服务端的上游 signal 也被取消。
+
+---
+
+> **路线导航**：[← 上一篇：03 · Prompt 工程](/blog/posts/ai-app-roadmap-03-prompt-engineering/) · [返回路线合集](/blog/ai-app-roadmap/) · [下一篇：05 · 结构化输出与函数调用 →](/blog/posts/ai-app-roadmap-05-structured-output/)

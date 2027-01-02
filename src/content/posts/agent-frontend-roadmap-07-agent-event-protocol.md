@@ -1,15 +1,18 @@
 ---
 title: "07 · 事件协议：别把过程塞进正文"
 published: 2026-12-14T12:30:00+08:00
+updated: 2027-01-02
 description: "[调用 search_docs(query=\"退款政策\")]"
 tags: ["AI Agent", "过程可视化", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
 ---
 
-> [!TIP]
-> **所属路线**：[AI Agent 前端实战](/blog/agent-frontend-roadmap/) · 阶段 3（过程可视化）· 预计 44 分钟
-> 想边读边记录进度与做本节 4 道随堂测验？可前往 [NoteLab 分栏阅读器](https://haolo.cloud/learn/languages/agent-frontend)。
+> **教材学习卡 · 阶段 3：过程可视化（1/3）**
+> - **先修要求**：已完成阶段 2（`04–06` 节对话状态建模）。
+> - **预计学时**：约 44 分钟。
+> - **本章目标**：① 把思考、检索、工具调用从正文里剥离成强类型事件协议；② 设计可折叠但不丢数据的过程卡片；③ 工具失败隔离在卡片内而不标红整条回复。
+> - **随堂自测**：前往 [Haolo Space 交互阅读器](https://haolo.cloud/learn/languages/agent-frontend) 打卡进度与作答 4 道自测题。
 
 ## 一、先看一个会出事的场景
 
@@ -168,7 +171,14 @@ console.log('是否结束：', final.finished, final.reason)
 
 ---
 
+## 过关验收清单
+
+- [ ] 过程事件（思考、检索、工具调用）与最终正文按 `event` 类型完全分离，不再靠正则从文本里抠标签。
+- [ ] 工具出错时仅在对应工具卡片内渲染可读错误态与重试按钮，不影响正文与会话继续输入。
+
+---
+
 ## 随堂自测与章节导航
 
-- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 NoteLab 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
+- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 Haolo Space 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
 - 🧭 章节导航：[← 上一篇：06 · 订阅粒度：为什么你的流式一卡一卡](/blog/posts/agent-frontend-roadmap-06-subscription-granularity/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [下一篇：08 · 工具卡片：JSON Schema 到表单，结果到渲染器 →](/blog/posts/agent-frontend-roadmap-08-tool-cards-and-schema/)

@@ -1,15 +1,18 @@
 ---
 title: "05 · 会话各自一台状态机：多会话并发流怎么不串味"
 published: 2026-12-14T11:30:00+08:00
+updated: 2027-01-02
 description: "产品加上左栏多会话之后，一个全局 loading 布尔立刻不够用了："
 tags: ["AI Agent", "对话状态建模", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
 ---
 
-> [!TIP]
-> **所属路线**：[AI Agent 前端实战](/blog/agent-frontend-roadmap/) · 阶段 2（对话状态建模）· 预计 45 分钟
-> 想边读边记录进度与做本节 4 道随堂测验？可前往 [NoteLab 分栏阅读器](https://haolo.cloud/learn/languages/agent-frontend)。
+> **教材学习卡 · 阶段 2：对话状态建模（2/3）**
+> - **先修要求**：已完成 [04 · 消息模型：把一条消息拆成 part](/blog/posts/agent-frontend-roadmap-04-message-parts-model/)。
+> - **预计学时**：约 45 分钟。
+> - **本章目标**：① 彻底淘汰全局单个 `loading` 布尔；② 为每个会话建立独立有限状态机（FSM），支持多会话后台并行流式不串台；③ 持久化时把未完成流安全归一。
+> - **随堂自测**：前往 [Haolo Space 交互阅读器](https://haolo.cloud/learn/languages/agent-frontend) 打卡进度与作答 4 道自测题。
 
 ## 一、先看一个会出事的场景
 
@@ -165,7 +168,14 @@ setTimeout(() => {
 
 ---
 
+## 过关验收清单
+
+- [ ] 会话 A 正在流式生成时切换到会话 B 发起新提问，切回 A 后两边流式进度、错误态与停止按钮互不干扰。
+- [ ] 页面刷新重新载入时，不会把中断前的 `streaming` 永久锁死在“加载中”。
+
+---
+
 ## 随堂自测与章节导航
 
-- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 NoteLab 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
+- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 Haolo Space 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
 - 🧭 章节导航：[← 上一篇：04 · 消息模型：把一条消息拆成 part，而不是一坨字符串](/blog/posts/agent-frontend-roadmap-04-message-parts-model/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [下一篇：06 · 订阅粒度：为什么你的流式一卡一卡 →](/blog/posts/agent-frontend-roadmap-06-subscription-granularity/)

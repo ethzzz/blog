@@ -1,15 +1,18 @@
 ---
 title: "10 · 画布地基：三层坐标、缩放平移与命中测试"
 published: 2026-12-14T14:00:00+08:00
+updated: 2027-01-02
 description: "第一版拖拽是这样的：onMouseMove 里用 e.clientX 直接设置节点位置。"
 tags: ["AI Agent", "编排画布与性能", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
 ---
 
-> [!TIP]
-> **所属路线**：[AI Agent 前端实战](/blog/agent-frontend-roadmap/) · 阶段 4（编排画布与性能）· 预计 46 分钟
-> 想边读边记录进度与做本节 4 道随堂测验？可前往 [NoteLab 分栏阅读器](https://haolo.cloud/learn/languages/agent-frontend)。
+> **教材学习卡 · 阶段 4：编排画布与性能（1/3）**
+> - **先修要求**：已完成阶段 3（`07–09` 节过程可视化），了解基础 DOM/SVG 坐标系。
+> - **预计学时**：约 46 分钟。
+> - **本章目标**：① 彻底理清屏幕坐标、画布视口坐标与世界坐标三层换算；② 实现以鼠标指针为锚点的缩放平移与放大版端口命中测试。
+> - **随堂自测**：前往 [Haolo Space 交互阅读器](https://haolo.cloud/learn/languages/agent-frontend) 打卡进度与作答 4 道自测题。
 
 ## 一、先看一个会出事的场景
 
@@ -149,7 +152,14 @@ canvas 方案要自己处理 DPR（`devicePixelRatio`）与重绘失效，文字
 
 ---
 
+## 过关验收清单
+
+- [ ] 在 `scale = 0.5` 和 `scale = 2.0` 两种缩放倍率下拖拽节点，节点始终严丝合缝贴着指针走、不漂移。
+- [ ] 以任意鼠标点为锚点滚轮缩放时，指针下方指向的世界坐标点保持原地不动。
+
+---
+
 ## 随堂自测与章节导航
 
-- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 NoteLab 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
+- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 Haolo Space 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
 - 🧭 章节导航：[← 上一篇：09 · 信任与控制：中断、批准、耗时与归因](/blog/posts/agent-frontend-roadmap-09-trust-approval-and-control/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [下一篇：11 · 节点图与撤销：环检测、类型校验、命令模式 →](/blog/posts/agent-frontend-roadmap-11-node-graph-and-undo/)

@@ -36,10 +36,10 @@ export const ROADMAP_GROUPS: RoadmapGroup[] = [
 			{
 				title: "AI Agent 前端实战",
 				abbr: "前端",
-				desc: "端侧交互进阶：手搓 SSE 流式链路、Message Parts、多会话状态机、工具审批卡片与编排画布性能治理",
+				desc: "端侧交互进阶（5 阶段 13 章）：手搓 SSE 流式链路、Message Parts、多会话状态机、工具审批卡片、编排画布与 AG-UI / MCP Apps 工作台总装",
 				url: "/agent-frontend-roadmap/",
 				category: "AI Agent前端学习路线",
-				chips: ["SSE 流式", "状态机", "工具卡片", "编排画布"],
+				chips: ["SSE 流式", "状态机", "工具卡片", "AG-UI/MCP Apps"],
 				badge: "② 交互进阶",
 			},
 			{

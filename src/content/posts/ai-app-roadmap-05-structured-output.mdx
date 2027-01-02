@@ -1,11 +1,17 @@
 ---
 title: '05 · 结构化输出与函数调用'
 published: 2026-10-12T14:00:00+08:00
+updated: 2027-01-02
 description: 'LLM 结构化输出实战：JSON mode 的正确用法、tool use / function calling 报文结构、用 Zod 与 JSON Schema 做输出校验与重试，让模型输出成为可编程契约。'
 tags: [AI应用, LLM, JSON, Zod]
 category: AI应用开发学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第一阶：通信与提示基础（5/5）**
+> - **先修要求**：已完成 [04 · 流式输出](/blog/posts/ai-app-roadmap-04-streaming-sse/)。
+> - **预计学时**：1.5 小时。
+> - **本章目标**：① 理解 JSON Mode 与受限解码边界；② 落地 Schema 校验 + 最多 2 次错误自修复；③ 跑通 Function Calling 枚举参数声明与服务端二次校验。
 
 > [!NOTE]
 > 只要你的 AI 功能要跟程序打交道——存库、渲染组件、触发动作——模型输出就必须是结构化的。而"模型偶尔不按格式来"是新手最容易低估的稳定性问题。这篇讲 JSON mode、function calling 和校验兜底三板斧，核心思想：**把模型输出当不可信输入，像对待用户表单一样校验它。**
@@ -346,3 +352,7 @@ console.log("自修复成功:", res);
 2. 给你的功能定义 Schema 并接入带错误反馈的自修复重试，故意加一个易漏约束（如长度上限）。**自检**：记录自修复前后通过率变化，确认最多重试 2 次且超限正确触发降级。
 3. 把翻译功能改造成 function calling：声明 `translate` 工具并枚举目标语言。**自检**：测试模糊输入「帮我翻一下」，确认模型未瞎填非法枚举值且 `arguments` 经校验后执行。
 4. 统计接入校验前后「坏输出入库」的频率并保留原始失败日志。**自检**：连续 50 次压测下入库坏数据为 0，且失败样本能在日志中按请求 ID 查回。
+
+---
+
+> **路线导航**：[← 上一篇：04 · 流式输出](/blog/posts/ai-app-roadmap-04-streaming-sse/) · [返回路线合集](/blog/ai-app-roadmap/) · [下一篇：06 · RAG 检索增强 →](/blog/posts/ai-app-roadmap-06-embeddings-and-rag/)

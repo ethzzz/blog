@@ -1,15 +1,18 @@
 ---
 title: "11 · 节点图与撤销：环检测、类型校验、命令模式"
 published: 2026-12-14T14:30:00+08:00
+updated: 2027-01-02
 description: "用户把 A 的输出连到 B 的输入，又把 B 的输出连回 A —— 保存成功，运行的时候死循环，服务端 30 秒超时。前端本该在连线时就拦住。"
 tags: ["AI Agent", "编排画布与性能", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
 ---
 
-> [!TIP]
-> **所属路线**：[AI Agent 前端实战](/blog/agent-frontend-roadmap/) · 阶段 4（编排画布与性能）· 预计 47 分钟
-> 想边读边记录进度与做本节 4 道随堂测验？可前往 [NoteLab 分栏阅读器](https://haolo.cloud/learn/languages/agent-frontend)。
+> **教材学习卡 · 阶段 4：编排画布与性能（2/3）**
+> - **先修要求**：已完成 [10 · 画布地基：三层坐标与命中测试](/blog/posts/agent-frontend-roadmap-10-canvas-coords-and-hittest/)。
+> - **预计学时**：约 47 分钟。
+> - **本章目标**：① 连线瞬间在前端完成 DAG 环检测与端口类型校验；② 用命令模式与 `BatchCommand` 落地可靠撤销/重做；③ 为图序列化 JSON 加上 `schemaVersion`。
+> - **随堂自测**：前往 [Haolo Space 交互阅读器](https://haolo.cloud/learn/languages/agent-frontend) 打卡进度与作答 4 道自测题。
 
 ## 一、先看一个会出事的场景
 
@@ -191,7 +194,14 @@ console.log('合并后撤销栈深度', h.depth) // 1
 
 ---
 
+## 过关验收清单
+
+- [ ] 把下游节点连回上游形成环时，连线前即被前端 DFS/拓扑检测拦下并给出可读提示。
+- [ ] 一次批量删除 3 个节点 + 4 条边后按一次 `Ctrl+Z`，所有节点与连线完整原子恢复。
+
+---
+
 ## 随堂自测与章节导航
 
-- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 NoteLab 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
+- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 Haolo Space 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
 - 🧭 章节导航：[← 上一篇：10 · 画布地基：三层坐标、缩放平移与命中测试](/blog/posts/agent-frontend-roadmap-10-canvas-coords-and-hittest/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [下一篇：12 · 长列表与渲染调度：把 1000 条消息做顺 →](/blog/posts/agent-frontend-roadmap-12-long-list-and-scheduling/)

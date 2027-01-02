@@ -1,15 +1,18 @@
 ---
 title: "04 · 消息模型：把一条消息拆成 part，而不是一坨字符串"
 published: 2026-12-14T11:00:00+08:00
+updated: 2027-01-02
 description: "最常见的起点是 messages: { role, content: string }[]。第一个 tool call 需求来了，于是把工具结果塞进 content："
 tags: ["AI Agent", "对话状态建模", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
 ---
 
-> [!TIP]
-> **所属路线**：[AI Agent 前端实战](/blog/agent-frontend-roadmap/) · 阶段 2（对话状态建模）· 预计 46 分钟
-> 想边读边记录进度与做本节 4 道随堂测验？可前往 [NoteLab 分栏阅读器](https://haolo.cloud/learn/languages/agent-frontend)。
+> **教材学习卡 · 阶段 2：对话状态建模（1/3）**
+> - **先修要求**：已完成阶段 1（`01–03` 节流式链路）。
+> - **预计学时**：约 46 分钟。
+> - **本章目标**：① 把扁平 `content: string` 升级为结构化 `Message Parts`（文本、思考、工具调用、引用、卡片）；② 用 `toolCallId` 精准关联并发工具结果；③ 掌握终态持久化与大字段截断原则。
+> - **随堂自测**：前往 [Haolo Space 交互阅读器](https://haolo.cloud/learn/languages/agent-frontend) 打卡进度与作答 4 道自测题。
 
 ## 一、先看一个会出事的场景
 
@@ -165,7 +168,14 @@ Part 模型会让状态体积变大（每条消息多一层数组与状态字段
 
 ---
 
+## 过关验收清单
+
+- [ ] 一条消息内同时包含思考过程、2 个并发工具调用和最终 Markdown 文本时，所有 part 按唯一 `id` 与 `toolCallId` 准确归位，不靠数组下标猜位置。
+- [ ] 刷新页面从持久化恢复历史消息时，仅还原终态结构且超大原始工具载荷已被截断。
+
+---
+
 ## 随堂自测与章节导航
 
-- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 NoteLab 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
+- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 Haolo Space 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
 - 🧭 章节导航：[← 上一篇：03 · 竞态、取消与断点续写：让一条流只属于一个请求](/blog/posts/agent-frontend-roadmap-03-race-cancel-and-resume/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [下一篇：05 · 会话各自一台状态机：多会话并发流怎么不串味 →](/blog/posts/agent-frontend-roadmap-05-session-state-machine/)

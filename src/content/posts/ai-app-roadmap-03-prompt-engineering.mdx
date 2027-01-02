@@ -1,11 +1,18 @@
 ---
 title: '03 · Prompt 工程'
 published: 2026-10-12T12:00:00+08:00
+updated: 2027-01-02
 description: 'Prompt 工程实战：系统提示词设计原则、few-shot 示例选择、思维链引导、提示词版本管理与 A/B 测试。把 Prompt 当代码一样管理和回归。'
 tags: [AI应用, Prompt, 提示词]
 category: AI应用开发学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第一阶：通信与提示基础（3/5）**
+> - **先修要求**：已完成 [02 · 客户端封装工程化](/blog/posts/ai-app-roadmap-02-client-engineering/)。
+> - **预计学时**：1–1.5 小时。
+> - **本章目标**：① 掌握高信号四段式系统提示词；② 用 few-shot 边界样本收敛输出格式；③ 建立可一键回滚的 Prompt 版本注册表。
+> - **进阶预告**：多轮 Agent 的上下文窗口管理与 KV Cache 稳定前缀治理，见 [③ 第 02 章 · Prompt 与 Context Engineering](/blog/posts/agent-fullstack-roadmap-02-prompt-context-engineering/)。
 
 > [!NOTE]
 > Prompt 是 AI 应用里唯一"没有类型检查的代码"。改一个词，线上行为可能天翻地覆，而 git diff 里只显示一行字符串变化。这篇的核心观点：**把 Prompt 当一等公民的代码资产管理**——有版本、有测试、有变更记录。以下所有经验来自我知识库翻译/摘要功能的真实迭代史。
@@ -246,3 +253,7 @@ console.log(`Prompt 回归通过: ${passed}/${cases.length}`);
 2. 为你的任务挑 3 个真实 few-shot 例子（含 1 个信息不足边界样本），对比「边界放中间 vs 放末尾」的效果。**自检**：所有示例输出均能直接通过 `JSON.parse` 或目标校验器。
 3. 参照 `demo-03-prompt-registry.mjs` 建一个 `prompts.ts`，支持 `current` / `fallback` 双版本。**自检**：改一个配置开关即可在 1 行内回退到上一版 Prompt。
 4. 固定 10 条输入存成 JSON 样本文件并跑一次结构回归。**自检**：能输出类似 `10/10 passed` 的量化结果，作为第 10 篇自动化评测的起点。
+
+---
+
+> **路线导航**：[← 上一篇：02 · 客户端封装工程化](/blog/posts/ai-app-roadmap-02-client-engineering/) · [返回路线合集](/blog/ai-app-roadmap/) · [下一篇：04 · 流式输出 →](/blog/posts/ai-app-roadmap-04-streaming-sse/)

@@ -1,11 +1,18 @@
 ---
 title: '07 · Agent 与工具循环'
 published: 2026-10-12T16:00:00+08:00
+updated: 2027-01-02
 description: 'AI Agent 实战：ReAct 模式原理、function calling 工具循环实现、记忆管理与上下文裁剪，以及什么时候不该用 Agent——用确定性代码解决问题。'
 tags: [AI应用, Agent, 工具调用]
 category: AI应用开发学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第二阶：核心能力（2/4）**
+> - **先修要求**：已完成 [05 · 结构化输出与函数调用](/blog/posts/ai-app-roadmap-05-structured-output/) 与 [06 · RAG 检索增强](/blog/posts/ai-app-roadmap-06-embeddings-and-rag/)。
+> - **预计学时**：1.5–2 小时。
+> - **本章目标**：① 亲手写出可观测的 `agentLoop` 与 `maxTurns` 截断；② 学会区分确定性流水线与动态 Agent 边界。
+> - **进阶预告**：生产级状态机收口、四道死循环熔断、SQLite/PG Checkpoint 与跨重启 HITL 审批，见 [③ 第 03 章 · Loop Engineering](/blog/posts/agent-fullstack-roadmap-03-loop-engineering/)。
 
 > [!NOTE]
 > Agent 是这两年被讲得最玄的词，剥开包装只剩一个循环：**模型决定调什么工具 → 代码执行工具 → 结果喂回模型 → 重复，直到模型认为完成**。这篇讲透这个循环的实现与工程细节，最后花一整节讲"什么时候别用 Agent"——这可能是全文最有价值的一节。
@@ -291,3 +298,7 @@ console.log(await runAgentLoop(async (_m, t) => script[t - 1], "整理近期文�
 2. 故意把 `maxTurns` 设为 `2` 触发截断，观察并验证前端/调用方收到的响应。**自检**：不抛未捕获异常，明确返回 `finished: false` 与已执行轨迹。
 3. 把工具结果从「全文回填」改成「摘要 + 按需取用」，记录同一任务的输入 token 对比。**自检**：总输入 token 至少下降 40%，任务完成质量不降。
 4. 梳理你现有的 5 个 AI 需求，逐项填写「路径是否可预测 / 是否需要 Agent」判定表。**自检**：至少识别出 2 个更适合确定性代码流水线而非 Agent 的场景。
+
+---
+
+> **路线导航**：[← 上一篇：06 · RAG 检索增强](/blog/posts/ai-app-roadmap-06-embeddings-and-rag/) · [返回路线合集](/blog/ai-app-roadmap/) · [下一篇：14 · MCP 与工具生态 →](/blog/posts/ai-app-roadmap-14-mcp-tools/)

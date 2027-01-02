@@ -1,15 +1,18 @@
 ---
 title: "12 · 长列表与渲染调度：把 1000 条消息做顺"
 published: 2026-12-14T15:00:00+08:00
+updated: 2027-01-02
 description: "对话到 1000 条时，打开会话要 6 秒白屏 —— 因为一次性渲染了 1000 条消息，每条都带 Markdown 解析与代码高亮。"
 tags: ["AI Agent", "编排画布与性能", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
 ---
 
-> [!TIP]
-> **所属路线**：[AI Agent 前端实战](/blog/agent-frontend-roadmap/) · 阶段 4（编排画布与性能）· 预计 48 分钟
-> 想边读边记录进度与做本节 4 道随堂测验？可前往 [NoteLab 分栏阅读器](https://haolo.cloud/learn/languages/agent-frontend)。
+> **教材学习卡 · 阶段 4：编排画布与性能（3/3）**
+> - **先修要求**：已完成 [11 · 节点图与撤销](/blog/posts/agent-frontend-roadmap-11-node-graph-and-undo/)。
+> - **预计学时**：约 48 分钟。
+> - **本章目标**：① 用 Profiler 量化定位千条消息会话白屏与卡顿；② 合理运用分段渲染、折叠历史、虚拟列表与调度优先级守住帧率预算。
+> - **随堂自测**：前往 [Haolo Space 交互阅读器](https://haolo.cloud/learn/languages/agent-frontend) 打卡进度与作答 4 道自测题。
 
 ## 一、先看一个会出事的场景
 
@@ -152,7 +155,14 @@ console.log('在底部时贴底', keepAnchor(300, 100, false))        // 300（�
 
 ---
 
+## 过关验收清单
+
+- [ ] 载入 1,000 条含代码块与工具卡的历史会话，首屏渲染时间压进性能预算且快速滚动不出现白屏跳动。
+- [ ] 在长会话末尾持续流式输出时，输入框打字与滚动交互仍保持顺滑不丢帧。
+
+---
+
 ## 随堂自测与章节导航
 
-- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 NoteLab 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
-- 🧭 章节导航：[← 上一篇：11 · 节点图与撤销：环检测、类型校验、命令模式](/blog/posts/agent-frontend-roadmap-11-node-graph-and-undo/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [返回路线主页：AI Agent 前端实战 →](/blog/agent-frontend-roadmap/)
+- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 Haolo Space 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
+- 🧭 章节导航：[← 上一篇：11 · 节点图与撤销：环检测、类型校验、命令模式](/blog/posts/agent-frontend-roadmap-11-node-graph-and-undo/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [下一篇：13 · 前端工作台总装、现代协议生态与向全栈跃迁 →](/blog/posts/agent-frontend-roadmap-13-workbench-capstone-and-protocols/)

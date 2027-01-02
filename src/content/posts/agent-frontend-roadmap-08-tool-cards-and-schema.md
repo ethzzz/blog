@@ -1,15 +1,18 @@
 ---
 title: "08 · 工具卡片：JSON Schema 到表单，结果到渲染器"
 published: 2026-12-14T13:00:00+08:00
+updated: 2027-01-02
 description: "if (tool.name === 'send_email') return <EmailForm ... />"
 tags: ["AI Agent", "过程可视化", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
 ---
 
-> [!TIP]
-> **所属路线**：[AI Agent 前端实战](/blog/agent-frontend-roadmap/) · 阶段 3（过程可视化）· 预计 46 分钟
-> 想边读边记录进度与做本节 4 道随堂测验？可前往 [NoteLab 分栏阅读器](https://haolo.cloud/learn/languages/agent-frontend)。
+> **教材学习卡 · 阶段 3：过程可视化（2/3）**
+> - **先修要求**：已完成 [07 · 事件协议：别把过程塞进正文](/blog/posts/agent-frontend-roadmap-07-agent-event-protocol/)。
+> - **预计学时**：约 46 分钟。
+> - **本章目标**：① 用 JSON Schema 驱动工具入参表单与风险提示；② 建立可扩展的结果渲染器注册表（表格/Diff/引用卡）；③ 按 `callId` 隔离审批编辑草稿。
+> - **随堂自测**：前往 [Haolo Space 交互阅读器](https://haolo.cloud/learn/languages/agent-frontend) 打卡进度与作答 4 道自测题。
 
 ## 一、先看一个会出事的场景
 
@@ -182,7 +185,14 @@ Schema 驱动表单的代价是「复杂字段难受」：文件上传、富文�
 
 ---
 
+## 过关验收清单
+
+- [ ] 新增一个未知工具名时，注册表自动回退到通用 JSON Schema 表单与结构化预览卡，页面不白屏崩溃。
+- [ ] 修改审批表单参数草稿按 `callId` 独立保存，不会直接污染原始历史消息对象。
+
+---
+
 ## 随堂自测与章节导航
 
-- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 NoteLab 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
+- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 Haolo Space 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
 - 🧭 章节导航：[← 上一篇：07 · 事件协议：别把过程塞进正文](/blog/posts/agent-frontend-roadmap-07-agent-event-protocol/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [下一篇：09 · 信任与控制：中断、批准、耗时与归因 →](/blog/posts/agent-frontend-roadmap-09-trust-approval-and-control/)

@@ -1,15 +1,18 @@
 ---
 title: "09 · 信任与控制：中断、批准、耗时与归因"
 published: 2026-12-14T13:30:00+08:00
+updated: 2027-01-02
 description: "Agent 跑一个多步任务，第一个工具调用花 12 秒。界面只有一个转圈，用户在第 5 秒就点了两次「停止」，然后关掉页面 —— 之后产品侧看到「完成率 40%」，其实是没人知道它还在跑。"
 tags: ["AI Agent", "过程可视化", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
 ---
 
-> [!TIP]
-> **所属路线**：[AI Agent 前端实战](/blog/agent-frontend-roadmap/) · 阶段 3（过程可视化）· 预计 45 分钟
-> 想边读边记录进度与做本节 4 道随堂测验？可前往 [NoteLab 分栏阅读器](https://haolo.cloud/learn/languages/agent-frontend)。
+> **教材学习卡 · 阶段 3：过程可视化（3/3）**
+> - **先修要求**：已完成 [08 · 工具卡片：JSON Schema 到表单](/blog/posts/agent-frontend-roadmap-08-tool-cards-and-schema/)。
+> - **预计学时**：约 45 分钟。
+> - **本章目标**：① 设计长耗时语义进度、可中止控制与非阻塞内联审批；② 把错误拆成「原始 / 可读原因 / 可执行动作」三层；③ 为高危操作提供参数 Diff 与归因视图。
+> - **随堂自测**：前往 [Haolo Space 交互阅读器](https://haolo.cloud/learn/languages/agent-frontend) 打卡进度与作答 4 道自测题。
 
 ## 一、先看一个会出事的场景
 
@@ -175,7 +178,14 @@ run()
 
 ---
 
+## 过关验收清单
+
+- [ ] 高危写操作采用非阻塞内联审批卡片，用户审批前可滚动回看上方全部上下文与参数变更 Diff。
+- [ ] 点击审批/批准按钮后立刻进入防重提交锁态，避免弱网连点发出两次恢复请求。
+
+---
+
 ## 随堂自测与章节导航
 
-- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 NoteLab 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
+- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 Haolo Space 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
 - 🧭 章节导航：[← 上一篇：08 · 工具卡片：JSON Schema 到表单，结果到渲染器](/blog/posts/agent-frontend-roadmap-08-tool-cards-and-schema/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [下一篇：10 · 画布地基：三层坐标、缩放平移与命中测试 →](/blog/posts/agent-frontend-roadmap-10-canvas-coords-and-hittest/)

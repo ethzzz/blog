@@ -1,11 +1,17 @@
 ---
 title: '02 · 客户端封装工程化'
 published: 2026-10-12T11:00:00+08:00
+updated: 2027-01-02
 description: 'LLM 客户端工程化：自封装客户端 vs 官方 SDK 的取舍、多 Key 池轮询实现、429 限流指数退避重试、超时与降级策略，以自研 QwenClient 为完整案例。'
 tags: [AI应用, LLM, 容错, TypeScript]
 category: AI应用开发学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第一阶：通信与提示基础（2/5）**
+> - **先修要求**：已完成 [01 · LLM API 基础](/blog/posts/ai-app-roadmap-01-llm-api-basics/)。
+> - **预计学时**：1.5 小时。
+> - **本章目标**：① 理解何时自封装客户端 vs 用官方 SDK；② 落地多 Key 池冷却、带抖动指数退避与 `AbortSignal.timeout`；③ 建立超时/限流四级降级表。
 
 > [!NOTE]
 > 这篇是整条路线里我写得最有底气的一篇：我的 QwenClient 在自托管知识库里跑了快两年，扛过免费额度用尽、单日百万 token 的批量任务和无数次 429。SDK 能帮你的是"发请求"，帮不了你的是"活下来"。
@@ -369,3 +375,7 @@ server.close();
 2. 写一个脚本以 20 并发轰本地模拟 429 接口，分别在「无退避」和「指数退避 + 抖动」下打印每次重试的时间戳。**自检**：抖动版重试时间呈均匀分散分布，不再出现同一毫秒齐射。
 3. 给客户端接入 `AbortSignal.timeout(2000)`，模拟上游延迟 5 秒不响应，验证中断与降级路径。**自检**：约 2 秒准时触发 `TimeoutError` 并返回降级文本，进程正常退出无悬空定时器。
 4. 为你的核心 AI 功能写一张 4 行降级表（超时、限流、校验失败、全 Key 不可用）。**自检**：每行明确「后端动作 + 前端展示文案」，保证页面不白屏。
+
+---
+
+> **路线导航**：[← 上一篇：01 · LLM API 基础](/blog/posts/ai-app-roadmap-01-llm-api-basics/) · [返回路线合集](/blog/ai-app-roadmap/) · [下一篇：03 · Prompt 工程 →](/blog/posts/ai-app-roadmap-03-prompt-engineering/)

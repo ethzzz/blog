@@ -1,15 +1,18 @@
 ---
 title: "02 · 增量渲染：token 到屏幕之间要过几道闸"
 published: 2026-12-14T10:00:00+08:00
+updated: 2027-01-02
 description: "第一个版本通常是「收到一个 token 就 setState」："
 tags: ["AI Agent", "流式链路", "学习路线"]
 category: "AI Agent前端学习路线"
 draft: false
 ---
 
-> [!TIP]
-> **所属路线**：[AI Agent 前端实战](/blog/agent-frontend-roadmap/) · 阶段 1（流式链路）· 预计 48 分钟
-> 想边读边记录进度与做本节 4 道随堂测验？可前往 [NoteLab 分栏阅读器](https://haolo.cloud/learn/languages/agent-frontend)。
+> **教材学习卡 · 阶段 1：流式链路（2/3）**
+> - **先修要求**：已完成 [01 · 用 fetch + ReadableStream 手搓可靠的流](/blog/posts/agent-frontend-roadmap-01-sse-fetch-readable-stream/)。
+> - **预计学时**：约 48 分钟。
+> - **本章目标**：① 用 `rAF`/节流队列把高频 token 合并为按帧提交；② 解决流式 Markdown 未闭合围栏闪烁与自动滚底不抢夺用户手势的问题。
+> - **随堂自测**：前往 [Haolo Space 交互阅读器](https://haolo.cloud/learn/languages/agent-frontend) 打卡进度与作答 4 道自测题。
 
 ## 一、先看一个会出事的场景
 
@@ -189,7 +192,15 @@ debounce 的语义是「等安静下来再执行」，流式输出永远不会�
 
 ---
 
+## 过关验收清单
+
+- [ ] 模拟每 5ms 推送 1 个 token，渲染提交频率稳定在每帧 1 次（<= 60fps），React 重渲染次数下降一个数量级。
+- [ ] 用户在流式输出途中向上翻看历史消息时，界面立即暂停自动滚底；滚回底部后再自动恢复贴底。
+- [ ] 流式输出未闭合的代码块或表格时，页面不出现剧烈跳动或排版崩溃。
+
+---
+
 ## 随堂自测与章节导航
 
-- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 NoteLab 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
+- 🎯 本节配套 **4 道随堂自测题**与云端进度打卡：[前往 Haolo Space 交互阅读器作答 ↗](https://haolo.cloud/learn/languages/agent-frontend)
 - 🧭 章节导航：[← 上一篇：01 · SSE 不是 EventSource：用 fetch + ReadableStream 手搓一条可靠的流](/blog/posts/agent-frontend-roadmap-01-sse-fetch-readable-stream/) ｜ [路线目录](/blog/agent-frontend-roadmap/) ｜ [下一篇：03 · 竞态、取消与断点续写：让一条流只属于一个请求 →](/blog/posts/agent-frontend-roadmap-03-race-cancel-and-resume/)

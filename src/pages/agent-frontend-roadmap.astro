@@ -52,6 +52,12 @@ const groups = [
 			"把「拖拽式工作流设计器」拆成三件可验证的事：坐标与命中测试、节点图与撤销、长列表与渲染调度；并用性能预算与流式 E2E 让这些优化有数可依。",
 		chapters: pickByStages([10, 11, 12]),
 	},
+	{
+		title: "阶段 5 · 工作台总装与现代协议生态",
+		description:
+			"把前 12 节拼成完整 Agent 前端工作台，横向拆解 AG-UI、Vercel AI SDK UIMessage 与 MCP Apps（SEP-1865）沙箱交互协议，并完成 12 条硬验收向全栈跃迁。",
+		chapters: pickByStages([13]),
+	},
 ].filter((g) => g.chapters.length > 0);
 ---
 
@@ -74,10 +80,10 @@ const groups = [
 
 		<div class="mb-8">
 			<h1 class="text-3xl font-bold text-90 mb-2">AI Agent 前端实战</h1>
-			<p class="text-75 text-lg">面向 AI Agent 前端工程：手搓 SSE 流式链路、多会话状态机、工具调用过程可视化与节点编排画布 · 共 {allPosts.length} 篇</p>
+			<p class="text-75 text-lg">面向 AI Agent 前端工程：手搓 SSE 流式链路、多会话状态机、工具调用过程可视化、编排画布与 AG-UI / MCP Apps 现代协议总装 · 共 {allPosts.length} 篇</p>
 			<div class="flex flex-wrap gap-4 mt-3 text-sm">
-				<a href="https://haolo.cloud/learn/languages/agent-frontend" class="link text-[var(--primary)]">配套：在 NoteLab 分栏阅读器打卡并做随堂自测 ↗</a>
-				<a href="https://haolo.cloud/learn/languages/agent-frontend" target="_blank" rel="noopener" class="link text-[var(--primary)]">参考：NoteLab 交互课程 ↗</a>
+				<a href="https://haolo.cloud/learn/languages/agent-frontend" class="link text-[var(--primary)]">配套：在 Haolo Space 分栏阅读器打卡并做随堂自测 ↗</a>
+				<a href={url("/agent-fullstack-roadmap/")} class="link text-[var(--primary)]">进阶下一站：③ Agent 全栈开发路线 →</a>
 			</div>
 		</div>
 
@@ -87,14 +93,15 @@ const groups = [
 					Agent
 				</div>
 				<div class="flex-1">
-					<h2 class="text-lg font-bold text-90 mb-1">AI Agent 前端 核心路线</h2>
-					<p class="text-75 text-sm mb-2">照着 AI Agent 前端 JD 长的课：流式链路 → 对话状态 → 过程可视化 → 编排画布与性能，每节都停在「能跑出问题」和「能证明改对了」之间。</p>
+					<h2 class="text-lg font-bold text-90 mb-1">AI Agent 前端 核心路线（5 阶段 13 章）</h2>
+					<p class="text-75 text-sm mb-2">照着 AI Agent 前端 JD 长的课：流式链路 → 对话状态 → 过程可视化 → 编排画布与性能 → 工作台总装与现代协议生态，每节都停在「能跑出问题」和「能证明改对了」之间。</p>
 					<div class="flex flex-wrap gap-2 text-xs">
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">SSE 流式</span>
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">增量渲染</span>
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">状态机</span>
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">工具卡片</span>
 						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">编排画布</span>
+						<span class="px-2 py-1 rounded bg-[var(--btn-regular-bg)] text-[var(--btn-content)]">AG-UI / MCP Apps</span>
 					</div>
 				</div>
 			</div>
@@ -177,7 +184,7 @@ const groups = [
 
 		<div class="mt-8 p-4 rounded-lg bg-[var(--btn-regular-bg)] text-75 text-sm">
 			<p class="font-medium mb-1">💡 学习建议与下一站</p>
-			<p>每章均包含「事故场景 → 底层原理 → 代码逐行 → 完整示例 → 常见误区 → 动手任务」。建议先完成前置 <a href={url("/ai-app-roadmap/")} class="link text-[var(--primary)]">① AI 应用开发</a>，学完本路线后继续进入 <a href={url("/agent-fullstack-roadmap/")} class="link text-[var(--primary)] font-medium">③ Agent 全栈开发路线</a> 贯通后端运行时、生产 RAG、多 Agent 与安全降本，并可在 <a href="https://haolo.cloud/learn/languages/agent-frontend" class="link text-[var(--primary)]">NoteLab 交互学习中心</a> 打卡测验。</p>
+			<p>每章均包含「事故场景 → 底层原理 → 代码逐行 → 完整示例 → 验收清单 → 动手任务」。建议先完成前置 <a href={url("/ai-app-roadmap/")} class="link text-[var(--primary)]">① AI 应用开发</a>，学完本路线第 13 章总装后继续进入 <a href={url("/agent-fullstack-roadmap/")} class="link text-[var(--primary)] font-medium">③ Agent 全栈开发路线</a> 贯通后端运行时、生产 RAG、多 Agent 与安全降本，并可在 <a href="https://haolo.cloud/learn/languages/agent-frontend" class="link text-[var(--primary)]">Haolo Space 交互学习中心</a> 打卡测验。</p>
 		</div>
 	</div>
 </MainGridLayout>

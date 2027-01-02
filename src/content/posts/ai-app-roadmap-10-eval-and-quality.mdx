@@ -1,11 +1,18 @@
 ---
 title: '10 · 评估与质量保障'
 published: 2026-10-12T19:00:00+08:00
+updated: 2027-01-02
 description: 'AI 应用质量保障：评测集建设方法、自动化回归流水线、人工评估流程、坏例分析与归因。没有评估体系，每次改 Prompt 都是在赌博。'
 tags: [AI应用, 评估, 质量保障]
 category: AI应用开发学习路线
 draft: false
 ---
+
+> **教材学习卡 · 第三阶：上线治理（2/4）**
+> - **先修要求**：已完成 [09 · AI 功能产品化](/blog/posts/ai-app-roadmap-09-product-integration/)。
+> - **预计学时**：1.5 小时。
+> - **本章目标**：① 搭建 18–30 条基础黄金评测集与断言脚本；② 编写锚定标准的 LLM-as-Judge 评分 Prompt；③ 跑通线上坏例复现与归因闭环。
+> - **进阶预告**：多步 Agent 的 Trajectory 轨迹评估、`pass^k` 稳定性门禁与 OpenTelemetry GenAI 追踪，见 [③ 第 10 章 · Agent 评测与全链路可观测](/blog/posts/agent-fullstack-roadmap-12-agent-eval-and-observability/)。
 
 > [!NOTE]
 > 传统前端改坏了东西，测试会红；AI 功能改坏了东西，一切"看起来还能跑"。没有评估体系，每次改 Prompt、换模型都是赌博——我赌输过（摘要格式全站漂移那次），才有了这篇。这篇是 09 篇"敢上线"之后的"敢迭代"。
@@ -232,3 +239,7 @@ if (regressions.length > 0 || passRate < 0.8) {
 2. 改造 `demo-10-eval-runner.mjs` 接入你的接口并挂进 pre-push 或 CI。**自检**：故意破坏一条断言，脚本输出清晰失败明细且退出码为 `1`。
 3. 编写一份带 1–5 分锚定标准的 LLM-as-judge 评分 Prompt，跑 10 条样本并与你本人盲评对比。**自检**：计算人机打分差值超过 1 分的比例，高于 20% 时迭代裁判标准。
 4. 挑一个真实线上坏例，走完「复现 → 换模型归因 → 修复 → 补进评测集」闭环。**自检**：修复前评测集该条必红、修复后全绿且不引入新的翻转失败。
+
+---
+
+> **路线导航**：[← 上一篇：09 · AI 功能产品化](/blog/posts/ai-app-roadmap-09-product-integration/) · [返回路线合集](/blog/ai-app-roadmap/) · [下一篇：11 · 网关与基础设施 →](/blog/posts/ai-app-roadmap-11-gateway-and-infra/)
